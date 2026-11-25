@@ -8,10 +8,10 @@ Contents (tensor names):
   vggt.tail                  DINOv2 final norm, aggregator camera / register tokens, DINOv2 patch embedding as fp16
                              GEMM (protocol.h vggt::tail_part)
   vggt.cam.blocks.<i>        the camera head's 4 trunk blocks (vision_transformer::block_part, 2048 / 8192 dims)
-  vggt.cam.head              the rest of the camera head (vggt::camera_part)
+  vggt.cam.head              the rest of the camera head (camera_head::camera_part)
   vggt.dpt.<h>.<i>           DPT heads h = depth, point: convolution i in dpt_head::convolution order as the fp16 HMX
                              GEMM's weight stream (dpt_head::convolution_part)
-  vggt.dpt.<h>.misc          norm, output_conv2.2 (vggt::dpt_head_part)
+  vggt.dpt.<h>.misc          norm, output_conv2.2 (dpt_head::prediction_part)
 
   python -m benzene.models.vggt.export_hexmodel w8a8_tfc
 """
@@ -56,8 +56,8 @@ def main() -> None:
     print("camera head", flush=True)
     for h in ("depth", "point"):
         for i, conv in enumerate(DPT_CONVS):
-            w.blob(f"vggt.dpt.{h}.{i}", VGGT.blob_dpt_conv(h, conv))
-        w.blob(f"vggt.dpt.{h}.misc", VGGT.blob_dpt_misc(h))
+            w.blob(f"vggt.dpt.{h}.{i}", VGGT.blob_dpt_conv(f"{h}_head", conv))
+        w.blob(f"vggt.dpt.{h}.misc", VGGT.blob_dpt_misc(f"{h}_head"))
         print(f"{h} head", flush=True)
     size = w.finish({"model": "VGGT-1B", "recipe": args.recipe, "config": json.loads((MODEL_DIR / "config.json").read_text())})
     print(f"wrote {w.path} ({size / 2**30:.2f} GiB)")

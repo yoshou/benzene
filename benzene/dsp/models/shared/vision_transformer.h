@@ -74,6 +74,13 @@ runtime::Status allocate_workspace(Workspace * w, int tokens, int rows);
 runtime::Status set_geometry(Workspace * w, int frames, int tokens_per_frame, int patch_rows, int patch_columns,
                              int special_tokens);
 
+// LayerNorm (epsilon; gamma, beta) of residual stream rows into w->input_tiles as int8 activation tiles in layout
+// order with their row scales in w->input_row_scales: layout row r is token rows[r] of w->x (-1: a padding row), or
+// with rows nullptr token r (rows past w->tokens: padding). layout_rows a multiple of 4; within each 4 layout rows the
+// tokens are consecutive, padding rows after them.
+runtime::Status normalize(runtime::Session & session, Workspace * w, const float * gamma, const float * beta,
+                          float epsilon, const int * rows, int layout_rows);
+
 // One block on w->x in place; adds its stage times to statistics (protocol::block_stat).
 runtime::Status run_block(runtime::Session & session, const LayerWeights & layer,
                           protocol::vision_transformer::BlockKind kind, Workspace * w, int32_t * statistics);

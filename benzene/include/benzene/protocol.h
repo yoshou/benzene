@@ -255,30 +255,27 @@ enum : int {
 };
 }  // namespace stat
 
+// A prediction head (VGGT's depth and point heads, HorizonStream's depth head): its blob after the convolutions holds
+// the norm weight / bias [2048], output_conv2.2 weight [channels][32] and bias [channels] (fp32).
+namespace prediction_part {
+enum : int { kNormGamma = 0, kNormBeta, kLastConvWeights, kLastConvBias, kCount };
+}  // namespace prediction_part
+
+// Per convolution {slot, offset, convolution_part parts}, then {slot, offset, prediction_part parts}.
+constexpr int kPredictionReferences =
+    convolution::kCount * blob_references(convolution_part::kCount) + blob_references(prediction_part::kCount);
+
 }  // namespace dpt_head
 
-namespace vggt {
+// The camera head of VGGT's architecture (VGGT's, HorizonStream's) as dsp/models/shared/camera_head runs it: trunk
+// blocks of vision_transformer::block_part with 2048 / 8192 dimensions, then its own blob.
+namespace camera_head {
 
-constexpr int kHidden = 1024;
-constexpr int kPatchSize = 14;
-constexpr int kPatchInputs = 640;       // per patch: 3 x 14 x 14 values, zero-padded
-constexpr int kSpecialTokens = 5;       // per frame: the camera token (cls + pos[0]) and the 4 register tokens
-constexpr int kKeptOutputs = 4;         // frame / global blocks 4, 11, 17, 23
-constexpr int kKeptOutputWidth = 2048;  // a kept output: frame | global block outputs
-constexpr int kPoseValues = 9;          // VGGT's pose encoding
-constexpr int kCameraIterations = 4;    // the camera head's refinement iterations
+constexpr int kHidden = 2048;
+constexpr int kPoseValues = 9;  // absT_quaR_FoV
+constexpr int kIterations = 4;  // the refinement iterations
+constexpr int kTrunkBlocks = 4;
 
-constexpr int kBlockReferences = 3 + vision_transformer::block_part::kCount;  // slot, offset, kind, parts
-
-// DINOv2 final norm weight / bias [1024], aggregator camera tokens [2][1024], register tokens [2][4][1024], the DINOv2
-// patch embedding as an fp16 GEMM weight stream (K = kPatchInputs)
-namespace tail_part {
-enum : int { kDinov2NormGamma = 0, kDinov2NormBeta, kCameraTokens, kRegisterTokens, kPatchEmbedding, kCount };
-}  // namespace tail_part
-
-constexpr int kTailReferences = blob_references(tail_part::kCount);
-
-// The camera head; its trunk blocks use vision_transformer::block_part with 2048 / 8192 dimensions.
 namespace camera_part {
 enum : int {
     kTokenNormGamma = 0,  // token_norm weight [2048]
@@ -301,20 +298,34 @@ enum : int {
 };
 }  // namespace camera_part
 
-constexpr int kCameraTrunkBlocks = 4;
 // Per trunk block {slot, offset, block_part parts}, then {slot, offset, camera_part parts}.
-constexpr int kCameraReferences =
-    kCameraTrunkBlocks * blob_references(vision_transformer::block_part::kCount) + blob_references(camera_part::kCount);
+constexpr int kReferences =
+    kTrunkBlocks * blob_references(vision_transformer::block_part::kCount) + blob_references(camera_part::kCount);
 
-// The depth and point heads' blob after their DPT head convolutions (dpt_head::convolution): norm weight / bias
-// [2048], output_conv2.2 weight [channels][32] and bias [channels] (fp32)
-namespace dpt_head_part {
-enum : int { kNormGamma = 0, kNormBeta, kLastConvWeights, kLastConvBias, kCount };
-}  // namespace dpt_head_part
+namespace stat {
+enum : int { kMicroseconds = 0, kCount };
+}  // namespace stat
 
-// Per convolution {slot, offset, dpt_head::convolution_part parts}, then {slot, offset, dpt_head_part parts}.
-constexpr int kDptReferences = dpt_head::convolution::kCount * blob_references(dpt_head::convolution_part::kCount) +
-                               blob_references(dpt_head_part::kCount);
+}  // namespace camera_head
+
+namespace vggt {
+
+constexpr int kHidden = 1024;
+constexpr int kPatchSize = 14;
+constexpr int kPatchInputs = 640;       // per patch: 3 x 14 x 14 values, zero-padded
+constexpr int kSpecialTokens = 5;       // per frame: the camera token (cls + pos[0]) and the 4 register tokens
+constexpr int kKeptOutputs = 4;         // frame / global blocks 4, 11, 17, 23
+constexpr int kKeptOutputWidth = 2048;  // a kept output: frame | global block outputs
+
+constexpr int kBlockReferences = 3 + vision_transformer::block_part::kCount;  // slot, offset, kind, parts
+
+// DINOv2 final norm weight / bias [1024], aggregator camera tokens [2][1024], register tokens [2][4][1024], the DINOv2
+// patch embedding as an fp16 GEMM weight stream (K = kPatchInputs)
+namespace tail_part {
+enum : int { kDinov2NormGamma = 0, kDinov2NormBeta, kCameraTokens, kRegisterTokens, kPatchEmbedding, kCount };
+}  // namespace tail_part
+
+constexpr int kTailReferences = blob_references(tail_part::kCount);
 
 // After the block stages (block_stat)
 namespace transformer_stat {
@@ -327,10 +338,6 @@ enum : int {
     kCount
 };
 }  // namespace transformer_stat
-
-namespace camera_stat {
-enum : int { kMicroseconds = 0, kCount };
-}  // namespace camera_stat
 
 }  // namespace vggt
 
@@ -370,6 +377,115 @@ enum : int { kMergerMicroseconds = dpt_head::stat::kCount, kCount };  // the str
 }  // namespace gaussian_stat
 
 }  // namespace anysplat
+
+// HorizonStream: VGGT's architecture streaming over frames. Per frame the DINOv2 blocks (vision_transformer), then
+// kLayers frame / global block pairs with a headwise attention gate and 3D RoPE, whose attention reaches the frames of
+// the frame's window (the kWindow - 1 frames before it and itself) through KV caches, and Kimi Delta Attention blocks
+// before the global blocks of the kept layers; the camera head (camera_head) on every frame's window pose tokens, the
+// depth head (dpt_head) and the metric scale of a chunk.
+namespace horizonstream {
+
+constexpr int kHidden = 1024;
+constexpr int kHeads = 16;
+constexpr int kPatchSize = 14;
+constexpr int kPatchInputs = 640;        // per patch: 3 x 14 x 14 values, zero-padded
+constexpr int kDinov2SpecialTokens = 5;  // DINOv2's cls + pos[0] and 4 register tokens
+constexpr int kWindow = 10;              // a frame's window: the kWindow - 1 frames before it and itself
+constexpr int kPoseTokens = 32;          // per frame and window slot
+constexpr int kLayers = 24;              // frame / global block pairs
+constexpr int kKeptOutputs = 4;          // frame / global blocks 4, 11, 17, 23 (the KDA blocks' layers)
+constexpr int kKeptOutputWidth = 2048;   // a kept output: frame | global block outputs
+constexpr int kMaximumFrames = kWindow;  // per frames call: the first chunk, or later frames one at a time
+constexpr int kTemporalPeriod = 21;      // the temporal RoPE positions' period
+
+// The KV caches: per frame / global layer (frame layers 0 .. kLayers - 1, then the global layers) the patch tokens'
+// K tiles [kHeads][kKvCacheFrames * frame tiles][2], then V^T tiles [kHeads][2][kKvCacheFrames * frame tiles] (the
+// flash attention's layouts, fp16), frame n in slot n % kKvCacheFrames, in rpcmem buffers the host maps into model
+// slots; a frames call's references {slot, offset} per layer.
+constexpr int kKvCacheFrames = kWindow - 1;
+constexpr int kKvCacheLayers = 2 * kLayers;
+constexpr int kKvCacheReferences = 2 * kKvCacheLayers;
+// The bytes of a layer's cache for frames of frame_tiles key tiles (32 tokens each).
+constexpr uint32_t kv_cache_bytes(int frame_tiles) {
+    return static_cast<uint32_t>(kKvCacheFrames) * frame_tiles * kHeads * 2 * 2048 * 2;
+}
+
+// An aggregator block: vision_transformer::block_part, then the headwise gate gate_proj [16][1024] (times the qkv
+// smoothing vector, applied to the mean of norm1's output) and its bias [16].
+namespace block_part {
+enum : int { kGateWeights = vision_transformer::block_part::kCount, kGateBias, kCount };
+}  // namespace block_part
+
+constexpr int kBlockReferences = blob_references(block_part::kCount);
+
+// A Kimi Delta Attention block.
+namespace kda_part {
+enum : int {
+    kNorm1Gamma = 0,  // norm1 weight / bias [1024]
+    kNorm1Beta,
+    kQkvWeights,  // q_proj | k_proj | v_proj (3072 columns, W8A8), on norm1's output times kQkvInverseScale
+    kQkvScales,
+    kQkvInverseScale,  // 1 / the SmoothQuant vector of the three projections [1024]
+    kLowRankWeights,  // f_proj.0 | g_proj.0 | b_proj as the fp16 GEMM stream (K 1024; 64, 64, 16 columns, zeros to 160)
+    kDecayWeights,    // f_proj.1 as the fp16 GEMM stream (K 64, 1024 columns)
+    kOutputGateWeights,  // g_proj.1 as the fp16 GEMM stream (K 64, 1024 columns) with its bias
+    kConvolutions,       // the q / k / v short convolutions [3][4][1024] (tap-major, tap 3 the current token; fp32)
+    kDecayRates,         // exp(A_log) [16]
+    kDecayBias,          // dt_bias [1024]
+    kOutputNormGamma,    // o_norm weight [64]
+    kOutputWeights,      // o_proj (W8A8); scales times LayerScale ls1
+    kOutputScales,
+    kOutputInverseScale,  // 1 / scale of o_proj [1024]
+    kNorm2Gamma,          // norm2 weight * inverse scale of fc1
+    kNorm2Beta,
+    kFc1Weights,  // mlp.fc1 (4096 columns)
+    kFc1Scales,
+    kFc1Bias,
+    kFc2Weights,  // mlp.fc2; scales and bias times ls2
+    kFc2Scales,
+    kFc2Bias,
+    kFc2InverseScale,  // 1 / scale of fc2 [4096]
+    kCount
+};
+}  // namespace kda_part
+
+constexpr int kKdaReferences = blob_references(kda_part::kCount);
+constexpr int kKdaLowRankColumns = 160;
+
+// DINOv2 final norm weight / bias [1024], the metric readout token [1024], the pose tokens [2][32][1024] (0: the
+// frame's own window slot, 1: the others), the DINOv2 patch embedding as an fp16 GEMM weight stream (K = kPatchInputs)
+namespace tail_part {
+enum : int { kDinov2NormGamma = 0, kDinov2NormBeta, kReadoutToken, kPoseTokens, kPatchEmbedding, kCount };
+}  // namespace tail_part
+
+constexpr int kTailReferences = blob_references(tail_part::kCount);
+
+// The metric readout head: Linear 2048 -> 256, ReLU, 256 -> 128, ReLU, 128 -> 1 (weights [out][in], fp32)
+namespace metric_part {
+enum : int { kWeights1 = 0, kBias1, kWeights2, kBias2, kWeights3, kBias3, kCount };
+}  // namespace metric_part
+
+constexpr int kMetricReferences = blob_references(metric_part::kCount);
+
+// A frames call's times: the block stages summed over its aggregator blocks (block_stat), then
+namespace frames_stat {
+enum : int {
+    kDinov2Microseconds = block_stat::kCount,  // the DINOv2 input tokens, blocks and final norm
+    kGateMicroseconds,                         // the headwise gates
+    kKvCacheMicroseconds,                      // the new frames' K / V into the caches
+    kKdaMicroseconds,                          // the KDA blocks (with their MLPs)
+    kKeptOutputsMicroseconds,
+    kWorkspaceMicroseconds,
+    kTotalMicroseconds,
+    kCount
+};
+}  // namespace frames_stat
+
+namespace metric_stat {
+enum : int { kMicroseconds = 0, kCount };
+}  // namespace metric_stat
+
+}  // namespace horizonstream
 
 namespace superpoint {
 

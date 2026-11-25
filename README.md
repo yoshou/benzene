@@ -54,19 +54,21 @@ benzene/build.sh                  # -> build/benzene/pkg/{bin/benzene, lib/libbe
 ```
 
 The models: `cosmos3_edge` (the reasoner of nvidia/Cosmos3-Edge), `vggt` (facebook/VGGT-1B), `anysplat`
-(lhjiang/anysplat), `sam2` (facebook/sam2.1-hiera-small), the feature matchers `superpoint_lightglue` (SuperPoint +
-LightGlue), `xfeat_lightglue` (XFeat + its LighterGlue) and `aliked_lightglue` (ALIKED + LightGlue), and `loma`
-(davnords/LoMa). The matchers share `benzene.models.lightglue` (the LightGlue checkout, matching, the evaluation pairs
-and metrics, the device input bundles, the model file's LightGlue tensors and the device checks) and on the DSP
-`dsp/models/lightglue`. AnySplat builds on the VGGT port (`benzene.models.vggt`; on the DSP `dsp/models/vggt` and
-`dsp/models/shared/dpt_head`). The host-side Python is the package `benzene` in `benzene/python`: per model
-(`benzene.models.<model>`) the quantization recipes and their accuracy evaluation (`calibrate`, `evaluate`;
-`prepare_data` in `vggt`, `anysplat`, `sam2`, `cosmos3_edge` and, for the matchers, `lightglue`), the export to the
-device model file (`export_hexmodel`), device input bundles (`prepare_bundle`) and checks of the device against
-PyTorch (`checks`; the Cosmos3-Edge stage checks compare with `cosmos3_edge.capture_activations`, LoMa's DINOv2
-recipes come from `loma.dinov2_quantization`); shared by all of them the kernels' weight streams (`benzene.kernels`),
-the model file, the board access (`benzene.board`, settings from `config/board.env`) and the quantization methods.
-Run the modules with `benzene/python` on the module path, in the models' venv:
+(lhjiang/anysplat), `horizonstream` (NicolasCC/HorizonStream), `sam2` (facebook/sam2.1-hiera-small), the feature
+matchers `superpoint_lightglue` (SuperPoint + LightGlue), `xfeat_lightglue` (XFeat + its LighterGlue) and
+`aliked_lightglue` (ALIKED + LightGlue), and `loma` (davnords/LoMa). The matchers share `benzene.models.lightglue`
+(the LightGlue checkout, matching, the evaluation pairs and metrics, the device input bundles, the model file's
+LightGlue tensors and the device checks) and on the DSP `dsp/models/lightglue`. AnySplat builds on the VGGT port
+(`benzene.models.vggt`; on the DSP `dsp/models/vggt` and `dsp/models/shared/dpt_head`), HorizonStream on its weight
+layouts and on VGGT's DSP parts in `dsp/models/shared` (the vision transformer blocks, the camera and DPT heads). The
+host-side Python is the package `benzene` in `benzene/python`: per model (`benzene.models.<model>`) the quantization
+recipes and their accuracy evaluation (`calibrate`, `evaluate`; `prepare_data` in `vggt`, `anysplat`, `horizonstream`,
+`sam2`, `cosmos3_edge` and, for the matchers, `lightglue`), the export to the device model file (`export_hexmodel`),
+device input bundles (`prepare_bundle`) and checks of the device against PyTorch (`checks`; the Cosmos3-Edge stage
+checks compare with `cosmos3_edge.capture_activations`, LoMa's DINOv2 recipes come from `loma.dinov2_quantization`);
+shared by all of them the kernels' weight streams (`benzene.kernels`), the model file, the board access
+(`benzene.board`, settings from `config/board.env`) and the quantization methods. Run the modules with
+`benzene/python` on the module path, in the models' venv:
 
 ```bash
 export PYTHONPATH=$PWD/benzene/python                 # from the repository root
@@ -83,12 +85,12 @@ calibration, exported models, device input bundles).
 
 ## Measurements on the board
 
-Measured with the checks below, on the board's Hexagon v75 cDSP (1498 MHz, 4 HVX contexts, 1 HMX, 8 MiB VTCM).
-Times are on the DSP. Per image: the median, leaving out the first image of a run (warm-up); per pair: the range over
-the 3 evaluation pairs (TUM RGB-D); LoMa: means, leaving out each run's first image and pair; AnySplat: times the
-medians and accuracy the means over 24 samples; SAM 2.1: times per call the medians over the 30 DAVIS 2017 val videos,
-accuracy over all of them. The device's outputs are compared with the same recipe run in PyTorch, unless the entry
-names another reference.
+Measured with the checks below, on the board's Hexagon v75 cDSP (1498 MHz, 4 HVX contexts, 1 HMX, 8 MiB VTCM). Times
+are on the DSP. Per image: the median, leaving out the first image of a run (warm-up); per pair: the range over the 3
+evaluation pairs (TUM RGB-D); LoMa: means, leaving out each run's first image and pair; AnySplat: times the medians
+and accuracy the means over 24 samples; HorizonStream: the same over the 10 evaluation streams; SAM 2.1: times per
+call the medians over the 30 DAVIS 2017 val videos, accuracy over all of them. The device's outputs are compared with
+the same recipe run in PyTorch, unless the entry names another reference.
 
 | Model (recipe) | Input | Time on the DSP | Device vs PyTorch |
 |---|---|---|---|
@@ -98,6 +100,7 @@ names another reference.
 | LoMa (`dev+w8a8+fp16`) | detector 1024×768, descriptor 644×476 | 441 ms per image, matcher 151 ms, 1.03 s per pair | keypoints and probabilities bit for bit; matches 98.4%, 98.3% |
 | VGGT-1B (`w8a8_tfc`) | 8 frames 392×518 (8328 tokens) | transformer 4.47 s, heads 1.53 s (camera 0.08, depth 0.74, points 0.70) | vs fp32: depth 0.34%, points 0.77%, rotation 0.11°; pose AUC@30 0.917 (fp32 0.917) |
 | AnySplat (`w8a8_tfc`) | 8 frames 448×448 (8232 tokens) | transformer 4.39 s, heads 1.93 s (camera 0.08, depth 0.75, Gaussians 1.10) | vs fp32: renders PSNR 25.3 dB, depth 1.0%, rotation 0.77°; vs the held-out views PSNR 14.4 dB (fp32 14.5) |
+| HorizonStream (`w8a8_tfc`) | 52-frame streams 378×518 (1320 tokens per frame) | first chunk (10 frames) 8.81 s; per later frame 1.05 s, heads 0.19 s (camera 0.10, depth 0.08) | vs fp32: depth 0.32%, metric scale 0.23%, trajectory rotation 0.24°, translation 0.45%; ATE 0.020 m (fp32 0.019) |
 | SAM 2.1 Hiera-S (`fp16`) | 30 videos (1999 frames, 1–5 objects), frames at 1024×1024 | image encoder 216 ms per frame; per object and frame 246 ms (memory attention 192, mask decoder 22, memory encoder 32) | vs fp32: masks IoU 0.999; J&F 0.895 from the first frame's masks, 0.848 from their boxes (fp32 0.895, 0.848) |
 | Cosmos3-Edge vision (`w8a8_sq05s_gptq`) | 8 images, 9600 patches | 1.33 s | relative RMS error 6.6%; vs fp32 6.7% (PyTorch 6.8%) |
 | Cosmos3-Edge LLM prefill | 1024 tokens | 288 ms | relative RMS error 6.7%; vs fp32 7.3% (PyTorch 6.9%) |
@@ -114,6 +117,7 @@ $PY -m benzene.models.aliked_lightglue.checks.end_to_end dev+fp16 --pairs 0 1 2 
 $PY -m benzene.models.loma.checks.end_to_end --pairs 0 1 2
 $PY -m benzene.models.vggt.checks.end_to_end w8a8_tfc --samples 0 1 2
 $PY -m benzene.models.anysplat.checks.end_to_end w8a8_tfc --samples 0-23
+$PY -m benzene.models.horizonstream.checks.end_to_end w8a8_tfc --samples 0-9
 $PY -m benzene.models.sam2.checks.end_to_end --samples 0-29
 $PY -m benzene.models.cosmos3_edge.checks.vision w8a8_sq05s_gptq
 $PY -m benzene.models.cosmos3_edge.checks.llm_prefill w8a8_sq05s_gptq --tokens 1024

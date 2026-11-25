@@ -28,12 +28,12 @@ int run_vggt(int argc, char ** argv) {
     const int patch_columns = width / protocol::vggt::kPatchSize;
     const int tokens = frames * (protocol::vggt::kSpecialTokens + patch_rows * patch_columns);
     VggtWeights weights;
-    int32_t dpt[2][protocol::vggt::kDptReferences];
+    int32_t dpt[2][protocol::dpt_head::kPredictionReferences];
     const DptHeadTensors heads[2] = {
-        {"vggt.dpt.depth", "misc", protocol::vggt::dpt_head_part::kCount, dpt[0]},
-        {"vggt.dpt.point", "misc", protocol::vggt::dpt_head_part::kCount, dpt[1]},
+        {"vggt.dpt.depth", "misc", protocol::dpt_head::prediction_part::kCount, dpt[0]},
+        {"vggt.dpt.point", "misc", protocol::dpt_head::prediction_part::kCount, dpt[1]},
     };
-    if (!plan_vggt_weights(table, model, &weights) || !plan_dpt_heads(table, model, heads, 2, &weights)) {
+    if (!plan_vggt_weights(table, model, &weights) || !plan_vggt_dpt_heads(table, model, heads, 2, &weights)) {
         return 1;
     }
 

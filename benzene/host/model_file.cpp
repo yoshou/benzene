@@ -161,4 +161,22 @@ void print_model_load(uint64_t bytes, int buffers, double microseconds) {
            microseconds / 1e3);
 }
 
+const TensorRecord * find_layer(const ModelTable & table, const char * name, int parts) {
+    const TensorRecord * record = table.find(name);
+    if (record == nullptr || static_cast<int>(record->part_count) != parts) {
+        fprintf(stderr, "missing tensor %s (%d parts)\n", name, parts);
+        return nullptr;
+    }
+    return record;
+}
+
+bool add_range(const char * model, uint64_t offset, uint64_t bytes, int maximum, std::vector<WeightRange> * ranges) {
+    if (static_cast<int>(ranges->size()) == maximum) {
+        fprintf(stderr, "more than %d weight buffers\n", maximum);
+        return false;
+    }
+    ranges->push_back({model, offset, bytes, nullptr});
+    return true;
+}
+
 }  // namespace benzene::host

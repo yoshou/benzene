@@ -94,6 +94,22 @@ BENZENE_VECTOR_FUNCTION Vector<float> reciprocal(Vector<float> x) {
     return estimate;
 }
 
+// ln(1 + t) for t in [0, 1]: 2 atanh(s) with s = t / (2 + t) in [0, 1/3], its series to s^15 (relative error < 2e-9
+// past the f32 rounding).
+BENZENE_VECTOR_FUNCTION Vector<float> log1p_unit(Vector<float> t) {
+    const Vector<float> s = t * reciprocal(t + 2.0f);
+    const Vector<float> s2 = s * s;
+    Vector<float> series = Vector<float>::splat(1.0f / 15);
+    series = series * s2 + 1.0f / 13;
+    series = series * s2 + 1.0f / 11;
+    series = series * s2 + 1.0f / 9;
+    series = series * s2 + 1.0f / 7;
+    series = series * s2 + 1.0f / 5;
+    series = series * s2 + 1.0f / 3;
+    series = series * s2 + 1.0f;
+    return (s + s) * series;
+}
+
 // reciprocal of x[0 .. Count) into result[0 .. Count): the same operations, step by step over the vectors.
 template <int Count>
 BENZENE_VECTOR_FUNCTION void reciprocal_batch(const Vector<float> * x, Vector<float> * result) {

@@ -41,6 +41,9 @@ bool load_table_of_model(const char * model, ModelTable * table);
 // Empty and a message on failure.
 MallocBuffer<float> read_f32_tensor(const char * model, const TensorRecord & record);
 
+// The record of a layer blob `name` with `parts` parts; nullptr and a message when it is missing or has other parts.
+const TensorRecord * find_layer(const ModelTable & table, const char * name, int parts);
+
 // File bytes [offset, offset + bytes) of a model file in an rpcmem buffer.
 struct WeightRange {
     const char * model = nullptr;
@@ -48,6 +51,10 @@ struct WeightRange {
     uint64_t bytes = 0;
     uint8_t * buffer = nullptr;
 };
+
+// Appends a range of `bytes` from `offset` of the model (slot: its index in `ranges`); false and a message when
+// `ranges` holds `maximum` already.
+bool add_range(const char * model, uint64_t offset, uint64_t bytes, int maximum, std::vector<WeightRange> * ranges);
 
 // Allocates the range's buffer (false and a message on failure).
 bool allocate_range(WeightRange * range);

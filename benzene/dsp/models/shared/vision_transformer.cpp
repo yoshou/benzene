@@ -209,6 +209,8 @@ void normalize_thread(void * job_pointer, int thread) {
     }
 }
 
+}  // namespace
+
 runtime::Status normalize(runtime::Session & session, Workspace * w, const float * gamma, const float * beta,
                           float epsilon, const int * rows, int layout_rows) {
     w->norm_beta = beta;
@@ -227,6 +229,8 @@ runtime::Status normalize(runtime::Session & session, Workspace * w, const float
     runtime::flush_data_cache();
     return runtime::run_parallel(session, runtime::kHvxThreads, normalize_thread, w);
 }
+
+namespace {
 
 struct PatchNormJob {
     Workspace * workspace;

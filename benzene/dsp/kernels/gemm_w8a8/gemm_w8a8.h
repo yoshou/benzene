@@ -106,14 +106,21 @@ struct Output {
     int attention_key_tile_stride = 0;
     // kAttentionTiles64, Q and K (groups 0, 1); M a multiple of 32:
     // - optionally a LayerNorm over the head's 64 dims (per group gamma[64], then beta[64]);
-    // - then 2D RoPE by rope_table, pairs (i, i + 16) within each half: dims 0..31 rotate by the position
-    //   rope_positions[2 r] of GEMM row r, dims 32..63 by rope_positions[2 r + 1]. Per position the table holds two
-    //   vectors: cos(p f_(lane % 16)), then -sin / +sin(p f_(lane % 16)) for lanes < 16 / >= 16.
+    // - then RoPE, pairs (i, i + 16) within each half of the head (lanes 0..31, 32..63) rotating together:
+    //   - rope_axes 0 (2D): dims 0..31 by the position rope_positions[2 r] of GEMM row r, dims 32..63 by
+    //     rope_positions[2 r + 1]. Per position the table holds two vectors: cos(p f_(lane % 16)), then
+    //     -sin / +sin(p f_(lane % 16)) for lanes < 16 / >= 16;
+    //   - rope_axes 1 .. 3 (each lane by one of the axes): row r has the positions rope_positions[rope_axes r + a];
+    //     the table holds per axis a and position p (rope_table_positions per axis) the head's four vectors
+    //     cos(p f_a,lane), -sin / +sin(p f_a,lane) of its first half, then of its second half, where lanes of other
+    //     axes have cos 1 and sin 0: a row's cosines are the product over its axes, its sines the sum (exactly one
+    //     axis's angle per lane).
     const float * qk_norm_parameters = nullptr;
     float qk_norm_epsilon = 0.0f;
     const int16_t * rope_positions = nullptr;
     const float * rope_table = nullptr;
     int rope_table_positions = 0;
+    int rope_axes = 0;
     // kRowsF16 with a KV cache (column-block pairs): groups 2 / 3 (K / V, heads of cache_head_dimensions dims) go to
     // the key tiles key_cache [head][cache_key_tile_stride][dims / 32] (after RoPE when rope bit 2) and the V^T tiles
     // value_cache [head][dims / 32][cache_key_tile_stride] (flash attention layouts). GEMM row r is key position r;

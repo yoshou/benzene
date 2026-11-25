@@ -23,12 +23,16 @@ set(KERNEL_SOURCES
     kernels/convolution_int8/convolution_int8.cpp
     kernels/depthwise_fp16/depthwise_fp16.cpp
     kernels/depthwise_int8/depthwise_int8.cpp
+    kernels/gated_delta_rule/gated_delta_rule.cpp
     kernels/gemv/gemv.cpp
     kernels/layer_norm/layer_norm.cpp)
 set(MODEL_SOURCES
     models/aliked/aliked.cpp
     models/anysplat/anysplat.cpp
     models/cosmos3_edge/cosmos3_edge.cpp
+    models/horizonstream/aggregator.cpp
+    models/horizonstream/heads.cpp
+    models/horizonstream/kda.cpp
     models/lightglue/lightglue.cpp
     models/loma/loma.cpp
     models/sam2/image_encoder.cpp
@@ -36,6 +40,7 @@ set(MODEL_SOURCES
     models/sam2/memory_attention.cpp
     models/sam2/memory_encoder.cpp
     models/sam2/state.cpp
+    models/shared/camera_head.cpp
     models/shared/cell_heatmap.cpp
     models/shared/dpt_head.cpp
     models/shared/feature_slots.cpp
@@ -47,6 +52,7 @@ set(RPC_SOURCES
     rpc/anysplat_calls.cpp
     rpc/cosmos3_edge_calls.cpp
     rpc/extractor_calls.cpp
+    rpc/horizonstream_calls.cpp
     rpc/lightglue_calls.cpp
     rpc/loma_calls.cpp
     rpc/sam2_calls.cpp

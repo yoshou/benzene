@@ -711,6 +711,8 @@ void write_attention72_tile(const OutputContext & context, const OutputItem & it
     }
 }
 
+// kAxisRope: RoPE by position axes (Output::rope_axes 1 .. 3), else by the 2D table.
+template <bool kAxisRope>
 void write_attention64_pair(const OutputContext & context, const OutputItem & item) {
     const Output & output = *context.output;
     const Vector<uint8_t> * __restrict first_slot = item.slots[0];
@@ -733,6 +735,8 @@ void write_attention64_pair(const OutputContext & context, const OutputItem & it
     const Vector<float> epsilon = Vector<float>::splat(output.qk_norm_epsilon);
     const float * rope_table = output.rope_table;
     const int16_t * __restrict positions = output.rope_positions;
+    const int rope_axes = output.rope_axes;
+    const int rope_axis_positions = output.rope_table_positions;
     Vector<float> * __restrict scratch =
         context.thread_scratch->f32 + static_cast<size_t>(item.thread) * kThreadScratchVectors;
 
@@ -751,7 +755,23 @@ void write_attention64_pair(const OutputContext & context, const OutputItem & it
                 Vector<float> second_half =
                     dequantize_with_bias(second_sums[k], second_column_scale, row_scales[row], second_bias);
                 if (normalize) layer_norm_head64(first_half, second_half, norm_parameters, epsilon);
-                if (rotate) {
+                if (rotate && kAxisRope) {
+                    const int16_t * row_positions = positions + rope_axes * (first_row + row);
+                    const float * angles = rope_table + 128 * row_positions[0];
+                    Vector<float> first_cosine = hvx::load(angles);
+                    Vector<float> first_sine = hvx::load(angles + 32);
+                    Vector<float> second_cosine = hvx::load(angles + 64);
+                    Vector<float> second_sine = hvx::load(angles + 96);
+                    for (int axis = 1; axis < rope_axes; axis++) {
+                        angles = rope_table + 128 * (axis * rope_axis_positions + row_positions[axis]);
+                        first_cosine = first_cosine * hvx::load(angles);
+                        first_sine = first_sine + hvx::load(angles + 32);
+                        second_cosine = second_cosine * hvx::load(angles + 64);
+                        second_sine = second_sine + hvx::load(angles + 96);
+                    }
+                    first_half = rotate_half_head(first_half, first_cosine, first_sine);
+                    second_half = rotate_half_head(second_half, second_cosine, second_sine);
+                } else if (rotate) {
                     const float * row_angles = rope_table + 64 * positions[2 * (first_row + row)];
                     const float * column_angles = rope_table + 64 * positions[2 * (first_row + row) + 1];
                     first_half = rotate_half_head(first_half, hvx::load(row_angles), hvx::load(row_angles + 32));
@@ -1538,7 +1558,8 @@ ReservedVtcm reserve_vtcm(const W8a8GemmJob & job, bool gelu, bool handover_outp
         output.rope_sin > output.rope_cos) {
         rope_bytes = static_cast<size_t>(job.M) * output.rope_stride * 4;
     } else if (output.form == OutputForm::kAttentionTiles64 && output.rope_table != nullptr) {
-        rope_bytes = static_cast<size_t>(output.rope_table_positions) * 256;
+        rope_bytes = static_cast<size_t>(output.rope_table_positions) *
+                     (output.rope_axes == 0 ? 256 : static_cast<size_t>(output.rope_axes) * 512);
     }
     ReservedVtcm reserved;
     reserved.rope_table = rope_bytes != 0 && rope_bytes <= kRopeTableVtcmLimit ? align_128(rope_bytes) : 0;
@@ -1568,7 +1589,8 @@ bool output_layout_supported(const W8a8GemmJob & job, const ReservedVtcm & reser
     if (output.form == OutputForm::kAttentionTiles64 &&
         (!job.column_pairs || job.M % 32 != 0 || output.attention_group_blocks % 2 != 0 ||
          job.N != 3 * 32 * output.attention_group_blocks ||
-         (output.rope_table != nullptr && (output.rope_positions == nullptr || reserved.rope_table == 0)))) {
+         (output.rope_table != nullptr && (output.rope_positions == nullptr || reserved.rope_table == 0 ||
+                                           output.rope_axes < 0 || output.rope_axes > 3)))) {
         return false;
     }
 
@@ -1630,7 +1652,7 @@ runtime::Status plan_layout(W8a8GemmJob & job) {
     return {};
 }
 
-OutputStage find_output_stage(OutputForm form, Activation activation) {
+OutputStage find_output_stage(OutputForm form, Activation activation, bool axis_rope) {
     switch (form) {
         case OutputForm::kRowsF32Activation:
         case OutputForm::kRowsF32Accumulate:
@@ -1642,7 +1664,8 @@ OutputStage find_output_stage(OutputForm form, Activation activation) {
         case OutputForm::kAttentionTiles72:
             return activation == Activation::kNone ? write_attention72_tile : nullptr;
         case OutputForm::kAttentionTiles64:
-            return activation == Activation::kNone ? write_attention64_pair : nullptr;
+            if (activation != Activation::kNone) return nullptr;
+            return axis_rope ? write_attention64_pair<true> : write_attention64_pair<false>;
     }
     return nullptr;
 }
@@ -1670,7 +1693,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const Input & input = arguments.input;
     const Output & output = arguments.output;
     if (!arguments_supported(arguments)) return std::unexpected(Error::kBadParameter);
-    const OutputStage output_stage = find_output_stage(output.form, output.activation);
+    const OutputStage output_stage = find_output_stage(output.form, output.activation, output.rope_axes != 0);
     if (output_stage == nullptr) return std::unexpected(Error::kBadParameter);
 
     Workspace * kept = session.state<Workspace>();

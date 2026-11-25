@@ -97,9 +97,10 @@ class Layout:
                            gemm_fp16_stream(np.pad(pw, ((0, 0), (0, 640 - 588))),
                                             t("aggregator.patch_embed.patch_embed.proj.bias"))])
 
-    def blob_cam_head(self, recipe: str) -> tuple[bytes, np.ndarray]:
-        """Camera head outside its trunk blocks (benzene protocol.h vggt::camera_part)."""
-        t, ch = self.tensor, "camera_head."
+    def blob_cam_head(self, recipe: str, module: str = "camera_head") -> tuple[bytes, np.ndarray]:
+        """Camera head outside its trunk blocks (benzene protocol.h camera_head::camera_part); module: the head's module
+        name."""
+        t, ch = self.tensor, module + "."
         mod, mod_s = self.w8a8_linear(recipe, ch + "poseLN_modulation.1")
         pb1, pb1_s = self.w8a8_linear(recipe, ch + "pose_branch.fc1")
         i_pb1 = self.inv_smooth(recipe, ch + "pose_branch.fc1")
@@ -111,11 +112,11 @@ class Layout:
                            pb1, pb1_s, t(ch + "pose_branch.fc1.bias"),
                            t(ch + "pose_branch.fc2.weight"), t(ch + "pose_branch.fc2.bias")])
 
-    def blob_dpt_conv(self, head: str, conv: str) -> tuple[bytes, np.ndarray]:
-        """One convolution of the DPT head <head>_head (protocol.h dpt_head::convolution_part) as the fp16 GEMM: K
-        tap-major (tap, input channel), the columns of a transposed convolution (tap, output channel), the bias per
-        column in the store blocks."""
-        name = f"{head}_head.{conv}"
+    def blob_dpt_conv(self, module: str, conv: str) -> tuple[bytes, np.ndarray]:
+        """One convolution of the DPT head module `module` (e.g. depth_head; protocol.h dpt_head::convolution_part) as
+        the fp16 GEMM: K tap-major (tap, input channel), the columns of a transposed convolution (tap, output channel),
+        the bias per column in the store blocks."""
+        name = f"{module}.{conv}"
         w = self.tensor(name + ".weight")
         try:
             b = self.tensor(name + ".bias")
@@ -125,9 +126,10 @@ class Layout:
             b = np.tile(b, w.shape[2] * w.shape[3])
         return pack_parts([gemm_fp16_stream(np.ascontiguousarray(convolution_matrix(w, conv in TRANSPOSED)), b)])
 
-    def blob_dpt_misc(self, head: str) -> tuple[bytes, np.ndarray]:
-        """norm weight / bias, output_conv2.2 weight [c][32] and bias (protocol.h vggt::dpt_head_part)."""
-        t, p = self.tensor, f"{head}_head."
+    def blob_dpt_misc(self, module: str) -> tuple[bytes, np.ndarray]:
+        """norm weight / bias, output_conv2.2 weight [c][32] and bias of the DPT head module `module`
+        (protocol.h dpt_head::prediction_part)."""
+        t, p = self.tensor, f"{module}."
         w = t(p + "scratch.output_conv2.2.weight")
         return pack_parts([t(p + "norm.weight"), t(p + "norm.bias"), w.reshape(w.shape[0], -1),
                            t(p + "scratch.output_conv2.2.bias")])

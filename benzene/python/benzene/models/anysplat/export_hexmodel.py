@@ -50,10 +50,10 @@ def main() -> None:
         w.blob(f"vggt.cam.blocks.{i}", ANYSPLAT.blob_block(args.recipe, f"camera_head.trunk.{i}.", False))
     w.blob("vggt.cam.head", ANYSPLAT.blob_cam_head(args.recipe))
     for i, conv in enumerate(DPT_CONVS):
-        w.blob(f"vggt.dpt.depth.{i}", ANYSPLAT.blob_dpt_conv("depth", conv))
-    w.blob("vggt.dpt.depth.misc", ANYSPLAT.blob_dpt_misc("depth"))
+        w.blob(f"vggt.dpt.depth.{i}", ANYSPLAT.blob_dpt_conv("depth_head", conv))
+    w.blob("vggt.dpt.depth.misc", ANYSPLAT.blob_dpt_misc("depth_head"))
     for i, conv in enumerate(DPT_CONVS):
-        w.blob(f"anysplat.gaussians.{i}", ANYSPLAT.blob_dpt_conv("gaussian_param", conv))
+        w.blob(f"anysplat.gaussians.{i}", ANYSPLAT.blob_dpt_conv("gaussian_param_head", conv))
     w.blob("anysplat.gaussians.head", blob_gaussian_head())
     print("camera, depth and Gaussian heads", flush=True)
     size = w.finish({"model": "AnySplat", "recipe": args.recipe,

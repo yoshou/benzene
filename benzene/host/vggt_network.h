@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "host/dpt_head.h"
 #include "host/files.h"
 #include "host/model_file.h"
 #include "benzene/protocol.h"
@@ -33,26 +34,16 @@ struct VggtWeights {
     std::vector<WeightRange> ranges;
     int32_t blocks[kVggtBlocks * protocol::vggt::kBlockReferences];
     int32_t tail[protocol::vggt::kTailReferences];
-    int32_t camera[protocol::vggt::kCameraReferences];
+    int32_t camera[protocol::camera_head::kReferences];
 };
 
 // The blocks in ranges of at most 240 MiB (the tail with the last), then the camera head in a range; false and a
 // message when a tensor is missing.
 bool plan_vggt_weights(const ModelTable & table, const char * model, VggtWeights * weights);
 
-// A head of the DPT head's architecture: its dpt_head::convolution::kCount convolutions "<prefix>.<i>", then its own
-// blob "<prefix>.<own>" of own_parts parts. Its references: per convolution {slot, offset, convolution_part parts},
-// then {slot, offset, own parts}.
-struct DptHeadTensors {
-    const char * prefix;
-    const char * own;
-    int own_parts;
-    int32_t * references;
-};
-
-// The heads in one more range; false and a message when a tensor is missing.
-bool plan_dpt_heads(const ModelTable & table, const char * model, const DptHeadTensors * heads, int count,
-                    VggtWeights * weights);
+// The DPT heads (host/dpt_head.h) in one more range; false and a message when a tensor is missing.
+bool plan_vggt_dpt_heads(const ModelTable & table, const char * model, const DptHeadTensors * heads, int count,
+                         VggtWeights * weights);
 
 // Reads the ranges on threads while DINOv2's inputs are made (patches: a new rpcmem buffer [frames * patches]
 // [kPatchInputs]; grid_positions [patches][kHidden]; special [kSpecialTokens][kHidden]), then maps the ranges; false
@@ -60,12 +51,9 @@ bool plan_dpt_heads(const ModelTable & table, const char * model, const DptHeadT
 bool load_vggt_weights(const char * model, const ModelTable & table, const VggtBundle & bundle, VggtWeights * weights,
                        _Float16 ** patches, std::vector<float> * grid_positions, float * special);
 
-// The DPT heads' UV position tables (dsp/models/vggt/vggt.h DptHeadArguments::position_tables).
-std::vector<float> dpt_uv_tables(int patch_rows, int patch_columns, int height, int width);
-
 // The calls; each prints its times (`name` the command's) and returns false with a message on failure. kept: the
-// transformer's kept outputs (kept_values) or nullptr; pose [kCameraIterations][frames][kPoseValues]; out
-// [frames][height][width][channels] (rpcmem).
+// transformer's kept outputs (kept_values) or nullptr; pose
+// [camera_head::kIterations][frames][camera_head::kPoseValues]; out [frames][height][width][channels] (rpcmem).
 bool run_vggt_transformer(const char * name, const VggtWeights & weights, const VggtBundle & bundle,
                           const _Float16 * patches, const std::vector<float> & grid_positions, const float * special,
                           _Float16 * kept, size_t kept_values);

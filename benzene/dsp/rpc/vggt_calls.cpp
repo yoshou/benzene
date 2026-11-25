@@ -54,8 +54,8 @@ AEEResult benzene_vggt_transformer(remote_handle64 handle, const int32_t * refer
 AEEResult benzene_vggt_camera_head(remote_handle64 handle, const int32_t * references, int references_length,
                                    float * pose, int pose_length, int32_t * statistics, int statistics_length) {
     Session * session = session_from_handle(handle);
-    if (session == nullptr || references_length != protocol::kCameraReferences ||
-        statistics_length < protocol::camera_stat::kCount) {
+    if (session == nullptr || references_length != benzene::protocol::camera_head::kReferences ||
+        statistics_length < benzene::protocol::camera_head::stat::kCount) {
         return AEE_EBADPARM;
     }
 
@@ -69,7 +69,7 @@ AEEResult benzene_vggt_dpt_head(remote_handle64 handle, const int32_t * referenc
                                 uint32_t channels, const float * position_tables, int position_tables_length, float * y,
                                 int y_length, int32_t * statistics, int statistics_length) {
     Session * session = session_from_handle(handle);
-    if (session == nullptr || references_length != protocol::kDptReferences ||
+    if (session == nullptr || references_length != benzene::protocol::dpt_head::kPredictionReferences ||
         statistics_length < benzene::protocol::dpt_head::stat::kCount) {
         return AEE_EBADPARM;
     }

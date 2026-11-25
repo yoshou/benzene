@@ -9,12 +9,16 @@ include(ExternalProject)
 
 add_executable(benzene
     host/anysplat_commands.cpp
+    host/camera_head.cpp
     host/command_line.cpp
     host/cosmos3_edge_commands.cpp
+    host/dinov2_inputs.cpp
+    host/dpt_head.cpp
     host/fastrpc.cpp
     host/feature_matching.cpp
     host/feature_matching_commands.cpp
     host/files.cpp
+    host/horizonstream_commands.cpp
     host/loma_commands.cpp
     host/main.cpp
     host/model_file.cpp

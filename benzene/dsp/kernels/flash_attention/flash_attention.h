@@ -37,6 +37,16 @@ struct KeyValueTiles {
     int capacity = 0;
 };
 
+constexpr int kMaximumKeyRanges = 16;  // per segment
+
+// A run of keys: the first `keys` rows of the key tiles from token first_token on (a multiple of 32) of source 0 (the
+// call's K / V: tiles, or the rows of kRows / kRowsInVtcm) or source 1 (Arguments::cache, kTiles only).
+struct KeyRange {
+    int source = 0;
+    int first_token = 0;
+    int keys = 0;
+};
+
 // Packed images: segment i = tokens [first_tokens[i], + token_counts[i]) of the token-major rows (first tokens
 // multiples of 32, rows between images zero), non-causal attention within each segment.
 struct Segments {
@@ -50,6 +60,16 @@ struct Segments {
     // span of consecutive segments: keys in the segments' order keep those spans short.
     const int * key_first_tokens = nullptr;
     const int * key_token_counts = nullptr;
+    // Instead of the key fields above (kTiles): segment i's keys are the runs key_ranges[key_range_first[i]] ..
+    // [key_range_first[i] + key_range_counts[i] - 1] (1 .. kMaximumKeyRanges of them), in sources 0 and 1. A pass
+    // brings the runs of consecutive segments into VTCM once each (a run within or right after one it holds is not
+    // brought again); every segment's runs must fit VTCM together.
+    const KeyRange * key_ranges = nullptr;
+    const int * key_range_first = nullptr;
+    const int * key_range_counts = nullptr;
+    // [segment][query head]: segment i's O rows of query head h times output_scales[i * Hq + h] (the headwise attention
+    // gate; nullptr: no scaling).
+    const float * output_scales = nullptr;
 };
 
 // Token rows in VTCM: token_stride halfwords from one token's row to the next, head h's D values from h * head_stride
@@ -75,11 +95,13 @@ struct Arguments {
     KeyValueTiles tiles{};               // kKeyValueCache, kTiles; kRows: optional
     const void * query_tiles = nullptr;  // kTiles
     RowLayout row_layout{};              // kRowsInVtcm
+    KeyValueTiles cache{};               // key ranges' source 1 (kTiles with Segments::key_ranges)
 };
 
 // O = softmax(Q K^T / sqrt(D)) V per query head, query head h with KV head h / (Hq / Hkv). A head's K / V tiles go
 // through VTCM in passes that fit it: segment attention in groups of consecutive segments (each segment's keys must
-// fit), other non-causal attention over more than 32 queries in key ranges whose running max, sum and O of every query
+// fit; prepacked query tiles beside them, a head's all at once or, where those leave too little room, a pass's own),
+// other non-causal attention over more than 32 queries in key ranges whose running max, sum and O of every query
 // block wait in DDR for the next range. Causal attention, or non-causal attention over at most 32 queries (split-K),
 // whose K / V do not fit returns kNoMemory. The DMA reads past the caches: this call flushes the data cache first. One
 // call at a time (a second caller gets kBadParameter).

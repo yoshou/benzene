@@ -34,18 +34,19 @@ struct TransformerArguments {
 runtime::Status run_transformer(runtime::Session & session, const TransformerArguments & arguments);
 
 struct CameraHeadArguments {
-    const int32_t * references = nullptr;  // kCameraReferences
-    // [kCameraIterations][frames][kPoseValues]: every iteration's activated encoding; the last one is VGGT's pose_enc
+    const int32_t * references = nullptr;  // protocol::camera_head::kReferences
+    // [kIterations][frames][kPoseValues] (protocol::camera_head): every iteration's activated encoding; the last one is
+    // VGGT's pose_enc
     float * pose = nullptr;
     int pose_values = 0;             // pose's floats (checked against the kept frames: kBadParameter when they differ)
-    int32_t * statistics = nullptr;  // camera_stat
+    int32_t * statistics = nullptr;  // protocol::camera_head::stat
 };
 
 // On the camera tokens of the last run_transformer (kept output 3 = frame | global block 23, token 0 of each frame).
 runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArguments & arguments);
 
 struct DptHeadArguments {
-    const int32_t * references = nullptr;  // kDptReferences
+    const int32_t * references = nullptr;  // protocol::dpt_head::kPredictionReferences
     // VGGT's UV position embeddings times 0.1, per grid a column table, then a row table: for project k (C = 256, 512,
     // 1024, 1024) [patch columns][C / 2], [patch rows][C / 2]; then for the image [W][64], [H][64]
     const float * position_tables = nullptr;

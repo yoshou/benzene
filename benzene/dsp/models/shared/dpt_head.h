@@ -84,6 +84,15 @@ runtime::Status convolve(runtime::Session & session, const HeadWeights & head, i
                          int row_stride, const int * input_map, int taps, bool relu_input, int M, int K, int N,
                          kernels::gemm_fp16::Arguments output, int tap_width);
 
+// A prediction head (protocol::dpt_head::prediction_part: VGGT's depth and point heads, HorizonStream's depth head) on
+// one frame: run_trunk on its patch tokens (first_token of each kept output on), upsample_to_image, output_conv2.0 with
+// ReLU, then output_conv2.2 and the activations: channels 2 depth exp(y), confidence 1 + exp(y); channels 4 points
+// sign(y) (exp |y| - 1), confidence 1 + exp(y). out [height][width][channels] (fp32). The head's blob after its
+// convolutions is head.parts[convolution::kCount].
+runtime::Status run_prediction(runtime::Session & session, const HeadWeights & head, Workspace * w,
+                               const _Float16 * const kept[kKeptOutputs], int first_token, int channels, float * out,
+                               int32_t * statistics);
+
 // fp16 rows [M][channels] (+ residual, relu'd when relu_residual; + second_residual; then relu).
 kernels::gemm_fp16::Arguments f16_output(_Float16 * out, int channels, const _Float16 * residual, bool relu_residual,
                                          const _Float16 * second_residual, bool relu);

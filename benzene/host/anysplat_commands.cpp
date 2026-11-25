@@ -80,7 +80,8 @@ void unproject_frames(const float * pose, const float * depth, int first, int en
     const size_t frame_pixels = static_cast<size_t>(height) * width;
     constexpr float kIntLimit = 2147483520.0f;  // the largest float below 2^31
     for (int s = first; s < end; s++) {
-        const Camera camera = decode_camera(pose + static_cast<size_t>(s) * protocol::vggt::kPoseValues, height, width);
+        const Camera camera =
+            decode_camera(pose + static_cast<size_t>(s) * protocol::camera_head::kPoseValues, height, width);
         for (int v = 0; v < height; v++) {
             for (int u = 0; u < width; u++) {
                 const size_t p = s * frame_pixels + static_cast<size_t>(v) * width + u;
@@ -350,13 +351,13 @@ int run_anysplat(int argc, char ** argv) {
     const int patch_rows = height / protocol::vggt::kPatchSize;
     const int patch_columns = width / protocol::vggt::kPatchSize;
     VggtWeights weights;
-    int32_t depth_references[protocol::vggt::kDptReferences];
+    int32_t depth_references[protocol::dpt_head::kPredictionReferences];
     int32_t gaussian_references[protocol::anysplat::kGaussianReferences];
     const DptHeadTensors heads[2] = {
-        {"vggt.dpt.depth", "misc", protocol::vggt::dpt_head_part::kCount, depth_references},
+        {"vggt.dpt.depth", "misc", protocol::dpt_head::prediction_part::kCount, depth_references},
         {"anysplat.gaussians", "head", protocol::anysplat::gaussian_head_part::kCount, gaussian_references},
     };
-    if (!plan_vggt_weights(table, model, &weights) || !plan_dpt_heads(table, model, heads, 2, &weights)) {
+    if (!plan_vggt_weights(table, model, &weights) || !plan_vggt_dpt_heads(table, model, heads, 2, &weights)) {
         return 1;
     }
 
@@ -429,8 +430,8 @@ int run_anysplat(int argc, char ** argv) {
     }
     if (stopped_by_signal()) return 1;
 
-    const float * last_pose =
-        pose.data() + static_cast<size_t>(protocol::vggt::kCameraIterations - 1) * frames * protocol::vggt::kPoseValues;
+    const float * last_pose = pose.data() + static_cast<size_t>(protocol::camera_head::kIterations - 1) * frames *
+                                                protocol::camera_head::kPoseValues;
     return make_gaussians(last_pose, depth, raw, frames, height, width, voxel_size, sh_degree, output) ? 0 : 1;
 }
 

@@ -10,6 +10,7 @@
 #include "dsp/hvx/vector.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/vector_math/functions.h"
 
 namespace benzene::models::dpt_head {
 namespace {
@@ -17,7 +18,9 @@ namespace {
 namespace convolution = protocol::dpt_head::convolution;
 namespace convolution_part = protocol::dpt_head::convolution_part;
 namespace dpt_stat = protocol::dpt_head::stat;
+namespace prediction_part = protocol::dpt_head::prediction_part;
 namespace gemm_fp16 = kernels::gemm_fp16;
+using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
 
@@ -254,6 +257,69 @@ runtime::Status allocate_workspace(Workspace * w, int patch_rows, int patch_colu
     return {};
 }
 
+struct LastConvolutionJob {
+    const float * hidden_rows;
+    const float * weights;
+    const float * bias;
+    float * out;
+    int channels;
+    int pixels;
+};
+
+void last_convolution(void * context, int item, int) {
+    const auto * job = static_cast<const LastConvolutionJob *>(context);
+    const Vector<float> log2e = Vector<float>::splat(1.4426950408889634f);
+    const Vector<float> one = Vector<float>::splat(1.0f);
+    const Vector<float> sign_bit = Vector<float>::splat_bits(0x80000000u);
+    const Vector<float> magnitude_mask = Vector<float>::splat_bits(0x7fffffffu);
+    const Mask last_lane = Mask::first_bytes(124);
+    alignas(128) float results[4][32];
+    const int first_pixel = item * 32;
+    const int pixels = job->pixels - first_pixel < 32 ? job->pixels - first_pixel : 32;
+    hvx::prefetch_to_l2(job->hidden_rows + static_cast<size_t>(first_pixel) * 32, 4096, 4096, 1);
+
+    for (int o = 0; o < job->channels; o++) {
+        const Vector<float> weights = hvx::load(job->weights + o * 32);
+        Vector<float> sums = Vector<float>::zero();
+        // pixel p's dot product (in every lane) shifts in at lane 31: after the 32 pixels lane p holds pixel p
+        for (int p = 0; p < 32; p++) {
+            const Vector<float> sum = vector_math::sum_to_all_lanes(
+                hvx::load(job->hidden_rows + static_cast<size_t>(first_pixel + (p < pixels ? p : 0)) * 32) * weights);
+            sums = select(last_lane, rotate_right_bytes(sums, 4), sum);
+        }
+
+        Vector<float> y = sums + job->bias[o];
+        if (o == job->channels - 1 || job->channels == 2) {  // confidence: 1 + exp; depth: exp
+            const Vector<float> e = vector_math::exp2(y * log2e);
+            y = o == job->channels - 1 ? e + one : e;
+        } else {  // points: inv_log = sign(y) (exp |y| - 1)
+            const Vector<float> e = vector_math::exp2((y & magnitude_mask) * log2e) - one;
+            y = e | (y & sign_bit);
+        }
+        store(results[o], y);
+    }
+
+    for (int p = 0; p < pixels; p++) {
+        for (int o = 0; o < job->channels; o++)
+            job->out[static_cast<size_t>(first_pixel + p) * job->channels + o] = results[o][p];
+    }
+}
+
+// The prediction heads' own buffer: output_conv2.0's output, the last convolution's input [pixels][32] (fp32).
+struct PredictionWorkspace {
+    size_t pixels;
+    runtime::HeapArray<float> hidden_rows;
+};
+
+runtime::Status allocate_prediction_workspace(PredictionWorkspace * w, size_t pixels) {
+    if (w->hidden_rows && w->pixels == pixels) return {};
+
+    *w = PredictionWorkspace{};
+    if (!runtime::allocate(w->hidden_rows, pixels * 32)) return std::unexpected(runtime::Error::kNoMemory);
+    w->pixels = pixels;
+    return {};
+}
+
 }  // namespace
 
 runtime::Status load_head(const runtime::Session & session, const int32_t * references, HeadWeights * head) {
@@ -434,6 +500,49 @@ runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, 
 runtime::Status upsample_to_image(runtime::Session & session, Workspace * w, bool accumulate) {
     return resample(session, w->head_features.get(), 8 * w->patch_rows, 8 * w->patch_columns, w->image_features.get(),
                     w->height, w->width, kHeadFeatures, w->column_positions.get(), w->row_positions.get(), accumulate);
+}
+
+runtime::Status run_prediction(runtime::Session & session, const HeadWeights & head, Workspace * w,
+                               const _Float16 * const kept[kKeptOutputs], int first_token, int channels, float * out,
+                               int32_t * statistics) {
+    if (channels != 2 && channels != 4) return std::unexpected(runtime::Error::kBadParameter);
+    PredictionWorkspace * own = session.state<PredictionWorkspace>();
+    if (own == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    const int image_pixels = w->height * w->width;
+    if (const runtime::Status allocated = allocate_prediction_workspace(own, static_cast<size_t>(image_pixels));
+        !allocated) {
+        return allocated;
+    }
+    float * hidden_rows = own->hidden_rows.get();
+    const LayerWeights & misc = head.parts[convolution::kCount];
+    runtime::Status status =
+        run_trunk(session, head, w, kept, first_token, misc.part<float>(prediction_part::kNormGamma),
+                  misc.part<float>(prediction_part::kNormBeta), statistics);
+    if (!status) return status;
+    runtime::StageTimer timer(statistics);
+    status = upsample_to_image(session, w, false);
+    if (!status) return status;
+    timer.lap(dpt_stat::kElementwiseMicroseconds);
+    gemm_fp16::Arguments output;
+    output.output_form = gemm_fp16::OutputForm::kRowsF32Activation;
+    output.activation = gemm_fp16::Activation::kRelu;
+    output.rows_f32 = hidden_rows;
+    status = convolve(session, head, convolution::kOutputConv2, w->image_features.get(), kHeadFeatures, nullptr, 9, 0,
+                      image_pixels, 9 * kHeadFeatures, 32, output, w->width);
+    if (!status) return status;
+    timer.lap(dpt_stat::kOutputConvolutionsMicroseconds);
+
+    LastConvolutionJob last_job{hidden_rows,
+                                misc.part<float>(prediction_part::kLastConvWeights),
+                                misc.part<float>(prediction_part::kLastConvBias),
+                                out,
+                                channels,
+                                image_pixels};
+    status =
+        runtime::parallel_for(session, runtime::kHvxThreads, (image_pixels + 31) / 32, last_convolution, &last_job);
+    if (!status) return status;
+    timer.lap(dpt_stat::kElementwiseMicroseconds);
+    return {};
 }
 
 }  // namespace benzene::models::dpt_head

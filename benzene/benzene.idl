@@ -49,12 +49,12 @@ interface benzene : remote_handle64 {
                                in sequence<float> positions, in sequence<float> special_tokens, in uint32 frames,
                                in uint32 patch_rows, in uint32 patch_columns, rout sequence<uint16> kept_outputs,
                                rout sequence<int32> statistics);
-    // The camera head on the camera tokens of the last vggt_transformer call: references kCameraReferences; pose
-    // [kCameraIterations][frames][kPoseValues] (every iteration).
+    // The camera head on the camera tokens of the last vggt_transformer call: references camera_head::kReferences; pose
+    // [camera_head::kIterations][frames][camera_head::kPoseValues] (every iteration).
     AEEResult vggt_camera_head(in sequence<int32> references, rout sequence<float> pose,
                                rout sequence<int32> statistics);
     // A DPT head (channels 2: depth, 4: world points) on the kept outputs of the last vggt_transformer call:
-    // references kDptReferences; position_tables: the UV position tables (dsp/models/vggt/vggt.h
+    // references dpt_head::kPredictionReferences; position_tables: the UV position tables (dsp/models/vggt/vggt.h
     // DptHeadArguments::position_tables); y [frames][height][width][channels] (the activated prediction, then the
     // confidence).
     AEEResult vggt_dpt_head(in sequence<int32> references, in uint32 channels, in sequence<float> position_tables,
@@ -65,6 +65,35 @@ interface benzene : remote_handle64 {
     AEEResult anysplat_gaussian_head(in sequence<int32> references, in sequence<float> position_tables,
                                      in uint32 frame, in sequence<uint8> image, rout sequence<uint16> y,
                                      rout sequence<int32> statistics);
+
+    // HorizonStream: a new stream of frames of patch_rows x patch_columns patches (the KDA blocks' states zeroed).
+    AEEResult horizonstream_stream(in uint32 patch_rows, in uint32 patch_columns);
+    // Frames through the DINOv2 blocks and the aggregator: blocks kBlockReferences per block (24 DINOv2 blocks, then
+    // the frame / global pairs), kda kKdaReferences per KDA block, tail kTailReferences, kv_caches the KV caches
+    // (kKvCacheReferences: per layer {slot, offset} of kv_cache_bytes(the frame's patch tiles)); patches
+    // [frames][patches][kPatchInputs] fp16, positions [patches][kHidden] and special_tokens
+    // [kDinov2SpecialTokens][kHidden] as vggt_transformer's; first_chunk 1: the stream's first chunk (kWindow frames,
+    // or all of a shorter stream); else one frame, chunk_frame its index in its chunk; rope_start: the chunk's temporal
+    // RoPE start; kept_outputs (may be empty): fp16 [kKeptOutputs][frames][1 + patches][kKeptOutputWidth] (the readout
+    // and patch tokens). What the heads need stays on the DSP for the other horizonstream calls.
+    AEEResult horizonstream_frames(in sequence<int32> blocks, in sequence<int32> kda, in sequence<int32> tail,
+                                   in sequence<int32> kv_caches, in sequence<uint16> patches,
+                                   in sequence<float> positions, in sequence<float> special_tokens, in uint32 frames,
+                                   in uint32 first_chunk, in uint32 chunk_frame, in uint32 rope_start,
+                                   rout sequence<uint16> kept_outputs, rout sequence<int32> statistics);
+    // The camera head on the last horizonstream_frames call's frames: references camera_head::kReferences; pose
+    // [camera_head::kIterations][frames][window][camera_head::kPoseValues] (every iteration; window: the first chunk's
+    // frames).
+    AEEResult horizonstream_camera_head(in sequence<int32> references, rout sequence<float> pose,
+                                        rout sequence<int32> statistics);
+    // The depth head on them: references dpt_head::kPredictionReferences; position_tables as vggt_dpt_head's; y
+    // [frames][height][width][2] (the depth before the chunk's metric scale, the confidence).
+    AEEResult horizonstream_dpt_head(in sequence<int32> references, in sequence<float> position_tables,
+                                     rout sequence<float> y, rout sequence<int32> statistics);
+    // The metric scale of the chunk (the frames since the last horizonstream_frames call with chunk_frame 0):
+    // references kMetricReferences.
+    AEEResult horizonstream_metric_scale(in sequence<int32> references, rout float scale,
+                                         rout sequence<int32> statistics);
 
     // An extractor on a gray image [height][width]: references kReferences; the k <= max_keypoints keypoints (x, y),
     // their scores and fp16 descriptors [k][kDescriptorDimensions]; the features also stay in feature slot
