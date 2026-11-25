@@ -755,4 +755,290 @@ enum : int {
 
 }  // namespace loma
 
+// SAM 2.1 Hiera-S (facebook/sam2.1-hiera-small) at 1024 x 1024: the image encoder (Hiera, the FPN neck), the memory
+// attention, the prompt encoder with the mask decoder, the memory encoder. The weight streams are gemm_fp16's;
+// "rows" are raster-ordered grid positions.
+namespace sam2 {
+
+constexpr int kImageSize = 1024;
+constexpr int kGrid = 64;               // the image embedding's grid (stride 16)
+constexpr int kTokens = kGrid * kGrid;  // 4096
+constexpr int kHidden = 256;
+constexpr int kMemoryDimensions = 64;          // a memory token
+constexpr int kLowRes = 256;                   // the mask logits' grid (stride 4)
+constexpr int kFeatS0Channels = 32;            // feat_s0 [256 * 256][32]
+constexpr int kFeatS1Channels = 64;            // feat_s1 [128 * 128][64]
+constexpr int kMaskTokens = 4;                 // the decoder's mask tokens: token 0 the single mask, 1 .. 3 multimask
+constexpr int kMaximumPoints = 15;             // a prompt's points (a box: its two corners), the padding point added
+constexpr int kMemoryFrames = 7;               // num_maskmem: t_pos 0 (conditioning frames) .. 6
+constexpr int kPointerFrames = 16;             // max_obj_ptrs_in_encoder
+constexpr int kMaximumConditioningFrames = 8;  // an object's prompted frames
+// A memory attention call's memories: the object's conditioning frames, the previous kMemoryFrames - 1 frames; its
+// object pointers: the conditioning frames' up to the current frame, the previous kPointerFrames - 1 frames'.
+constexpr int kMaximumMemories = kMaximumConditioningFrames + kMemoryFrames - 1;
+constexpr int kMaximumPointers = kMaximumConditioningFrames + kPointerFrames - 1;
+constexpr int kPointerTokens = kHidden / kMemoryDimensions;  // tokens per object pointer
+constexpr int kMemoryValues = kTokens * kMemoryDimensions;   // a memory slot's features
+constexpr float kNoObjectScore = -1024.0f;                   // NO_OBJ_SCORE
+
+// Hiera: 16 blocks in 4 stages (96, 192, 384, 768 dimensions; heads of 96 dimensions); the first block of stages 2 .. 4
+// pools its queries (and its shortcut) 2 x 2 within its windows; blocks 7, 10, 13 attend globally.
+constexpr int kHieraBlocks = 16;
+constexpr int kHieraPatchGrid = 256;  // the patch embedding's grid (stride 4)
+constexpr int kHieraPatchKernel = 7;  // the 7 x 7 stride-4 patch embedding
+// The patch embedding as a GEMM with a tap per window row: a strip holds the 7 x 3 normalized pixel values of a window
+// row in (column, channel) order, zero-padded; K is (window row, strip value).
+constexpr int kHieraPatchStrip = 32;
+constexpr int kHieraPatchInputs = kHieraPatchKernel * kHieraPatchStrip;
+
+// A Hiera block: its LayerNorms (fp32 [dimensions]) and weight streams.
+namespace hiera_block_part {
+enum : int {
+    kNorm1Gamma = 0,
+    kNorm1Beta,
+    kQkv,       // attn.qkv: q | k | v, each [heads][96]
+    kShortcut,  // proj: the shortcut of a query-pooling block (empty in the others)
+    kOutput,    // attn.proj
+    kNorm2Gamma,
+    kNorm2Beta,
+    kFc1,  // mlp.layers.0 (GELU)
+    kFc2,  // mlp.layers.1
+    kCount
+};
+}  // namespace hiera_block_part
+
+constexpr int kHieraBlockReferences = blob_references(hiera_block_part::kCount);
+
+// The patch embedding and the FPN neck.
+namespace image_encoder_part {
+enum : int {
+    kPixelValues = 0,  // fp16 [3][256]: per channel the normalized value of each byte (u / 255 - mean) / std
+    kPatchEmbedding,   // stream: K kHieraPatchInputs, 96 columns
+    kPositions,        // fp32 [256 * 256][96]: pos_embed (bicubic to the grid) + the tiled window embedding
+    kLateral3,         // neck.convs.0: 768 -> 256
+    kLateral2,         // neck.convs.1: 384 -> 256
+    kFeatS1,           // sam_mask_decoder.conv_s1 after neck.convs.2: 192 -> 64
+    kFeatS0,           // sam_mask_decoder.conv_s0 after neck.convs.3: 96 -> 32
+    kCount
+};
+}  // namespace image_encoder_part
+
+constexpr int kImageEncoderReferences =
+    kHieraBlocks * kHieraBlockReferences + blob_references(image_encoder_part::kCount);
+
+// After the block stages (block_stat, summed over the Hiera blocks; qkv with a pooling block's shortcut projection)
+namespace image_encoder_stat {
+enum : int {
+    kPatchEmbeddingMicroseconds = block_stat::kCount,  // the strips and the patch embedding GEMM
+    kPoolingMicroseconds,                              // the queries' and the shortcuts' max-pooling
+    kNeckMicroseconds,
+    kWorkspaceMicroseconds,  // the workspace and the window layouts
+    kTotalMicroseconds,
+    kCount
+};
+}  // namespace image_encoder_stat
+
+// A memory attention layer: LayerNorms fp32 [256], weight streams.
+namespace memory_layer_part {
+enum : int {
+    kNorm1Gamma = 0,
+    kNorm1Beta,
+    kSelfQkv,  // self_attn q_proj | k_proj | v_proj
+    kSelfOutput,
+    kNorm2Gamma,
+    kNorm2Beta,
+    kCrossQuery,
+    kCrossKey,    // K 64
+    kCrossValue,  // K 64
+    kCrossOutput,
+    kNorm3Gamma,
+    kNorm3Beta,
+    kFc1,  // linear1 (ReLU), 2048 columns
+    kFc2,  // linear2
+    kCount
+};
+}  // namespace memory_layer_part
+
+constexpr int kMemoryLayers = 4;
+
+// The memory attention's own tensors.
+namespace memory_attention_part {
+enum : int {
+    kNormGamma = 0,  // the final norm, fp32 [256]
+    kNormBeta,
+    kRotations,               // fp32 [4096][4][2][32]: per position and group of 32 dimension pairs, cos then sin
+    kEmbeddingPosition,       // fp32 [4096][256]: the image embedding's position encoding
+    kMemoryPosition,          // fp32 [4096][64]: a spatial memory's position encoding
+    kTemporalEncodings,       // fp32 [kMemoryFrames][64]: maskmem_tpos_enc
+    kNoMemoryEmbedding,       // fp32 [256]: no_mem_embed
+    kPointerPositionWeights,  // fp32 [64][256]: obj_ptr_tpos_proj
+    kPointerPositionBias,     // fp32 [64]
+    kCount
+};
+}  // namespace memory_attention_part
+
+constexpr int kMemoryAttentionReferences =
+    kMemoryLayers * blob_references(memory_layer_part::kCount) + blob_references(memory_attention_part::kCount);
+
+// Summed over the layers
+namespace memory_attention_stat {
+enum : int {
+    kNormsMicroseconds = 0,
+    kSelfProjectionsMicroseconds,  // q / k / v and their rotations
+    kSelfAttentionMicroseconds,
+    kMemoryInputsMicroseconds,      // the memory tokens and their positions (once per call)
+    kCrossProjectionsMicroseconds,  // q, the memory's k / v and the rotations
+    kCrossAttentionMicroseconds,
+    kOutputsMicroseconds,  // both output projections with the residual
+    kMlpMicroseconds,
+    kTotalMicroseconds,
+    kMemoryTokens,  // the keys of the cross-attention
+    kCount
+};
+}  // namespace memory_attention_stat
+
+// A two-way transformer layer of the mask decoder (8 heads; the cross-attentions' internal width 128): the output
+// tokens' projections as fp32 matrices [inputs][outputs] followed by their biases (rows of the few tokens: HVX), the
+// image tokens' as weight streams (the two that read keys + key_pe fused), LayerNorms fp32 [256].
+namespace decoder_layer_part {
+enum : int {
+    kSelfQuery = 0,  // self_attn q_proj, fp32 [256][256] + [256]
+    kSelfKey,
+    kSelfValue,
+    kSelfOutput,
+    kNorm1Gamma,
+    kNorm1Beta,
+    kTokenQuery,     // cross_attn_token_to_image q_proj, fp32 [256][128] + [128]
+    kImageKeyQuery,  // stream: cross_attn_token_to_image k_proj | cross_attn_image_to_token q_proj (256 -> 256)
+    kImageValue,     // stream: cross_attn_token_to_image v_proj (256 -> 128)
+    kTokenOutput,    // cross_attn_token_to_image out_proj, fp32 [128][256] + [256]
+    kNorm2Gamma,
+    kNorm2Beta,
+    kFc1,  // mlp.layers.0 (ReLU), fp32 [256][2048] + [2048]
+    kFc2,  // mlp.layers.1, fp32 [2048][256] + [256]
+    kNorm3Gamma,
+    kNorm3Beta,
+    kTokenKey,     // cross_attn_image_to_token k_proj, fp32 [256][128] + [128]
+    kTokenValue,   // cross_attn_image_to_token v_proj, fp32 [256][128] + [128]
+    kImageOutput,  // stream: cross_attn_image_to_token out_proj (128 -> 256)
+    kNorm4Gamma,
+    kNorm4Beta,
+    kCount
+};
+}  // namespace decoder_layer_part
+
+constexpr int kDecoderLayers = 2;
+
+// The mask decoder's final attention and upscaling, and the prompt encoder.
+namespace mask_decoder_part {
+enum : int {
+    kFinalQuery = 0,  // final_attn_token_to_image q_proj, fp32 [256][128] + [128]
+    kFinalKey,        // stream (256 -> 128)
+    kFinalValue,      // stream (256 -> 128)
+    kFinalOutput,     // fp32 [128][256] + [256]
+    kFinalNormGamma,
+    kFinalNormBeta,
+    kTokens,              // fp32 [6][256]: obj_score_token, iou_token, the kMaskTokens mask tokens
+    kUpscaling1,          // stream: output_upscaling.0, ConvTranspose 2x2 stride 2 256 -> 64, columns (tap, channel)
+    kUpscalingNormGamma,  // output_upscaling.1 (LayerNorm2d [64])
+    kUpscalingNormBeta,
+    kUpscaling2,        // stream: output_upscaling.3, ConvTranspose 2x2 stride 2 64 -> 32
+    kDensePosition,     // fp32 [kTokens][256]: the prompt encoder's dense position encoding (get_dense_pe)
+    kNoMaskEmbedding,   // fp32 [256]
+    kPointEmbeddings,   // fp32 [4][256]: labels 0 .. 3
+    kNotAPoint,         // fp32 [256]
+    kPositionGaussian,  // fp32 [2][128]: positional_encoding_gaussian_matrix
+    kMaskDownsample,    // fp32 [16] weights, [1] bias: SAM2Base.mask_downsample (conv 4x4 stride 4, 1 -> 1)
+    kMaskScaling1,      // fp32 [4][2][2] weights, [4] biases: mask_downscaling.0 (conv 2x2 stride 2, 1 -> 4)
+    kMaskScaling1Norm,  // fp32 gamma [4], beta [4] (LayerNorm2d)
+    kMaskScaling2,      // fp32 [16][4][2][2] weights, [16] biases (conv 2x2 stride 2, 4 -> 16)
+    kMaskScaling2Norm,  // fp32 gamma [16], beta [16]
+    kMaskScaling3,      // fp32 [16][256] weights ([inputs][outputs]), [256] biases (conv 1x1, 16 -> 256)
+    kCount
+};
+}  // namespace mask_decoder_part
+
+// The heads on one output token each: per MLP layer (ReLU between) an fp32 matrix [inputs][outputs] (outputs
+// zero-padded to a multiple of 32) followed by its biases.
+namespace mask_head_part {
+enum : int {
+    kHypernetwork = 0,  // output_hypernetworks_mlps: mask token m, layer l at kHypernetwork + 3 m + l (256, 256, 32)
+    kIouHead = kHypernetwork + 3 * kMaskTokens,  // iou_prediction_head layers (256, 256, 4; sigmoid)
+    kScoreHead = kIouHead + 3,                   // pred_obj_score_head layers (256, 256, 1)
+    kPointerProjection = kScoreHead + 3,         // obj_ptr_proj layers (256, 256, 256)
+    kNoObjectPointer = kPointerProjection + 3,   // fp32 [256]
+    kCount
+};
+}  // namespace mask_head_part
+
+constexpr int kMaskDecoderReferences = kDecoderLayers * blob_references(decoder_layer_part::kCount) +
+                                       blob_references(mask_decoder_part::kCount) +
+                                       blob_references(mask_head_part::kCount);
+
+// What the mask decoder decodes.
+enum class DecoderPrompt : int32_t {
+    kPoints = 0,  // points (or none) with the last memory attention's conditioned embedding
+    kMask = 1,    // a mask as the output (use_mask_input_as_output_without_sam) with the image embedding
+};
+
+// The memory encoder: the mask downsampler's first three convolutions (3x3 stride 2, LayerNorm2d, GELU) as fp32
+// weights [outputs][inputs][3][3] followed by their biases with LayerNorm2d gamma | beta, the rest as weight streams;
+// the fuser's depthwise convolutions as fp32 [49][256] weights followed by [256] biases.
+namespace memory_encoder_part {
+enum : int {
+    kDownsampler1 = 0,  // mask_downsampler.encoder.0 (1 -> 4)
+    kDownsampler1Norm,  // .1
+    kDownsampler2,      // .3 (4 -> 16)
+    kDownsampler2Norm,
+    kDownsampler3,  // .6 (16 -> 64)
+    kDownsampler3Norm,
+    kDownsampler4,  // stream: .9, 3x3 stride 2 64 -> 256 (K tap-major)
+    kDownsampler4NormGamma,
+    kDownsampler4NormBeta,
+    kDownsamplerOutput,  // stream: .12, 1x1 256 -> 256
+    kPixelProjection,    // stream: pix_feat_proj
+    kFuser1Depthwise,    // fuser.layers.0.dwconv
+    kFuser1NormGamma,
+    kFuser1NormBeta,
+    kFuser1Pointwise1,  // stream: pwconv1 (GELU), 1024 columns
+    kFuser1Pointwise2,  // stream: pwconv2 with the layer scale gamma multiplied in
+    kFuser2Depthwise,
+    kFuser2NormGamma,
+    kFuser2NormBeta,
+    kFuser2Pointwise1,
+    kFuser2Pointwise2,
+    kOutputProjection,  // stream: out_proj (256 -> 64)
+    kNoObjectSpatial,   // fp32 [64]: no_obj_embed_spatial
+    kCount
+};
+}  // namespace memory_encoder_part
+
+constexpr int kMemoryEncoderReferences = blob_references(memory_encoder_part::kCount);
+
+namespace memory_encoder_stat {
+enum : int {
+    kMaskMicroseconds = 0,  // the chosen mask's bilinear upsampling, sigmoid, scale and bias
+    kDownsamplerMicroseconds,
+    kFuserMicroseconds,   // the pixel projection and the fuser's blocks
+    kOutputMicroseconds,  // out_proj, no_obj_embed_spatial, the bf16 rounding into the slot
+    kTotalMicroseconds,
+    kCount
+};
+}  // namespace memory_encoder_stat
+
+namespace mask_decoder_stat {
+enum : int {
+    kPromptMicroseconds = 0,  // the sparse and dense prompt embeddings, the decoder's inputs
+    kTokenMicroseconds,       // the output tokens' projections, norms and MLPs
+    kImageMicroseconds,       // the image tokens' projections and norms
+    kAttentionMicroseconds,
+    kUpscalingMicroseconds,
+    kHeadsMicroseconds,  // the hypernetworks, masks, IoU and object score, the object pointer
+    kTotalMicroseconds,
+    kCount
+};
+}  // namespace mask_decoder_stat
+
+}  // namespace sam2
+
 }  // namespace benzene::protocol

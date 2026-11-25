@@ -233,9 +233,17 @@ runtime::Status allocate_workspace(Workspace * w, int patch_rows, int patch_colu
             for (int x = 0; x < patch_columns; x++) {
                 _Float16 * destination =
                     w->project_positions[k].get() + (static_cast<size_t>(y) * patch_columns + x) * C;
-                for (int c = 0; c < C / 2; c++) {
-                    destination[c] = static_cast<_Float16>(columns[static_cast<size_t>(x) * C / 2 + c]);
-                    destination[C / 2 + c] = static_cast<_Float16>(rows[static_cast<size_t>(y) * C / 2 + c]);
+                // explicit conversions: the toolchain's auto-vectorizer (Hexagon Tools 21.0.04, -mhvx-ieee-fp) lowers
+                // float
+                // -> _Float16 loops with vcvt's operands reversed, which swaps the 32-lane halves of every output
+                // vector
+                const float * column = columns + static_cast<size_t>(x) * C / 2;
+                const float * row = rows + static_cast<size_t>(y) * C / 2;
+                for (int c = 0; c < C / 2; c += 64) {
+                    hvx::store_unaligned(destination + c, to_float16(hvx::load_unaligned(column + c),
+                                                                     hvx::load_unaligned(column + c + 32)));
+                    hvx::store_unaligned(destination + C / 2 + c,
+                                         to_float16(hvx::load_unaligned(row + c), hvx::load_unaligned(row + c + 32)));
                 }
             }
         }
@@ -307,7 +315,7 @@ gemm_fp16::Arguments f16_output(_Float16 * out, int channels, const _Float16 * r
     output.residual = residual;
     output.relu_residual = relu_residual;
     output.second_residual = second_residual;
-    output.relu_output = relu;
+    output.activation = relu ? gemm_fp16::Activation::kRelu : gemm_fp16::Activation::kNone;
     return output;
 }
 

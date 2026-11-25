@@ -19,7 +19,7 @@ from collections.abc import Callable
 import numpy as np
 import torch
 
-from benzene.kernels.gemm_fp16 import gemm_fp16_stream
+from benzene.kernels.gemm_fp16 import convolution_matrix, gemm_fp16_stream
 from benzene.kernels.gemm_w8a8 import int8_codes, gemm_w8a8_stream
 from benzene.model_file import pack_parts
 
@@ -42,16 +42,6 @@ def block_names() -> list[tuple[str, int]]:
     for i in range(24):
         out += [(f"aggregator.frame_blocks.{i}.", 1), (f"aggregator.global_blocks.{i}.", 2)]
     return out
-
-
-def conv_gemm_matrix(w: np.ndarray, transposed: bool) -> np.ndarray:
-    """A convolution's weight as the fp16 GEMM's [N, K]: K tap-major (tap, input channel); a transposed convolution
-    (kernel = stride) has its columns in (tap, output channel) order and K = its input channels."""
-    if transposed:  # [ci, co, kh, kw] -> rows (tap, co), columns ci
-        ci, co, kh, kw = w.shape
-        return w.transpose(2, 3, 1, 0).reshape(kh * kw * co, ci)
-    co, ci, kh, kw = w.shape  # [co, ci, kh, kw] -> columns (tap, ci)
-    return w.transpose(0, 2, 3, 1).reshape(co, kh * kw * ci)
 
 
 class Layout:
@@ -133,7 +123,7 @@ class Layout:
             b = np.zeros(w.shape[1] if conv in TRANSPOSED else w.shape[0], np.float32)
         if conv in TRANSPOSED:
             b = np.tile(b, w.shape[2] * w.shape[3])
-        return pack_parts([gemm_fp16_stream(np.ascontiguousarray(conv_gemm_matrix(w, conv in TRANSPOSED)), b)])
+        return pack_parts([gemm_fp16_stream(np.ascontiguousarray(convolution_matrix(w, conv in TRANSPOSED)), b)])
 
     def blob_dpt_misc(self, head: str) -> tuple[bytes, np.ndarray]:
         """norm weight / bias, output_conv2.2 weight [c][32] and bias (protocol.h vggt::dpt_head_part)."""

@@ -54,14 +54,14 @@ AEEResult benzene_vggt_transformer(remote_handle64 handle, const int32_t * refer
 AEEResult benzene_vggt_camera_head(remote_handle64 handle, const int32_t * references, int references_length,
                                    float * pose, int pose_length, int32_t * statistics, int statistics_length) {
     Session * session = session_from_handle(handle);
-    if (session == nullptr || references_length != protocol::kCameraReferences || pose_length == 0 ||
-        pose_length != protocol::kCameraIterations * vggt::kept_geometry(*session).frames * protocol::kPoseValues ||
+    if (session == nullptr || references_length != protocol::kCameraReferences ||
         statistics_length < protocol::camera_stat::kCount) {
         return AEE_EBADPARM;
     }
 
     clear_statistics(statistics, statistics_length);
-    const vggt::CameraHeadArguments arguments{.references = references, .pose = pose, .statistics = statistics};
+    const vggt::CameraHeadArguments arguments{
+        .references = references, .pose = pose, .pose_values = pose_length, .statistics = statistics};
     return aee_code(vggt::run_camera_head(*session, arguments));
 }
 
@@ -73,11 +73,6 @@ AEEResult benzene_vggt_dpt_head(remote_handle64 handle, const int32_t * referenc
         statistics_length < benzene::protocol::dpt_head::stat::kCount) {
         return AEE_EBADPARM;
     }
-    const vggt::KeptGeometry geometry = vggt::kept_geometry(*session);
-    if (geometry.frames == 0 ||
-        y_length != geometry.frames * geometry.height * geometry.width * static_cast<int>(channels)) {
-        return AEE_EBADPARM;
-    }
 
     clear_statistics(statistics, statistics_length);
     const vggt::DptHeadArguments arguments{
@@ -86,6 +81,7 @@ AEEResult benzene_vggt_dpt_head(remote_handle64 handle, const int32_t * referenc
         .position_values = position_tables_length,
         .channels = static_cast<int>(channels),
         .out = y,
+        .out_values = y_length,
         .statistics = statistics,
     };
     return aee_code(vggt::run_dpt_head(*session, arguments));

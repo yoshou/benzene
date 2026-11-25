@@ -2325,7 +2325,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     similarity_gemm.M = n0p;
     similarity_gemm.K = Shape::kTokenRowStride;
     similarity_gemm.N = n1p;
-    similarity_gemm.output_form = kernels::gemm_fp16::OutputForm::kRowsF32;
+    similarity_gemm.output_form = kernels::gemm_fp16::OutputForm::kRowsF32Activation;
     similarity_gemm.rows_f32 = similarity;
     similarity_gemm.skip_cache_flush = true;
     status = kernels::gemm_fp16::run(similarity_session, similarity_gemm);

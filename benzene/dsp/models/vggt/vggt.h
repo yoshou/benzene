@@ -33,18 +33,11 @@ struct TransformerArguments {
 //   kept_outputs unless it is nullptr.
 runtime::Status run_transformer(runtime::Session & session, const TransformerArguments & arguments);
 
-// What the last run_transformer kept for the heads: its frames (0: none) and image size (the patch grid x kPatchSize).
-struct KeptGeometry {
-    int frames;
-    int height;
-    int width;
-};
-KeptGeometry kept_geometry(runtime::Session & session);
-
 struct CameraHeadArguments {
     const int32_t * references = nullptr;  // kCameraReferences
     // [kCameraIterations][frames][kPoseValues]: every iteration's activated encoding; the last one is VGGT's pose_enc
     float * pose = nullptr;
+    int pose_values = 0;             // pose's floats (checked against the kept frames: kBadParameter when they differ)
     int32_t * statistics = nullptr;  // camera_stat
 };
 
@@ -59,6 +52,7 @@ struct DptHeadArguments {
     int position_values = 0;
     int channels = 0;                // 2 (the depth head) or 4 (the point head); the last channel is the confidence
     float * out = nullptr;           // [frames][H][W][channels]
+    int out_values = 0;              // out's floats (checked against the kept geometry)
     int32_t * statistics = nullptr;  // dpt_head::stat
 };
 

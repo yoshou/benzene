@@ -21,6 +21,7 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/vector_math/functions.h"
+#include "dsp/vector_math/gelu_table.h"
 
 namespace benzene::kernels::gemm_w8a8 {
 namespace {
@@ -34,7 +35,6 @@ using hvx::VectorPair;
 // sums. Byte (r / 4) * 128 + c * 4 + r % 4 of a slice is row r, column c.
 constexpr int kStagingSlotBytes = 8192;
 constexpr int kGatherSlotsPerThread = 32;  // one per row pair of a tile
-constexpr int kGeluTableEntries = 32768;
 constexpr int kThreadScratchVectors = 64;
 constexpr int kStagingSlotVectors = kStagingSlotBytes / hvx::kVectorBytes;
 constexpr int kMaximumStagingSlots = 32;
@@ -50,7 +50,7 @@ constexpr int kOutputBlocksBytes = 1024;
 // The GELU stages' VTCM region. values[b] = T(x) = GELU(-x) for the fp16 magnitude x with bits b (0 from 16 on), so
 // that GELU(x) = T(|x|) + max(x, 0); a gather finds T(|x|) at byte offset bits(x) << 1 (the shift drops the sign).
 struct GeluTable {
-    _Float16 values[kGeluTableEntries];
+    _Float16 values[vector_math::kGeluTableEntries];
     Vector<_Float16> gather_slots[runtime::kHvxThreads * kGatherSlotsPerThread];
 };
 constexpr size_t kGeluTableBytes = sizeof(GeluTable);
@@ -884,6 +884,7 @@ void write_handover_tile(const OutputContext & context, const OutputItem & item)
 OutputStage find_handover_output_stage(Activation activation) {
     switch (activation) {
         case Activation::kNone:
+        case Activation::kRelu:
             return nullptr;
         case Activation::kReluSquared:
             return write_handover_tile<Activation::kReluSquared>;
@@ -1471,41 +1472,15 @@ bool output_prefers_row_groups(OutputForm form) {
     return form == OutputForm::kRowsF32Accumulate || form == OutputForm::kRowsF16;
 }
 
-constexpr int kGeluTableVectors = kGeluTableEntries / 64;
-constexpr int kFirstMagnitudeOf16 = 0x4C00;  // fp16 bits of 16.0
-
-runtime::HeapArray<Vector<_Float16>> build_gelu_table(Activation activation) {
-    runtime::HeapArray<Vector<_Float16>> table = runtime::allocate_array<Vector<_Float16>>(kGeluTableVectors);
-    if (!table) return table;
-
-    alignas(128) int16_t lane_indices[64];
-    for (int i = 0; i < 64; i++) lane_indices[i] = static_cast<int16_t>(i);
-    const Vector<int16_t> lanes = hvx::load(lane_indices);
-    const bool tanh_form = activation == Activation::kGeluTanh;
-
-    for (int vector = 0; vector < kGeluTableVectors; vector++) {
-        if (vector * 64 >= kFirstMagnitudeOf16) {
-            table[vector] = Vector<_Float16>::zero();
-            continue;
-        }
-
-        const Vector<_Float16> negative_values = reinterpret<_Float16>(
-            (lanes + Vector<int16_t>::splat(vector * 64)) | Vector<int16_t>::splat(static_cast<int16_t>(0x8000)));
-        const VectorPair<float> values = to_float32(negative_values);
-        const Vector<float> low =
-            tanh_form ? vector_math::gelu_tanh(values.low()) : vector_math::gelu_erf(values.low());
-        const Vector<float> high =
-            tanh_form ? vector_math::gelu_tanh(values.high()) : vector_math::gelu_erf(values.high());
-        table[vector] = to_float16(low, high);
-    }
-    return table;
-}
-
 runtime::Status copy_gelu_table(Workspace & workspace, Activation activation, _Float16 * vtcm_table) {
     runtime::HeapArray<Vector<_Float16>> & table = workspace.gelu_tables[activation == Activation::kGeluTanh ? 0 : 1];
-    if (!table) table = build_gelu_table(activation);
+    if (!table) {
+        table = vector_math::build_gelu_table(activation == Activation::kGeluTanh ? vector_math::GeluForm::kTanh
+                                                                                  : vector_math::GeluForm::kErf);
+    }
     if (!table) return std::unexpected(runtime::Error::kNoMemory);
-    for (int vector = 0; vector < kGeluTableVectors; vector++) hvx::store(vtcm_table + 64 * vector, table[vector]);
+    for (int vector = 0; vector < vector_math::kGeluTableVectors; vector++)
+        hvx::store(vtcm_table + 64 * vector, table[vector]);
     return {};
 }
 

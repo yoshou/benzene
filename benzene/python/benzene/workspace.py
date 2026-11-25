@@ -16,6 +16,7 @@ TUM_RGBD = DATASETS / "tum_rgbd"  # TUM RGB-D sequences (rgbd_dataset_*)
 MIPNERF360 = DATASETS / "mipnerf360"  # Mip-NeRF 360 scenes (images_8, COLMAP sparse, poses_bounds.npy)
 CV_BENCH = DATASETS / "cv_bench"  # nyu-visionx/CV-Bench
 REALWORLDQA = DATASETS / "realworldqa"  # lmms-lab/RealWorldQA
+DAVIS2017 = DATASETS / "davis2017" / "DAVIS"  # DAVIS 2017 TrainVal 480p (JPEGImages, Annotations, ImageSets)
 
 
 def board_directory(model: str):

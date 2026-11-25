@@ -32,8 +32,10 @@ using hvx::VectorPair;
 
 constexpr int kMaximumStreams = 32;
 constexpr int kMaximumBlockTiles = 16;  // at most 32: one HMX load pair takes a KV block's tiles
-constexpr int kMaximumQueryBlocks = 512;
+constexpr int kMaximumQueryBlocks = 2048;
 constexpr int kMaximumSplits = 4;
+constexpr int kMaximumHeadDimensions = 256;  // 8 d tiles; a query or key row is up to 4 vectors
+constexpr int kMaximumPasses = 2048;
 constexpr int kTileVectors = kTileBytes / hvx::kVectorBytes;
 constexpr size_t kWorkerScratchBytes = 24 * 1024;
 constexpr int kOutputBuffersInFlight = 4;
@@ -58,11 +60,22 @@ enum StreamState : int {
     kNoItem,
 };
 
-// A split-K range's partial result (VTCM): its O rows (query q: rows[2 q], rows[2 q + 1]), m and l.
-struct PartialResult {
-    Vector<_Float16> rows[64];
-    Vector<_Float16> running_max;
-    Vector<float> running_sum;
+// A split-K range's partial result (VTCM, partial_vectors apart): its O rows (query q: vectors q row_vectors ..
+// q row_vectors + row_vectors - 1), then m, then l (32 row_vectors + 2 vectors).
+
+// A pass of one KV head: its K / V tiles [key_first_tile, key_end_tile) in VTCM for the query blocks
+// [query_first_block, query_end_block) (items of them: group x blocks x splits). continued: the blocks resume from the
+// running state (m, l, O^T) that the head's previous pass left in DDR; carried: they leave theirs there for the next
+// pass instead of writing their O rows.
+struct Pass {
+    int head;
+    int query_first_block;
+    int query_end_block;
+    int key_first_tile;
+    int key_end_tile;
+    int items;
+    int continued;
+    int carried;
 };
 
 // A stream computes its item (a 32-query block of a query head) transposed, so that every per-query quantity is a
@@ -92,6 +105,7 @@ struct alignas(128) Stream {
     int key_tile_end;
     int key_tile_start;
     int partial_slot;
+    int continued;  // the item resumes from a carried running state (its first block rescales like a later one)
     std::atomic<int> state;
 };
 
@@ -107,7 +121,8 @@ struct AttentionJob {
     int kv_heads;
     int head_dimensions;
     int d_tiles;
-    int group;  // query heads per KV head
+    int row_vectors;  // vectors per query / key / output row of a head: (D + 63) / 64
+    int group;        // query heads per KV head
     int causal;
     int block_tiles;
     int stream_count;
@@ -120,9 +135,17 @@ struct AttentionJob {
     _Float16 * v;
     Vector<uint32_t> * packed_keys;
     Vector<uint32_t> * packed_values;
-    Vector<uint32_t> * vtcm_keys[2];
-    Vector<uint32_t> * vtcm_values[2];
+    Vector<uint32_t> * vtcm_keys[2];    // a pass's K tiles [key tile][d tile] (pass parity)
+    Vector<uint32_t> * vtcm_values[2];  // its V^T tiles [d tile][key tile], vtcm_key_tiles per d tile
     Vector<uint32_t> * vtcm_queries[2];
+    int vtcm_key_tiles;
+    // the passes (kMaximumPasses) and the current one with its first key tile and head
+    int pass_count;
+    int pass;
+    int pass_key_first;
+    // carried running states in DDR: per (query head, query block) its O^T tiles, m, l (carry_vectors)
+    Vector<uint32_t> * carry;
+    int carry_vectors;
     Vector<uint32_t> * output_buffers[runtime::kHvxThreads][kOutputBuffersInFlight];
     Vector<uint32_t> * scratch[8];
     runtime::DmaRing * rings[8];
@@ -157,7 +180,9 @@ struct AttentionJob {
     // tiles, one item each; the items leave O rows, m and l in `partials`, merged after the head
     int split_count;
     int split_tiles;
-    PartialResult * partials;
+    int partial_vectors;
+    Vector<_Float16> * partials;
+    Pass passes[kMaximumPasses];
 };
 
 // Scores masked out become -65504 (finite); the softmax exp makes them exactly 0.
@@ -174,7 +199,7 @@ inline const Vector<uint32_t> * kv_tiles(const AttentionJob & job, const Stream 
         return (values ? job.packed_values : job.packed_keys) +
                static_cast<size_t>(stream.query_head) * job.cache_capacity * job.d_tiles * kTileVectors;
     }
-    return values ? job.vtcm_values[job.head & 1] : job.vtcm_keys[job.head & 1];
+    return values ? job.vtcm_values[job.pass & 1] : job.vtcm_keys[job.pass & 1];
 }
 
 inline int block_range(const AttentionJob & job, const Stream & stream, int * first_tile) {
@@ -197,8 +222,8 @@ inline int valid_keys(const AttentionJob & job, const Stream & stream, int key_t
 [[gnu::noinline]] void compute_scores(AttentionJob & job, Stream & stream) {
     int first_tile;
     const int tiles = block_range(job, stream, &first_tile);
-    const Vector<uint32_t> * keys =
-        kv_tiles(job, stream, false) + static_cast<size_t>(first_tile) * job.d_tiles * kTileVectors;
+    const Vector<uint32_t> * keys = kv_tiles(job, stream, false) +
+                                    static_cast<size_t>(first_tile - job.pass_key_first) * job.d_tiles * kTileVectors;
     const auto range = static_cast<uint32_t>(job.d_tiles * kTileBytes - 1);
 
     hmx::load_output_block(stream.score_store_block);
@@ -221,9 +246,11 @@ inline int valid_keys(const AttentionJob & job, const Stream & stream, int key_t
     for (int d_tile = 0; d_tile < job.d_tiles; d_tile++) {
         Vector<uint32_t> * output = stream.output_tiles + static_cast<size_t>(d_tile) * kTileVectors;
         hmx::clear_fp16_accumulator();
-        if (stream.block > 0) hmx::multiply_fp16(output, stream.rescale_tile, kTileBytes - 1);
-        hmx::multiply_fp16(value_tiles + (static_cast<size_t>(d_tile) * job.key_tiles + first_tile) * kTileVectors,
-                           stream.score_tiles, static_cast<uint32_t>(tiles) * kTileBytes - 1);
+        if (stream.block > 0 || stream.continued) hmx::multiply_fp16(output, stream.rescale_tile, kTileBytes - 1);
+        hmx::multiply_fp16(
+            value_tiles +
+                (static_cast<size_t>(d_tile) * job.vtcm_key_tiles + first_tile - job.pass_key_first) * kTileVectors,
+            stream.score_tiles, static_cast<uint32_t>(tiles) * kTileBytes - 1);
         hmx::store_fp16(output);
     }
 }
@@ -307,7 +334,8 @@ inline Vector<_Float16> integer_to_f16_rounded_up(Vector<int16_t> value) {
     const Vector<_Float16> maximum = max(max(max0, max1), max(max2, max3));
     const Vector<_Float16> query_max =
         max(interleave_even_lanes(maximum, maximum), interleave_odd_lanes(maximum, maximum));
-    const Vector<_Float16> shift = stream.block == 0 ? query_max : max(query_max, Vector<_Float16>::zero());
+    const bool first = stream.block == 0 && !stream.continued;  // no running state yet
+    const Vector<_Float16> shift = first ? query_max : max(query_max, Vector<_Float16>::zero());
 
     // The shift applied is the integer I = ceil(shift) (both lanes of a query): the running max m stays an fp16 integer
     // and the exp subtracts it on the exponent. Computed as trunc toward zero, + 1 for positive non-integers (fp16 bits
@@ -332,7 +360,7 @@ inline Vector<_Float16> integer_to_f16_rounded_up(Vector<int16_t> value) {
 
     Vector<float> rescaled_sum = zero;
     Vector<float> new_sum = block_sum;
-    if (stream.block > 0) {
+    if (!first) {
         const Vector<float> rescale = vector_math::exp2_softmax(negative_shift);
         rescaled_sum = rescale * stream.running_sum;
         new_sum = rescaled_sum + block_sum;
@@ -365,13 +393,39 @@ inline void reset_stream_state(AttentionJob & job, Stream & stream) {
     *stream.score_store_block = Vector<uint32_t>::splat(job.score_scale_bits);  // first block: scale c, bias 0
 }
 
+// The carried running state of the stream's (query head, query block) in DDR: its O^T tiles, then m, then l.
+inline Vector<uint32_t> * carry_record(const AttentionJob & job, const Stream & stream) {
+    return job.carry +
+           (static_cast<size_t>(stream.query_head) * job.query_blocks + stream.query_block) * job.carry_vectors;
+}
+
+// A continued item's O^T tiles, m and l from its carry record (m and l through `staging`, 2 vectors of VTCM), and the
+// next S^T store's bias -m as softmax_block leaves it.
+inline void resume_stream_state(AttentionJob & job, Stream & stream, Vector<uint32_t> * staging,
+                                runtime::DmaRing & ring) {
+    const Vector<uint32_t> * record = carry_record(job, stream);
+    const auto tile_bytes = static_cast<uint32_t>(job.d_tiles * kTileBytes);
+    constexpr auto kStateBytes = static_cast<uint32_t>(2 * hvx::kVectorBytes);
+    ring.push(stream.output_tiles, record, tile_bytes, 1, tile_bytes, tile_bytes);
+    ring.push(staging, record + static_cast<size_t>(job.d_tiles) * kTileVectors, kStateBytes, 1, kStateBytes,
+              kStateBytes);
+    ring.pop();
+    ring.pop();
+    stream.running_max = reinterpret<_Float16>(staging[0]);
+    stream.running_sum = reinterpret<float>(staging[1]);
+    const Vector<uint32_t> negative_max = (reinterpret<uint32_t>(stream.running_max) & 0xFFFF0000u) ^ 0x80000000u;
+    *stream.score_store_block = negative_max | job.score_scale_bits;
+}
+
 inline void prepare_item(AttentionJob & job, Stream & stream, int item, Vector<uint32_t> * scratch,
                          runtime::DmaRing & ring, int thread) {
+    const Pass & pass = job.passes[job.pass];
     const int split = job.split_count > 1 ? item % job.split_count : 0;
     const int item_in_head = job.split_count > 1 ? item / job.split_count : item;
     const int group_member = item_in_head % job.group;
     const int query_index = job.rows_in_vtcm ? item_in_head % job.query_blocks : item_in_head / job.group;
-    const int query_block = job.causal ? job.query_blocks - 1 - query_index : query_index;  // causal: longest first
+    // causal: longest first (one pass of every query block)
+    const int query_block = job.causal ? job.query_blocks - 1 - query_index : pass.query_first_block + query_index;
 
     stream.item = item;
     stream.query_head = (job.rows_in_vtcm ? item_in_head / job.query_blocks : job.head) * job.group + group_member;
@@ -379,6 +433,7 @@ inline void prepare_item(AttentionJob & job, Stream & stream, int item, Vector<u
     stream.block = 0;
     stream.key_tile_start = 0;
     stream.partial_slot = item;
+    stream.continued = pass.continued;
     if (job.split_count > 1) {
         stream.key_tile_start = split * job.split_tiles;
         const int end = stream.key_tile_start + job.split_tiles;
@@ -389,7 +444,8 @@ inline void prepare_item(AttentionJob & job, Stream & stream, int item, Vector<u
         const int last = query_block + 1;
         stream.key_tile_end = last < job.key_tiles ? last : job.key_tiles;
     } else {
-        stream.key_tile_end = job.key_tiles;
+        stream.key_tile_start = pass.key_first_tile;
+        stream.key_tile_end = pass.key_end_tile;
     }
     stream.blocks = (stream.key_tile_end - stream.key_tile_start + job.block_tiles - 1) / job.block_tiles;
 
@@ -400,7 +456,6 @@ inline void prepare_item(AttentionJob & job, Stream & stream, int item, Vector<u
         return;
     }
 
-    // landing rows of 256 B, zero beyond D since the setup
     Vector<uint32_t> * landing = scratch;
     Vector<uint32_t> * scratch_a = landing + 64;
     Vector<uint32_t> * scratch_b = scratch_a + 64;
@@ -417,15 +472,29 @@ inline void prepare_item(AttentionJob & job, Stream & stream, int item, Vector<u
         return;
     }
 
-    if (rows < 32) zero_vectors(landing + 2 * rows, static_cast<size_t>(32 - rows) * 2);
-    ring.push(landing, first_row, static_cast<uint32_t>(job.head_dimensions) * 2, static_cast<uint32_t>(rows), 256,
-              static_cast<uint32_t>(job.token_stride) * 2);
-    ring.pop();
-    // vector k = d pair k for queries 0 .. 31: Q^T weight tile k / 16, line k % 16
-    hvx::transpose_words_32x64(landing, scratch_b, scratch_a);
+    // The rows in halves of up to 128 dimensions through landing rows of 256 B: zero beyond D since the setup for the
+    // first half, cleared for the second.
     Vector<uint32_t> * query_tiles = stream.query_tiles;
-    for (int k = 0; k < job.d_tiles * 16; k++) query_tiles[k] = scratch_b[k];
-    reset_stream_state(job, stream);
+    for (int half = 0; 128 * half < job.head_dimensions; half++) {
+        const int dimensions = job.head_dimensions - 128 * half < 128 ? job.head_dimensions - 128 * half : 128;
+        if (half > 0) {
+            zero_vectors(landing, 64);
+        } else if (rows < 32) {
+            zero_vectors(landing + 2 * rows, static_cast<size_t>(32 - rows) * 2);
+        }
+        ring.push(landing, first_row + 128 * half, static_cast<uint32_t>(dimensions) * 2, static_cast<uint32_t>(rows),
+                  256, static_cast<uint32_t>(job.token_stride) * 2);
+        ring.pop();
+        // vector k = d pair k for queries 0 .. 31: Q^T weight tile 4 half + k / 16, line k % 16
+        hvx::transpose_words_32x64(landing, scratch_b, scratch_a);
+        const int tiles = job.d_tiles - 4 * half < 4 ? job.d_tiles - 4 * half : 4;
+        for (int k = 0; k < tiles * 16; k++) query_tiles[64 * half + k] = scratch_b[k];
+    }
+    if (stream.continued) {
+        resume_stream_state(job, stream, landing, ring);
+    } else {
+        reset_stream_state(job, stream);
+    }
 }
 
 inline void finish_item(AttentionJob & job, Stream & stream, Vector<uint32_t> * scratch, runtime::DmaRing & ring,
@@ -455,62 +524,90 @@ inline void finish_item(AttentionJob & job, Stream & stream, Vector<uint32_t> * 
         return;
     }
 
-    // reads 64 vectors from O^T: beyond d_tiles * 16 they belong to the next buffer and only feed d >= 32 d_tiles
-    hvx::untranspose_words_64x32(stream.output_tiles, rows_buffer, scratch_a);
-    if (job.split_count > 1) {
-        PartialResult * partial = job.partials + stream.partial_slot;
-        for (int q = 0; q < 2 * rows; q++) partial->rows[q] = reinterpret<_Float16>(rows_buffer[q]);
-        partial->running_max = stream.running_max;
-        partial->running_sum = stream.running_sum;
+    if (job.passes[job.pass].carried) {  // to DDR past L2: the next pass's DMA reads DDR
+        Vector<uint32_t> * record = carry_record(job, stream);
+        const auto tile_bytes = static_cast<uint32_t>(job.d_tiles * kTileBytes);
+        constexpr auto kStateBytes = static_cast<uint32_t>(2 * hvx::kVectorBytes);
+        scratch[0] = reinterpret<uint32_t>(stream.running_max);
+        scratch[1] = reinterpret<uint32_t>(stream.running_sum);
+        ring.set_bypass(runtime::DmaBypass::kBoth);
+        ring.push(record, stream.output_tiles, tile_bytes, 1, tile_bytes, tile_bytes);
+        ring.push(record + static_cast<size_t>(job.d_tiles) * kTileVectors, scratch, kStateBytes, 1, kStateBytes,
+                  kStateBytes);
+        ring.set_bypass(runtime::DmaBypass::kSource);
+        ring.pop();
+        ring.pop();
         return;
     }
 
-    ring.push(first_row, rows_buffer, static_cast<uint32_t>(job.head_dimensions) * 2, static_cast<uint32_t>(rows),
-              static_cast<uint32_t>(job.token_stride) * 2, 256);
-    ring.pop();
+    Vector<_Float16> * partial =
+        job.split_count > 1 ? job.partials + static_cast<size_t>(stream.partial_slot) * job.partial_vectors : nullptr;
+    for (int half = 0; 128 * half < job.head_dimensions; half++) {
+        // reads 64 vectors from O^T: beyond d_tiles * 16 they belong to the next buffer and only feed d >= 32 d_tiles
+        hvx::untranspose_words_64x32(stream.output_tiles + 64 * half, rows_buffer, scratch_a);
+        if (partial != nullptr) {
+            for (int r = 0; r < rows; r++) {
+                for (int i = 0; i < 2 && 2 * half + i < job.row_vectors; i++)
+                    partial[r * job.row_vectors + 2 * half + i] = reinterpret<_Float16>(rows_buffer[2 * r + i]);
+            }
+            continue;
+        }
+        const int dimensions = job.head_dimensions - 128 * half < 128 ? job.head_dimensions - 128 * half : 128;
+        ring.push(first_row + 128 * half, rows_buffer, static_cast<uint32_t>(dimensions) * 2,
+                  static_cast<uint32_t>(rows), static_cast<uint32_t>(job.token_stride) * 2, 256);
+        ring.pop();
+    }
+    if (partial != nullptr) {
+        partial[32 * job.row_vectors] = stream.running_max;
+        partial[32 * job.row_vectors + 1] = reinterpret<_Float16>(stream.running_sum);
+    }
 }
 
 // Split-K merge of the current head: O = sum_s l_s 2^m_s O_s / sum_s l_s 2^m_s per query row.
 [[gnu::noinline]] void merge_partials(AttentionJob & job) {
     const int rows = job.queries < 32 ? job.queries : 32;
+    const int vectors = job.row_vectors;
     for (int member = 0; member < job.group; member++) {
         const int query_head = job.head * job.group + member;
+        const Vector<_Float16> * partials =
+            job.partials + static_cast<size_t>(member) * job.split_count * job.partial_vectors;
         for (int q = 0; q < rows; q++) {
             float weights[kMaximumSplits];
             float maximum = -1e30f;
             float denominator = 0.0f;
             for (int split = 0; split < job.split_count; split++) {
-                const PartialResult * partial = job.partials + member * job.split_count + split;
-                const auto max_bits = static_cast<uint16_t>(extract_word(partial->running_max, q));
+                const Vector<_Float16> * partial = partials + static_cast<size_t>(split) * job.partial_vectors;
+                const auto max_bits = static_cast<uint16_t>(extract_word(partial[32 * vectors], q));
                 weights[split] = static_cast<float>(std::bit_cast<_Float16>(max_bits));
                 maximum = weights[split] > maximum ? weights[split] : maximum;
             }
 
             float sums[kMaximumSplits];
             for (int split = 0; split < job.split_count; split++) {
-                const PartialResult * partial = job.partials + member * job.split_count + split;
-                sums[split] = std::bit_cast<float>(extract_word(partial->running_sum, q));
+                const Vector<_Float16> * partial = partials + static_cast<size_t>(split) * job.partial_vectors;
+                sums[split] = std::bit_cast<float>(extract_word(reinterpret<float>(partial[32 * vectors + 1]), q));
                 weights[split] = sums[split] * exp2f(weights[split] - maximum);
                 denominator += weights[split];
             }
 
             const float inverse = denominator > 0.0f ? 1.0f / denominator : 0.0f;
-            Vector<float> accumulators[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
-                                             Vector<float>::zero()};
+            Vector<float> accumulators[2 * kMaximumHeadDimensions / 64];
+            for (int i = 0; i < 2 * vectors; i++) accumulators[i] = Vector<float>::zero();
             for (int split = 0; split < job.split_count; split++) {
-                const PartialResult * partial = job.partials + member * job.split_count + split;
+                const Vector<_Float16> * partial = partials + static_cast<size_t>(split) * job.partial_vectors;
                 const Vector<float> weight = Vector<float>::splat(weights[split] * inverse);
-                for (int half = 0; half < 2; half++) {
-                    const VectorPair<float> values = to_float32(partial->rows[2 * q + half]);
-                    accumulators[2 * half] = accumulators[2 * half] + values.low() * weight;
-                    accumulators[2 * half + 1] = accumulators[2 * half + 1] + values.high() * weight;
+                for (int vector = 0; vector < vectors; vector++) {
+                    const VectorPair<float> values = to_float32(partial[q * vectors + vector]);
+                    accumulators[2 * vector] = accumulators[2 * vector] + values.low() * weight;
+                    accumulators[2 * vector + 1] = accumulators[2 * vector + 1] + values.high() * weight;
                 }
             }
 
             _Float16 * output =
                 job.o + static_cast<size_t>(query_head) * job.head_stride + static_cast<size_t>(q) * job.token_stride;
-            hvx::store(output, to_float16(accumulators[0], accumulators[1]));
-            if (job.head_dimensions > 64) hvx::store(output + 64, to_float16(accumulators[2], accumulators[3]));
+            for (int vector = 0; vector < vectors; vector++) {
+                hvx::store(output + 64 * vector, to_float16(accumulators[2 * vector], accumulators[2 * vector + 1]));
+            }
         }
     }
 }
@@ -578,33 +675,48 @@ inline void finish_item(AttentionJob & job, Stream & stream, Vector<uint32_t> * 
     }
 }
 
-[[gnu::noinline]] void push_head(const AttentionJob & job, runtime::DmaRing & ring, int head) {
-    const size_t head_vectors = static_cast<size_t>(job.cache_capacity) * job.d_tiles * kTileVectors;
-    const auto key_bytes = static_cast<uint32_t>(static_cast<size_t>(job.key_tiles) * job.d_tiles * kTileBytes);
-    const auto value_row = static_cast<uint32_t>(job.key_tiles * kTileBytes);
+// The head's first pass also brings its prepacked queries (double-buffered by head parity).
+inline bool brings_queries(const AttentionJob & job, int pass) {
+    return job.prepacked_queries != nullptr && (pass == 0 || job.passes[pass - 1].head != job.passes[pass].head);
+}
 
-    ring.push(job.vtcm_keys[head & 1], job.packed_keys + static_cast<size_t>(head) * head_vectors, key_bytes, 1,
-              key_bytes, key_bytes);
-    ring.push(job.vtcm_values[head & 1], job.packed_values + static_cast<size_t>(head) * head_vectors, value_row,
-              static_cast<uint32_t>(job.d_tiles), value_row, static_cast<uint32_t>(job.cache_capacity * kTileBytes));
-    if (job.prepacked_queries != nullptr) {
+[[gnu::noinline]] void push_pass(const AttentionJob & job, runtime::DmaRing & ring, int pass) {
+    const Pass & p = job.passes[pass];
+    const size_t head_vectors = static_cast<size_t>(job.cache_capacity) * job.d_tiles * kTileVectors;
+    const int tiles = p.key_end_tile - p.key_first_tile;
+    const auto key_bytes = static_cast<uint32_t>(static_cast<size_t>(tiles) * job.d_tiles * kTileBytes);
+    const auto value_row = static_cast<uint32_t>(tiles * kTileBytes);
+
+    ring.push(job.vtcm_keys[pass & 1],
+              job.packed_keys + static_cast<size_t>(p.head) * head_vectors +
+                  static_cast<size_t>(p.key_first_tile) * job.d_tiles * kTileVectors,
+              key_bytes, 1, key_bytes, key_bytes);
+    ring.push(job.vtcm_values[pass & 1],
+              job.packed_values + static_cast<size_t>(p.head) * head_vectors +
+                  static_cast<size_t>(p.key_first_tile) * kTileVectors,
+              value_row, static_cast<uint32_t>(job.d_tiles), static_cast<uint32_t>(job.vtcm_key_tiles * kTileBytes),
+              static_cast<uint32_t>(job.cache_capacity * kTileBytes));
+    if (brings_queries(job, pass)) {
         const size_t query_vectors = static_cast<size_t>(job.query_blocks) * job.d_tiles * kTileVectors;
         const auto query_bytes = static_cast<uint32_t>(query_vectors * hvx::kVectorBytes);
-        ring.push(job.vtcm_queries[head & 1], job.prepacked_queries + static_cast<size_t>(head) * query_vectors,
+        ring.push(job.vtcm_queries[p.head & 1], job.prepacked_queries + static_cast<size_t>(p.head) * query_vectors,
                   query_bytes, 1, query_bytes, query_bytes);
     }
 }
 
-void begin_head(AttentionJob & job, runtime::DmaRing & ring, int head) {
-    if (head == 0) push_head(job, ring, 0);
+void begin_pass(AttentionJob & job, runtime::DmaRing & ring, int pass) {
+    if (pass == 0) push_pass(job, ring, 0);
     ring.pop();
     ring.pop();
-    if (job.prepacked_queries != nullptr) ring.pop();
-    if (head + 1 < job.kv_heads) push_head(job, ring, head + 1);
+    if (brings_queries(job, pass)) ring.pop();
+    if (pass + 1 < job.pass_count) push_pass(job, ring, pass + 1);
 }
 
-void reset_items(AttentionJob & job, int head) {
-    job.head = head;
+void reset_items(AttentionJob & job, int pass) {
+    job.pass = pass;
+    job.head = job.passes[pass].head;
+    job.pass_key_first = job.rows_in_vtcm ? 0 : job.passes[pass].key_first_tile;
+    job.items = job.passes[pass].items;
     job.item_counters.next.store(0);
     job.item_counters.done.store(0);
 #pragma clang loop vectorize(disable)
@@ -623,10 +735,9 @@ void reset_items(AttentionJob & job, int head) {
     hmx::clear_fp16_accumulator();  // compute_scores relies on a zero accumulator with rows in VTCM
     job.barrier.wait();
 
-    const int heads = job.rows_in_vtcm ? 1 : job.kv_heads;
-    for (int head = 0; head < heads; head++) {
-        if (!job.rows_in_vtcm) begin_head(job, *ring, head);
-        reset_items(job, head);
+    for (int pass = 0; pass < job.pass_count; pass++) {
+        if (!job.rows_in_vtcm) begin_pass(job, *ring, pass);
+        reset_items(job, pass);
         job.barrier.wait();
         drive_hmx(job);
         job.barrier.wait();
@@ -644,8 +755,7 @@ void attention_worker_thread(void * job_pointer, int thread) {
     ring->set_bypass(runtime::DmaBypass::kSource);  // O rows leave through L2: no invalidation afterwards
     job.barrier.wait();
 
-    const int heads = job.rows_in_vtcm ? 1 : job.kv_heads;
-    for (int head = 0; head < heads; head++) {
+    for (int pass = 0; pass < job.pass_count; pass++) {
         job.barrier.wait();
         run_worker(job, thread);
         job.barrier.wait();
@@ -662,9 +772,15 @@ runtime::Status run_job(AttentionJob & job) {
                                              attention_driver_thread, &job);
 }
 
+// A head's rows in blocks of 64 vectors: block b holds dimensions 128 b .. 128 b + 127.
+inline int row_blocks(const AttentionJob & job) {
+    return (job.row_vectors + 1) / 2;
+}
+
 size_t packing_scratch_bytes(const AttentionJob & job) {
     const size_t row_bytes = static_cast<size_t>(job.kv_heads) * job.head_dimensions * 2;
-    return (2 * (32 * row_bytes + kPackingSlackBytes) + 3 * 64 * 128 + 127) & ~static_cast<size_t>(127);
+    const size_t vectors = 64 * static_cast<size_t>(row_blocks(job)) + 2 * 64;  // head rows, two transpose buffers
+    return (2 * (32 * row_bytes + kPackingSlackBytes) + vectors * 128 + 127) & ~static_cast<size_t>(127);
 }
 
 struct PackingJob {
@@ -675,20 +791,27 @@ struct PackingJob {
     size_t row_bytes;
 };
 
-// The 32 key rows of head `head` from the landing buffer: row k = vectors 2k, 2k + 1 (the second zero for D <= 64).
-// Lanes d >= D of a row hold the next row's values or zeros (finite): they only meet the zero padding of Q^T (K) or
-// produce O^T rows d >= D that are never written out (V).
+// The 32 key rows of head `head` from the landing buffer in kBlocks = row_blocks(job) row blocks: row k's dimensions
+// 128 b .. 128 b + 127 as vectors 64 b + 2k, 64 b + 2k + 1 (zero past D's vectors). Lanes d >= D of a row hold the
+// next row's values or zeros (finite): they only meet the zero padding of Q^T (K) or produce O^T rows d >= D that are
+// never written out (V).
+template <int kBlocks>
 inline void gather_head_rows(const AttentionJob & job, const uint8_t * landing, size_t row_bytes, int head,
                              Vector<uint32_t> * rows) {
     for (int k = 0; k < 32; k++) {
         const uint8_t * row =
             landing + static_cast<size_t>(k) * row_bytes + static_cast<size_t>(head) * job.head_dimensions * 2;
         rows[2 * k] = hvx::load_unaligned<uint32_t>(row);
-        rows[2 * k + 1] =
-            job.head_dimensions > 64 ? hvx::load_unaligned<uint32_t>(row + 128) : Vector<uint32_t>::zero();
+#pragma clang loop unroll(full)
+        for (int vector = 1; vector < 2 * kBlocks; vector++) {
+            rows[64 * (vector / 2) + 2 * k + vector % 2] = 64 * vector < job.head_dimensions
+                                                               ? hvx::load_unaligned<uint32_t>(row + 128 * vector)
+                                                               : Vector<uint32_t>::zero();
+        }
     }
 }
 
+template <int kBlocks>
 void pack_key_tile(void * context, int key_tile, int thread) {
     auto * packing = static_cast<PackingJob *>(context);
     AttentionJob & job = *packing->job;
@@ -699,7 +822,7 @@ void pack_key_tile(void * context, int key_tile, int thread) {
     uint8_t * key_rows = packing->scratch[thread];
     uint8_t * value_rows = key_rows + buffer_bytes;
     auto * head_rows = reinterpret_cast<Vector<uint32_t> *>(value_rows + buffer_bytes);
-    Vector<uint32_t> * scratch_a = head_rows + 64;
+    Vector<uint32_t> * scratch_a = head_rows + 64 * kBlocks;
     Vector<uint32_t> * scratch_b = scratch_a + 64;
     runtime::DmaRing & ring = *packing->rings[thread];
     const size_t first_value = static_cast<size_t>(key_tile) * 32 * job.kv_heads * job.head_dimensions;
@@ -717,31 +840,40 @@ void pack_key_tile(void * context, int key_tile, int thread) {
 
     ring.pop();
     for (int head = 0; head < job.kv_heads; head++) {
-        gather_head_rows(job, key_rows, row_bytes, head, head_rows);
+        gather_head_rows<kBlocks>(job, key_rows, row_bytes, head, head_rows);
         Vector<uint32_t> * key_tiles = job.packed_keys + (static_cast<size_t>(head) * job.cache_capacity * d_tiles +
                                                           static_cast<size_t>(key_tile) * d_tiles) *
                                                              kTileVectors;
-        for (int line = 0; line < 16; line++) {
-            for (int half = 0; half < 2; half++) {
-                const VectorPair<uint32_t> pair =
-                    interleave_chunks<2>(head_rows[2 * (2 * line + 1) + half], head_rows[2 * (2 * line) + half]);
-                if (2 * half < d_tiles) key_tiles[(2 * half) * 16 + line] = pair.low();
-                if (2 * half + 1 < d_tiles) key_tiles[(2 * half + 1) * 16 + line] = pair.high();
+#pragma clang loop unroll(full)
+        for (int block = 0; block < kBlocks; block++) {
+            const Vector<uint32_t> * block_rows = head_rows + 64 * block;
+            for (int line = 0; line < 16; line++) {
+                for (int half = 0; half < 2; half++) {
+                    const VectorPair<uint32_t> pair =
+                        interleave_chunks<2>(block_rows[2 * (2 * line + 1) + half], block_rows[2 * (2 * line) + half]);
+                    const int tile = 4 * block + 2 * half;
+                    if (tile < d_tiles) key_tiles[tile * 16 + line] = pair.low();
+                    if (tile + 1 < d_tiles) key_tiles[(tile + 1) * 16 + line] = pair.high();
+                }
             }
         }
     }
 
     ring.pop();
     for (int head = 0; head < job.kv_heads; head++) {
-        gather_head_rows(job, value_rows, row_bytes, head, head_rows);
-        // vector k: d pair k for the 32 keys = line k % 16 of V^T tile k / 16
-        hvx::transpose_words_32x64(head_rows, scratch_b, scratch_a);
+        gather_head_rows<kBlocks>(job, value_rows, row_bytes, head, head_rows);
         Vector<uint32_t> * head_values =
             job.packed_values + static_cast<size_t>(head) * job.cache_capacity * d_tiles * kTileVectors;
-        for (int d_tile = 0; d_tile < d_tiles; d_tile++) {
-            Vector<uint32_t> * tile =
-                head_values + (static_cast<size_t>(d_tile) * job.cache_capacity + key_tile) * kTileVectors;
-            for (int line = 0; line < 16; line++) tile[line] = scratch_b[d_tile * 16 + line];
+#pragma clang loop unroll(full)
+        for (int block = 0; block < kBlocks; block++) {
+            // vector k: d pair k of the block for the 32 keys = line k % 16 of V^T tile 4 block + k / 16
+            hvx::transpose_words_32x64(head_rows + 64 * block, scratch_b, scratch_a);
+            const int end = 4 * block + 4 < d_tiles ? 4 * block + 4 : d_tiles;
+            for (int d_tile = 4 * block; d_tile < end; d_tile++) {
+                Vector<uint32_t> * tile =
+                    head_values + (static_cast<size_t>(d_tile) * job.cache_capacity + key_tile) * kTileVectors;
+                for (int line = 0; line < 16; line++) tile[line] = scratch_b[(d_tile - 4 * block) * 16 + line];
+            }
         }
     }
 }
@@ -806,7 +938,9 @@ runtime::Status pack_kv_tiles(AttentionJob & job) {
 
     // the K / V rows come from HVX stores: written back for the DMA, which reads DDR
     runtime::flush_data_cache();
-    return runtime::parallel_for(*job.session, runtime::kHvxThreads, job.key_tiles, pack_key_tile, &packing);
+    static_assert(kMaximumHeadDimensions <= 256, "at most two row blocks");
+    return runtime::parallel_for(*job.session, runtime::kHvxThreads, job.key_tiles,
+                                 row_blocks(job) == 1 ? pack_key_tile<1> : pack_key_tile<2>, &packing);
 }
 
 runtime::Status pack_kv_tiles_from_vtcm_rows(AttentionJob & job) {
@@ -830,6 +964,8 @@ struct Workspace {
     runtime::HeapArray<Vector<uint32_t>> packed_keys;
     runtime::HeapArray<Vector<uint32_t>> packed_values;
     size_t packed_bytes = 0;
+    runtime::HeapArray<Vector<uint32_t>> carry;  // the carried running states of multi-pass heads
+    size_t carry_bytes = 0;
     MaskTables mask_tables;
     std::atomic<int> in_use;
 };
@@ -880,11 +1016,26 @@ size_t packed_kv_bytes(const AttentionJob & job) {
     return static_cast<size_t>(job.kv_heads) * job.key_tiles * job.d_tiles * kTileBytes;
 }
 
+runtime::Status use_kept_carry(Workspace & workspace, AttentionJob & job) {
+    const size_t bytes =
+        static_cast<size_t>(job.query_heads) * job.query_blocks * job.carry_vectors * hvx::kVectorBytes;
+    if (bytes > workspace.carry_bytes) {
+        workspace.carry.reset();
+        workspace.carry = runtime::allocate_array<Vector<uint32_t>>(bytes / hvx::kVectorBytes, 4096);
+        workspace.carry_bytes = workspace.carry ? bytes : 0;
+    }
+    job.carry = workspace.carry.get();
+    if (workspace.carry_bytes == 0) return std::unexpected(runtime::Error::kNoMemory);
+    return {};
+}
+
 bool arguments_supported(const Arguments & a) {
     const bool segments = a.segments != nullptr;
-    if (segments && (a.keys != a.queries || a.kv_heads != a.query_heads || a.causal || a.queries % 32 != 0 ||
-                     a.queries / 32 > kMaximumQueryBlocks || a.segments->count < 1 ||
-                     a.segments->first_tokens == nullptr || a.segments->token_counts == nullptr)) {
+    const bool key_layout = segments && a.segments->key_first_tokens != nullptr;
+    if (segments &&
+        ((a.keys != a.queries && !key_layout) || (key_layout && a.segments->key_token_counts == nullptr) ||
+         a.kv_heads != a.query_heads || a.causal || a.queries % 32 != 0 || a.queries / 32 > kMaximumQueryBlocks ||
+         a.segments->count < 1 || a.segments->first_tokens == nullptr || a.segments->token_counts == nullptr)) {
         return false;
     }
 
@@ -910,6 +1061,10 @@ runtime::Status plan_segments(AttentionJob & job, const Segments & segments) {
     memset(job.segment_tiles, 0, sizeof(job.segment_tiles[0]) * static_cast<size_t>(query_blocks));
     int longest = 1;
 
+    const int * key_first_tokens =
+        segments.key_first_tokens != nullptr ? segments.key_first_tokens : segments.first_tokens;
+    const int * key_token_counts =
+        segments.key_first_tokens != nullptr ? segments.key_token_counts : segments.token_counts;
     for (int segment = 0; segment < segments.count; segment++) {
         const int first_block = segments.first_tokens[segment] / 32;
         const int blocks = (segments.token_counts[segment] + 31) / 32;
@@ -922,12 +1077,16 @@ runtime::Status plan_segments(AttentionJob & job, const Segments & segments) {
         }
 
         const int key_segment = segments.key_segments != nullptr ? segments.key_segments[segment] : segment;
-        const int key_first_tile = segments.first_tokens[key_segment] / 32;
-        const int key_tiles_of_segment = (segments.token_counts[key_segment] + 31) / 32;
+        const int key_first_tile = key_first_tokens[key_segment] / 32;
+        const int key_tiles_of_segment = (key_token_counts[key_segment] + 31) / 32;
+        if (key_first_tokens[key_segment] % 32 != 0 || key_token_counts[key_segment] < 1 ||
+            key_first_tokens[key_segment] + key_token_counts[key_segment] > job.keys) {
+            return std::unexpected(runtime::Error::kBadParameter);
+        }
         for (int block = first_block; block < first_block + blocks; block++) {
             job.segment_first_tile[block] = static_cast<int16_t>(key_first_tile);
             job.segment_tiles[block] = static_cast<int16_t>(key_tiles_of_segment);
-            job.segment_keys[block] = static_cast<int16_t>(segments.token_counts[key_segment]);
+            job.segment_keys[block] = static_cast<int16_t>(key_token_counts[key_segment]);
         }
         longest = key_tiles_of_segment > longest ? key_tiles_of_segment : longest;
     }
@@ -1019,19 +1178,70 @@ AttentionJob * prepare_job(Workspace & workspace) {
            offsetof(AttentionJob, segment_first_tile) - offsetof(AttentionJob, barrier));
     job.split_count = 0;
     job.split_tiles = 0;
+    job.partial_vectors = 0;
     job.partials = nullptr;
     for (int thread = 0; thread < 5; thread++) job.rings[thread] = workspace.rings[thread].get();
     return &job;
 }
 
+// The passes of every KV head when its K / V tiles exceed VTCM: segments in groups of consecutive query blocks whose
+// key tiles span at most `capacity`; other (non-causal, single-split) keys in ranges of at most `capacity` tiles with
+// the running state carried between them.
+runtime::Status plan_partial_passes(AttentionJob & job, int capacity) {
+    job.pass_count = 0;
+    const int splits = job.split_count > 1 ? job.split_count : 1;
+    if (job.segment_count == 0 && (job.causal || splits > 1)) return std::unexpected(runtime::Error::kNoMemory);
+    const int ranges = (job.key_tiles + capacity - 1) / capacity;
+    const int range_tiles = (job.key_tiles + ranges - 1) / ranges;
+
+    for (int head = 0; head < job.kv_heads; head++) {
+        if (job.segment_count == 0) {
+            for (int range = 0; range < ranges; range++) {
+                if (job.pass_count == kMaximumPasses) return std::unexpected(runtime::Error::kNoMemory);
+                const int end = (range + 1) * range_tiles < job.key_tiles ? (range + 1) * range_tiles : job.key_tiles;
+                job.passes[job.pass_count++] = {head,
+                                                0,
+                                                job.query_blocks,
+                                                range * range_tiles,
+                                                end,
+                                                job.group * job.query_blocks,
+                                                range > 0,
+                                                range + 1 < ranges};
+            }
+            continue;
+        }
+        for (int block = 0; block < job.query_blocks;) {
+            int first = job.segment_first_tile[block];
+            int end = first + job.segment_tiles[block];
+            int last = block + 1;
+            for (; last < job.query_blocks; last++) {
+                const int next_first = job.segment_first_tile[last];
+                const int next_end = next_first + job.segment_tiles[last];
+                const int span_first = next_first < first ? next_first : first;
+                const int span_end = next_end > end ? next_end : end;
+                if (span_end - span_first > capacity) break;
+                first = span_first;
+                end = span_end;
+            }
+            if (end - first > capacity || job.pass_count == kMaximumPasses) {
+                return std::unexpected(runtime::Error::kNoMemory);
+            }
+            job.passes[job.pass_count++] = {head, block, last, first, end, job.group * (last - block) * splits, 0, 0};
+            block = last;
+        }
+    }
+    return {};
+}
+
 runtime::Status plan_attention(AttentionJob & job) {
     if (job.queries < 1 || job.keys < 1 || job.kv_heads < 1 || job.query_heads % job.kv_heads != 0 ||
-        job.head_dimensions < 1 || job.head_dimensions > 128 || job.head_dimensions % 8 != 0) {
+        job.head_dimensions < 1 || job.head_dimensions > kMaximumHeadDimensions || job.head_dimensions % 8 != 0) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
 
     job.group = job.query_heads / job.kv_heads;
     job.d_tiles = (job.head_dimensions + 31) / 32;
+    job.row_vectors = (job.head_dimensions + 63) / 64;
     if (job.token_stride == 0) {
         job.token_stride = job.head_dimensions;
         job.head_stride = job.queries * job.head_dimensions;
@@ -1039,8 +1249,10 @@ runtime::Status plan_attention(AttentionJob & job) {
     job.query_blocks = (job.queries + 31) / 32;
     job.key_tiles = (job.keys + 31) / 32;
     if (job.cache_capacity < job.key_tiles) job.cache_capacity = job.key_tiles;
-    job.items = job.group * job.query_blocks * (job.split_count > 1 ? job.split_count : 1);
+    const int splits = job.split_count > 1 ? job.split_count : 1;
     if (job.split_count > 1) job.split_tiles = (job.key_tiles + job.split_count - 1) / job.split_count;
+    job.partial_vectors = 32 * job.row_vectors + 2;
+    job.carry_vectors = job.d_tiles * kTileVectors + 2;
     const _Float16 score_scale =
         static_cast<_Float16>(1.4426950408889634 / sqrt(static_cast<double>(job.head_dimensions)));
     job.score_scale_bits = std::bit_cast<uint16_t>(score_scale);
@@ -1051,14 +1263,14 @@ runtime::Status plan_attention(AttentionJob & job) {
     const size_t stream_bytes = (static_cast<size_t>(stream_d_tiles) * 2 + job.block_tiles + 2) * kTileBytes;
     const size_t prepacked_bytes =
         job.prepacked_queries != nullptr ? static_cast<size_t>(job.query_blocks) * job.d_tiles * kTileBytes : 0;
-    const size_t kv_bytes =
-        job.rows_in_vtcm ? 2 * job.kv_heads * head_tile_bytes : 4 * head_tile_bytes + 4 * packing_scratch_bytes(job);
     const size_t partial_bytes =
-        job.split_count > 1 ? static_cast<size_t>(job.group) * job.split_count * sizeof(PartialResult) : 0;
+        job.split_count > 1 ? static_cast<size_t>(job.group) * job.split_count * job.partial_vectors * hvx::kVectorBytes
+                            : 0;
     const size_t output_buffer_bytes =
         job.prepacked_queries != nullptr ? 4 * kOutputBuffersInFlight * kOutputBufferBytes : 0;
-    const size_t needed = kv_bytes + job.stream_count * stream_bytes + 4 * kWorkerScratchBytes + 3 * kMaskTableBytes +
-                          partial_bytes + 2 * prepacked_bytes + output_buffer_bytes;
+    const size_t fixed = job.stream_count * stream_bytes + 4 * kWorkerScratchBytes + 3 * kMaskTableBytes +
+                         partial_bytes + 2 * prepacked_bytes + output_buffer_bytes;
+    const size_t vtcm_bytes = job.session->vtcm_bytes();
 
     if (job.prepacked_queries != nullptr && job.group != 1) return std::unexpected(runtime::Error::kBadParameter);
     if (job.rows_in_vtcm &&
@@ -1067,16 +1279,44 @@ runtime::Status plan_attention(AttentionJob & job) {
          job.split_count > 1 || job.cache_capacity != job.key_tiles)) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
-    if (needed > job.session->vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
+
+    if (job.rows_in_vtcm) {
+        if (2 * job.kv_heads * head_tile_bytes + fixed > vtcm_bytes) return std::unexpected(runtime::Error::kNoMemory);
+        job.vtcm_key_tiles = job.cache_capacity;
+        job.pass_count = 1;
+        job.passes[0] = {0, 0, job.query_blocks, 0, job.key_tiles, job.query_heads * job.query_blocks, 0, 0};
+    } else {
+        // the four K / V buffers (two passes in flight) and the packing scratch at the top
+        const size_t reserved = fixed + 4 * packing_scratch_bytes(job);
+        if (reserved + 4 * head_tile_bytes <= vtcm_bytes) {  // a pass per head with all its keys
+            job.vtcm_key_tiles = job.key_tiles;
+            job.pass_count = job.kv_heads;
+            for (int head = 0; head < job.kv_heads; head++) {
+                job.passes[head] = {head, 0, job.query_blocks, 0, job.key_tiles, job.group * job.query_blocks * splits,
+                                    0,    0};
+            }
+        } else {
+            const size_t key_tile_bytes = 4 * static_cast<size_t>(job.d_tiles) * kTileBytes;
+            if (reserved + key_tile_bytes > vtcm_bytes) return std::unexpected(runtime::Error::kNoMemory);
+            const auto capacity = static_cast<int>((vtcm_bytes - reserved) / key_tile_bytes);
+            if (const runtime::Status planned = plan_partial_passes(job, capacity); !planned) return planned;
+            job.vtcm_key_tiles = 0;
+            for (int pass = 0; pass < job.pass_count; pass++) {
+                const int tiles = job.passes[pass].key_end_tile - job.passes[pass].key_first_tile;
+                job.vtcm_key_tiles = tiles > job.vtcm_key_tiles ? tiles : job.vtcm_key_tiles;
+            }
+        }
+    }
 
     uint8_t * vtcm = job.session->vtcm();
     if (job.rows_in_vtcm) {
         job.packed_keys = take_vtcm<Vector<uint32_t>>(vtcm, job.kv_heads * head_tile_bytes);
         job.packed_values = take_vtcm<Vector<uint32_t>>(vtcm, job.kv_heads * head_tile_bytes);
     } else {
+        const size_t buffer_bytes = static_cast<size_t>(job.vtcm_key_tiles) * job.d_tiles * kTileBytes;
         for (int buffer = 0; buffer < 2; buffer++) {
-            job.vtcm_keys[buffer] = take_vtcm<Vector<uint32_t>>(vtcm, head_tile_bytes);
-            job.vtcm_values[buffer] = take_vtcm<Vector<uint32_t>>(vtcm, head_tile_bytes);
+            job.vtcm_keys[buffer] = take_vtcm<Vector<uint32_t>>(vtcm, buffer_bytes);
+            job.vtcm_values[buffer] = take_vtcm<Vector<uint32_t>>(vtcm, buffer_bytes);
         }
     }
 
@@ -1101,7 +1341,7 @@ runtime::Status plan_attention(AttentionJob & job) {
         zero_vectors(job.scratch[thread], kWorkerScratchBytes / hvx::kVectorBytes);
     }
 
-    if (job.split_count > 1) job.partials = take_vtcm<PartialResult>(vtcm, partial_bytes);
+    if (job.split_count > 1) job.partials = take_vtcm<Vector<_Float16>>(vtcm, partial_bytes);
     if (job.prepacked_queries != nullptr) {
         job.vtcm_queries[0] = take_vtcm<Vector<uint32_t>>(vtcm, prepacked_bytes);
         job.vtcm_queries[1] = take_vtcm<Vector<uint32_t>>(vtcm, prepacked_bytes);
@@ -1138,7 +1378,12 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
         return std::unexpected(Error::kBadParameter);  // the cache is too small
     }
     copy_mask_tables(workspace.mask_tables, *job);
-    if (job->rows_in_vtcm) job->items = arguments.query_heads * job->query_blocks;
+    for (int pass = 0; pass < job->pass_count; pass++) {
+        if (job->passes[pass].carried) {
+            if (const runtime::Status carry = use_kept_carry(workspace, *job); !carry) return carry;
+            break;
+        }
+    }
 
     if (arguments.source == Source::kRows && arguments.tiles.key_tiles == nullptr) {
         if (const runtime::Status buffers = use_kept_kv_buffers(workspace, *job, packed_kv_bytes(*job)); !buffers) {

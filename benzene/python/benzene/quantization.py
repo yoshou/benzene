@@ -265,6 +265,7 @@ class ActQuantLinear(torch.nn.Module):
         xf = x.float()
         if self.mode == "tok":
             d = _fp16(xf.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 127)
+            d = torch.where(d == 0, torch.ones_like(d), d)  # a zero row (its scale is 0 in fp16): zero codes
             xq = (xf / d).round().clamp(-127, 127) * d
         elif self.mode == "tok16":  # llama.cpp PR 29740 integer HMX: 16-bit offset-binary per token
             d = xf.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 32767

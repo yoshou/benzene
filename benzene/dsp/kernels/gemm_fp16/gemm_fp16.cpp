@@ -13,6 +13,7 @@
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/vector_math/gelu_table.h"
 
 namespace benzene::kernels::gemm_fp16 {
 namespace {
@@ -29,11 +30,36 @@ constexpr size_t kTileVectors = kTileBytes / hvx::kVectorBytes;
 constexpr int kPipelinedChunks = 4;
 constexpr size_t kResidentWeightBytes = 3 << 20;
 constexpr size_t kWeightChunkBytes = 1 << 20;
-constexpr int kMaximumChannels = 2048;
+constexpr int kMaximumChannels = 4096;
+// GELU outputs: the table, then per thread 32 gathered and 32 positive-part vectors (VTCM)
+constexpr size_t kGeluTableBytes = vector_math::kGeluTableEntries * sizeof(_Float16);
+constexpr int kGeluThreadVectors = 64;
+constexpr size_t kGeluBytes = kGeluTableBytes + runtime::kHvxThreads * kGeluThreadVectors * hvx::kVectorBytes;
+
+// What the output stages read: the call's arguments, the GELU stages' table and per-thread vectors (VTCM).
+struct OutputContext {
+    const Arguments * arguments;
+    _Float16 * gelu_table;
+    Vector<_Float16> * gelu_vectors;
+};
+
+// A 32-row x 32-column tile HMX stored, or two column-adjacent tiles for the column-pair outputs (else slots[1] is not
+// read).
+struct OutputItem {
+    const Vector<_Float16> * slots[2];
+    int column_block;
+    int first_row;
+    int rows;
+    int thread;
+};
+
+using OutputStage = void (*)(const OutputContext & context, const OutputItem & item);
 
 struct Fp16GemmJob {
     runtime::Session * session;
     Arguments arguments;
+    OutputStage output_stage;
+    OutputContext output_context;
     int k_tiles;
     int column_blocks;
     int chunk_row_blocks;
@@ -41,6 +67,7 @@ struct Fp16GemmJob {
     int weight_chunk_blocks;
     int weight_chunks;
     int column_pairs;
+    int general_rows;  // tap channels a multiple of 32 but not of 64, or input rows at 64-byte boundaries
     int resident_weights;
     size_t column_block_bytes;
     Vector<_Float16> * activation_buffers[2];
@@ -145,6 +172,8 @@ inline void staging_span(const Fp16GemmJob * job, int chunk, int * first, int * 
 
 alignas(128) const Vector<_Float16> zero_row[kMaximumChannels / 64] = {};
 
+// A vector of 64 channels of 32 rows -> its two K tiles (only the first with kHalf: 32 channels left).
+template <bool kHalf = false>
 [[gnu::always_inline]] inline void interleave_strided_rows(const Vector<_Float16> * column, int stride_vectors,
                                                            bool relu, Vector<_Float16> * first_tile,
                                                            Vector<_Float16> * second_tile) {
@@ -155,7 +184,7 @@ alignas(128) const Vector<_Float16> zero_row[kMaximumChannels / 64] = {};
             const VectorPair<_Float16> pair =
                 interleave(max(column[(2 * i + 1) * stride_vectors], zero), max(column[2 * i * stride_vectors], zero));
             first_tile[i] = pair.low();
-            second_tile[i] = pair.high();
+            if constexpr (!kHalf) second_tile[i] = pair.high();
         }
     } else {
 #pragma clang loop unroll_count(4)
@@ -163,11 +192,20 @@ alignas(128) const Vector<_Float16> zero_row[kMaximumChannels / 64] = {};
             const VectorPair<_Float16> pair =
                 interleave(column[(2 * i + 1) * stride_vectors], column[2 * i * stride_vectors]);
             first_tile[i] = pair.low();
-            second_tile[i] = pair.high();
+            if constexpr (!kHalf) second_tile[i] = pair.high();
         }
     }
 }
 
+// kUnaligned: rows at 64-byte boundaries.
+template <bool kHalf = false, bool kUnaligned = false>
+[[gnu::always_inline]] inline Vector<_Float16> listed_row(const Vector<_Float16> * const * sources, int row,
+                                                          int vector) {
+    if constexpr (kUnaligned) return hvx::load_unaligned<_Float16>(sources[row] + vector);
+    return sources[row][vector];
+}
+
+template <bool kHalf = false, bool kUnaligned = false>
 [[gnu::always_inline]] inline void interleave_listed_rows(const Vector<_Float16> * const * sources, int vector,
                                                           bool relu, Vector<_Float16> * first_tile,
                                                           Vector<_Float16> * second_tile) {
@@ -176,26 +214,57 @@ alignas(128) const Vector<_Float16> zero_row[kMaximumChannels / 64] = {};
 #pragma clang loop unroll_count(4)
         for (int i = 0; i < 16; i++) {
             const VectorPair<_Float16> pair =
-                interleave(max(sources[2 * i + 1][vector], zero), max(sources[2 * i][vector], zero));
+                interleave(max(listed_row<kHalf, kUnaligned>(sources, 2 * i + 1, vector), zero),
+                           max(listed_row<kHalf, kUnaligned>(sources, 2 * i, vector), zero));
             first_tile[i] = pair.low();
-            second_tile[i] = pair.high();
+            if constexpr (!kHalf) second_tile[i] = pair.high();
         }
     } else {
 #pragma clang loop unroll_count(4)
         for (int i = 0; i < 16; i++) {
-            const VectorPair<_Float16> pair = interleave(sources[2 * i + 1][vector], sources[2 * i][vector]);
+            const VectorPair<_Float16> pair = interleave(listed_row<kHalf, kUnaligned>(sources, 2 * i + 1, vector),
+                                                         listed_row<kHalf, kUnaligned>(sources, 2 * i, vector));
             first_tile[i] = pair.low();
-            second_tile[i] = pair.high();
+            if constexpr (!kHalf) second_tile[i] = pair.high();
         }
     }
 }
 
+// The layouts outside gather_row_block's whole-vector loops, out of line so that those loops stay as compact as
+// before: a staged block's last half vector (32 channels left), listed rows at 64-byte boundaries (and a last half
+// vector), aligned listed rows' last half vector.
+[[gnu::noinline]] void interleave_strided_half(const Vector<_Float16> * column, int stride_vectors, bool relu,
+                                               Vector<_Float16> * tile) {
+    interleave_strided_rows<true>(column, stride_vectors, relu, tile, nullptr);
+}
+
+[[gnu::noinline]] void interleave_unaligned_rows(const Vector<_Float16> * const * sources, int channel_vectors,
+                                                 bool half_vector, bool relu, Vector<_Float16> * tiles) {
+    for (int vector = 0; vector < channel_vectors; vector++) {
+        Vector<_Float16> * first_tile = tiles + static_cast<size_t>(2 * vector) * kTileVectors;
+        interleave_listed_rows<false, true>(sources, vector, relu, first_tile, first_tile + kTileVectors);
+    }
+    if (half_vector) {
+        interleave_listed_rows<true, true>(sources, channel_vectors, relu,
+                                           tiles + static_cast<size_t>(2 * channel_vectors) * kTileVectors, nullptr);
+    }
+}
+
+[[gnu::noinline]] void interleave_listed_half(const Vector<_Float16> * const * sources, int vector, bool relu,
+                                              Vector<_Float16> * tile) {
+    interleave_listed_rows<true>(sources, vector, relu, tile, nullptr);
+}
+
+// kGeneral (job->general_rows): tap channels ending in a half vector, or input rows at 64-byte boundaries; in an
+// instantiation of their own, so that the common one (whole vectors, 128-byte rows) keeps its loops as before.
+template <bool kGeneral>
 [[gnu::noinline]] void gather_row_block(const Fp16GemmJob * job, Vector<_Float16> * activations, int first_row,
                                         int row_block, const _Float16 * staging, int staging_first_row) {
     const Arguments & a = job->arguments;
     const int taps = a.taps > 1 ? a.taps : 1;
     const int channels = a.K / taps;
-    const int channel_vectors = channels / 64;
+    const int channel_vectors = channels / 64;  // whole vectors, then with 32 channels left a half one
+    const bool half_vector = kGeneral && channels % 64 != 0;
     const int block_first = first_row + row_block * 32;
 
     // Staged 3x3: a block of 32 outputs inside one image row, away from the borders, reads tap t's rows as 32
@@ -219,6 +288,10 @@ alignas(128) const Vector<_Float16> zero_row[kMaximumChannels / 64] = {};
                     Vector<_Float16> * first_tile = tiles + static_cast<size_t>(2 * vector) * kTileVectors;
                     Vector<_Float16> * second_tile = first_tile + kTileVectors;
                     interleave_strided_rows(rows + vector, stride_vectors, a.relu_input != 0, first_tile, second_tile);
+                }
+                if (half_vector) {
+                    interleave_strided_half(rows + channel_vectors, stride_vectors, a.relu_input != 0,
+                                            tiles + static_cast<size_t>(2 * channel_vectors) * kTileVectors);
                 }
             }
             return;
@@ -270,10 +343,18 @@ alignas(128) const Vector<_Float16> zero_row[kMaximumChannels / 64] = {};
         Vector<_Float16> * tiles =
             activations +
             (static_cast<size_t>(row_block) * job->k_tiles + static_cast<size_t>(tap) * (channels / 32)) * kTileVectors;
+        if (kGeneral && a.row_stride % 64 != 0) {  // rows at 64-byte boundaries
+            interleave_unaligned_rows(sources, channel_vectors, half_vector, a.relu_input != 0, tiles);
+            continue;
+        }
         for (int vector = 0; vector < channel_vectors; vector++) {
             Vector<_Float16> * first_tile = tiles + static_cast<size_t>(2 * vector) * kTileVectors;
             Vector<_Float16> * second_tile = first_tile + kTileVectors;
             interleave_listed_rows(sources, vector, a.relu_input != 0, first_tile, second_tile);
+        }
+        if (half_vector) {
+            interleave_listed_half(sources, channel_vectors, a.relu_input != 0,
+                                   tiles + static_cast<size_t>(2 * channel_vectors) * kTileVectors);
         }
     }
 }
@@ -290,81 +371,186 @@ inline void tile_position(const Fp16GemmJob * job, int row_blocks, int tile, int
     *row_block = tile % row_blocks;
 }
 
-void write_output_item(const Fp16GemmJob * job, int first_row, int row_blocks, int tile, int first_tile) {
-    int column_block;
-    int row_block;
-    tile_position(job, row_blocks, tile, &column_block, &row_block);
-    const Arguments & a = job->arguments;
-    const Vector<_Float16> * first =
-        job->slots + static_cast<size_t>((first_tile + tile) % kOutputSlots) * kTileVectors;
-    const Vector<_Float16> * second =
-        job->slots + static_cast<size_t>((first_tile + tile + 1) % kOutputSlots) * kTileVectors;
-    const int block_first = first_row + row_block * 32;
-    const int rows = a.M - block_first < 32 ? a.M - block_first : 32;
-    const Vector<_Float16> zero = Vector<_Float16>::zero();
+// ---- the output stages
 
-    if (a.rows_f32 != nullptr) {
-        for (int i = 0; i < 16; i++) {
-            const VectorPair<_Float16> dealt = deinterleave(first[i], first[i]);
-            for (int p = 0; p < 2; p++) {
-                const int row = 2 * i + p;
-                if (row >= rows) break;
-                Vector<float> values = to_float32(p != 0 ? dealt.high() : dealt.low()).low();
-                if (a.relu_output) values = max(values, Vector<float>::zero());
-                const size_t output_row = a.output_map != nullptr ? static_cast<size_t>(a.output_map[block_first + row])
-                                                                  : static_cast<size_t>(block_first + row);
-                hvx::vector_at<float>(a.rows_f32 + output_row * a.N + column_block * 32) = values;
-            }
-        }
-        return;
-    }
+inline size_t output_row(const Arguments & a, int row) {
+    return a.output_map != nullptr ? static_cast<size_t>(a.output_map[row]) : static_cast<size_t>(row);
+}
 
-    const int group = column_block * 32 / a.f16_group_width;
-    const int first_column = column_block * 32 % a.f16_group_width;
-    if (job->column_pairs) {
-        for (int i = 0; i < 16; i++) {
-            const VectorPair<_Float16> dealt = deinterleave(second[i], first[i]);
-            for (int p = 0; p < 2; p++) {
-                const int row = 2 * i + p;
-                if (row >= rows) break;
-
-                const size_t output_row = a.output_map != nullptr ? static_cast<size_t>(a.output_map[block_first + row])
-                                                                  : static_cast<size_t>(block_first + row);
-                Vector<_Float16> values = p != 0 ? dealt.high() : dealt.low();
-                if (a.residual != nullptr) {
-                    Vector<_Float16> residual =
-                        hvx::load<_Float16>(a.residual + output_row * a.f16_row_stride + first_column);
-                    if (a.relu_residual) residual = max(residual, zero);
-                    values = values + residual;
-                }
-                if (a.second_residual != nullptr) {
-                    values =
-                        values + hvx::load<_Float16>(a.second_residual + output_row * a.f16_row_stride + first_column);
-                }
-                if (a.relu_output) values = max(values, zero);
-                hvx::vector_at<_Float16>(a.f16_groups[group] + output_row * a.f16_row_stride + first_column) = values;
-            }
-        }
-        return;
-    }
-
-    const Mask first_half = Mask::first_bytes(64);
+// kRowsF32Activation: activation(v).
+template <Activation kActivation>
+void write_f32_rows(const OutputContext & context, const OutputItem & item) {
+    const Arguments & a = *context.arguments;
+    const Vector<_Float16> * tile = item.slots[0];
     for (int i = 0; i < 16; i++) {
-        const VectorPair<_Float16> dealt = deinterleave(first[i], first[i]);
+        const VectorPair<_Float16> dealt = deinterleave(tile[i], tile[i]);
         for (int p = 0; p < 2; p++) {
             const int row = 2 * i + p;
-            if (row >= rows) break;
-            const size_t output_row = a.output_map != nullptr ? static_cast<size_t>(a.output_map[block_first + row])
-                                                              : static_cast<size_t>(block_first + row);
+            if (row >= item.rows) break;
+            Vector<float> values = to_float32(p != 0 ? dealt.high() : dealt.low()).low();
+            if constexpr (kActivation == Activation::kRelu) values = max(values, Vector<float>::zero());
+            hvx::vector_at<float>(a.rows_f32 + output_row(a, item.first_row + row) * a.N + item.column_block * 32) =
+                values;
+        }
+    }
+}
+
+// kRowsF32Accumulate: the rows += v.
+void accumulate_f32_rows(const OutputContext & context, const OutputItem & item) {
+    const Arguments & a = *context.arguments;
+    const Vector<_Float16> * tile = item.slots[0];
+    for (int i = 0; i < 16; i++) {
+        const VectorPair<_Float16> dealt = deinterleave(tile[i], tile[i]);
+        for (int p = 0; p < 2; p++) {
+            const int row = 2 * i + p;
+            if (row >= item.rows) break;
+            const Vector<float> values = to_float32(p != 0 ? dealt.high() : dealt.low()).low();
+            Vector<float> & output =
+                hvx::vector_at<float>(a.rows_f32 + output_row(a, item.first_row + row) * a.N + item.column_block * 32);
+            output = output + values;
+        }
+    }
+}
+
+// kRowsF16 with column pairs: per row the two tiles' 64 values, plus the residuals, activated.
+template <Activation kActivation>
+void write_f16_pairs(const OutputContext & context, const OutputItem & item) {
+    const Arguments & a = *context.arguments;
+    const int group = item.column_block * 32 / a.f16_group_width;
+    const int first_column = item.column_block * 32 % a.f16_group_width;
+    const Vector<_Float16> zero = Vector<_Float16>::zero();
+    for (int i = 0; i < 16; i++) {
+        const VectorPair<_Float16> dealt = deinterleave(item.slots[1][i], item.slots[0][i]);
+        for (int p = 0; p < 2; p++) {
+            const int row = 2 * i + p;
+            if (row >= item.rows) break;
+
+            const size_t output = output_row(a, item.first_row + row);
             Vector<_Float16> values = p != 0 ? dealt.high() : dealt.low();
-            if (a.relu_output) values = max(values, zero);
-            _Float16 * output = a.f16_groups[group] + output_row * a.f16_row_stride + first_column;
+            if (a.residual != nullptr) {
+                Vector<_Float16> residual = hvx::load<_Float16>(a.residual + output * a.f16_row_stride + first_column);
+                if (a.relu_residual) residual = max(residual, zero);
+                values = values + residual;
+            }
+            if (a.second_residual != nullptr) {
+                values = values + hvx::load<_Float16>(a.second_residual + output * a.f16_row_stride + first_column);
+            }
+            if constexpr (kActivation == Activation::kRelu) values = max(values, zero);
+            hvx::vector_at<_Float16>(a.f16_groups[group] + output * a.f16_row_stride + first_column) = values;
+        }
+    }
+}
+
+// kRowsF16 without column pairs: per row the tile's 32 values, activated, into their half of the 128-byte line.
+template <Activation kActivation>
+void write_f16_tile(const OutputContext & context, const OutputItem & item) {
+    const Arguments & a = *context.arguments;
+    const int group = item.column_block * 32 / a.f16_group_width;
+    const int first_column = item.column_block * 32 % a.f16_group_width;
+    const Vector<_Float16> * tile = item.slots[0];
+    const Vector<_Float16> zero = Vector<_Float16>::zero();
+    const Mask first_half = Mask::first_bytes(64);
+    for (int i = 0; i < 16; i++) {
+        const VectorPair<_Float16> dealt = deinterleave(tile[i], tile[i]);
+        for (int p = 0; p < 2; p++) {
+            const int row = 2 * i + p;
+            if (row >= item.rows) break;
+            Vector<_Float16> values = p != 0 ? dealt.high() : dealt.low();
+            if constexpr (kActivation == Activation::kRelu) values = max(values, zero);
+            _Float16 * output =
+                a.f16_groups[group] + output_row(a, item.first_row + row) * a.f16_row_stride + first_column;
             const int offset = static_cast<int>(reinterpret_cast<uintptr_t>(output) & 127);
             store_masked(reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(output) & ~uintptr_t{127}),
                          offset != 0 ? !first_half : first_half,
                          offset != 0 ? rotate_right_bytes(values, 128 - offset) : values);
         }
     }
+}
+
+// kRowsF16 with GELU (erf) through the table: per row its value (with column pairs plus the residuals) gathers T(|x|)
+// and keeps max(x, 0), then their sum is stored.
+template <bool kPairs>
+void write_f16_gelu(const OutputContext & context, const OutputItem & item) {
+    const Arguments & a = *context.arguments;
+    const int group = item.column_block * 32 / a.f16_group_width;
+    const int first_column = item.column_block * 32 % a.f16_group_width;
+    const Vector<_Float16> zero = Vector<_Float16>::zero();
+    Vector<_Float16> * gathered = context.gelu_vectors + static_cast<size_t>(item.thread) * kGeluThreadVectors;
+    Vector<_Float16> * positive = gathered + 32;
+    const uint32_t table = reinterpret_cast<uint32_t>(context.gelu_table);
+
+    for (int i = 0; i < 16; i++) {
+        const VectorPair<_Float16> dealt = kPairs ? deinterleave(item.slots[1][i], item.slots[0][i])
+                                                  : deinterleave(item.slots[0][i], item.slots[0][i]);
+        for (int p = 0; p < 2; p++) {
+            const int row = 2 * i + p;
+            if (row >= item.rows) break;
+            Vector<_Float16> values = p != 0 ? dealt.high() : dealt.low();
+            if constexpr (kPairs) {
+                const size_t output = output_row(a, item.first_row + row);
+                if (a.residual != nullptr) {
+                    Vector<_Float16> residual =
+                        hvx::load<_Float16>(a.residual + output * a.f16_row_stride + first_column);
+                    if (a.relu_residual) residual = max(residual, zero);
+                    values = values + residual;
+                }
+                if (a.second_residual != nullptr) {
+                    values = values + hvx::load<_Float16>(a.second_residual + output * a.f16_row_stride + first_column);
+                }
+            }
+            gather_halfwords(gathered + row, table, static_cast<int32_t>(kGeluTableBytes - 1),
+                             reinterpret<int16_t>(values) << 1);
+            positive[row] = max(values, zero);
+        }
+    }
+
+    const Mask first_half = Mask::first_bytes(64);
+    for (int row = 0; row < item.rows; row++) {
+        const Vector<_Float16> values = gathered[row] + positive[row];
+        _Float16 * output = a.f16_groups[group] + output_row(a, item.first_row + row) * a.f16_row_stride + first_column;
+        if constexpr (kPairs) {
+            hvx::vector_at<_Float16>(output) = values;
+        } else {
+            const int offset = static_cast<int>(reinterpret_cast<uintptr_t>(output) & 127);
+            store_masked(reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(output) & ~uintptr_t{127}),
+                         offset != 0 ? !first_half : first_half,
+                         offset != 0 ? rotate_right_bytes(values, 128 - offset) : values);
+        }
+    }
+}
+
+// The stage of a form and activation (nullptr: the form does not take the activation).
+OutputStage find_output_stage(OutputForm form, Activation activation, bool column_pairs) {
+    switch (form) {
+        case OutputForm::kRowsF16:
+            if (activation == Activation::kNone) {
+                return column_pairs ? write_f16_pairs<Activation::kNone> : write_f16_tile<Activation::kNone>;
+            }
+            if (activation == Activation::kRelu) {
+                return column_pairs ? write_f16_pairs<Activation::kRelu> : write_f16_tile<Activation::kRelu>;
+            }
+            if (activation == Activation::kGeluErf) return column_pairs ? write_f16_gelu<true> : write_f16_gelu<false>;
+            return nullptr;
+        case OutputForm::kRowsF32Activation:
+            if (activation == Activation::kNone) return write_f32_rows<Activation::kNone>;
+            if (activation == Activation::kRelu) return write_f32_rows<Activation::kRelu>;
+            return nullptr;
+        case OutputForm::kRowsF32Accumulate:
+            return activation == Activation::kNone ? accumulate_f32_rows : nullptr;
+    }
+    return nullptr;
+}
+
+void write_output_item(const Fp16GemmJob * job, int first_row, int row_blocks, int tile, int first_tile, int thread) {
+    OutputItem item;
+    int row_block;
+    tile_position(job, row_blocks, tile, &item.column_block, &row_block);
+    item.slots[0] = job->slots + static_cast<size_t>((first_tile + tile) % kOutputSlots) * kTileVectors;
+    item.slots[1] = job->slots + static_cast<size_t>((first_tile + tile + 1) % kOutputSlots) * kTileVectors;
+    item.first_row = first_row + row_block * 32;
+    item.rows = job->arguments.M - item.first_row < 32 ? job->arguments.M - item.first_row : 32;
+    item.thread = thread;
+    job->output_stage(job->output_context, item);
 }
 
 [[gnu::noinline]] void run_hmx_chunk(Fp16GemmJob * job, const Vector<_Float16> * activations, int row_blocks,
@@ -452,6 +638,7 @@ void write_output_item(const Fp16GemmJob * job, int first_row, int row_blocks, i
 
 void fp16_gemm_worker_thread(void * job_pointer, int thread) {
     auto * job = static_cast<Fp16GemmJob *>(job_pointer);
+    const auto gather = job->general_rows ? gather_row_block<true> : gather_row_block<false>;
     if (job->staged && thread == 0) {
         job->staging_ring->initialize(runtime::DmaBypass::kBoth);
         push_staging(job, 0);
@@ -472,7 +659,7 @@ void fp16_gemm_worker_thread(void * job_pointer, int thread) {
         for (int row_block = first_block; row_block < end_block; row_block++) {
             if (staging == nullptr && row_block + 1 < end_block)
                 prefetch_row_block(job, first_row, row_blocks, row_block + 1);
-            gather_row_block(job, job->activation_buffers[0], first_row, row_block, staging, job->staging_first_row[0]);
+            gather(job, job->activation_buffers[0], first_row, row_block, staging, job->staging_first_row[0]);
         }
     }
     job->barrier.wait();
@@ -499,7 +686,7 @@ void fp16_gemm_worker_thread(void * job_pointer, int thread) {
             int item = job->next_item.load();
             if (item < tiles && job->produced.load() >= item + step) {
                 if (job->next_item.compare_exchange_strong(item, item + step)) {
-                    write_output_item(job, first_row, row_blocks, item, first_tile);
+                    write_output_item(job, first_row, row_blocks, item, first_tile, thread);
                     for (int k = 0; k < step; k++) {
                         job->slot_done[(first_tile + item + k) % kOutputSlots].store(first_tile + item + k + 1);
                     }
@@ -512,8 +699,8 @@ void fp16_gemm_worker_thread(void * job_pointer, int thread) {
                 if (row_block < next_row_blocks) {
                     if (next_staging == nullptr)
                         prefetch_row_block(job, next_first_row, next_row_blocks, row_block + 4);
-                    gather_row_block(job, next_activations, next_first_row, row_block, next_staging,
-                                     job->staging_first_row[(chunk + 1) & 1]);
+                    gather(job, next_activations, next_first_row, row_block, next_staging,
+                           job->staging_first_row[(chunk + 1) & 1]);
                     continue;
                 }
                 gathered = true;
@@ -535,11 +722,12 @@ struct Workspace {
     runtime::HeapObject<Fp16GemmJob> job;
     runtime::HeapObject<runtime::DmaRing> driver_ring;
     runtime::HeapObject<runtime::DmaRing> staging_ring;
+    runtime::HeapArray<Vector<_Float16>> gelu_table;  // built at the first GELU call, copied to VTCM by each
     std::atomic<int> in_use;
 };
 
 bool arguments_supported(const Arguments & a) {
-    const bool f32_output = a.output_form == OutputForm::kRowsF32;
+    const bool f32_output = a.output_form != OutputForm::kRowsF16;
     if (a.input_rows == nullptr || a.weights == nullptr) return false;
     if (f32_output ? (a.rows_f32 == nullptr || a.f16_groups[0] != nullptr)
                    : (a.f16_groups[0] == nullptr || a.rows_f32 != nullptr)) {
@@ -552,10 +740,12 @@ bool arguments_supported(const Arguments & a) {
     if ((a.residual != nullptr || a.second_residual != nullptr) && !column_pairs) return false;
     if (a.taps > 1) {
         const bool grid_known = a.input_map != nullptr || (a.taps == 9 && a.tap_width >= 1 && a.M % a.tap_width == 0);
-        if (!grid_known || a.K % (64 * a.taps) != 0) return false;
+        if (!grid_known || a.K % (32 * a.taps) != 0) return false;
     }
-    if (a.taps <= 1 && a.K % 64 != 0) return false;
-    if (a.row_stride % 64 != 0) return false;
+    if (a.taps <= 1 && a.K % 32 != 0) return false;
+    // rows at 64-byte boundaries, except with the staged 3x3 input
+    const bool staged_input = a.taps == 9 && a.tap_width > 0;
+    if (a.row_stride % 64 != 0 && (a.row_stride % 32 != 0 || staged_input)) return false;
     if (!f32_output && (a.f16_group_width == 0 || a.f16_group_width % 32 != 0 || a.N > 16 * a.f16_group_width)) {
         return false;
     }
@@ -576,13 +766,19 @@ runtime::Status plan_layout(Fp16GemmJob * job, runtime::DmaRing * staging_ring) 
     job->weight_chunks = (job->column_blocks + job->weight_chunk_blocks - 1) / job->weight_chunk_blocks;
     const size_t weight_buffer_bytes = static_cast<size_t>(job->weight_chunk_blocks) * job->column_block_bytes;
     const size_t row_block_bytes = static_cast<size_t>(job->k_tiles) * kTileBytes;
-    const size_t used = slot_bytes + (job->resident_weights ? 1 : 2) * weight_buffer_bytes;
+    const size_t weights_end = slot_bytes + (job->resident_weights ? 1 : 2) * weight_buffer_bytes;
+    const bool gelu = a.activation == Activation::kGeluErf;
+    const size_t used = weights_end + (gelu ? kGeluBytes : 0);
     if (used + row_block_bytes > vtcm_bytes) return std::unexpected(runtime::Error::kNoMemory);
 
     uint8_t * vtcm = job->session->vtcm();
     job->slots = reinterpret_cast<Vector<_Float16> *>(vtcm);
     job->weight_buffers[0] = vtcm + slot_bytes;
     job->weight_buffers[1] = job->weight_buffers[0] + (job->resident_weights ? 0 : weight_buffer_bytes);
+    if (gelu) {
+        job->output_context.gelu_table = reinterpret_cast<_Float16 *>(vtcm + weights_end);
+        job->output_context.gelu_vectors = reinterpret_cast<Vector<_Float16> *>(vtcm + weights_end + kGeluTableBytes);
+    }
 
     job->staged = a.taps == 9 && a.tap_width > 0 && staging_ring != nullptr;
     const size_t pixel_bytes = static_cast<size_t>(a.row_stride) * 2;
@@ -631,9 +827,20 @@ runtime::Status run_in_workspace(Workspace & workspace, runtime::Session & sessi
     job->k_tiles = arguments.K / 32;
     job->column_blocks = arguments.N / 32;
     job->column_block_bytes = static_cast<size_t>(job->k_tiles + 1) * kTileBytes;
+    job->general_rows =
+        (arguments.K / (arguments.taps > 1 ? arguments.taps : 1)) % 64 != 0 || arguments.row_stride % 64 != 0;
     job->column_pairs = arguments.output_form == OutputForm::kRowsF16 && job->column_blocks % 2 == 0 &&
                         arguments.f16_group_width % 64 == 0;
+    job->output_stage = find_output_stage(arguments.output_form, arguments.activation, job->column_pairs != 0);
+    if (job->output_stage == nullptr) return std::unexpected(runtime::Error::kBadParameter);
+    job->output_context.arguments = &job->arguments;
     if (const runtime::Status planned = plan_layout(job, workspace.staging_ring.get()); !planned) return planned;
+    if (arguments.activation == Activation::kGeluErf) {
+        if (!workspace.gelu_table) workspace.gelu_table = vector_math::build_gelu_table(vector_math::GeluForm::kErf);
+        if (!workspace.gelu_table) return std::unexpected(runtime::Error::kNoMemory);
+        for (int vector = 0; vector < vector_math::kGeluTableVectors; vector++)
+            hvx::store(job->output_context.gelu_table + 64 * vector, workspace.gelu_table[vector]);
+    }
 
     job->barrier.reset(runtime::kHvxThreads + 1);
     // the DMA bypasses the caches

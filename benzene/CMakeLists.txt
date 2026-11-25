@@ -18,6 +18,7 @@ add_executable(benzene
     host/loma_commands.cpp
     host/main.cpp
     host/model_file.cpp
+    host/sam2_commands.cpp
     host/timing.cpp
     host/vggt_commands.cpp
     host/vggt_network.cpp

@@ -21,14 +21,21 @@ set(KERNEL_SOURCES
     kernels/flash_attention/flash_attention.cpp
     kernels/gemm_fp16/gemm_fp16.cpp
     kernels/convolution_int8/convolution_int8.cpp
+    kernels/depthwise_fp16/depthwise_fp16.cpp
     kernels/depthwise_int8/depthwise_int8.cpp
-    kernels/gemv/gemv.cpp)
+    kernels/gemv/gemv.cpp
+    kernels/layer_norm/layer_norm.cpp)
 set(MODEL_SOURCES
     models/aliked/aliked.cpp
     models/anysplat/anysplat.cpp
     models/cosmos3_edge/cosmos3_edge.cpp
     models/lightglue/lightglue.cpp
     models/loma/loma.cpp
+    models/sam2/image_encoder.cpp
+    models/sam2/mask_decoder.cpp
+    models/sam2/memory_attention.cpp
+    models/sam2/memory_encoder.cpp
+    models/sam2/state.cpp
     models/shared/cell_heatmap.cpp
     models/shared/dpt_head.cpp
     models/shared/feature_slots.cpp
@@ -42,6 +49,7 @@ set(RPC_SOURCES
     rpc/extractor_calls.cpp
     rpc/lightglue_calls.cpp
     rpc/loma_calls.cpp
+    rpc/sam2_calls.cpp
     rpc/session_calls.cpp
     rpc/vggt_calls.cpp)
 

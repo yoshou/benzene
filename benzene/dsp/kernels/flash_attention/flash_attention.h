@@ -45,6 +45,11 @@ struct Segments {
     const int * token_counts = nullptr;
     const int * key_segments =
         nullptr;  // segment i's queries attend to segment key_segments[i]'s keys (nullptr: its own)
+    // The keys of segment i in K / V's own token rows: [key_first_tokens[i], + key_token_counts[i]) (first tokens
+    // multiples of 32; nullptr: K / V rows laid out as Q's, keys = queries). With K / V past VTCM a pass holds the key
+    // span of consecutive segments: keys in the segments' order keep those spans short.
+    const int * key_first_tokens = nullptr;
+    const int * key_token_counts = nullptr;
 };
 
 // Token rows in VTCM: token_stride halfwords from one token's row to the next, head h's D values from h * head_stride
@@ -56,11 +61,11 @@ struct RowLayout {
 
 struct Arguments {
     Source source = Source::kRows;
-    int queries = 0;                      // Nq (segments: the padded tokens, a multiple of 32, at most 16384)
-    int keys = 0;                         // Nk (segments: = queries)
+    int queries = 0;                      // Nq (segments: the padded tokens, a multiple of 32, at most 65536)
+    int keys = 0;                         // Nk (segments: = queries, or K / V's padded tokens with key_first_tokens)
     int query_heads = 0;                  // Hq
     int kv_heads = 0;                     // Hkv (Hq a multiple; segments: = Hq)
-    int head_dimensions = 0;              // D <= 128, a multiple of 8
+    int head_dimensions = 0;              // D <= 256, a multiple of 8
     bool causal = false;                  // query t sees keys <= t
     const Segments * segments = nullptr;  // packed images (not causal)
     _Float16 * q = nullptr;
@@ -72,8 +77,12 @@ struct Arguments {
     RowLayout row_layout{};              // kRowsInVtcm
 };
 
-// O = softmax(Q K^T / sqrt(D)) V per query head, query head h with KV head h / (Hq / Hkv). The DMA reads past the
-// caches: this call flushes the data cache first. One call at a time (a second caller gets kBadParameter).
+// O = softmax(Q K^T / sqrt(D)) V per query head, query head h with KV head h / (Hq / Hkv). A head's K / V tiles go
+// through VTCM in passes that fit it: segment attention in groups of consecutive segments (each segment's keys must
+// fit), other non-causal attention over more than 32 queries in key ranges whose running max, sum and O of every query
+// block wait in DDR for the next range. Causal attention, or non-causal attention over at most 32 queries (split-K),
+// whose K / V do not fit returns kNoMemory. The DMA reads past the caches: this call flushes the data cache first. One
+// call at a time (a second caller gets kBadParameter).
 runtime::Status run(runtime::Session & session, const Arguments & arguments);
 
 // Writes one key / value row ([kv heads][D] fp16) at key position `position` of a KV cache.

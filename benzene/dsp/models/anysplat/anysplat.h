@@ -16,7 +16,9 @@ struct GaussianHeadArguments {
     int position_values = 0;
     int frame = 0;                    // a frame of the last vggt::run_transformer
     const uint8_t * image = nullptr;  // its pixels [3][height][width]
+    int image_values = 0;             // (checked against the kept geometry: kBadParameter when it differs)
     _Float16 * out = nullptr;         // [height][width][kGaussianOutputChannels], 128-byte aligned
+    int out_values = 0;               // (checked against the kept geometry)
     int32_t * statistics = nullptr;   // gaussian_stat
 };
 

@@ -537,7 +537,7 @@ runtime::Status embed(runtime::Session & session, Workspace * w, const uint8_t *
     embedding.K = patch_inputs;
     embedding.N = kHidden;
     embedding.output_map = output_rows.get();
-    embedding.output_form = kernels::gemm_fp16::OutputForm::kRowsF32;
+    embedding.output_form = kernels::gemm_fp16::OutputForm::kRowsF32Activation;
     embedding.rows_f32 = w->x.get();
     if (const runtime::Status embedded = kernels::gemm_fp16::run(session, embedding); !embedded) return embedded;
 

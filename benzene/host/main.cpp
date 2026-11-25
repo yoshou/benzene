@@ -20,6 +20,7 @@ const Command kCommands[] = {
     {"loma", run_loma},
     {"vggt", run_vggt},
     {"anysplat", run_anysplat},
+    {"sam2", run_sam2},
     {"cosmos3_edge_llm_prefill", run_cosmos3_edge_llm_prefill},
     {"cosmos3_edge_llm_decode", run_cosmos3_edge_llm_decode},
     {"cosmos3_edge_vision", run_cosmos3_edge_vision},

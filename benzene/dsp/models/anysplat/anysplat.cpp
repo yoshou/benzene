@@ -108,8 +108,10 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
     runtime::StageTimer call_timer(arguments.statistics);
     const vggt::KeptOutputs kept = vggt::kept_outputs(session);
+    const int pixels = kept.patch_rows * kPatchSize * kept.patch_columns * kPatchSize;
     if (kept.outputs[0] == nullptr || arguments.frame < 0 || arguments.frame >= kept.frames ||
         arguments.position_values != dpt_head::position_table_values(kept.patch_rows, kept.patch_columns, kPatchSize) ||
+        arguments.image_values != 3 * pixels || arguments.out_values != pixels * kGaussianOutputChannels ||
         reinterpret_cast<uintptr_t>(arguments.out) % 128 != 0) {
         return std::unexpected(runtime::Error::kBadParameter);
     }

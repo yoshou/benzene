@@ -421,9 +421,9 @@ runtime::Status run_frame(runtime::Session & session, const dpt_head::HeadWeight
     if (!status) return status;
     timer.lap(dpt_stat::kElementwiseMicroseconds);
     gemm_fp16::Arguments output;
-    output.output_form = kernels::gemm_fp16::OutputForm::kRowsF32;
+    output.output_form = gemm_fp16::OutputForm::kRowsF32Activation;
+    output.activation = gemm_fp16::Activation::kRelu;
     output.rows_f32 = hidden_rows;
-    output.relu_output = true;
     const int image_pixels = w->height * w->width;
     status =
         dpt_head::convolve(session, head, convolution::kOutputConv2, w->image_features.get(), dpt_head::kHeadFeatures,
@@ -535,13 +535,6 @@ runtime::Status run_transformer(runtime::Session & session, const TransformerArg
     return {};
 }
 
-KeptGeometry kept_geometry(runtime::Session & session) {
-    const Workspace * workspace = session.state<Workspace>();
-    if (workspace == nullptr || !workspace->kept[0]) return {0, 0, 0};
-    return {workspace->blocks.frames, workspace->blocks.patch_rows * kPatchSize,
-            workspace->blocks.patch_columns * kPatchSize};
-}
-
 runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArguments & arguments) {
     CallGuard * guard = session.state<CallGuard>();
     if (guard == nullptr) return std::unexpected(runtime::Error::kNoMemory);
@@ -550,7 +543,10 @@ runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArgu
     TransformerGeometry geometry;
     const _Float16 * kept = kept_output(session, 3, &geometry);
     if (kept == nullptr) return std::unexpected(runtime::Error::kBadParameter);
-    if (geometry.frames < 1 || geometry.frames > kMaximumFrames) return std::unexpected(runtime::Error::kBadParameter);
+    if (geometry.frames < 1 || geometry.frames > kMaximumFrames ||
+        arguments.pose_values != protocol::vggt::kCameraIterations * geometry.frames * kPoseValues) {
+        return std::unexpected(runtime::Error::kBadParameter);
+    }
     LayerWeights blocks[kTrunkBlocks];
     for (int b = 0; b < kTrunkBlocks; b++) {
         const runtime::Result<LayerWeights> block =
@@ -582,7 +578,11 @@ runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments 
     runtime::StageTimer call_timer(arguments.statistics);
     const KeptOutputs kept = kept_outputs(session);
     if (kept.outputs[0] == nullptr) return std::unexpected(runtime::Error::kBadParameter);
-    if (arguments.channels != 2 && arguments.channels != 4) return std::unexpected(runtime::Error::kBadParameter);
+    if ((arguments.channels != 2 && arguments.channels != 4) ||
+        arguments.out_values !=
+            kept.frames * kept.patch_rows * kPatchSize * kept.patch_columns * kPatchSize * arguments.channels) {
+        return std::unexpected(runtime::Error::kBadParameter);
+    }
     dpt_head::HeadWeights head{};
     if (const runtime::Status loaded = dpt_head::load_head(session, arguments.references, &head); !loaded) {
         return loaded;

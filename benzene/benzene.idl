@@ -98,6 +98,38 @@ interface benzene : remote_handle64 {
                         in float threshold, in float depth_confidence, in float width_confidence,
                         rout sequence<int32> matches, rout sequence<float> match_scores,
                         rout sequence<int32> statistics);
+
+    // SAM 2.1's image encoder on a frame (image [kImageSize][kImageSize][3] RGB, the predictor's resize): references
+    // kImageEncoderReferences; the frame's features stay on the DSP for the other sam2 calls; embedding [kTokens]
+    // [kHidden], feat_s0 fp16 [256 * 256][kFeatS0Channels], feat_s1 fp16 [128 * 128][kFeatS1Channels] (all empty or
+    // all full-size): copies of them.
+    AEEResult sam2_image_encoder(in sequence<int32> references, in sequence<uint8> image,
+                                 rout sequence<float> embedding, rout sequence<uint16> feat_s0,
+                                 rout sequence<uint16> feat_s1, rout sequence<int32> statistics);
+    // The memory bank of `slots` frame memories (0: frees it); a slot holds a memory once sam2_memory_encoder wrote it.
+    AEEResult sam2_memory_bank(in uint32 slots);
+    // The memory attention of an object on the current frame: references kMemoryAttentionReferences; memory_slots /
+    // memory_times the spatial memories (bank slots, t_pos; none: an initial conditioning frame), pointers
+    // [count][kHidden] the object pointers with pointer_distances (signed frame distances) over distance_scale
+    // (t_diff_max); conditioned (empty or [kTokens][kHidden]): a copy of the conditioned embedding, which stays on the
+    // DSP for sam2_mask_decoder.
+    AEEResult sam2_memory_attention(in sequence<int32> references, in sequence<int32> memory_slots,
+                                    in sequence<int32> memory_times, in sequence<float> pointers,
+                                    in sequence<int32> pointer_distances, in uint32 distance_scale,
+                                    rout sequence<float> conditioned, rout sequence<int32> statistics);
+    // The prompt encoder and the mask decoder: references kMaskDecoderReferences; prompt a DecoderPrompt: points
+    // [count][2] (model coordinates) with labels, or the mask [kImageSize][kImageSize] (0 / 1; else empty); multimask
+    // (0 / 1); low_res [kLowRes][kLowRes] the chosen mask's logits, ious [kMaskTokens], the chosen mask token, the
+    // object score logit, obj_ptr [kHidden]. The chosen mask stays on the DSP for sam2_memory_encoder.
+    AEEResult sam2_mask_decoder(in sequence<int32> references, in int32 prompt, in sequence<float> points,
+                                in sequence<int32> labels, in sequence<uint8> mask, in uint32 multimask,
+                                rout sequence<float> low_res, rout sequence<float> ious, rout int32 chosen,
+                                rout float object_score, rout sequence<float> obj_ptr,
+                                rout sequence<int32> statistics);
+    // The memory encoder of the last decoded mask into bank slot `slot`: references kMemoryEncoderReferences; features
+    // (empty or fp16 [kTokens][kMemoryDimensions]): a copy of the slot.
+    AEEResult sam2_memory_encoder(in sequence<int32> references, in uint32 slot, rout sequence<uint16> features,
+                                  rout sequence<int32> statistics);
 };
 
 #endif

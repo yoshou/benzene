@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "dsp/kernels/activation.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
 
@@ -23,8 +24,9 @@ enum class OutputForm : uint8_t {
     kAttentionTiles64,   // the same for 64-dimensional heads, optionally with QK LayerNorm and 2D RoPE
 };
 
-// The activation of kRowsF32Activation and kHandoverTiles (kNone for the other output forms).
-enum class Activation : uint8_t { kNone, kReluSquared, kGeluTanh, kGeluErf };
+// The activation of kRowsF32Activation (kNone, kGeluErf) and kHandoverTiles (kReluSquared, kGeluTanh, kGeluErf); kNone
+// for the other output forms.
+using kernels::Activation;
 
 // fp16 hand-over between two GEMMs (output kHandoverTiles of the first, input kHandoverTiles of the second).
 // - tiles: for every 64-row block its N / 32 tiles of 64 rows x 32 columns (4 KB), back to back; rows past M are zero.
@@ -39,8 +41,8 @@ struct HandoverTiles {
     uint16_t * inverse_bits = nullptr;
 };
 
-// The weight stream (gemm_w8a8_stream in python/benzene/kernels/gemm_w8a8.py), 4096-byte aligned and flushed to DDR: the
-// weight DMA bypasses the caches. Per 32-column block:
+// The weight stream (gemm_w8a8_stream in python/benzene/kernels/gemm_w8a8.py), 4096-byte aligned and flushed to DDR:
+// the weight DMA bypasses the caches. Per 32-column block:
 // - K / 32 weight tiles of 1 KB: byte (k / 4) * 128 + c * 4 + k % 4 of k tile kt holds W[c][32 kt + k];
 // - then 4 output blocks of 256 B, one per accumulator slice: 32 scale words, the fp16-coded 512, 2, 2^-7, 2^-14 (a
 //   uint8 store keeps floor(sum * scale / 512) mod 256: bits 0-7, 8-15, 16-23, 23-30 of the sum), then 32 bias words
