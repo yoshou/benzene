@@ -99,9 +99,13 @@ struct Output {
     // - Block cb is group cb / attention_group_blocks, head (cb % attention_group_blocks) / 2, d-tile cb % 2.
     // - Q^T attention_q [head][key_tile_stride][2], K attention_k [head][key_tile_stride][2], V^T attention_v
     //   [head][2][key_tile_stride].
+    // - With attention_gates, a fourth group (N = 4 groups): the elementwise attention output gate's projection, as
+    //   sigmoid(v + bias) fp16 rows attention_gates [M][32 * attention_group_blocks] (flash_attention's
+    //   Segments::output_gates for O rows of the GEMM's rows).
     uint8_t * attention_q = nullptr;
     uint8_t * attention_k = nullptr;
     uint8_t * attention_v = nullptr;
+    _Float16 * attention_gates = nullptr;
     int attention_group_blocks = 0;
     int attention_key_tile_stride = 0;
     // kAttentionTiles64, Q and K (groups 0, 1); M a multiple of 32:

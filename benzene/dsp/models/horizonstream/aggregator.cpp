@@ -54,7 +54,7 @@ using protocol::vision_transformer::BlockKind;
 
 constexpr int kDinov2Blocks = 24;
 constexpr int kDinov2Special = protocol::horizonstream::kDinov2SpecialTokens;
-constexpr int kMlpChunkTokens = 2048;
+using vision_transformer::kMlpChunkTokens;
 constexpr int kRopeAxes = 3;
 constexpr int kMaximumSegments = kMaximumFrames * (1 + kWindow);
 constexpr int kMaximumRanges = kMaximumSegments * (kKvCacheFrames + 3);
@@ -550,12 +550,7 @@ runtime::Status run_block(runtime::Session & session, State & state, Workspace *
     if (!status) return status;
     timer.lap(frames_stat::kKvCacheMicroseconds);
 
-    return run_mlp(session, &w->blocks,
-                   {layer.part<float>(vt_part::kNorm2Gamma), layer.part<float>(vt_part::kNorm2Beta),
-                    layer.gemm(vt_part::kFc1Weights, vt_part::kFc1Scales), layer.part<float>(vt_part::kFc1Bias),
-                    layer.gemm(vt_part::kFc2Weights, vt_part::kFc2Scales), layer.part<float>(vt_part::kFc2Bias),
-                    layer.part<float>(vt_part::kFc2InverseScale)},
-                   statistics);
+    return vision_transformer::run_mlp(session, &w->blocks, vision_transformer::mlp_weights(layer), 1e-5f, statistics);
 }
 
 // --- the DINOv2 blocks, one frame at a time, into x
@@ -632,51 +627,6 @@ void build_rope_table(State * state) {
 }
 
 }  // namespace
-
-runtime::Status run_mlp(runtime::Session & session, vision_transformer::Workspace * w, const MlpWeights & mlp,
-                        int32_t * statistics) {
-    runtime::StageTimer timer(statistics);
-    runtime::Status status = vision_transformer::normalize(session, w, mlp.norm_gamma, mlp.norm_beta, 1e-5f, nullptr,
-                                                           (w->tokens + 3) / 4 * 4);
-    if (!status) return status;
-    if (statistics != nullptr) timer.lap(block_stat::kNorm2Microseconds);
-
-    for (int first = 0; first < w->tokens; first += kMlpChunkTokens) {
-        const int rows = w->tokens - first < kMlpChunkTokens ? w->tokens - first : kMlpChunkTokens;
-        {
-            gemm::Input input;
-            input.form = gemm::InputForm::kPrequantizedTiles;
-            input.tiles = w->input_tiles.get() + static_cast<size_t>(first / 64) * (kHidden / 32) * 2048;
-            input.tile_row_scales = w->input_row_scales.get() + first;
-            gemm::Output output;
-            output.form = gemm::OutputForm::kHandoverTiles;
-            output.activation = gemm::Activation::kGeluErf;
-            output.bias = mlp.fc1_bias;
-            output.column_scale = mlp.fc2_inverse_scale;
-            output.handover = &w->handover;
-            status = gemm::run(
-                session,
-                {.M = rows, .K = kHidden, .N = kMlpHidden, .weights = mlp.fc1, .input = input, .output = output});
-            if (!status) return status;
-        }
-        if (statistics != nullptr) timer.lap(block_stat::kFc1Microseconds);
-        {
-            gemm::Input input;
-            input.form = gemm::InputForm::kHandoverTiles;
-            input.handover = &w->handover;
-            gemm::Output output;
-            output.form = gemm::OutputForm::kRowsF32Accumulate;
-            output.rows_f32 = w->x.get() + static_cast<size_t>(first) * kHidden;
-            output.bias = mlp.fc2_bias;
-            status = gemm::run(
-                session,
-                {.M = rows, .K = kMlpHidden, .N = kHidden, .weights = mlp.fc2, .input = input, .output = output});
-            if (!status) return status;
-        }
-        if (statistics != nullptr) timer.lap(block_stat::kFc2Microseconds);
-    }
-    return {};
-}
 
 runtime::Status begin_stream(runtime::Session & session, const StreamArguments & a) {
     State * state = session.state<State>();

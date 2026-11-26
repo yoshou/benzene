@@ -11,6 +11,7 @@ int run_loma(int argc, char ** argv);
 int run_vggt(int argc, char ** argv);
 int run_anysplat(int argc, char ** argv);
 int run_horizonstream(int argc, char ** argv);
+int run_abot_recon(int argc, char ** argv);
 int run_sam2(int argc, char ** argv);
 int run_cosmos3_edge_llm_prefill(int argc, char ** argv);
 int run_cosmos3_edge_llm_decode(int argc, char ** argv);

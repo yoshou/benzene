@@ -20,6 +20,7 @@ constexpr int kHeads = 16;
 constexpr int kHeadDimensions = 64;
 constexpr int kMlpHidden = 4096;
 constexpr int kMaximumFrames = 64;
+constexpr int kMlpChunkTokens = 2048;  // run_mlp's tokens per fc1 / fc2 pass
 
 struct NormVtcm;
 
@@ -84,6 +85,26 @@ runtime::Status normalize(runtime::Session & session, Workspace * w, const float
 // One block on w->x in place; adds its stage times to statistics (protocol::block_stat).
 runtime::Status run_block(runtime::Session & session, const LayerWeights & layer,
                           protocol::vision_transformer::BlockKind kind, Workspace * w, int32_t * statistics);
+
+// A block's MLP (W8A8, SmoothQuant folded as in block_part).
+struct MlpWeights {
+    const float * norm_gamma;  // norm2 times the inverse smoothing of fc1
+    const float * norm_beta;
+    kernels::gemm_w8a8::Weights fc1;
+    const float * fc1_bias;
+    kernels::gemm_w8a8::Weights fc2;  // scales and bias times ls2
+    const float * fc2_bias;
+    const float * fc2_inverse_scale;
+};
+
+// The MLP of a block_part blob.
+MlpWeights mlp_weights(const LayerWeights & layer);
+
+// x + MLP(norm2(x)) on the w->tokens rows of w->x: norm2 (LayerNorm with epsilon) into the input tiles, then fc1 / fc2
+// in chunks of kMlpChunkTokens tokens through w->handover (for at least the chunk's rows). Stage times into
+// statistics (protocol::block_stat) unless nullptr.
+runtime::Status run_mlp(runtime::Session & session, Workspace * w, const MlpWeights & mlp, float epsilon,
+                        int32_t * statistics);
 
 // Fills w->x: per frame the special tokens (special_tokens [w->special_tokens][1024], position included), then the
 // patch tokens: patches [frames * patch_rows * patch_columns][patch_inputs] (fp16) through the fp16 GEMM weight stream

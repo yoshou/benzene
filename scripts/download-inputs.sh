@@ -2,10 +2,12 @@
 # The models' external inputs, pinned, into work/ (benzene/python/benzene/workspace.py). What is already there is
 # checked (commit, checksum, Hugging Face revision) and kept:
 #   source checkouts   cvg/LightGlue, verlab/accelerated_features (XFeat, with its weights), davnords/LoMa,
-#                      facebookresearch/vggt, InternRobotics/AnySplat, 3DAgentWorld/HorizonStream, facebookresearch/sam2
+#                      facebookresearch/vggt, InternRobotics/AnySplat, 3DAgentWorld/HorizonStream,
+#                      amap-cvlab/ABot-Recon, facebookresearch/sam2
 #   weights            LightGlue v0.1_arxiv (SuperPoint, LightGlue for SuperPoint and ALIKED), ALIKED-n16, LoMa, DaD
-#   Hugging Face hub   facebook/VGGT-1B, lhjiang/anysplat, NicolasCC/HorizonStream, facebook/sam2.1-hiera-small,
-#                      nvidia/Cosmos3-Edge; the Cosmos 3 Edge benchmarks nyu-visionx/CV-Bench, lmms-lab/RealWorldQA
+#   Hugging Face hub   facebook/VGGT-1B, lhjiang/anysplat, NicolasCC/HorizonStream, acvlab/ABot-Recon,
+#                      facebook/sam2.1-hiera-small, nvidia/Cosmos3-Edge; the Cosmos 3 Edge benchmarks
+#                      nyu-visionx/CV-Bench, lmms-lab/RealWorldQA
 #   datasets           TUM RGB-D sequences (CC BY 4.0), Mip-NeRF 360 and its extra scenes (images_8, COLMAP sparse and
 #                      poses_bounds.npy), DAVIS 2017 TrainVal 480p (CC BY 4.0)
 # The hf command comes from the models' venv (scripts/install-venv.sh).
@@ -49,6 +51,8 @@ checkout https://github.com/facebookresearch/vggt.git a288dd0f14786c93483e455243
 checkout https://github.com/InternRobotics/AnySplat.git 5f5e208a7dd57d52e43ea0d553a95eab526e8775 "$WORK/anysplat/src"
 checkout https://github.com/3DAgentWorld/HorizonStream.git 48d564181ed27e602b2b85d9ce4b5a9a54a49f3a \
   "$WORK/horizonstream/src"
+checkout https://github.com/amap-cvlab/ABot-Recon.git 6e3b2e1257464a74dfceff22eb33190bd228276e \
+  "$WORK/abot_recon/src"
 checkout https://github.com/facebookresearch/sam2.git 2b90b9f5ceec907a1c18123530e92e794ad901a4 "$WORK/sam2/src"
 
 L=https://github.com/cvg/LightGlue/releases/download/v0.1_arxiv
@@ -75,6 +79,8 @@ hub lhjiang/anysplat model d2e8c343672646041ad4ea518184968f94362f01 "$WORK/anysp
   README.md LICENSE config.json model.safetensors
 hub NicolasCC/HorizonStream model c177d4d30b251a324ff07b83d165ac8f6e698065 "$WORK/horizonstream/hf/HorizonStream" \
   README.md HorizonStream.pt
+hub acvlab/ABot-Recon model c69c26ca1853afc9c9212014459e729d7339ecdf "$WORK/abot_recon/hf/ABot-Recon" \
+  README.md config.json abot_recon.safetensors
 hub facebook/sam2.1-hiera-small model ee5bba1d82bb8749febdf90f45e84b687142ba03 "$WORK/sam2/hf/sam2.1-hiera-small" \
   README.md sam2.1_hiera_small.pt
 hub nvidia/Cosmos3-Edge model 6afc1256321c3a8e623d89be3bc5117a1e90f96b "$WORK/cosmos3_edge/hf/Cosmos3-Edge" \

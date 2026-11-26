@@ -205,6 +205,8 @@ struct AttentionJob {
     int cache_capacity1;
     // per segment and query head: O times it (nullptr: 1)
     const float * output_scales;
+    // O's elementwise gates in O's layout (nullptr: none)
+    const _Float16 * output_gates;
     // segments (0 = off): query block qb belongs to segment block_segment[qb] (-1: none, left out), whose key runs are
     // segment_tiles[segment_first_range[s] ..] (segment_range_count[s] of them) in their sources and vtcm_ranges[..]
     // the same runs in its pass's VTCM buffers (rows in VTCM: in the packed tiles of every head)
@@ -562,6 +564,21 @@ inline void prepare_item(AttentionJob & job, Stream & stream, int item, Vector<u
     }
 }
 
+// The item's O rows in `rows` (untranspose_words_64x32's: row r at vector 2 r, its dims [128 half, + 128)) times their
+// gates.
+[[gnu::noinline]] void gate_output_rows(const AttentionJob & job, const Stream & stream, Vector<uint32_t> * rows,
+                                        int row_count, int half) {
+    const int dimensions = job.head_dimensions - 128 * half < 128 ? job.head_dimensions - 128 * half : 128;
+    const _Float16 * gates = job.output_gates + static_cast<size_t>(stream.query_head) * job.head_stride +
+                             static_cast<size_t>(stream.query_block) * 32 * job.token_stride + 128 * half;
+    for (int r = 0; r < row_count; r++) {
+        const auto * gate =
+            reinterpret_cast<const Vector<_Float16> *>(gates + static_cast<size_t>(r) * job.token_stride);
+        auto * row = reinterpret_cast<Vector<_Float16> *>(rows + 2 * r);
+        for (int vector = 0; 64 * vector < dimensions; vector++) row[vector] = row[vector] * gate[vector];
+    }
+}
+
 inline void finish_item(AttentionJob & job, Stream & stream, Vector<uint32_t> * scratch, runtime::DmaRing & ring,
                         int thread) {
     Vector<uint32_t> * scratch_a = scratch + 64;
@@ -576,6 +593,7 @@ inline void finish_item(AttentionJob & job, Stream & stream, Vector<uint32_t> * 
         if (ring.depth() == kOutputBuffersInFlight) ring.pop();
         rows_buffer = job.output_buffers[thread][job.output_dmas[thread].pushed++ % kOutputBuffersInFlight];
         hvx::untranspose_words_64x32(stream.output_tiles, rows_buffer, scratch_a);
+        if (job.output_gates != nullptr) gate_output_rows(job, stream, rows_buffer, rows, 0);
         ring.push(first_row, rows_buffer, static_cast<uint32_t>(job.head_dimensions) * 2, static_cast<uint32_t>(rows),
                   static_cast<uint32_t>(job.token_stride) * 2, 256);
         return;
@@ -618,6 +636,7 @@ inline void finish_item(AttentionJob & job, Stream & stream, Vector<uint32_t> * 
             continue;
         }
         const int dimensions = job.head_dimensions - 128 * half < 128 ? job.head_dimensions - 128 * half : 128;
+        if (job.output_gates != nullptr) gate_output_rows(job, stream, rows_buffer, rows, half);
         ring.push(first_row + 128 * half, rows_buffer, static_cast<uint32_t>(dimensions) * 2,
                   static_cast<uint32_t>(rows), static_cast<uint32_t>(job.token_stride) * 2, 256);
         ring.pop();
@@ -1154,6 +1173,11 @@ runtime::Status plan_segments(AttentionJob & job, const Segments & segments, int
     if (segments.count > kMaximumSegments) return std::unexpected(runtime::Error::kBadParameter);
     job.segment_count = segments.count;
     job.output_scales = segments.output_scales;
+    job.output_gates = segments.output_gates;
+    if (job.output_gates != nullptr && (job.rows_in_vtcm || job.head_dimensions % 64 != 0 ||
+                                        reinterpret_cast<uintptr_t>(job.output_gates) % 128 != 0)) {
+        return std::unexpected(runtime::Error::kBadParameter);
+    }
     const int query_blocks = job.queries / 32;
     for (int block = 0; block < query_blocks; block++) job.block_segment[block] = -1;
     int longest = 1;

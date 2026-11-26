@@ -95,6 +95,28 @@ interface benzene : remote_handle64 {
     AEEResult horizonstream_metric_scale(in sequence<int32> references, rout float scale,
                                          rout sequence<int32> statistics);
 
+    // ABot-Recon: a new stream of frames of patch_rows x patch_columns patches.
+    AEEResult abot_recon_stream(in uint32 patch_rows, in uint32 patch_columns);
+    // The stream's next frame through the DINOv2 blocks and the decoder: blocks kBlockReferences per block (24 DINOv2
+    // blocks, then the kLayers decoder blocks), tail kTailReferences, kv_caches the KV caches (kKvCacheReferences: per
+    // global block {slot, offset} of kv_cache_bytes(the frame's tiles)); patches [patches][kPatchInputs] fp16,
+    // positions [patches][kHidden] and special_tokens [kDinov2SpecialTokens][kHidden] as vggt_transformer's; output
+    // (may be empty): the decoder's output, fp16 [kRegisterTokens + patches][kOutputWidth]. It stays on the DSP for the
+    // head calls.
+    AEEResult abot_recon_frame(in sequence<int32> blocks, in sequence<int32> tail, in sequence<int32> kv_caches,
+                               in sequence<uint16> patches, in sequence<float> positions,
+                               in sequence<float> special_tokens, rout sequence<uint16> output,
+                               rout sequence<int32> statistics);
+    // The point and confidence decoders and heads on the last abot_recon_frame call's frame: point and confidence
+    // kHeadReferences each; points [height][width][kPointChannels] (x z, y z, z), confidence_map [height][width].
+    AEEResult abot_recon_point_head(in sequence<int32> point, in sequence<int32> confidence,
+                                    rout sequence<float> points, rout sequence<float> confidence_map,
+                                    rout sequence<int32> statistics);
+    // The camera decoder (kHeadReferences) and the adjacent pose head (kCameraReferences) on it: pose [kPoseValues],
+    // the frame's pose relative to the frame before it. Once per abot_recon_frame call, in stream order.
+    AEEResult abot_recon_camera_head(in sequence<int32> decoder, in sequence<int32> head, rout sequence<float> pose,
+                                     rout sequence<int32> statistics);
+
     // An extractor on a gray image [height][width]: references kReferences; the k <= max_keypoints keypoints (x, y),
     // their scores and fp16 descriptors [k][kDescriptorDimensions]; the features also stay in feature slot
     // feature_slot (< kFeatureSlots) for the lightglue call. dsp/models/<model>/<model>.h says which keypoints.

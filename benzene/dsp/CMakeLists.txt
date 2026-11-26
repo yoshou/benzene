@@ -27,6 +27,8 @@ set(KERNEL_SOURCES
     kernels/gemv/gemv.cpp
     kernels/layer_norm/layer_norm.cpp)
 set(MODEL_SOURCES
+    models/abot_recon/decoder.cpp
+    models/abot_recon/heads.cpp
     models/aliked/aliked.cpp
     models/anysplat/anysplat.cpp
     models/cosmos3_edge/cosmos3_edge.cpp
@@ -49,6 +51,7 @@ set(MODEL_SOURCES
     models/vggt/vggt.cpp
     models/xfeat/xfeat.cpp)
 set(RPC_SOURCES
+    rpc/abot_recon_calls.cpp
     rpc/anysplat_calls.cpp
     rpc/cosmos3_edge_calls.cpp
     rpc/extractor_calls.cpp

@@ -70,6 +70,9 @@ struct Segments {
     // [segment][query head]: segment i's O rows of query head h times output_scales[i * Hq + h] (the headwise attention
     // gate; nullptr: no scaling).
     const float * output_scales = nullptr;
+    // fp16 in O's layout ([token][query head][D], 128-byte aligned; D a multiple of 64; not kRowsInVtcm): every O
+    // value times its output_gates value (the elementwise attention output gate; nullptr: none).
+    const _Float16 * output_gates = nullptr;
 };
 
 // Token rows in VTCM: token_stride halfwords from one token's row to the next, head h's D values from h * head_stride

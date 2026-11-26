@@ -487,6 +487,174 @@ enum : int { kMicroseconds = 0, kCount };
 
 }  // namespace horizonstream
 
+// ABot-Recon: Pi3's network streaming frame by frame. Per frame the DINOv2 blocks (vision_transformer), then kLayers
+// decoder blocks (frame and global blocks alternating) with an elementwise attention output gate, whose global blocks'
+// attention reaches the kWindow - 1 frames before the frame through KV caches, with 3D RoPE; then on the decoder's
+// output the point, confidence and camera decoders, the point and confidence heads (the frame's local point map and
+// its confidence) and the adjacent pose head (the frame's pose relative to the frame before it).
+namespace abot_recon {
+
+constexpr int kHidden = 1024;
+constexpr int kHeads = 16;
+constexpr int kPatchSize = 14;
+constexpr int kPatchInputs = 640;        // per patch: 3 x 14 x 14 values, zero-padded
+constexpr int kDinov2SpecialTokens = 5;  // DINOv2's cls + pos[0] and 4 register tokens
+constexpr int kRegisterTokens = 5;       // the decoder's, before a frame's patch tokens
+constexpr int kWindow = 12;              // a frame's window: the kWindow - 1 frames before it and itself
+constexpr int kLayers = 36;              // decoder blocks: frame blocks (even), global blocks (odd)
+constexpr int kOutputWidth = 2048;       // the decoder's output: blocks 34 | 35
+constexpr int kHeadBlocks = 5;           // per head decoder
+constexpr int kCameraWidth = 512;        // the camera decoder's output
+constexpr int kPointChannels = 3;        // the point head's channels per pixel (then the confidence head's 1)
+
+// The KV caches: per global block the frame tokens' K tiles [kHeads][kKvCacheFrames * frame tiles][2], then V^T tiles
+// [kHeads][2][kKvCacheFrames * frame tiles] (the flash attention's layouts, fp16, K after QK norm and RoPE), stream
+// frame n in slot n % kKvCacheFrames, in rpcmem buffers the host maps into model slots; a frame call's references
+// {slot, offset} per global block.
+constexpr int kKvCacheFrames = kWindow - 1;
+constexpr int kKvCacheLayers = kLayers / 2;
+constexpr int kKvCacheReferences = 2 * kKvCacheLayers;
+// The bytes of a block's cache for frames of frame_tiles key tiles (32 tokens each).
+constexpr uint32_t kv_cache_bytes(int frame_tiles) {
+    return static_cast<uint32_t>(kKvCacheFrames) * frame_tiles * kHeads * 2 * 2048 * 2;
+}
+
+// A decoder block: vision_transformer::block_part, its qkv stream with a fourth group, the attention output gate's
+// gate_proj (4096 columns: q, k, v, gate; the gate's bias 0), on norm1's output times the qkv inverse scale; a global
+// block's q / k dims (and QK norm parameters) permuted for the 3D RoPE (python
+// benzene.models.abot_recon.device_layout ROPE3D_LANES). A head decoder's blocks: vision_transformer::block_part.
+constexpr int kBlockReferences = blob_references(vision_transformer::block_part::kCount);
+
+// A head decoder (point, confidence, camera) besides its blocks: its input projection on the decoder's output
+// (projects, 2048 -> 1024, W8A8 on the output's fp16 rows times kInputInverseScale), its output projection (linear_out
+// as the fp16 GEMM stream, bias included; 1024 -> 1024, or kCameraWidth), and for the point and confidence decoders the
+// head's projection (point_head / conf_head proj as the fp16 GEMM stream, bias included: 1024 -> 14 x 14 x channels,
+// zero-padded to whole 32-column blocks).
+namespace head_part {
+enum : int {
+    kInputWeights = 0,
+    kInputScales,
+    kInputBias,
+    kInputInverseScale,  // [2048]
+    kOutputWeights,
+    kPredictionWeights,  // (empty for the camera decoder)
+    kCount
+};
+}  // namespace head_part
+
+constexpr int kHeadReferences = kHeadBlocks * kBlockReferences + blob_references(head_part::kCount);
+
+// The adjacent pose head (fp32; weights [out][in]) in three blobs: the head's own MLPs, the rotation refiner's
+// descriptor, query and attention, its temporal convolution. The refiner's attention of its query over the memory of
+// the previous and the current frame's patch tokens t_j runs as per head h scores (K_h^T q_h) . t_j + q_h . key_bias_r
+// and the output V_h (sum_j p_j t_j) + sum_r P_r value_bias_r, P_r the attention on role r's tokens: K = W_k W_frame,
+// V = W_v W_frame [512][512] (rows: 8 heads x 64), key_bias_r = W_k (b_frame + role_r) + b_k, value_bias_r =
+// W_v (b_frame + role_r) + b_v [2][512], of the in_proj's W_q / W_k / W_v, frame_proj's W_frame / b_frame and the
+// roles' embeddings role_r.
+namespace camera_part {
+enum : int {
+    kDescriptorNormGamma = 0,  // frame_descriptor: LayerNorm [512], Linear 512 -> 512, ReLU, Linear 512 -> 512, ReLU
+    kDescriptorNormBeta,
+    kDescriptorWeights1,
+    kDescriptorBias1,
+    kDescriptorWeights2,
+    kDescriptorBias2,
+    kPairWeights1,  // pair_mlp: Linear 2048 -> 512, ReLU, Linear 512 -> 512, ReLU
+    kPairBias1,
+    kPairWeights2,
+    kPairBias2,
+    kTranslationWeights,  // delta_t_head [3][512]
+    kTranslationBias,
+    kQuaternionWeights,  // delta_q_head [4][512]
+    kQuaternionBias,
+    kCount
+};
+}  // namespace camera_part
+
+namespace refiner_part {
+enum : int {
+    kDescriptorNormGamma = 0,  // desc_proj: LayerNorm [2048], Linear 2048 -> 512, ReLU, Linear 512 -> 512, ReLU
+    kDescriptorNormBeta,
+    kDescriptorWeights1,
+    kDescriptorBias1,
+    kDescriptorWeights2,
+    kDescriptorBias2,
+    kQueryNormGamma,  // frame_query_proj: as desc_proj
+    kQueryNormBeta,
+    kQueryWeights1,
+    kQueryBias1,
+    kQueryWeights2,
+    kQueryBias2,
+    kAttentionQueryWeights,  // frame_attn in_proj's W_q [512][512] and b_q [512]
+    kAttentionQueryBias,
+    kAttentionKeys,  // K, key_bias_r, V, value_bias_r (above)
+    kAttentionKeyBias,
+    kAttentionValues,
+    kAttentionValueBias,
+    kAttentionOutputWeights,  // frame_attn out_proj [512][512]
+    kAttentionOutputBias,
+    kFrameNormGamma,  // frame_norm [512]
+    kFrameNormBeta,
+    kCount
+};
+}  // namespace refiner_part
+
+namespace temporal_part {
+enum : int {
+    kFuseNormGamma = 0,  // fuse_proj: LayerNorm [1024], Linear 1024 -> 512, ReLU, Linear 512 -> 512, ReLU
+    kFuseNormBeta,
+    kFuseWeights1,
+    kFuseBias1,
+    kFuseWeights2,
+    kFuseBias2,
+    kAgeEmbedding,        // [10][512] (row a: age a, 0 the current frame)
+    kConvolutionWeights,  // conv [512][10] (tap 9 the current frame), bias [512]
+    kConvolutionBias,
+    kGateWeights,  // gate [512][10], bias [512]
+    kGateBias,
+    kResidualWeights,  // out [3][512], bias [3]
+    kResidualBias,
+    kCount
+};
+}  // namespace temporal_part
+
+// {camera_part blob}, {refiner_part blob}, {temporal_part blob}
+constexpr int kCameraReferences = blob_references(camera_part::kCount) + blob_references(refiner_part::kCount) +
+                                  blob_references(temporal_part::kCount);
+constexpr int kRefinerTaps = 10;  // the rotation refiner's convolution taps (frames)
+constexpr float kRefinerMaximumRadians = 2.0f * 3.14159265358979f / 180.0f;
+constexpr int kPoseValues = 12;  // a frame's adjacent pose: [R | t] rows (3 x 4)
+
+// DINOv2 final norm weight / bias [1024], the decoder's register tokens [kRegisterTokens][1024], the DINOv2 patch
+// embedding as an fp16 GEMM weight stream (K = kPatchInputs)
+namespace tail_part {
+enum : int { kDinov2NormGamma = 0, kDinov2NormBeta, kRegisterTokens, kPatchEmbedding, kCount };
+}  // namespace tail_part
+
+constexpr int kTailReferences = blob_references(tail_part::kCount);
+
+// A frame call's times: the block stages summed over its decoder blocks (block_stat), then
+namespace frame_stat {
+enum : int {
+    kDinov2Microseconds = block_stat::kCount,  // the DINOv2 input tokens, blocks and final norm
+    kKvCacheMicroseconds,                      // the frame's K / V into the caches
+    kTotalMicroseconds,
+    kCount
+};
+}  // namespace frame_stat
+
+// A head call's times: the block stages of its decoders' blocks (block_stat), then
+namespace head_stat {
+enum : int {
+    kProjectionsMicroseconds = block_stat::kCount,  // the decoders' input and output projections
+    kPredictionMicroseconds,  // the point / confidence heads (projection, pixels) or the pose head
+    kTotalMicroseconds,
+    kCount
+};
+}  // namespace head_stat
+
+}  // namespace abot_recon
+
 namespace superpoint {
 
 constexpr int kDescriptorDimensions = 256;

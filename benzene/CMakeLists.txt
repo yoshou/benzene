@@ -8,6 +8,7 @@ include(${HEXAGON_SDK_ROOT}/build/cmake/hexagon_fun.cmake)
 include(ExternalProject)
 
 add_executable(benzene
+    host/abot_recon_commands.cpp
     host/anysplat_commands.cpp
     host/camera_head.cpp
     host/command_line.cpp

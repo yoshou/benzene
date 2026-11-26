@@ -92,7 +92,15 @@ void resample_position_grid(const float * positions, int M, int rows, int column
 const float kMean[3] = {0.485f, 0.456f, 0.406f};
 const float kStd[3] = {0.229f, 0.224f, 0.225f};
 
-void write_patches(const uint8_t * images, int height, int width, int patch_rows, int patch_columns, int begin, int end,
+float unit_value(uint8_t pixel) {
+    return static_cast<float>(pixel) / 255.0f;
+}
+float unit_value(float pixel) {
+    return pixel;
+}
+
+template <class Pixel>
+void write_patches(const Pixel * images, int height, int width, int patch_rows, int patch_columns, int begin, int end,
                    _Float16 * patches) {
     const int patches_per_frame = patch_rows * patch_columns;
     for (int patch = begin; patch < end; patch++) {
@@ -103,12 +111,12 @@ void write_patches(const uint8_t * images, int height, int width, int patch_rows
         _Float16 * destination = patches + static_cast<size_t>(patch) * kPatchInputs;
         for (int c = 0; c < 3; c++) {
             for (int ky = 0; ky < kPatchSize; ky++) {
-                const uint8_t * source =
-                    images + ((static_cast<size_t>(frame) * 3 + c) * height + py * kPatchSize + ky) * width +
-                    px * kPatchSize;
+                const Pixel * source = images +
+                                       ((static_cast<size_t>(frame) * 3 + c) * height + py * kPatchSize + ky) * width +
+                                       px * kPatchSize;
                 for (int kx = 0; kx < kPatchSize; kx++) {
                     destination[(c * kPatchSize + ky) * kPatchSize + kx] =
-                        static_cast<_Float16>((static_cast<float>(source[kx]) / 255.0f - kMean[c]) / kStd[c]);
+                        static_cast<_Float16>((unit_value(source[kx]) - kMean[c]) / kStd[c]);
                 }
             }
         }
@@ -116,11 +124,10 @@ void write_patches(const uint8_t * images, int height, int width, int patch_rows
     }
 }
 
-}  // namespace
-
-bool dinov2_inputs(const char * model, const ModelTable & table, const char * prefix, const uint8_t * images,
-                   int frames, int height, int width, _Float16 ** patches, std::vector<float> * grid_positions,
-                   float * special) {
+template <class Pixel>
+bool make_dinov2_inputs(const char * model, const ModelTable & table, const char * prefix, const Pixel * images,
+                        int frames, int height, int width, _Float16 ** patches, std::vector<float> * grid_positions,
+                        float * special) {
     const std::string names[3] = {std::string(prefix) + ".pos_embed", std::string(prefix) + ".cls_token",
                                   std::string(prefix) + ".register_tokens"};
     const TensorRecord * position_record = table.find(names[0].c_str());
@@ -145,7 +152,7 @@ bool dinov2_inputs(const char * model, const ModelTable & table, const char * pr
     constexpr int kPatchThreads = 4;
     std::thread threads[kPatchThreads];
     for (int t = 0; t < kPatchThreads; t++) {
-        threads[t] = std::thread(write_patches, images, height, width, patch_rows, patch_columns,
+        threads[t] = std::thread(write_patches<Pixel>, images, height, width, patch_rows, patch_columns,
                                  patch_count * t / kPatchThreads, patch_count * (t + 1) / kPatchThreads, *patches);
     }
     resample_position_grid(positions.get(), kPositionGrid, patch_rows, patch_columns, grid_positions->data());
@@ -154,6 +161,19 @@ bool dinov2_inputs(const char * model, const ModelTable & table, const char * pr
     for (int c = 0; c < kHidden; c++) special[c] = cls[c] + positions[c];
     memcpy(special + kHidden, registers.get(), sizeof(float) * 4 * kHidden);
     return true;
+}
+
+}  // namespace
+
+bool dinov2_inputs(const char * model, const ModelTable & table, const char * prefix, const uint8_t * images,
+                   int frames, int height, int width, _Float16 ** patches, std::vector<float> * grid_positions,
+                   float * special) {
+    return make_dinov2_inputs(model, table, prefix, images, frames, height, width, patches, grid_positions, special);
+}
+
+bool dinov2_inputs(const char * model, const ModelTable & table, const char * prefix, const float * images, int frames,
+                   int height, int width, _Float16 ** patches, std::vector<float> * grid_positions, float * special) {
+    return make_dinov2_inputs(model, table, prefix, images, frames, height, width, patches, grid_positions, special);
 }
 
 }  // namespace benzene::host

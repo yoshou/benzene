@@ -629,6 +629,7 @@ void write_rows_f16_pair(const OutputContext & context, const OutputItem & item)
 constexpr int kQueryGroup = 0;
 constexpr int kKeyGroup = 1;
 constexpr int kValueGroup = 2;
+constexpr int kGateGroup = 3;  // kAttentionTiles64 with Output::attention_gates
 
 inline Vector<_Float16> * attention72_tile(const Output & output, int group, int head, int d_tile, int block) {
     const int stride = output.attention_key_tile_stride;
@@ -711,6 +712,39 @@ void write_attention72_tile(const OutputContext & context, const OutputItem & it
     }
 }
 
+// The gate group's column-block pair of kAttentionTiles64: sigmoid(v + bias) as fp16 rows of attention_gates.
+[[gnu::noinline]] void write_gate_pair(const OutputContext & context, const OutputItem & item) {
+    const Output & output = *context.output;
+    const Vector<uint8_t> * __restrict first_slot = item.slots[0];
+    const Vector<uint8_t> * __restrict second_slot = item.slots[1];
+    const int column_block = item.column_block;
+    const float * __restrict row_scales = context.row_scales + item.first_row;
+    const Vector<float> first_column_scale = hvx::load(context.column_scales + column_block * 32);
+    const Vector<float> second_column_scale = hvx::load(context.column_scales + column_block * 32 + 32);
+    const Vector<float> first_bias = column_vector(output.bias, column_block);
+    const Vector<float> second_bias = column_vector(output.bias, column_block + 1);
+    const int width = output.attention_group_blocks * 32;
+    _Float16 * __restrict gates = output.attention_gates + static_cast<size_t>(item.first_row) * width +
+                                  (column_block - kGateGroup * output.attention_group_blocks) * 32;
+
+    for (int quad = 0; quad * 4 < item.rows; quad++) {
+        Vector<int32_t> first_sums[4];
+        Vector<int32_t> second_sums[4];
+        hmx::load_int32_row_quad(first_slot, quad, first_sums);
+        hmx::load_int32_row_quad(second_slot, quad, second_sums);
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; k++) {
+            const int row = quad * 4 + k;
+            const Vector<float> first_half =
+                dequantize_with_bias(first_sums[k], first_column_scale, row_scales[row], first_bias);
+            const Vector<float> second_half =
+                dequantize_with_bias(second_sums[k], second_column_scale, row_scales[row], second_bias);
+            hvx::store(gates + static_cast<size_t>(row) * width,
+                       to_float16(vector_math::sigmoid(first_half), vector_math::sigmoid(second_half)));
+        }
+    }
+}
+
 // kAxisRope: RoPE by position axes (Output::rope_axes 1 .. 3), else by the 2D table.
 template <bool kAxisRope>
 void write_attention64_pair(const OutputContext & context, const OutputItem & item) {
@@ -728,6 +762,10 @@ void write_attention64_pair(const OutputContext & context, const OutputItem & it
 
     const int group_blocks = output.attention_group_blocks;
     const int group = column_block / group_blocks;
+    if (group == kGateGroup) {
+        write_gate_pair(context, item);
+        return;
+    }
     const int head = (column_block % group_blocks) / 2;
     const bool normalize = output.qk_norm_parameters != nullptr && group < kValueGroup;
     const bool rotate = output.rope_table != nullptr && group < kValueGroup;
@@ -1588,7 +1626,7 @@ bool output_layout_supported(const W8a8GemmJob & job, const ReservedVtcm & reser
 
     if (output.form == OutputForm::kAttentionTiles64 &&
         (!job.column_pairs || job.M % 32 != 0 || output.attention_group_blocks % 2 != 0 ||
-         job.N != 3 * 32 * output.attention_group_blocks ||
+         job.N != (output.attention_gates != nullptr ? 4 : 3) * 32 * output.attention_group_blocks ||
          (output.rope_table != nullptr && (output.rope_positions == nullptr || reserved.rope_table == 0 ||
                                            output.rope_axes < 0 || output.rope_axes > 3)))) {
         return false;

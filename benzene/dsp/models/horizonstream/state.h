@@ -86,22 +86,6 @@ struct State {
     vision_transformer::Workspace dinov2;
 };
 
-// A block's MLP (W8A8, SmoothQuant folded as in vision_transformer::block_part).
-struct MlpWeights {
-    const float * norm_gamma;  // norm2 times the inverse smoothing of fc1
-    const float * norm_beta;
-    kernels::gemm_w8a8::Weights fc1;
-    const float * fc1_bias;
-    kernels::gemm_w8a8::Weights fc2;  // scales and bias times ls2
-    const float * fc2_bias;
-    const float * fc2_inverse_scale;
-};
-
-// x + MLP(norm2(x)) on the w->tokens rows of w->x: norm2 into the input tiles, then fc1 / fc2 in chunks of tokens
-// through w->handover. Stage times into statistics (block_stat) unless nullptr.
-runtime::Status run_mlp(runtime::Session & session, vision_transformer::Workspace * w, const MlpWeights & mlp,
-                        int32_t * statistics);
-
 // The KDA block of kept layer `kept` on the residual stream w->x (tokens in stream order), its MLP included; the
 // KDA state and the convolution inputs of the state advanced over the tokens.
 runtime::Status run_kda_block(runtime::Session & session, State & state, vision_transformer::Workspace * w,

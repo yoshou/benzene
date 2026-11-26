@@ -110,6 +110,18 @@ BENZENE_VECTOR_FUNCTION Vector<float> log1p_unit(Vector<float> t) {
     return (s + s) * series;
 }
 
+// e^x: exp2 of x log2 e (x clamped to about [-69, 69]).
+BENZENE_VECTOR_FUNCTION Vector<float> exponential(Vector<float> x) {
+    return exp2(x * 1.4426950408889634f);
+}
+
+// 1 / (1 + e^-x): with t = e^-|x|, r = 1 / (1 + t) for x >= 0, t r below.
+BENZENE_VECTOR_FUNCTION Vector<float> sigmoid(Vector<float> x) {
+    const Vector<float> t = exponential(minus_absolute(x));
+    const Vector<float> r = reciprocal(t + 1.0f);
+    return select(sign_bit_set(x), t * r, r);
+}
+
 // reciprocal of x[0 .. Count) into result[0 .. Count): the same operations, step by step over the vectors.
 template <int Count>
 BENZENE_VECTOR_FUNCTION void reciprocal_batch(const Vector<float> * x, Vector<float> * result) {

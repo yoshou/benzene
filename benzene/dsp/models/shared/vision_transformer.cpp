@@ -520,6 +520,61 @@ runtime::Status run_block(runtime::Session & session, const LayerWeights & layer
     return {};
 }
 
+MlpWeights mlp_weights(const LayerWeights & layer) {
+    return {layer.part<float>(block_part::kNorm2Gamma),
+            layer.part<float>(block_part::kNorm2Beta),
+            layer.gemm(block_part::kFc1Weights, block_part::kFc1Scales),
+            layer.part<float>(block_part::kFc1Bias),
+            layer.gemm(block_part::kFc2Weights, block_part::kFc2Scales),
+            layer.part<float>(block_part::kFc2Bias),
+            layer.part<float>(block_part::kFc2InverseScale)};
+}
+
+runtime::Status run_mlp(runtime::Session & session, Workspace * w, const MlpWeights & mlp, float epsilon,
+                        int32_t * statistics) {
+    runtime::StageTimer timer(statistics);
+    runtime::Status status =
+        normalize(session, w, mlp.norm_gamma, mlp.norm_beta, epsilon, nullptr, (w->tokens + 3) / 4 * 4);
+    if (!status) return status;
+    if (statistics != nullptr) timer.lap(block_stat::kNorm2Microseconds);
+
+    for (int first = 0; first < w->tokens; first += kMlpChunkTokens) {
+        const int rows = w->tokens - first < kMlpChunkTokens ? w->tokens - first : kMlpChunkTokens;
+        {
+            kernels::gemm_w8a8::Input input;
+            input.form = InputForm::kPrequantizedTiles;
+            input.tiles = w->input_tiles.get() + static_cast<size_t>(first / 64) * (kHidden / 32) * 2048;
+            input.tile_row_scales = w->input_row_scales.get() + first;
+            kernels::gemm_w8a8::Output output;
+            output.form = OutputForm::kHandoverTiles;
+            output.activation = Activation::kGeluErf;
+            output.bias = mlp.fc1_bias;
+            output.column_scale = mlp.fc2_inverse_scale;
+            output.handover = &w->handover;
+            status = gemm::run(
+                session,
+                {.M = rows, .K = kHidden, .N = kMlpHidden, .weights = mlp.fc1, .input = input, .output = output});
+            if (!status) return status;
+        }
+        if (statistics != nullptr) timer.lap(block_stat::kFc1Microseconds);
+        {
+            kernels::gemm_w8a8::Input input;
+            input.form = InputForm::kHandoverTiles;
+            input.handover = &w->handover;
+            kernels::gemm_w8a8::Output output;
+            output.form = OutputForm::kRowsF32Accumulate;
+            output.rows_f32 = w->x.get() + static_cast<size_t>(first) * kHidden;
+            output.bias = mlp.fc2_bias;
+            status = gemm::run(
+                session,
+                {.M = rows, .K = kMlpHidden, .N = kHidden, .weights = mlp.fc2, .input = input, .output = output});
+            if (!status) return status;
+        }
+        if (statistics != nullptr) timer.lap(block_stat::kFc2Microseconds);
+    }
+    return {};
+}
+
 runtime::Status embed(runtime::Session & session, Workspace * w, const uint8_t * embedding_weights,
                       const _Float16 * patches, int patch_inputs, const float * positions,
                       const float * special_tokens) {

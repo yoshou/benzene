@@ -33,24 +33,14 @@ namespace frames_stat = protocol::horizonstream::frames_stat;
 namespace gemm = kernels::gemm_w8a8;
 namespace gemm_fp16 = kernels::gemm_fp16;
 using hvx::Vector;
+using vector_math::exponential;
+using vector_math::sigmoid;
 
 constexpr int kLowRank = 64;
 constexpr int kLowRankColumns = protocol::horizonstream::kKdaLowRankColumns;
 constexpr int kBetaColumn = 2 * kLowRank;  // b_proj's columns in the low-rank GEMM's output
 constexpr int kCarried = kKdaConvolutionTaps - 1;
 constexpr int kVectors = kHidden / 32;
-
-// e^x (vector_math::exp2 of x log2 e: x clamped to about [-69, 69])
-BENZENE_VECTOR_FUNCTION Vector<float> exponential(Vector<float> x) {
-    return vector_math::exp2(x * 1.4426950408889634f);
-}
-
-// 1 / (1 + e^-x): with t = e^-|x|, r = 1 / (1 + t) for x >= 0, t r below
-BENZENE_VECTOR_FUNCTION Vector<float> sigmoid(Vector<float> x) {
-    const Vector<float> t = exponential(vector_math::minus_absolute(x));
-    const Vector<float> r = vector_math::reciprocal(t + 1.0f);
-    return select(vector_math::sign_bit_set(x), t * r, r);
-}
 
 // ln(1 + e^x) = max(x, 0) + ln(1 + e^-|x|)
 BENZENE_VECTOR_FUNCTION Vector<float> softplus(Vector<float> x) {
@@ -291,13 +281,13 @@ runtime::Status run_kda_block(runtime::Session & session, State & state, vision_
     }
     memcpy(carried, b.projections.get(), static_cast<size_t>(kCarried) * kKdaProjections * sizeof(float));
 
-    const runtime::Status mlp =
-        run_mlp(session, w,
-                {layer.part<float>(kda_part::kNorm2Gamma), layer.part<float>(kda_part::kNorm2Beta),
-                 layer.gemm(kda_part::kFc1Weights, kda_part::kFc1Scales), layer.part<float>(kda_part::kFc1Bias),
-                 layer.gemm(kda_part::kFc2Weights, kda_part::kFc2Scales), layer.part<float>(kda_part::kFc2Bias),
-                 layer.part<float>(kda_part::kFc2InverseScale)},
-                nullptr);
+    const runtime::Status mlp = vision_transformer::run_mlp(
+        session, w,
+        {layer.part<float>(kda_part::kNorm2Gamma), layer.part<float>(kda_part::kNorm2Beta),
+         layer.gemm(kda_part::kFc1Weights, kda_part::kFc1Scales), layer.part<float>(kda_part::kFc1Bias),
+         layer.gemm(kda_part::kFc2Weights, kda_part::kFc2Scales), layer.part<float>(kda_part::kFc2Bias),
+         layer.part<float>(kda_part::kFc2InverseScale)},
+        1e-5f, nullptr);
     if (!mlp) return mlp;
     timer.lap(frames_stat::kKdaMicroseconds);
     return {};
