@@ -34,6 +34,12 @@ void * load_file_into_rpc_memory(const char * path, size_t * bytes);
 // `mapped` (the buffer is mapped into the DSP already), DMA-BUF syncs around the read write the CPU caches back.
 bool fill_from_file(uint8_t * buffer, const char * path, uint64_t offset, uint64_t bytes, bool mapped);
 
+// Maps an rpcmem buffer into the session's address space until the process ends: the calls that pass it as an
+// argument use this mapping. A buffer mapped per call frees its IOVA window between calls, where the DSP heap can grow;
+// a large one (a sequence of hundreds of MiB) may then find no window for the next call. False and a message on
+// failure.
+bool keep_mapped(uint8_t * buffer, uint64_t bytes);
+
 // Registers an rpcmem buffer with FastRPC and maps it into the session's model slot `slot` (false and a message on
 // failure).
 bool map_into_slot(uint8_t * buffer, uint64_t bytes, int slot);

@@ -212,6 +212,17 @@ bool fill_from_file(uint8_t * buffer, const char * path, uint64_t offset, uint64
     return read;
 }
 
+bool keep_mapped(uint8_t * buffer, uint64_t bytes) {
+    if (buffer == nullptr) return false;
+    if (bytes > UINT32_MAX) {
+        fprintf(stderr, "mapping %llu bytes: they do not fit the DSP's address space\n",
+                static_cast<unsigned long long>(bytes));
+        return false;
+    }
+    return rpc_succeeded(library.map(CDSP_DOMAIN_ID, library.to_descriptor(buffer), buffer, 0, bytes, FASTRPC_MAP_FD),
+                         "fastrpc_mmap");
+}
+
 bool map_into_slot(uint8_t * buffer, uint64_t bytes, int slot) {
     if (buffer == nullptr) return false;
     if (bytes > UINT32_MAX) {

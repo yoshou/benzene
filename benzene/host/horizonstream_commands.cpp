@@ -298,9 +298,9 @@ int run_horizonstream(int argc, char ** argv) {
     _Float16 * call_kept = nullptr;
     std::vector<_Float16> kept;
     if (keep_tokens) {
-        call_kept = static_cast<_Float16 *>(
-            allocate_rpc_memory(hs::kKeptOutputs * hs::kMaximumFrames * frame_kept * sizeof(_Float16)));
-        if (call_kept == nullptr) return 1;
+        const uint64_t call_kept_bytes = hs::kKeptOutputs * hs::kMaximumFrames * frame_kept * sizeof(_Float16);
+        call_kept = static_cast<_Float16 *>(allocate_rpc_memory(call_kept_bytes));
+        if (call_kept == nullptr || !keep_mapped(reinterpret_cast<uint8_t *>(call_kept), call_kept_bytes)) return 1;
         kept.resize(hs::kKeptOutputs * static_cast<size_t>(S) * frame_kept);
     }
 
