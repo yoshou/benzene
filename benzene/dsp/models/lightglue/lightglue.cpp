@@ -996,21 +996,19 @@ struct ProjectionRowsTile {
     }
 };
 
-// The driver takes FFN2 first, then the projections, then the out projection + FFN1; the workers take the latest stage
-// first. The last block's call leaves out the next block's projections.
+// The last block's call leaves out the next block's projections.
 template <class Shape>
 using BlockSchedule = schedule::Pipeline<
     BlockPipelineArguments,
     schedule::Chain<
-        schedule::Stage<GatherTile<Shape>, schedule::OnWorkers, schedule::Ring<4>>,
-        schedule::Stage<schedule::Fuse<OutProjectionTile<Shape>, Ffn1Tile<Shape>>, schedule::OnDriver,
+        schedule::Stage<GatherTile<Shape>, schedule::OnWorkers<0>, schedule::Ring<4>>,
+        schedule::Stage<schedule::Fuse<OutProjectionTile<Shape>, Ffn1Tile<Shape>>, schedule::OnDriver<0>,
                         schedule::Ring<8>>,
-        schedule::Stage<LayerNormGeluTile<Shape>, schedule::OnWorkers, schedule::Split<4>, schedule::Ring<4>>,
-        schedule::Stage<Ffn2Tile<Shape>, schedule::OnDriver, schedule::Ring<4>>,
-        schedule::Stage<ResidualTile<Shape>, schedule::OnWorkers, schedule::Ring<4>>,
-        schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver, schedule::Ring<4>, schedule::Optional>,
-        schedule::Stage<ProjectionRowsTile<Shape>, schedule::OnWorkers, schedule::Optional>>,
-    schedule::Priority<3, 5, 1>, schedule::Priority<6, 4, 2, 0>>;
+        schedule::Stage<LayerNormGeluTile<Shape>, schedule::OnWorkers<1>, schedule::Split<4>, schedule::Ring<4>>,
+        schedule::Stage<Ffn2Tile<Shape>, schedule::OnDriver<2>, schedule::Ring<4>>,
+        schedule::Stage<ResidualTile<Shape>, schedule::OnWorkers<2>, schedule::Ring<4>>,
+        schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver<1>, schedule::Ring<4>, schedule::Optional>,
+        schedule::Stage<ProjectionRowsTile<Shape>, schedule::OnWorkers<3>, schedule::Optional>>>;
 
 template <class Shape>
 runtime::Status run_block_pipeline(runtime::Session & session, const BlockPipelineArguments & arguments) {

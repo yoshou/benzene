@@ -95,8 +95,13 @@ struct Local {
     typename S::Element * data;
 };
 
+// The thread a stage runs on, and its priority there: a thread looks for work in its stages of higher priority first.
+template <int kPriority>
 struct OnDriver {};
+
+template <int kPriority>
 struct OnWorkers {};
+
 struct Optional {};
 
 template <int kParts>
@@ -176,8 +181,25 @@ template <int kDepth>
 constexpr int kRing<Ring<kDepth>> = kDepth;
 
 template <class Option>
-constexpr bool kOption = std::is_same_v<Option, OnDriver> || std::is_same_v<Option, OnWorkers> ||
-                         std::is_same_v<Option, Optional> || kSplit<Option> > 0 || kRing<Option> > 0;
+constexpr bool kOnDriver = false;
+template <int kPriority>
+constexpr bool kOnDriver<OnDriver<kPriority>> = true;
+
+template <class Option>
+constexpr bool kOnWorkers = false;
+template <int kPriority>
+constexpr bool kOnWorkers<OnWorkers<kPriority>> = true;
+
+template <class Option>
+constexpr int kPriority = 0;
+template <int kValue>
+constexpr int kPriority<OnDriver<kValue>> = kValue;
+template <int kValue>
+constexpr int kPriority<OnWorkers<kValue>> = kValue;
+
+template <class Option>
+constexpr bool kOption = kOnDriver<Option> || kOnWorkers<Option> || std::is_same_v<Option, Optional> ||
+                         kSplit<Option> > 0 || kRing<Option> > 0;
 
 template <class Kernel>
 struct KernelsOf {
@@ -303,23 +325,22 @@ template <class Kernel, class... Options>
 struct Stage {
     using Kernels = typename detail::KernelsOf<Kernel>::Type;
 
-    static constexpr bool kOnDriver = (std::is_same_v<Options, OnDriver> || ...);
-    static constexpr bool kOnWorkers = (std::is_same_v<Options, OnWorkers> || ...);
+    static constexpr bool kOnDriver = (detail::kOnDriver<Options> || ...);
+    static constexpr bool kOnWorkers = (detail::kOnWorkers<Options> || ...);
+    static constexpr int kPriority = (detail::kPriority<Options> + ... + 0);
     static constexpr bool kOptional = (std::is_same_v<Options, Optional> || ...);
     static constexpr int kParts = (detail::kSplit<Options> + ... + 0) > 0 ? (detail::kSplit<Options> + ... + 0) : 1;
     static constexpr int kRing = (detail::kRing<Options> + ... + 0);
 
     static_assert((detail::kOption<Options> && ...), "an unknown stage option");
-    static_assert(kOnDriver != kOnWorkers, "a stage runs on the driver or on the workers");
+    static_assert((detail::kOnDriver<Options> + ... + 0) + (detail::kOnWorkers<Options> + ... + 0) == 1,
+                  "a stage runs on the driver or on the workers");
     static_assert(((detail::kSplit<Options> > 0) + ... + 0) <= 1 && ((detail::kRing<Options> > 0) + ... + 0) <= 1);
     static_assert(kOnWorkers || kParts == 1, "only worker stages split units");
 };
 
 template <class... Stages>
 struct Chain {};
-
-template <int... kStages>
-struct Priority {};
 
 struct alignas(128) Counter {
     int value;
@@ -350,11 +371,40 @@ struct Resources {
     return resources.progress && resources.driver_ring;
 }
 
-template <class Arguments, class StageChain, class DriverPriority, class WorkerPriority>
+namespace detail {
+
+// The stages on the driver (kDriver) or on the workers, highest priority first.
+template <bool kDriver, class... Stages>
+consteval auto priority_order() {
+    constexpr bool on_driver[] = {Stages::kOnDriver...};
+    constexpr int priorities[] = {Stages::kPriority...};
+    std::array<int, ((Stages::kOnDriver == kDriver ? 1 : 0) + ... + 0)> order{};
+    size_t count = 0;
+    for (int stage = 0; stage < static_cast<int>(sizeof...(Stages)); stage++) {
+        if (on_driver[stage] != kDriver) continue;
+        size_t at = count++;
+        for (; at > 0 && priorities[order[at - 1]] < priorities[stage]; at--) order[at] = order[at - 1];
+        order[at] = stage;
+    }
+    return order;
+}
+
+template <bool kDriver, class... Stages>
+struct PriorityOrder {
+    static constexpr auto kOrder = priority_order<kDriver, Stages...>();
+
+    template <size_t... k>
+    static std::integer_sequence<int, kOrder[k]...> sequence(std::index_sequence<k...>);
+
+    using Type = decltype(sequence(std::make_index_sequence<kOrder.size()>{}));
+};
+
+template <class Arguments, class StageChain, class DriverOrder, class WorkerOrder>
 class Pipeline;
 
 template <class Arguments, class... Stages, int... kDriverOrder, int... kWorkerOrder>
-class Pipeline<Arguments, Chain<Stages...>, Priority<kDriverOrder...>, Priority<kWorkerOrder...>> {
+class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOrder...>,
+               std::integer_sequence<int, kWorkerOrder...>> {
   public:
     static constexpr int kStages = static_cast<int>(sizeof...(Stages));
 
@@ -365,7 +415,7 @@ class Pipeline<Arguments, Chain<Stages...>, Priority<kDriverOrder...>, Priority<
         static_assert(kStages >= 1 && kStages <= kMaximumStages);
         static_assert(rings_between_stages(kAll), "a ring between consecutive stages, none after the last");
         static_assert(optional_suffix(kAll), "the optional stages end the chain");
-        static_assert(prioritized_once(kAll), "each stage once, in the priority list of its thread");
+        static_assert(distinct_priorities(), "the stages on a thread have distinct priorities");
         static_assert(engines_match(kAll), "HMX kernels on the driver, HVX kernels on the workers");
         static_assert(resources_match(kAll), "resident weights on the driver, scratch on the workers");
         static_assert(splits_taken(kAll), "the kernels of a split stage take its parts");
@@ -508,13 +558,15 @@ class Pipeline<Arguments, Chain<Stages...>, Priority<kDriverOrder...>, Priority<
         return (((kStage < kAlwaysStages) == !kOptional[kStage]) && ...);
     }
 
-    template <int... kStage>
-    static consteval bool prioritized_once(std::integer_sequence<int, kStage...>) {
-        const auto count = [](int stage, auto... order) { return ((order == stage ? 1 : 0) + ... + 0); };
-        return sizeof...(kDriverOrder) + sizeof...(kWorkerOrder) == kStages &&
-               ((StageAt<kStage>::kOnDriver ? count(kStage, kDriverOrder...) == 1
-                                            : count(kStage, kWorkerOrder...) == 1) &&
-                ...);
+    static consteval bool distinct_priorities() {
+        constexpr bool on_driver[] = {Stages::kOnDriver...};
+        constexpr int priorities[] = {Stages::kPriority...};
+        for (int a = 0; a < kStages; a++) {
+            for (int b = a + 1; b < kStages; b++) {
+                if (on_driver[a] == on_driver[b] && priorities[a] == priorities[b]) return false;
+            }
+        }
+        return true;
     }
 
     template <class S, class... Kernels>
@@ -817,5 +869,19 @@ class Pipeline<Arguments, Chain<Stages...>, Priority<kDriverOrder...>, Priority<
         }
     }
 };
+
+template <class Arguments, class StageChain>
+struct PipelineOf;
+
+template <class Arguments, class... Stages>
+struct PipelineOf<Arguments, Chain<Stages...>> {
+    using Type = Pipeline<Arguments, Chain<Stages...>, typename PriorityOrder<true, Stages...>::Type,
+                          typename PriorityOrder<false, Stages...>::Type>;
+};
+
+}  // namespace detail
+
+template <class Arguments, class StageChain>
+using Pipeline = typename detail::PipelineOf<Arguments, StageChain>::Type;
 
 }  // namespace benzene::schedule
