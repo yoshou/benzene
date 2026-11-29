@@ -35,6 +35,7 @@ set(MODEL_SOURCES
     models/horizonstream/aggregator.cpp
     models/horizonstream/heads.cpp
     models/horizonstream/kda.cpp
+    models/lightglue/layer_norm_gelu.cpp
     models/lightglue/lightglue.cpp
     models/loma/loma.cpp
     models/sam2/image_encoder.cpp
@@ -73,5 +74,8 @@ target_compile_options(${SKEL} PRIVATE -mhvx-ieee-fp)
 # no operator new either - heap memory comes from malloc / memalign (dsp/runtime/heap.h)
 target_compile_options(${SKEL} PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-std=c++23 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-c++-static-destructors>)
+# without LTO: LightGlue's LayerNorm + GELU loops keep the schedule their own file determines (inlined by LTO, their
+# HVX interlocks and packets moved with the code around them)
+set_source_files_properties(models/lightglue/layer_norm_gelu.cpp PROPERTIES COMPILE_OPTIONS -fno-lto)
 build_idl(${CMAKE_CURRENT_SOURCE_DIR}/../benzene.idl ${SKEL})
 install(TARGETS ${SKEL})

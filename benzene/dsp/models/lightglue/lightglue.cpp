@@ -6,8 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <new>
-#include <type_traits>
 
 #include "dsp/hmx/instructions.h"
 #include "dsp/hvx/dot_products.h"
@@ -19,15 +17,16 @@
 #include "dsp/hvx/vector.h"
 #include "dsp/kernels/flash_attention/flash_attention.h"
 #include "dsp/kernels/gemm_fp16/gemm_fp16.h"
+#include "dsp/models/lightglue/layer_norm_gelu.h"
 #include "dsp/models/shared/feature_slots.h"
 #include "dsp/models/shared/layer_weights.h"
-#include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/pipeline.h"
 #include "dsp/vector_math/functions.h"
 #include "benzene/protocol.h"
 
@@ -758,15 +757,7 @@ runtime::Status run_precise_attention(runtime::Session & session, const PreciseA
 // An fp16 tile, activation or output alike: 16 vectors, line i = 32 columns of rows 2i, 2i + 1 interleaved.
 constexpr size_t kTileBytes = 2048;
 constexpr size_t kTileVectors = kTileBytes / hvx::kVectorBytes;
-constexpr int kActivationRing = 4;
-constexpr int kFfn1OutputRing = 8;
-constexpr int kFfn2InputRing = 4;
-constexpr int kFfn2OutputRing = 4;
-constexpr int kProjectionRing = 4;
-constexpr int kMaximumRowBlocks = kMaximumTokens / 32;
-constexpr int kMaximumLayerNormPairs = SuperPointLightGlue::kFfnTiles / 2;
-constexpr int kConvertedRowVectors = 16 * kMaximumLayerNormPairs;
-constexpr int kRowStatisticVectors = 16;
+static_assert(kMaximumTokens / 32 <= schedule::kMaximumUnits, "a row block per unit");
 
 template <class Shape>
 struct PipelineTiles {
@@ -776,349 +767,72 @@ struct PipelineTiles {
     static constexpr int kFfn2Output = 2 * Shape::kTilePairs;  // Shape::kTiles, plus a zero tile if odd
     static constexpr int kProjectionInput = Shape::kTokenRowStride / 32;
     static constexpr int kProjectionOutput = 3 * Shape::kTiles;
-    static constexpr int kStreamKTiles[4] = {kOutputInput, kFfn, kFfn, kProjectionInput};
-    static constexpr int kStreamColumnBlocks[3] = {Shape::kTiles, kFfn, Shape::kTiles};
     static_assert(kFfn % 2 == 0 && kOutputInput % 2 == 0 && kProjectionInput % 2 == 0);
 };
 
-struct BlockPipelineJob {
-    runtime::Session * session;
-    BlockPipelineArguments arguments;
-    int row_blocks;
-    uint8_t * weights[4];
-    Vector<_Float16> * out_projection_inputs;
-    Vector<_Float16> * ffn1_inputs;  // cat(x, m): x's k tiles, then the out projection's output tiles
-    Vector<_Float16> * ffn1_outputs;
-    Vector<_Float16> * ffn2_inputs;
-    Vector<_Float16> * ffn2_outputs;
-    Vector<_Float16> * projection_inputs;
-    Vector<_Float16> * projection_outputs;
-    // per worker, layer_norm_quarter's rows and statistics: in cached DDR, as its VTCM loads would stall behind HMX's
-    // tile streams
-    Vector<float> * converted_rows;
-    Vector<float> * row_statistics;
-    runtime::DmaRing * driver_ring;
-    // The stages of a row block, in order: gather_row_block, the driver's out projection + FFN1, layer_norm_and_gelu
-    // (4 quarters), the driver's FFN2, add_residual, and with weights[3] the driver's projections and
-    // write_projection_rows. A stage takes row block rb once the stage before has finished it and the stage reading
-    // its output ring entry has finished rb - (that ring's entries).
-    alignas(128) std::atomic<int> next_gather;
-    alignas(128) std::atomic<int> next_layer_norm;
-    alignas(128) std::atomic<int> next_residual;
-    alignas(128) std::atomic<int> ffn1_done;
-    alignas(128) std::atomic<int> ffn2_done;
-    alignas(128) std::atomic<int> projections_done;
-    alignas(128) std::atomic<int> next_projection_rows;
-    alignas(128) std::atomic<int> gathered[kMaximumRowBlocks];
-    alignas(128) std::atomic<int> layer_norm_quarters[kMaximumRowBlocks];
-    alignas(128) std::atomic<int> residual_done[kMaximumRowBlocks];
-    alignas(128) std::atomic<int> projection_rows_done[kMaximumRowBlocks];
+// The block pipeline's resources, per row block of 32 token rows.
+template <int kTiles, int kZeroFrom = kTiles>
+using TileBuffer = schedule::Buffer<Vector<_Float16>, kTiles * kTileVectors, kZeroFrom * kTileVectors>;
+
+template <class Shape>
+struct AttentionTiles : TileBuffer<PipelineTiles<Shape>::kOutputInput> {};
+
+template <class Shape>
+struct FfnInputTiles : TileBuffer<PipelineTiles<Shape>::kFfn> {};  // cat(x, m)
+
+template <class Shape>
+struct Ffn1OutputTiles : TileBuffer<PipelineTiles<Shape>::kFfn> {};
+
+template <class Shape>
+struct FfnHiddenTiles : TileBuffer<PipelineTiles<Shape>::kFfn> {};
+
+template <class Shape>
+struct Ffn2OutputTiles : TileBuffer<PipelineTiles<Shape>::kFfn2Output, Shape::kTiles> {};
+
+template <class Shape>
+struct ProjectionInputTiles : TileBuffer<PipelineTiles<Shape>::kProjectionInput> {};
+
+template <class Shape>
+struct ProjectionOutputTiles : TileBuffer<PipelineTiles<Shape>::kProjectionOutput> {};
+
+// kernels::gemm_fp16's layout: per column block, its k tiles and its output block.
+template <int kKTiles, int kColumnBlocks>
+struct PackedWeights : schedule::Weights<static_cast<size_t>(kColumnBlocks) * (kKTiles + 1) * kTileBytes> {
+    static constexpr int kK = kKTiles;
+    static constexpr size_t kColumnBlockBytes = static_cast<size_t>(kKTiles + 1) * kTileBytes;
 };
 
-inline Vector<_Float16> * ring_entry(Vector<_Float16> * ring, int entries, int entry_tiles, int row_block) {
-    return ring + static_cast<size_t>(row_block % entries) * entry_tiles * kTileVectors;
-}
+template <class Shape>
+struct OutProjectionWeights : PackedWeights<PipelineTiles<Shape>::kOutputInput, Shape::kTiles> {
+    static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[0]; }
+};
+
+template <class Shape>
+struct Ffn1Weights : PackedWeights<PipelineTiles<Shape>::kFfn, PipelineTiles<Shape>::kFfn> {
+    static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[1]; }
+};
+
+template <class Shape>
+struct Ffn2Weights : PackedWeights<PipelineTiles<Shape>::kFfn, Shape::kTiles> {
+    static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[2]; }
+};
+
+template <class Shape>
+struct ProjectionWeights : PackedWeights<PipelineTiles<Shape>::kProjectionInput, 3 * Shape::kTiles> {
+    static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[3]; }
+    static uint32_t bytes(const BlockPipelineArguments & arguments) {
+        return static_cast<uint32_t>(arguments.projection_blocks * ProjectionWeights::kColumnBlockBytes);
+    }
+};
+
+template <class Shape, int kLines>
+struct LayerNormRows : schedule::Scratch<Vector<float>, 4 * kLines * PipelineTiles<Shape>::kFfnPairs> {};
+
+template <int kLines>
+struct LayerNormStatistics : schedule::Scratch<Vector<float>, 4 * kLines> {};
 
 inline Vector<_Float16> * row_block_start(_Float16 * rows, int row_stride, int row_block) {
     return hvx::vectors(rows + static_cast<size_t>(row_block) * 32 * row_stride);
-}
-
-// With an odd Shape::kTiles, the x rows' zero columns also fill ffn1_inputs' tile Shape::kTiles, which the out
-// projection then overwrites.
-template <class Shape>
-void gather_row_block(const BlockPipelineJob * job, int row_block) {
-    using Tiles = PipelineTiles<Shape>;
-    constexpr int kOutputVectors = Shape::kAttentionRowStride / 64;
-    constexpr int kTokenVectors = Shape::kTokenRowStride / 64;
-    static_assert(kOutputVectors == kTokenVectors, "one loop over both row kinds");
-    Vector<_Float16> * out_projection_inputs =
-        ring_entry(job->out_projection_inputs, kActivationRing, Tiles::kOutputInput, row_block);
-    Vector<_Float16> * ffn1_inputs = ring_entry(job->ffn1_inputs, kActivationRing, Tiles::kFfn, row_block);
-    const auto * o = row_block_start(job->arguments.attention_output, Shape::kAttentionRowStride, row_block);
-    const auto * x = row_block_start(job->arguments.token_rows, Shape::kTokenRowStride, row_block);
-
-    for (int i = 0; i < 16; i++) {
-        for (int c = 0; c < kOutputVectors; c++) {
-            const VectorPair<_Float16> o_line =
-                interleave(o[(2 * i + 1) * kOutputVectors + c], o[2 * i * kOutputVectors + c]);
-            const VectorPair<_Float16> x_line =
-                interleave(x[(2 * i + 1) * kTokenVectors + c], x[2 * i * kTokenVectors + c]);
-            out_projection_inputs[2 * c * 16 + i] = o_line.low();
-            out_projection_inputs[(2 * c + 1) * 16 + i] = o_line.high();
-            ffn1_inputs[2 * c * 16 + i] = x_line.low();
-            ffn1_inputs[(2 * c + 1) * 16 + i] = x_line.high();
-        }
-    }
-}
-
-// Exact GELU as vector_math::gelu_erf, of 4 f32 vectors, in two halves for layer_norm_quarter's software pipeline:
-//   first   z = |x| / sqrt 2, r = 1 / (1 + 0.3275911 z)
-//   second  Q / 2 = p e / 2 (p: Abramowitz-Stegun 7.1.26 in r, e = 2^(-z^2 log2 e) as vector_math::exp2_softmax),
-//           x (x < 0 ? Q / 2 : 1 - Q / 2)
-[[gnu::always_inline]] inline void gelu_erf_first_half(const Vector<float> x[4], Vector<float> z[4],
-                                                       Vector<float> r[4]) {
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) z[k] = absolute(x[k]) * 0.70710678118654752f;
-    Vector<float> denominator[4];
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) denominator[k] = z[k] * 0.3275911f + 1.0f;
-    vector_math::reciprocal_batch<4>(denominator, r);
-}
-
-[[gnu::always_inline]] inline void gelu_erf_second_half(Vector<float> x[4], const Vector<float> z[4],
-                                                        const Vector<float> r[4]) {
-    const Vector<float> sign_bit = Vector<float>::splat_bits(0x80000000u);
-    Vector<float> p[4];
-    Vector<float> y[4];
-    Vector<int32_t> n[4];
-    Vector<float> power[4];
-
-    // p / 2: the polynomial with halved coefficients, every step's value halved exactly (scaling by 2^-1 commutes
-    // with the rounding, and no step comes near the subnormal range), so (p / 2) e = fl(fl(p e) / 2).
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) p[k] = r[k] * (0.5f * 1.061405429f) + 0.5f * -1.453152027f;
-    constexpr float kHalvedCoefficients[3] = {0.5f * 1.421413741f, 0.5f * -0.284496736f, 0.5f * 0.254829592f};
-#pragma clang loop unroll(full)
-    for (int c = 0; c < 3; c++) {
-#pragma clang loop unroll(full)
-        for (int k = 0; k < 4; k++) p[k] = p[k] * r[k] + kHalvedCoefficients[c];
-    }
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) p[k] = p[k] * r[k];
-
-    // e = 2^y = 2^n p(y - n), y = -z^2 log2 e clamped at -26, n = trunc(y): 2^n added to the exponent bits
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) y[k] = max((z[k] * z[k] * 1.4426950408889634f) ^ sign_bit, -26.0f);
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) n[k] = truncate_to_int32(y[k]);
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) y[k] = y[k] - to_float(n[k]);
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) power[k] = y[k] * 0.039662234485149384f + 0.23124286532402039f;
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) power[k] = power[k] * y[k] + 0.6916316747665405f;
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) power[k] = power[k] * y[k] + 1.000005841255188f;
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) power[k] = reinterpret<float>(reinterpret<int32_t>(power[k]) + (n[k] << 23));
-
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) {
-        const Vector<float> half_q = p[k] * power[k];
-        x[k] = x[k] * select(Vector<int32_t>::zero() > reinterpret<int32_t>(x[k]), half_q, 1.0f + (half_q ^ sign_bit));
-    }
-}
-
-// LayerNorm(2D, eps 1e-5) and exact GELU of rows 8q .. 8q + 7 of a row block: lines 4q .. 4q + 3 of FFN1's output
-// tiles into the same lines of FFN2's activation tiles. The deinterleaving f16 -> f32 conversion splits a line into
-// its two rows, the interleaving f32 -> f16 conversion joins them back. The lines from valid_lines on hold padding
-// rows only and are written as zeros: nothing of them reaches a real row, and zero keeps them finite.
-template <int Pairs>
-[[gnu::always_inline]] inline void layer_norm_quarter(const Vector<_Float16> * __restrict outputs,
-                                                      Vector<_Float16> * __restrict activations,
-                                                      Vector<float> * __restrict statistics,
-                                                      Vector<float> * __restrict rows,
-                                                      const Vector<float> * __restrict gamma_beta, int valid_lines) {
-    const Vector<float> zero = Vector<float>::zero();
-    Vector<float> sums[8];
-    Vector<float> means[8];
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 8; r++) sums[r] = zero;
-
-    for (int k = 0; k < Pairs; k++) {
-#pragma clang loop unroll(full)
-        for (int line = 0; line < 4; line++) {
-            const VectorPair<float> first = to_float32_deinterleaved(outputs[32 * k + line]);
-            const VectorPair<float> second = to_float32_deinterleaved(outputs[32 * k + 16 + line]);
-            Vector<float> * x = rows + 4 * (Pairs * line + k);
-            x[0].bits = first.low().bits;
-            x[1].bits = first.high().bits;
-            x[2].bits = second.low().bits;
-            x[3].bits = second.high().bits;
-            sums[2 * line] = sums[2 * line] + (first.low() + second.low());
-            sums[2 * line + 1] = sums[2 * line + 1] + (first.high() + second.high());
-        }
-    }
-    vector_math::sum_to_all_lanes_batch<8>(sums);
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 8; r++) {
-        means[r] = sums[r] * (1.0f / (64 * Pairs));
-        sums[r] = zero;
-    }
-
-    for (int k = 0; k < Pairs; k++) {
-#pragma clang loop unroll(full)
-        for (int line = 0; line < 4; line++) {
-            const Vector<float> * x = rows + 4 * (Pairs * line + k);
-            const Vector<float> d0 = x[0] - means[2 * line];
-            const Vector<float> d1 = x[2] - means[2 * line];
-            const Vector<float> e0 = x[1] - means[2 * line + 1];
-            const Vector<float> e1 = x[3] - means[2 * line + 1];
-            sums[2 * line] = sums[2 * line] + d0 * d0 + d1 * d1;
-            sums[2 * line + 1] = sums[2 * line + 1] + e0 * e0 + e1 * e1;
-        }
-    }
-    vector_math::sum_to_all_lanes_batch<8>(sums);
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 8; r++) sums[r] = sums[r] * (1.0f / (64 * Pairs)) + 1e-5f;
-    vector_math::precise_reciprocal_square_root_batch<8>(sums);
-
-#pragma clang loop unroll(full)
-    for (int line = 0; line < 4; line++) {
-        statistics[4 * line] = means[2 * line];
-        statistics[4 * line + 1] = means[2 * line + 1];
-        statistics[4 * line + 2] = sums[2 * line];
-        statistics[4 * line + 3] = sums[2 * line + 1];
-    }
-
-    const Vector<float> * __restrict beta = gamma_beta + 2 * Pairs;
-    for (int line = valid_lines; line < 4; line++) {
-        for (int tile = 0; tile < 2 * Pairs; tile++) activations[16 * tile + line] = reinterpret<_Float16>(zero);
-    }
-
-    const int groups = Pairs * valid_lines;
-    if (!groups) return;
-
-    Vector<float> previous[4];
-    Vector<float> previous_z[4];
-    Vector<float> previous_r[4];
-    {
-        const Vector<float> * x = rows;
-        previous[0] = (x[0] - statistics[0]) * statistics[2] * gamma_beta[0] + beta[0];
-        previous[1] = (x[1] - statistics[1]) * statistics[3] * gamma_beta[0] + beta[0];
-        previous[2] = (x[2] - statistics[0]) * statistics[2] * gamma_beta[1] + beta[1];
-        previous[3] = (x[3] - statistics[1]) * statistics[3] * gamma_beta[1] + beta[1];
-    }
-    gelu_erf_first_half(previous, previous_z, previous_r);
-
-    for (int group = 1; group < groups; group++) {
-        Vector<float> current[4];
-        Vector<float> current_z[4];
-        Vector<float> current_r[4];
-        {
-            const int line = group / Pairs;
-            const int tile = 2 * (group % Pairs);
-            const Vector<float> mean0 = statistics[4 * line];
-            const Vector<float> mean1 = statistics[4 * line + 1];
-            const Vector<float> inverse0 = statistics[4 * line + 2];
-            const Vector<float> inverse1 = statistics[4 * line + 3];
-            const Vector<float> * x = rows + 4 * group;
-            current[0] = (x[0] - mean0) * inverse0 * gamma_beta[tile] + beta[tile];
-            current[1] = (x[1] - mean1) * inverse1 * gamma_beta[tile] + beta[tile];
-            current[2] = (x[2] - mean0) * inverse0 * gamma_beta[tile + 1] + beta[tile + 1];
-            current[3] = (x[3] - mean1) * inverse1 * gamma_beta[tile + 1] + beta[tile + 1];
-        }
-
-        gelu_erf_first_half(current, current_z, current_r);
-        gelu_erf_second_half(previous, previous_z, previous_r);
-
-        {
-            const int line = (group - 1) / Pairs;
-            const int tile = 2 * ((group - 1) % Pairs);
-            activations[16 * tile + line] = to_float16_interleaved(previous[0], previous[1]);
-            activations[16 * tile + 16 + line] = to_float16_interleaved(previous[2], previous[3]);
-        }
-
-#pragma clang loop unroll(full)
-        for (int k = 0; k < 4; k++) {
-            previous[k] = current[k];
-            previous_z[k] = current_z[k];
-            previous_r[k] = current_r[k];
-        }
-    }
-
-    gelu_erf_second_half(previous, previous_z, previous_r);
-    const int line = (groups - 1) / Pairs;
-    const int tile = 2 * ((groups - 1) % Pairs);
-    activations[16 * tile + line] = to_float16_interleaved(previous[0], previous[1]);
-    activations[16 * tile + 16 + line] = to_float16_interleaved(previous[2], previous[3]);
-}
-
-template <class Shape>
-void layer_norm_and_gelu(const BlockPipelineJob * job, int row_block, int quarter, int thread) {
-    using Tiles = PipelineTiles<Shape>;
-
-    // n0p is a multiple of 32, so a quarter's padding rows are its last ones; a line with a real row is valid.
-    int valid_lines = 0;
-    while (valid_lines < 4) {
-        const int row = 32 * row_block + 8 * quarter + 2 * valid_lines;
-        if ((row >= job->arguments.first_image_tokens && row < job->arguments.second_image_first_row) ||
-            row >= job->arguments.second_image_first_row + job->arguments.second_image_tokens) {
-            break;
-        }
-        valid_lines++;
-    }
-
-    layer_norm_quarter<Tiles::kFfnPairs>(
-        ring_entry(job->ffn1_outputs, kFfn1OutputRing, Tiles::kFfn, row_block) + 4 * quarter,
-        ring_entry(job->ffn2_inputs, kFfn2InputRing, Tiles::kFfn, row_block) + 4 * quarter,
-        job->row_statistics + static_cast<size_t>(thread) * kRowStatisticVectors,
-        job->converted_rows + static_cast<size_t>(thread) * kConvertedRowVectors,
-        hvx::vectors(job->arguments.layer_norm), valid_lines);
-}
-
-template <class Shape>
-void add_residual(const BlockPipelineJob * job, int row_block) {
-    using Tiles = PipelineTiles<Shape>;
-    constexpr int kTokenVectors = Shape::kTokenRowStride / 64;
-    const Vector<_Float16> * outputs = ring_entry(job->ffn2_outputs, kFfn2OutputRing, Tiles::kFfn2Output, row_block);
-    auto * x = row_block_start(job->arguments.token_rows, Shape::kTokenRowStride, row_block);
-    Vector<_Float16> * projection_inputs =
-        job->arguments.weights[3] != nullptr
-            ? ring_entry(job->projection_inputs, kProjectionRing, Tiles::kProjectionInput, row_block)
-            : nullptr;
-
-    for (int p = 0; p < Shape::kTilePairs; p++) {
-        for (int i = 0; i < 16; i++) {
-            const VectorPair<_Float16> rows = deinterleave(outputs[(2 * p + 1) * 16 + i], outputs[2 * p * 16 + i]);
-            Vector<_Float16> * x0 = x + static_cast<size_t>(2 * i) * kTokenVectors + p;
-            Vector<_Float16> * x1 = x0 + kTokenVectors;
-            const Vector<_Float16> y0 = rows.low() + *x0;
-            const Vector<_Float16> y1 = rows.high() + *x1;
-            *x0 = y0;
-            *x1 = y1;
-            if (projection_inputs) {
-                const VectorPair<_Float16> line = interleave(y1, y0);
-                projection_inputs[2 * p * 16 + i] = line.low();
-                projection_inputs[(2 * p + 1) * 16 + i] = line.high();
-            }
-        }
-    }
-}
-
-template <class Shape>
-void write_projection_rows(const BlockPipelineJob * job, int row_block) {
-    using Tiles = PipelineTiles<Shape>;
-    constexpr int kRowVectors = Shape::kAttentionRowStride / 64;
-    const Vector<_Float16> * outputs =
-        ring_entry(job->projection_outputs, kProjectionRing, Tiles::kProjectionOutput, row_block);
-    const int groups = job->arguments.projection_blocks / Shape::kTiles;
-
-    for (int g = 0; g < groups; g++) {
-        const Vector<_Float16> * group_outputs = outputs + static_cast<size_t>(g) * Shape::kTiles * 16;
-        auto * group_rows = row_block_start(job->arguments.projection_rows[g], Shape::kAttentionRowStride, row_block);
-
-        for (int p = 0; p < Shape::kTiles / 2; p++) {
-            Vector<_Float16> * out = group_rows + p;
-            for (int i = 0; i < 16; i++) {
-                const VectorPair<_Float16> rows =
-                    deinterleave(group_outputs[(2 * p + 1) * 16 + i], group_outputs[2 * p * 16 + i]);
-                out[(2 * i) * kRowVectors] = rows.low();
-                out[(2 * i + 1) * kRowVectors] = rows.high();
-            }
-        }
-
-        if constexpr (Shape::kTiles % 2 != 0) {  // an odd last tile: masked stores keep the zero padding
-            const Mask first_half = Mask::first_bytes(64);
-            Vector<_Float16> * out = group_rows + Shape::kTiles / 2;
-            for (int i = 0; i < 16; i++) {
-                const Vector<_Float16> line = group_outputs[(Shape::kTiles - 1) * 16 + i];
-                const VectorPair<_Float16> rows = deinterleave(line, line);
-                store_masked(out + (2 * i) * kRowVectors, first_half, rows.low());
-                store_masked(out + (2 * i + 1) * kRowVectors, first_half, rows.high());
-            }
-        }
-    }
 }
 
 inline void multiply_tile(const Vector<_Float16> * activations, const uint8_t * weights, int k_tiles,
@@ -1129,218 +843,185 @@ inline void multiply_tile(const Vector<_Float16> * activations, const uint8_t * 
     hmx::store_fp16(output);
 }
 
-// The fifth thread: no HVX instruction (noinline, scalar code only).
+// With an odd Shape::kTiles, the x rows' zero columns also fill tile Shape::kTiles of the FFN1 input, which the out
+// projection then overwrites.
 template <class Shape>
-[[gnu::noinline]] void block_pipeline_driver_thread(void * job_pointer) {
-    using Tiles = PipelineTiles<Shape>;
-    auto * job = static_cast<BlockPipelineJob *>(job_pointer);
-    job->driver_ring->initialize_with_scalar_stores(runtime::DmaBypass::kBoth);
-    hmx::lock(*job->session);
-    const int streams = job->arguments.weights[3] != nullptr ? 4 : 3;
+struct GatherTile {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    for (int s = 0; s < streams; s++) {
-        const uint32_t bytes =
-            static_cast<uint32_t>(s < 3 ? Tiles::kStreamColumnBlocks[s] : job->arguments.projection_blocks) *
-            static_cast<uint32_t>(Tiles::kStreamKTiles[s] + 1) * kTileBytes;
-        job->driver_ring->push(job->weights[s], job->arguments.weights[s], bytes, 1, bytes, bytes);
-    }
+    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit,
+                    schedule::Out<AttentionTiles<Shape>> attention, schedule::Out<FfnInputTiles<Shape>> ffn_inputs) {
+        constexpr int kOutputVectors = Shape::kAttentionRowStride / 64;
+        constexpr int kTokenVectors = Shape::kTokenRowStride / 64;
+        static_assert(kOutputVectors == kTokenVectors, "one loop over both row kinds");
+        const auto * o = row_block_start(arguments.attention_output, Shape::kAttentionRowStride, unit.index);
+        const auto * x = row_block_start(arguments.token_rows, Shape::kTokenRowStride, unit.index);
 
-    const size_t output_block_bytes = static_cast<size_t>(Tiles::kOutputInput + 1) * kTileBytes;
-    const size_t ffn_block_bytes = static_cast<size_t>(Tiles::kFfn + 1) * kTileBytes;
-    const size_t projection_block_bytes = static_cast<size_t>(Tiles::kProjectionInput + 1) * kTileBytes;
-    int next_ffn1 = 0;
-    int next_ffn2 = 0;
-    int next_projection = streams == 4 ? 0 : job->row_blocks;
-    int popped = 0;  // weight DMAs waited for: stream s before its first GEMM
-
-    while (next_ffn2 < job->row_blocks || next_projection < job->row_blocks) {
-        if (next_ffn2 < next_ffn1 && job->layer_norm_quarters[next_ffn2].load() == 4 &&
-            (next_ffn2 < kFfn2OutputRing || job->residual_done[next_ffn2 - kFfn2OutputRing].load())) {
-            for (; popped < 3; popped++) job->driver_ring->pop();
-            const Vector<_Float16> * inputs = ring_entry(job->ffn2_inputs, kFfn2InputRing, Tiles::kFfn, next_ffn2);
-            Vector<_Float16> * outputs = ring_entry(job->ffn2_outputs, kFfn2OutputRing, Tiles::kFfn2Output, next_ffn2);
-            for (int cb = 0; cb < Shape::kTiles; cb++) {
-                multiply_tile(inputs, job->weights[2] + cb * ffn_block_bytes, Tiles::kFfn,
-                              outputs + static_cast<size_t>(cb) * kTileVectors);
+        for (int i = 0; i < 16; i++) {
+            for (int c = 0; c < kOutputVectors; c++) {
+                const VectorPair<_Float16> o_line =
+                    interleave(o[(2 * i + 1) * kOutputVectors + c], o[2 * i * kOutputVectors + c]);
+                const VectorPair<_Float16> x_line =
+                    interleave(x[(2 * i + 1) * kTokenVectors + c], x[2 * i * kTokenVectors + c]);
+                attention.data[2 * c * 16 + i] = o_line.low();
+                attention.data[(2 * c + 1) * 16 + i] = o_line.high();
+                ffn_inputs.data[2 * c * 16 + i] = x_line.low();
+                ffn_inputs.data[(2 * c + 1) * 16 + i] = x_line.high();
             }
-            job->ffn2_done.store(++next_ffn2);
-            continue;
-        }
-
-        if (next_projection < next_ffn2 && job->residual_done[next_projection].load() &&
-            (next_projection < kProjectionRing ||
-             job->projection_rows_done[next_projection - kProjectionRing].load())) {
-            for (; popped < 4; popped++) job->driver_ring->pop();
-            const Vector<_Float16> * inputs =
-                ring_entry(job->projection_inputs, kProjectionRing, Tiles::kProjectionInput, next_projection);
-            Vector<_Float16> * outputs =
-                ring_entry(job->projection_outputs, kProjectionRing, Tiles::kProjectionOutput, next_projection);
-            for (int cb = 0; cb < job->arguments.projection_blocks; cb++) {
-                multiply_tile(inputs, job->weights[3] + cb * projection_block_bytes, Tiles::kProjectionInput,
-                              outputs + static_cast<size_t>(cb) * kTileVectors);
-            }
-            job->projections_done.store(++next_projection);
-            continue;
-        }
-
-        if (next_ffn1 < job->row_blocks && job->gathered[next_ffn1].load() &&
-            (next_ffn1 < kFfn1OutputRing || job->layer_norm_quarters[next_ffn1 - kFfn1OutputRing].load() == 4)) {
-            for (; popped < 2; popped++) job->driver_ring->pop();
-            const Vector<_Float16> * out_projection_inputs =
-                ring_entry(job->out_projection_inputs, kActivationRing, Tiles::kOutputInput, next_ffn1);
-            Vector<_Float16> * ffn1_inputs = ring_entry(job->ffn1_inputs, kActivationRing, Tiles::kFfn, next_ffn1);
-            Vector<_Float16> * outputs = ring_entry(job->ffn1_outputs, kFfn1OutputRing, Tiles::kFfn, next_ffn1);
-            for (int cb = 0; cb < Shape::kTiles; cb++) {
-                multiply_tile(out_projection_inputs, job->weights[0] + cb * output_block_bytes, Tiles::kOutputInput,
-                              ffn1_inputs + static_cast<size_t>(Shape::kTiles + cb) * kTileVectors);
-            }
-            for (int cb = 0; cb < Tiles::kFfn; cb++) {
-                multiply_tile(ffn1_inputs, job->weights[1] + cb * ffn_block_bytes, Tiles::kFfn,
-                              outputs + static_cast<size_t>(cb) * kTileVectors);
-            }
-            job->ffn1_done.store(++next_ffn1);
-            continue;
         }
     }
+};
 
-    for (; popped < streams; popped++) job->driver_ring->pop();
-    hmx::unlock(*job->session);
-}
+// A row block times a weight matrix, into the output's tiles from kFirstTile on.
+template <class Input, class Weights, class Output, int kFirstTile = 0>
+struct MatmulTile {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-template <class Shape>
-void block_pipeline_worker_thread(void * job_pointer, int thread) {
-    auto * job = static_cast<BlockPipelineJob *>(job_pointer);
-    const int row_blocks = job->row_blocks;
-    const int projections = job->arguments.weights[3] != nullptr;
-
-    while (true) {
-        if (projections) {
-            int row_block = job->next_projection_rows.load();
-            if (row_block >= row_blocks) break;
-            if (job->projections_done.load() > row_block) {
-                if (job->next_projection_rows.compare_exchange_strong(row_block, row_block + 1)) {
-                    write_projection_rows<Shape>(job, row_block);
-                    job->projection_rows_done[row_block].store(1);
-                }
-                continue;
-            }
-        }
-
-        int residual = job->next_residual.load();
-        if (!projections && residual >= row_blocks) break;
-        if (residual < row_blocks && job->ffn2_done.load() > residual &&
-            (!projections || job->projections_done.load() > residual - kProjectionRing)) {
-            if (job->next_residual.compare_exchange_strong(residual, residual + 1)) {
-                add_residual<Shape>(job, residual);
-                job->residual_done[residual].store(1);
-            }
-            continue;
-        }
-
-        int quarter = job->next_layer_norm.load();
-        if (quarter < 4 * row_blocks && job->ffn1_done.load() > quarter / 4 &&
-            job->ffn2_done.load() > quarter / 4 - kFfn2InputRing) {
-            if (job->next_layer_norm.compare_exchange_strong(quarter, quarter + 1)) {
-                layer_norm_and_gelu<Shape>(job, quarter / 4, quarter % 4, thread);
-                job->layer_norm_quarters[quarter / 4].fetch_add(1);
-            }
-            continue;
-        }
-
-        int gather = job->next_gather.load();
-        if (gather < row_blocks && job->ffn1_done.load() > gather - kActivationRing) {
-            if (job->next_gather.compare_exchange_strong(gather, gather + 1)) {
-                gather_row_block<Shape>(job, gather);
-                job->gathered[gather].store(1);
-            }
-            continue;
+    static void run(schedule::In<Input> inputs, schedule::Resident<Weights> weights, schedule::Out<Output> outputs) {
+        const int column_blocks = static_cast<int>(weights.bytes / Weights::kColumnBlockBytes);
+        for (int cb = 0; cb < column_blocks; cb++) {
+            multiply_tile(inputs.data, weights.data + cb * Weights::kColumnBlockBytes, Weights::kK,
+                          outputs.data + static_cast<size_t>(kFirstTile + cb) * kTileVectors);
         }
     }
-}
-
-struct BlockPipelineWorkspace {
-    runtime::HeapObject<BlockPipelineJob> job;
-    runtime::HeapObject<runtime::DmaRing> driver_ring;
-    runtime::HeapArray<Vector<float>> layer_norm_data;
 };
 
 template <class Shape>
-runtime::Status run_block_pipeline(runtime::Session & session, const BlockPipelineArguments & arguments) {
-    using Tiles = PipelineTiles<Shape>;
-    if (arguments.rows % 32 != 0 || arguments.rows > kMaximumTokens) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
-    if (arguments.weights[3] != nullptr && arguments.projection_blocks != 2 * Shape::kTiles &&
-        arguments.projection_blocks != 3 * Shape::kTiles) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
+using OutProjectionTile =
+    MatmulTile<AttentionTiles<Shape>, OutProjectionWeights<Shape>, FfnInputTiles<Shape>, Shape::kTiles>;
 
-    BlockPipelineWorkspace * kept = session.state<BlockPipelineWorkspace>();
-    if (kept == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    BlockPipelineWorkspace & workspace = *kept;
-    if (!workspace.job) {
-        workspace.job = runtime::allocate_object<BlockPipelineJob>(128);
-        workspace.driver_ring = runtime::allocate_object<runtime::DmaRing>(64);
-        workspace.layer_norm_data = runtime::allocate_array<Vector<float>>(runtime::kHvxThreads * kConvertedRowVectors +
-                                                                           runtime::kHvxThreads * kRowStatisticVectors);
-    }
-    if (!workspace.job || !workspace.driver_ring || !workspace.layer_norm_data) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
+template <class Shape>
+using Ffn1Tile = MatmulTile<FfnInputTiles<Shape>, Ffn1Weights<Shape>, Ffn1OutputTiles<Shape>>;
 
-    static_assert(std::is_trivially_destructible_v<BlockPipelineJob>);  // freed without a destructor call
-    BlockPipelineJob * job = new (workspace.job.get()) BlockPipelineJob();
-    job->session = &session;
-    job->arguments = arguments;
-    job->row_blocks = arguments.rows / 32;
-    job->driver_ring = workspace.driver_ring.get();
+template <class Shape>
+using Ffn2Tile = MatmulTile<FfnHiddenTiles<Shape>, Ffn2Weights<Shape>, Ffn2OutputTiles<Shape>>;
 
-    uint8_t * vtcm = session.vtcm();
-    for (int s = 0; s < 3; s++) {
-        job->weights[s] = vtcm;
-        vtcm += static_cast<size_t>(Tiles::kStreamColumnBlocks[s]) * (Tiles::kStreamKTiles[s] + 1) * kTileBytes;
+template <class Shape>
+using ProjectionTile = MatmulTile<ProjectionInputTiles<Shape>, ProjectionWeights<Shape>, ProjectionOutputTiles<Shape>>;
+
+template <class Shape>
+struct LayerNormGeluTile {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    template <int kParts>
+    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::In<Ffn1OutputTiles<Shape>> outputs, schedule::Out<FfnHiddenTiles<Shape>> hidden,
+                    schedule::Local<LayerNormRows<Shape, 16 / kParts>> rows,
+                    schedule::Local<LayerNormStatistics<16 / kParts>> statistics) {
+        constexpr int kLines = 16 / kParts;
+        static_assert(kLines * kParts == 16 && kLines <= 4,
+                      "whole lines, few enough for the sums to stay in registers");
+
+        // n0p is a multiple of 32, so a part's padding rows are its last ones; a line with a real row is valid.
+        int valid_lines = 0;
+        while (valid_lines < kLines) {
+            const int row = 32 * unit.index + 2 * kLines * part.index + 2 * valid_lines;
+            if ((row >= arguments.first_image_tokens && row < arguments.second_image_first_row) ||
+                row >= arguments.second_image_first_row + arguments.second_image_tokens) {
+                break;
+            }
+            valid_lines++;
+        }
+
+        layer_norm_gelu_lines<kLines>(PipelineTiles<Shape>::kFfnPairs, outputs.data + kLines * part.index,
+                                      hidden.data + kLines * part.index, statistics.data, rows.data,
+                                      hvx::vectors(arguments.layer_norm), valid_lines);
     }
-    job->weights[3] = vtcm;
-    vtcm += arguments.weights[3] != nullptr
-                ? static_cast<size_t>(arguments.projection_blocks) * (Tiles::kProjectionInput + 1) * kTileBytes
-                : 0;
+};
 
-    auto * tiles = reinterpret_cast<Vector<_Float16> *>(vtcm);
-    job->out_projection_inputs = tiles;
-    tiles += static_cast<size_t>(kActivationRing) * Tiles::kOutputInput * kTileVectors;
-    job->ffn1_inputs = tiles;
-    tiles += static_cast<size_t>(kActivationRing) * Tiles::kFfn * kTileVectors;
-    job->ffn1_outputs = tiles;
-    tiles += static_cast<size_t>(kFfn1OutputRing) * Tiles::kFfn * kTileVectors;
-    job->ffn2_inputs = tiles;
-    tiles += static_cast<size_t>(kFfn2InputRing) * Tiles::kFfn * kTileVectors;
-    job->ffn2_outputs = tiles;
-    tiles += static_cast<size_t>(kFfn2OutputRing) * Tiles::kFfn2Output * kTileVectors;
-    job->projection_inputs = tiles;
-    tiles += arguments.weights[3] != nullptr
-                 ? static_cast<size_t>(kProjectionRing) * Tiles::kProjectionInput * kTileVectors
-                 : 0;
-    job->projection_outputs = tiles;
-    tiles += arguments.weights[3] != nullptr
-                 ? static_cast<size_t>(kProjectionRing) * Tiles::kProjectionOutput * kTileVectors
-                 : 0;
-    const size_t ring_bytes = static_cast<size_t>(tiles - job->out_projection_inputs) * hvx::kVectorBytes;
-    if (static_cast<size_t>(vtcm - session.vtcm()) + ring_bytes > session.vtcm_bytes()) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
+template <class Shape>
+struct ResidualTile {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    if constexpr (Tiles::kFfn2Output > Shape::kTiles) {
-        for (int entry = 0; entry < kFfn2OutputRing; entry++) {
-            Vector<_Float16> * tile =
-                job->ffn2_outputs + (static_cast<size_t>(entry) * Tiles::kFfn2Output + Shape::kTiles) * kTileVectors;
-            for (int line = 0; line < 16; line++) tile[line] = Vector<_Float16>::zero();
+    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit,
+                    schedule::In<Ffn2OutputTiles<Shape>> outputs,
+                    schedule::Out<ProjectionInputTiles<Shape>> projection_inputs) {
+        constexpr int kTokenVectors = Shape::kTokenRowStride / 64;
+        auto * x = row_block_start(arguments.token_rows, Shape::kTokenRowStride, unit.index);
+
+        for (int p = 0; p < Shape::kTilePairs; p++) {
+            for (int i = 0; i < 16; i++) {
+                const VectorPair<_Float16> rows =
+                    deinterleave(outputs.data[(2 * p + 1) * 16 + i], outputs.data[2 * p * 16 + i]);
+                Vector<_Float16> * x0 = x + static_cast<size_t>(2 * i) * kTokenVectors + p;
+                Vector<_Float16> * x1 = x0 + kTokenVectors;
+                const Vector<_Float16> y0 = rows.low() + *x0;
+                const Vector<_Float16> y1 = rows.high() + *x1;
+                *x0 = y0;
+                *x1 = y1;
+                if (projection_inputs.data) {
+                    const VectorPair<_Float16> line = interleave(y1, y0);
+                    projection_inputs.data[2 * p * 16 + i] = line.low();
+                    projection_inputs.data[(2 * p + 1) * 16 + i] = line.high();
+                }
+            }
         }
     }
+};
 
-    job->converted_rows = workspace.layer_norm_data.get();
-    job->row_statistics = job->converted_rows + runtime::kHvxThreads * kConvertedRowVectors;
-    return runtime::run_parallel_with_driver(session, runtime::kHvxThreads, block_pipeline_worker_thread<Shape>,
-                                             block_pipeline_driver_thread<Shape>, job);
+template <class Shape>
+struct ProjectionRowsTile {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit,
+                    schedule::In<ProjectionOutputTiles<Shape>> outputs) {
+        constexpr int kRowVectors = Shape::kAttentionRowStride / 64;
+        const int groups = arguments.projection_blocks / Shape::kTiles;
+
+        for (int g = 0; g < groups; g++) {
+            const Vector<_Float16> * group_outputs = outputs.data + static_cast<size_t>(g) * Shape::kTiles * 16;
+            auto * group_rows = row_block_start(arguments.projection_rows[g], Shape::kAttentionRowStride, unit.index);
+
+            for (int p = 0; p < Shape::kTiles / 2; p++) {
+                Vector<_Float16> * out = group_rows + p;
+                for (int i = 0; i < 16; i++) {
+                    const VectorPair<_Float16> rows =
+                        deinterleave(group_outputs[(2 * p + 1) * 16 + i], group_outputs[2 * p * 16 + i]);
+                    out[(2 * i) * kRowVectors] = rows.low();
+                    out[(2 * i + 1) * kRowVectors] = rows.high();
+                }
+            }
+
+            if constexpr (Shape::kTiles % 2 != 0) {  // an odd last tile: masked stores keep the zero padding
+                const Mask first_half = Mask::first_bytes(64);
+                Vector<_Float16> * out = group_rows + Shape::kTiles / 2;
+                for (int i = 0; i < 16; i++) {
+                    const Vector<_Float16> line = group_outputs[(Shape::kTiles - 1) * 16 + i];
+                    const VectorPair<_Float16> rows = deinterleave(line, line);
+                    store_masked(out + (2 * i) * kRowVectors, first_half, rows.low());
+                    store_masked(out + (2 * i + 1) * kRowVectors, first_half, rows.high());
+                }
+            }
+        }
+    }
+};
+
+// The driver takes FFN2 first, then the projections, then the out projection + FFN1; the workers take the latest stage
+// first. The last block's call leaves out the next block's projections.
+template <class Shape>
+using BlockSchedule = schedule::Pipeline<
+    BlockPipelineArguments,
+    schedule::Chain<
+        schedule::Stage<GatherTile<Shape>, schedule::OnWorkers, schedule::Ring<4>>,
+        schedule::Stage<schedule::Fuse<OutProjectionTile<Shape>, Ffn1Tile<Shape>>, schedule::OnDriver,
+                        schedule::Ring<8>>,
+        schedule::Stage<LayerNormGeluTile<Shape>, schedule::OnWorkers, schedule::Split<4>, schedule::Ring<4>>,
+        schedule::Stage<Ffn2Tile<Shape>, schedule::OnDriver, schedule::Ring<4>>,
+        schedule::Stage<ResidualTile<Shape>, schedule::OnWorkers, schedule::Ring<4>>,
+        schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver, schedule::Ring<4>, schedule::Optional>,
+        schedule::Stage<ProjectionRowsTile<Shape>, schedule::OnWorkers, schedule::Optional>>,
+    schedule::Priority<3, 5, 1>, schedule::Priority<6, 4, 2, 0>>;
+
+template <class Shape>
+runtime::Status run_block_pipeline(runtime::Session & session, const BlockPipelineArguments & arguments) {
+    const bool projections = arguments.weights[3] != nullptr;
+    if (arguments.rows % 32 != 0 || arguments.rows > kMaximumTokens ||
+        (projections && arguments.projection_blocks != 2 * Shape::kTiles &&
+         arguments.projection_blocks != 3 * Shape::kTiles)) {
+        return std::unexpected(runtime::Error::kBadParameter);
+    }
+
+    return BlockSchedule<Shape>::run(session, arguments, arguments.rows / 32, projections ? 7 : 5);
 }
 
 // The finite fp16 values in increasing order, k in [-0x7BFF, 0x7BFF].
