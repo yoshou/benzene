@@ -164,6 +164,38 @@ BENZENE_VECTOR_FUNCTION Vector<float> gelu_erf(Vector<float> x) {
     return x * select(sign_bit_set(x), half_q, one_minus_half_q);
 }
 
+// gelu_erf of x[0 .. Count) in place: the same operations, stage by stage over the vectors.
+template <int Count>
+BENZENE_VECTOR_FUNCTION void gelu_erf_batch(Vector<float> * x) {
+    Vector<float> z[Count];
+    Vector<float> t[Count];
+    Vector<float> p[Count];
+    Vector<float> gaussian[Count];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) z[k] = absolute(x[k]) * 0.70710678118654752f;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) p[k] = z[k] * 0.3275911f + 1.0f;
+    reciprocal_batch<Count>(p, t);
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) p[k] = t[k] * 1.061405429f + -1.453152027f;
+    constexpr float kCoefficients[3] = {1.421413741f, -0.284496736f, 0.254829592f};
+#pragma clang loop unroll(full)
+    for (int c = 0; c < 3; c++) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < Count; k++) p[k] = p[k] * t[k] + kCoefficients[c];
+    }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) p[k] = p[k] * t[k];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) gaussian[k] = exp2_softmax(-(z[k] * z[k] * 1.4426950408889634f));
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) {
+        const Vector<float> half_q = p[k] * gaussian[k] * 0.5f;
+        const Vector<float> one_minus_half_q = 1.0f + -half_q;
+        x[k] = x[k] * select(sign_bit_set(x[k]), half_q, one_minus_half_q);
+    }
+}
+
 // The sum, the max and the bitwise or of all lanes, in every lane.
 template <class Lane>
 BENZENE_VECTOR_FUNCTION Vector<Lane> sum_to_all_lanes(Vector<Lane> v) {
@@ -191,14 +223,6 @@ BENZENE_VECTOR_FUNCTION void sum_to_all_lanes_batch(Vector<Lane> * values) {
     }
 }
 
-// 1 / sqrt(x) for normal x > 0 in every lane: bit-trick seed and 2 Newton steps (relative error < 5e-6).
-BENZENE_VECTOR_FUNCTION Vector<float> reciprocal_square_root(Vector<float> x) {
-    Vector<float> y = reinterpret<float>(0x5f375a86u - (reinterpret<uint32_t>(x) >> 1));
-    const Vector<float> half_x = x * 0.5f;
-    y = y * (1.5f - half_x * (y * y));
-    return y * (1.5f - half_x * (y * y));
-}
-
 // 1 / sqrt(x) for normal x > 0 in every lane to about f32 precision: bit-trick seed 0x5f3759df and 3 Newton steps
 // (python/benzene/models/aliked_lightglue/device_model.py inverse_norm follows it).
 BENZENE_VECTOR_FUNCTION Vector<float> precise_reciprocal_square_root(Vector<float> x) {
@@ -206,6 +230,12 @@ BENZENE_VECTOR_FUNCTION Vector<float> precise_reciprocal_square_root(Vector<floa
     const Vector<float> half_x = x * 0.5f;
     for (int step = 0; step < 3; step++) y = y * (1.5f - half_x * (y * y));
     return y;
+}
+
+// The factor of an L2 normalization from the sum of squares, 1 / max(sqrt(squares), 1e-12) (F.normalize's eps): the
+// precise reciprocal square root, at most 1e12.
+BENZENE_VECTOR_FUNCTION Vector<float> l2_normalization_scale(Vector<float> squares) {
+    return min(precise_reciprocal_square_root(squares), Vector<float>::splat(1e12f));
 }
 
 // precise_reciprocal_square_root of values[0 .. Count) in place, the same operations step by step over the vectors.

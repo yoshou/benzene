@@ -4,9 +4,10 @@
 
 #include "dsp/hvx/lane_movement.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/depthwise_fp16/depthwise_fp16.h"
-#include "dsp/kernels/gemm_fp16/gemm_fp16.h"
-#include "dsp/kernels/layer_norm/layer_norm.h"
+#include "dsp/kernels/fp16_tile.h"
+#include "dsp/kernels/gelu.h"
+#include "dsp/kernels/layer_norm.h"
+#include "dsp/kernels/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
 #include "dsp/models/shared/layer_weights.h"
@@ -14,17 +15,20 @@
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/pipeline.h"
 #include "dsp/vector_math/functions.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::sam2 {
 namespace {
 
-namespace depthwise_fp16 = kernels::depthwise_fp16;
 namespace encoder_part = protocol::sam2::memory_encoder_part;
-namespace gemm_fp16 = kernels::gemm_fp16;
+namespace fp16_tile = kernels::fp16_tile;
+namespace gelu = kernels::gelu;
 namespace layer_norm = kernels::layer_norm;
+namespace rows = kernels::rows;
 namespace stat = protocol::sam2::memory_encoder_stat;
+using fp16_tile::kVectors;
 using hvx::Vector;
 using hvx::VectorPair;
 using protocol::sam2::kGrid;
@@ -39,24 +43,23 @@ constexpr float kSigmoidScale = 20.0f;  // sigmoid_scale_for_mem_enc
 constexpr float kSigmoidBias = -10.0f;  // sigmoid_bias_for_mem_enc
 constexpr int kFuserHidden = 1024;
 constexpr int kDepthwiseKernel = 7;
-constexpr int kRowsPerItem = 16;
 // The downsampler's grids: 1024 -> 512 -> 256 -> 128 -> 64.
 constexpr int kGrid1 = kImageSize / 2;
 constexpr int kGrid2 = kImageSize / 4;
 constexpr int kGrid3 = kImageSize / 8;
 
 struct Workspace {
-    runtime::HeapArray<float> rows;       // the upsampling's horizontal pass [256][1024]
-    runtime::HeapArray<float> mask;       // the mask for the memory [1024][1024]
-    runtime::HeapArray<float> planes1;    // [4][512][512]
-    runtime::HeapArray<float> planes2;    // [16][256][256]
-    runtime::HeapArray<_Float16> rows3;   // [128 * 128][64]
-    runtime::HeapArray<int> taps4;        // the 3x3 stride-2 taps of the 64 x 64 outputs on the 128 grid
-    runtime::HeapArray<_Float16> a;       // [kTokens][256]
-    runtime::HeapArray<_Float16> b;       // [kTokens][256]
-    runtime::HeapArray<_Float16> hidden;  // [kTokens][1024]
-    runtime::HeapArray<float> x;          // the fuser's residual stream [kTokens][256]
-    runtime::HeapArray<_Float16> output;  // [kTokens][64]
+    runtime::HeapArray<float> rows;      // the upsampling's horizontal pass [256][1024]
+    runtime::HeapArray<float> mask;      // the mask for the memory [1024][1024]
+    runtime::HeapArray<float> planes1;   // [4][512][512]
+    runtime::HeapArray<float> planes2;   // [16][256][256]
+    runtime::HeapArray<_Float16> rows3;  // [128 * 128][64]
+    runtime::HeapArray<_Float16> a;      // [kTokens][256]
+    runtime::HeapArray<_Float16> b;      // [kTokens][256]
+    runtime::HeapArray<float> x;         // the fuser's residual stream [kTokens][256]
+    runtime::HeapArray<Vector<_Float16>> gelu_table;
+    runtime::HeapArray<Vector<_Float16>> depthwise16;        // [49][4]
+    runtime::HeapArray<Vector<float>> depthwise_parameters;  // biases, gamma, beta
 };
 
 runtime::Status allocate_workspace(Workspace * w) {
@@ -66,25 +69,14 @@ runtime::Status allocate_workspace(Workspace * w) {
     allocated &= runtime::allocate(w->planes1, static_cast<size_t>(4) * kGrid1 * kGrid1);
     allocated &= runtime::allocate(w->planes2, static_cast<size_t>(16) * kGrid2 * kGrid2);
     allocated &= runtime::allocate(w->rows3, static_cast<size_t>(kGrid3) * kGrid3 * 64);
-    allocated &= runtime::allocate(w->taps4, static_cast<size_t>(kTokens) * 9);
     allocated &= runtime::allocate(w->a, static_cast<size_t>(kTokens) * kHidden);
     allocated &= runtime::allocate(w->b, static_cast<size_t>(kTokens) * kHidden);
-    allocated &= runtime::allocate(w->hidden, static_cast<size_t>(kTokens) * kFuserHidden);
     allocated &= runtime::allocate(w->x, static_cast<size_t>(kTokens) * kHidden);
-    allocated &= runtime::allocate(w->output, static_cast<size_t>(kTokens) * kMemoryDimensions);
+    allocated &= runtime::allocate(w->depthwise16, static_cast<size_t>(kDepthwiseKernel * kDepthwiseKernel) * 4);
+    allocated &= runtime::allocate(w->depthwise_parameters, static_cast<size_t>(3) * kHidden / 32);
     if (!allocated) {
         *w = Workspace{};
         return std::unexpected(runtime::Error::kNoMemory);
-    }
-    for (int y = 0; y < kGrid; y++) {
-        for (int x = 0; x < kGrid; x++) {
-            for (int t = 0; t < 9; t++) {
-                const int row = 2 * y + t / 3 - 1;
-                const int column = 2 * x + t % 3 - 1;
-                w->taps4[(y * kGrid + x) * 9 + t] =
-                    row >= 0 && row < kGrid3 && column >= 0 && column < kGrid3 ? row * kGrid3 + column : -1;
-            }
-        }
     }
     return {};
 }
@@ -226,121 +218,334 @@ runtime::Status convolve(runtime::Session & session, StridedJob job) {
     return runtime::parallel_for(session, runtime::kHvxThreads, job.height * (job.width / 32), convolve_strided, &job);
 }
 
-// ---- the fuser's residual stream
+// ---- the downsampler's last convolution (3x3 stride 2 as a GEMM over 9 taps) with LayerNorm2d and GELU, then its
+// 1x1 output; the pixel projection plus that; the fuser's blocks; the output projection into the bank slot
 
-struct ConvertJob {
-    const _Float16 * f16;
-    float * f32;
-    bool to_f16;  // f32 -> f16 (else f16 -> f32)
-    int values;
+constexpr int kHiddenTiles = kHidden / 32;
+constexpr int kTapTiles = 9 * 64 / 32;
+constexpr int kFuserTiles = kFuserHidden / 32;
+
+struct EncoderArguments {
+    const _Float16 * input;     // rows3 [128 * 128][64]; the pixel features; the fuser's input a
+    const _Float16 * residual;  // the downsampler's output b (the projection's residual)
+    const uint8_t * weights;
+    const uint8_t * weights2;
+    const float * gamma;
+    const float * beta;
+    const _Float16 * depthwise16;  // prepare_depthwise's
+    const float * depthwise_parameters;
+    const _Float16 * gelu_table;
+    _Float16 * output;        // b; a; the next block's a; the bank slot
+    float * x;                // the fuser's residual stream
+    const float * no_object;  // the output: no_obj_embed_spatial, or nullptr
 };
 
-void convert_rows(void * context, int item, int) {
-    const auto * job = static_cast<const ConvertJob *>(context);
-    constexpr int kVectorsPerItem = 64;
-    for (int v = item * kVectorsPerItem; v < (item + 1) * kVectorsPerItem && 64 * v < job->values; v++) {
-        Vector<_Float16> * f16 = hvx::vectors(const_cast<_Float16 *>(job->f16)) + v;
-        Vector<float> * f32 = hvx::vectors(job->f32) + 2 * v;
-        if (job->to_f16) {
-            *f16 = to_float16(f32[0], f32[1]);
-        } else {
-            const VectorPair<float> values = to_float32(*f16);
-            f32[0] = values.low();
-            f32[1] = values.high();
+struct TapTiles : fp16_tile::Buffer<kTapTiles> {};
+struct DownsampledTiles : fp16_tile::Buffer<kHiddenTiles> {};
+struct NormalizedTiles : fp16_tile::Buffer<kHiddenTiles> {};
+struct OutputTiles : fp16_tile::Buffer<kHiddenTiles> {};
+struct PixelTiles : fp16_tile::Buffer<kHiddenTiles> {};
+struct ProjectedTiles : fp16_tile::Buffer<kHiddenTiles> {};
+struct FuserInputTiles : fp16_tile::Buffer<kHiddenTiles> {};
+struct FuserHiddenTiles : fp16_tile::Buffer<kFuserTiles> {};
+struct FuserActivatedTiles : fp16_tile::Buffer<kFuserTiles> {};
+struct FuserOutputTiles : fp16_tile::Buffer<kHiddenTiles> {};
+struct MemoryTiles : fp16_tile::Buffer<kMemoryDimensions / 32> {};
+
+template <int kK, int kN>
+struct EncoderWeights : fp16_tile::Weights<kK, kN> {
+    static const uint8_t * source(const EncoderArguments & a) { return a.weights; }
+};
+template <int kK, int kN>
+struct EncoderWeights2 : fp16_tile::Weights<kK, kN> {
+    static const uint8_t * source(const EncoderArguments & a) { return a.weights2; }
+};
+
+// Output pixel (y, x) of the 64 grid reads tap t at (2 y + t / 3 - 1, 2 x + t % 3 - 1) of the 128 grid (zeros outside).
+struct GatherTaps {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::Out<TapTiles> tiles) {
+        alignas(128) static constexpr _Float16 kZeros[64] = {};
+        for (int line = 0; line < 16; line++) {
+            for (int tap = 0; tap < 9; tap++) {
+                const _Float16 * sources[2];
+                for (int p = 0; p < 2; p++) {
+                    const int pixel = 32 * unit.index + 2 * line + p;
+                    const int row = 2 * (pixel / kGrid) + tap / 3 - 1;
+                    const int column = 2 * (pixel % kGrid) + tap % 3 - 1;
+                    sources[p] = row >= 0 && row < kGrid3 && column >= 0 && column < kGrid3
+                                     ? a.input + (static_cast<size_t>(row) * kGrid3 + column) * 64
+                                     : kZeros;
+                }
+                rows::pair_to_tiles<64>(sources[0], sources[1], tiles.data + 2 * tap * kVectors, line);
+            }
+        }
+    }
+};
+
+// LayerNorm2d and GELU (fp32) of the downsampled tiles.
+struct NormalizeGelu {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const EncoderArguments & a, schedule::In<DownsampledTiles> in, schedule::Out<NormalizedTiles> out) {
+        const auto * gamma = hvx::vectors(a.gamma);
+        const auto * beta = hvx::vectors(a.beta);
+        for (int line = 0; line < 16; line++) {
+            Vector<float> x[2][kHiddenTiles];
+            rows::tile_rows_f32<kHidden>(in.data, line, x[0], x[1]);
+            layer_norm::normalize<2, kHiddenTiles>(x, gamma, beta, kNorm2dEpsilon);
+            vector_math::gelu_erf_batch<kHiddenTiles>(x[0]);
+            vector_math::gelu_erf_batch<kHiddenTiles>(x[1]);
+            rows::store_pair_to_tiles<kHidden>(x[0], x[1], out.data, line);
+        }
+    }
+};
+
+template <class Tiles, int kChannels>
+struct WriteF16 {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::In<Tiles> tiles) {
+        for (int line = 0; line < 16; line++) {
+            const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line;
+            rows::tiles_to_pair<kChannels>(tiles.data, line, a.output + row * kChannels,
+                                           a.output + (row + 1) * kChannels);
+        }
+    }
+};
+
+using DownsamplerSchedule = schedule::Pipeline<
+    EncoderArguments,
+    schedule::Chain<
+        schedule::Stage<GatherTaps, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<fp16_tile::Matmul<TapTiles, EncoderWeights<kTapTiles, kHiddenTiles>, DownsampledTiles>,
+                        schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<NormalizeGelu, schedule::OnWorkers<1>, schedule::Ring<3>>,
+        schedule::Stage<fp16_tile::Matmul<NormalizedTiles, EncoderWeights2<kHiddenTiles, kHiddenTiles>, OutputTiles>,
+                        schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<WriteF16<OutputTiles, kHidden>, schedule::OnWorkers<2>>>>;
+
+template <class Tiles>
+struct GatherF16 {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::Out<Tiles> tiles) {
+        for (int line = 0; line < 16; line++) {
+            const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line;
+            rows::pair_to_tiles<kHidden>(a.input + row * kHidden, a.input + (row + 1) * kHidden, tiles.data, line);
+        }
+    }
+};
+
+// a = the projection + b (fp16), and x = a (fp32).
+struct WriteProjected {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::In<ProjectedTiles> tiles) {
+        for (int line = 0; line < 16; line++) {
+            Vector<float> x[2][kHiddenTiles];
+            rows::tile_rows_f32<kHidden>(tiles.data, line, x[0], x[1]);
+            for (int p = 0; p < 2; p++) {
+                const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
+                Vector<float> residual[kHiddenTiles];
+                rows::load<kHidden>(a.residual + row * kHidden, residual);
+                for (int i = 0; i < kHiddenTiles; i++) x[p][i] = x[p][i] + residual[i];
+                rows::store<kHidden>(a.output + row * kHidden, x[p]);
+                rows::load<kHidden>(a.output + row * kHidden, x[p]);
+                Vector<float> * stream = hvx::vectors(a.x + row * kHidden);
+                for (int i = 0; i < kHiddenTiles; i++) stream[i] = x[p][i];
+            }
+        }
+    }
+};
+
+using ProjectionSchedule = schedule::Pipeline<
+    EncoderArguments,
+    schedule::Chain<
+        schedule::Stage<GatherF16<PixelTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<fp16_tile::Matmul<PixelTiles, EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles>,
+                        schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<WriteProjected, schedule::OnWorkers<1>>>>;
+
+// The fuser block's depthwise 7x7 (zero padding) of 8 consecutive pixels of row y from x0, the 64 channels of
+// `group`: fp16 inputs and weights, qf32 sums from the bias (per pixel the group's even channels, then its odd
+// ones, as f32).
+[[gnu::always_inline]] inline void depthwise(const _Float16 * input, const Vector<_Float16> * weights,
+                                             const Vector<float> * biases, int y, int x0, int group,
+                                             Vector<float> (&x)[8][kHiddenTiles]) {
+    alignas(128) static constexpr _Float16 kZeros[64] = {};
+    HVX_Vector sums[8][2];
+    const HVX_Vector zero = Q6_V_vzero();
+    for (int j = 0; j < 8; j++) {
+        sums[j][0] = Q6_Vqf32_vadd_VsfVsf(biases[2 * group].bits, zero);
+        sums[j][1] = Q6_Vqf32_vadd_VsfVsf(biases[2 * group + 1].bits, zero);
+    }
+    for (int ky = 0; ky < kDepthwiseKernel; ky++) {
+        const int row = y + ky - kDepthwiseKernel / 2;
+        if (row < 0 || row >= kGrid) continue;
+        HVX_Vector w[kDepthwiseKernel];
+#pragma clang loop unroll(full)
+        for (int kx = 0; kx < kDepthwiseKernel; kx++) w[kx] = weights[(ky * kDepthwiseKernel + kx) * 4 + group].bits;
+        const _Float16 * row_values = input + static_cast<size_t>(row) * kGrid * kHidden + 64 * group;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8 + kDepthwiseKernel - 1; i++) {
+            const int column = x0 + i - kDepthwiseKernel / 2;
+            const HVX_Vector in =
+                hvx::load(column >= 0 && column < kGrid ? row_values + static_cast<size_t>(column) * kHidden : kZeros)
+                    .bits;
+#pragma clang loop unroll(full)
+            for (int kx = 0; kx < kDepthwiseKernel; kx++) {
+                const int j = i - kx;
+                if (j < 0 || j >= 8) continue;
+                const HVX_VectorPair product = Q6_Wqf32_vmpy_VhfVhf(in, w[kx]);
+                sums[j][0] = Q6_Vqf32_vadd_Vqf32Vqf32(sums[j][0], Q6_V_lo_W(product));
+                sums[j][1] = Q6_Vqf32_vadd_Vqf32Vqf32(sums[j][1], Q6_V_hi_W(product));
+            }
+        }
+    }
+    for (int j = 0; j < 8; j++) {
+        x[j][2 * group] = Vector<float>{Q6_Vsf_equals_Vqf32(sums[j][0])};
+        x[j][2 * group + 1] = Vector<float>{Q6_Vsf_equals_Vqf32(sums[j][1])};
+    }
+}
+
+// The depthwise of the unit's 32 pixels (half a row), then its LayerNorm2d (the channels as even / odd halves per
+// group: the parameters prepared in that order), into activation tiles.
+struct DepthwiseNorm {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::Out<FuserInputTiles> tiles) {
+        const int y = unit.index / 2;
+        const int first = (unit.index % 2) * 32;
+        const auto * weights = hvx::vectors(a.depthwise16);
+        const auto * biases = hvx::vectors(a.depthwise_parameters);
+        const auto * gamma = biases + kHiddenTiles;
+        const auto * beta = gamma + kHiddenTiles;
+        for (int batch = 0; batch < 4; batch++) {
+            Vector<float> x[8][kHiddenTiles];
+            for (int group = 0; group < kHiddenTiles / 2; group++) {
+                depthwise(a.input, weights, biases, y, first + 8 * batch, group, x);
+            }
+            for (int pair = 0; pair < 4; pair++) {
+                Vector<float> rows2[2][kHiddenTiles];
+                for (int i = 0; i < kHiddenTiles; i++) {
+                    rows2[0][i] = x[2 * pair][i];
+                    rows2[1][i] = x[2 * pair + 1][i];
+                }
+                layer_norm::normalize<2, kHiddenTiles>(rows2, gamma, beta, kNorm2dEpsilon);
+                const int line = 4 * batch + pair;
+                for (int group = 0; group < kHiddenTiles / 2; group++) {
+                    const VectorPair<_Float16> lines =
+                        fp16_tile::lines_of_rows(to_float16_interleaved(rows2[0][2 * group], rows2[0][2 * group + 1]),
+                                                 to_float16_interleaved(rows2[1][2 * group], rows2[1][2 * group + 1]));
+                    tiles.data[(2 * group) * kVectors + line] = lines.low();
+                    tiles.data[(2 * group + 1) * kVectors + line] = lines.high();
+                }
+            }
+        }
+    }
+};
+
+// The depthwise weights as fp16 [49][256]; the biases, gamma and beta per 64-channel group as its even, then its odd
+// channels (f32).
+void prepare_depthwise(const float * depthwise, const float * gamma, const float * beta, Vector<_Float16> * weights16,
+                       Vector<float> * parameters) {
+    const Vector<float> * w = hvx::vectors(depthwise);
+    for (int tap = 0; tap < kDepthwiseKernel * kDepthwiseKernel; tap++) {
+        for (int group = 0; group < kHiddenTiles / 2; group++) {
+            weights16[tap * 4 + group] =
+                to_float16(w[tap * kHiddenTiles + 2 * group], w[tap * kHiddenTiles + 2 * group + 1]);
+        }
+    }
+    const Vector<float> * sources[3] = {w + kDepthwiseKernel * kDepthwiseKernel * kHiddenTiles, hvx::vectors(gamma),
+                                        hvx::vectors(beta)};
+    for (int k = 0; k < 3; k++) {
+        for (int group = 0; group < kHiddenTiles / 2; group++) {
+            const VectorPair<float> halves = deinterleave(sources[k][2 * group + 1], sources[k][2 * group]);
+            parameters[k * kHiddenTiles + 2 * group] = halves.low();
+            parameters[k * kHiddenTiles + 2 * group + 1] = halves.high();
         }
     }
 }
 
-runtime::Status convert(runtime::Session & session, const _Float16 * f16, float * f32, bool to_f16, int values) {
-    ConvertJob job{f16, f32, to_f16, values};
-    return runtime::parallel_for(session, runtime::kHvxThreads, (values / 64 + 63) / 64, convert_rows, &job);
-}
+struct FuserGelu {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const EncoderArguments & a, schedule::In<FuserHiddenTiles> hidden,
+                    schedule::Out<FuserActivatedTiles> activated) {
+        for (size_t i = 0; i < FuserHiddenTiles::kCount; i++)
+            gelu::apply(a.gelu_table, hidden.data[i], activated.data + i);
+    }
+};
+
+// x += pwconv2 (gamma in its weights); the next block's input a = fp16(x).
+struct AccumulateFuser {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::In<FuserOutputTiles> tiles) {
+        for (int line = 0; line < 16; line++) {
+            Vector<float> x[2][kHiddenTiles];
+            rows::tile_rows_f32<kHidden>(tiles.data, line, x[0], x[1]);
+            for (int p = 0; p < 2; p++) {
+                const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
+                Vector<float> * stream = hvx::vectors(a.x + row * kHidden);
+                for (int i = 0; i < kHiddenTiles; i++) {
+                    x[p][i] = x[p][i] + stream[i];
+                    stream[i] = x[p][i];
+                }
+                rows::store<kHidden>(a.output + row * kHidden, x[p]);
+            }
+        }
+    }
+};
+
+using FuserSchedule = schedule::Pipeline<
+    EncoderArguments,
+    schedule::Chain<
+        schedule::Stage<DepthwiseNorm, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<fp16_tile::Matmul<FuserInputTiles, EncoderWeights<kHiddenTiles, kFuserTiles>, FuserHiddenTiles>,
+                        schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<FuserGelu, schedule::OnWorkers<1>, schedule::Ring<2>>,
+        schedule::Stage<
+            fp16_tile::Matmul<FuserActivatedTiles, EncoderWeights2<kFuserTiles, kHiddenTiles>, FuserOutputTiles>,
+            schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<AccumulateFuser, schedule::OnWorkers<2>>>>;
 
 // The memory features into the slot: + no_obj_embed_spatial without the object, rounded to bf16 (to nearest even),
 // held in fp16 (explicit conversions: see to_f16_rows in mask_decoder.cpp).
-struct OutputJob {
-    const _Float16 * output;  // [kTokens][64]
-    const float * no_object;  // [64], or nullptr
-    _Float16 * slot;
-};
-
 Vector<float> round_to_bfloat16(Vector<float> x) {
     const Vector<uint32_t> bits = reinterpret<uint32_t>(x);
     const Vector<uint32_t> odd = (bits >> 16) & Vector<uint32_t>::splat(1u);
     return reinterpret<float>((bits + Vector<uint32_t>::splat(0x7FFFu) + odd) & Vector<uint32_t>::splat(0xFFFF0000u));
 }
 
-void store_memory(void * context, int item, int) {
-    const auto * job = static_cast<const OutputJob *>(context);
-    const Vector<float> * no_object = job->no_object != nullptr ? hvx::vectors(job->no_object) : nullptr;
-    for (int row = item * kRowsPerItem; row < (item + 1) * kRowsPerItem; row++) {
-        VectorPair<float> values = to_float32(hvx::vectors(job->output + row * kMemoryDimensions)[0]);
-        Vector<float> low = values.low();
-        Vector<float> high = values.high();
-        if (no_object != nullptr) {
-            low = low + no_object[0];
-            high = high + no_object[1];
+struct WriteMemory {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::In<MemoryTiles> tiles) {
+        for (int line = 0; line < 16; line++) {
+            Vector<float> x[2][kMemoryDimensions / 32];
+            rows::tile_rows_f32<kMemoryDimensions>(tiles.data, line, x[0], x[1]);
+            for (int p = 0; p < 2; p++) {
+                const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
+                for (int i = 0; i < kMemoryDimensions / 32; i++) {
+                    if (a.no_object != nullptr) x[p][i] = x[p][i] + hvx::vectors(a.no_object)[i];
+                    x[p][i] = round_to_bfloat16(x[p][i]);
+                }
+                rows::store<kMemoryDimensions>(a.output + row * kMemoryDimensions, x[p]);
+            }
         }
-        hvx::vectors(job->slot + row * kMemoryDimensions)[0] =
-            to_float16(round_to_bfloat16(low), round_to_bfloat16(high));
     }
-}
+};
 
-gemm_fp16::Arguments f16_gemm(const uint8_t * weights, const _Float16 * input, int K, int N, _Float16 * output) {
-    gemm_fp16::Arguments call;
-    call.input_rows = input;
-    call.row_stride = K;
-    call.weights = weights;
-    call.M = kTokens;
-    call.K = K;
-    call.N = N;
-    call.f16_groups[0] = output;
-    call.f16_group_width = N;
-    call.f16_row_stride = N;
-    call.skip_cache_flush = true;  // the DMA reads only the model file's streams
-    return call;
-}
-
-runtime::Status run_fuser_block(runtime::Session & session, const LayerWeights & encoder, Workspace & w,
-                                int first_part) {
-    // dwconv, LayerNorm2d, pwconv1 (GELU), pwconv2 (gamma in its weights) into the fp32 residual
-    const float * depthwise = encoder.part<float>(first_part);
-    runtime::Status status =
-        depthwise_fp16::run(session, {.input = w.a.get(),
-                                      .height = kGrid,
-                                      .width = kGrid,
-                                      .channels = kHidden,
-                                      .kernel = kDepthwiseKernel,
-                                      .weights = depthwise,
-                                      .biases = depthwise + kDepthwiseKernel * kDepthwiseKernel * kHidden,
-                                      .output = w.b.get()});
-    if (!status) return status;
-    layer_norm::Arguments norm{.rows = kTokens, .channels = kHidden};
-    norm.input = {.f16 = w.b.get(), .stride = kHidden};
-    norm.gamma = encoder.part<float>(first_part + 1);
-    norm.beta = encoder.part<float>(first_part + 2);
-    norm.epsilon = kNorm2dEpsilon;
-    norm.f16 = w.b.get();
-    norm.f16_stride = kHidden;
-    status = layer_norm::run(session, norm);
-    if (!status) return status;
-    gemm_fp16::Arguments pointwise1 =
-        f16_gemm(encoder.part<uint8_t>(first_part + 3), w.b.get(), kHidden, kFuserHidden, w.hidden.get());
-    pointwise1.activation = gemm_fp16::Activation::kGeluErf;
-    status = gemm_fp16::run(session, pointwise1);
-    if (!status) return status;
-    gemm_fp16::Arguments pointwise2;
-    pointwise2.input_rows = w.hidden.get();
-    pointwise2.row_stride = kFuserHidden;
-    pointwise2.weights = encoder.part<uint8_t>(first_part + 4);
-    pointwise2.M = kTokens;
-    pointwise2.K = kFuserHidden;
-    pointwise2.N = kHidden;
-    pointwise2.output_form = gemm_fp16::OutputForm::kRowsF32Accumulate;
-    pointwise2.rows_f32 = w.x.get();
-    pointwise2.skip_cache_flush = true;
-    return gemm_fp16::run(session, pointwise2);
-}
+using OutputSchedule = schedule::Pipeline<
+    EncoderArguments,
+    schedule::Chain<schedule::Stage<GatherF16<PixelTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<fp16_tile::Matmul<PixelTiles, EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>,
+                                                      MemoryTiles>,
+                                    schedule::OnDriver<0>, schedule::Ring<3>>,
+                    schedule::Stage<WriteMemory, schedule::OnWorkers<1>>>>;
 
 }  // namespace
 
@@ -365,6 +570,10 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     if (!encoder) return std::unexpected(encoder.error());
     runtime::Status status = allocate_workspace(w);
     if (!status) return status;
+    uint8_t * table = session.vtcm() + session.vtcm_bytes() - gelu::kTableBytes;
+    if (!gelu::place_table(w->gelu_table, table)) return std::unexpected(runtime::Error::kNoMemory);
+    runtime::Session gelu_session =
+        session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - gelu::kTableBytes));
 
     runtime::StageTimer timer(a.statistics);
     UpsampleJob upsample{decoded->low_res.get(), w->rows.get(), w->mask.get()};
@@ -386,49 +595,47 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
                                     part(encoder_part::kDownsampler3Norm), 64, nullptr, w->rows3.get()});
     }
     if (!status) return status;
-    gemm_fp16::Arguments downsampler4 =
-        f16_gemm(encoder->part<uint8_t>(encoder_part::kDownsampler4), w->rows3.get(), 9 * 64, kHidden, w->a.get());
-    downsampler4.row_stride = 64;
-    downsampler4.taps = 9;
-    downsampler4.input_map = w->taps4.get();
-    status = gemm_fp16::run(session, downsampler4);
-    if (!status) return status;
-    layer_norm::Arguments norm{.rows = kTokens, .channels = kHidden};
-    norm.input = {.f16 = w->a.get(), .stride = kHidden};
-    norm.gamma = part(encoder_part::kDownsampler4NormGamma);
-    norm.beta = part(encoder_part::kDownsampler4NormBeta);
-    norm.epsilon = kNorm2dEpsilon;
-    norm.gelu = true;
-    norm.f16 = w->a.get();
-    norm.f16_stride = kHidden;
-    status = layer_norm::run(session, norm);
-    if (status) {
-        status = gemm_fp16::run(session, f16_gemm(encoder->part<uint8_t>(encoder_part::kDownsamplerOutput), w->a.get(),
-                                                  kHidden, kHidden, w->b.get()));
-    }
+    EncoderArguments e{};
+    e.input = w->rows3.get();
+    e.weights = encoder->part<uint8_t>(encoder_part::kDownsampler4);
+    e.weights2 = encoder->part<uint8_t>(encoder_part::kDownsamplerOutput);
+    e.gamma = part(encoder_part::kDownsampler4NormGamma);
+    e.beta = part(encoder_part::kDownsampler4NormBeta);
+    e.output = w->b.get();
+    status = DownsamplerSchedule::run(session, e, kTokens / 32);
     if (!status) return status;
     timer.lap(stat::kDownsamplerMicroseconds);
 
     // x = pix_feat_proj(pix_feat) + the mask features (fp16), then the fuser's blocks on the fp32 residual
-    gemm_fp16::Arguments projection = f16_gemm(encoder->part<uint8_t>(encoder_part::kPixelProjection),
-                                               features->embedding_f16.get(), kHidden, kHidden, w->a.get());
-    projection.residual = w->b.get();
-    status = gemm_fp16::run(session, projection);
-    if (status) status = convert(session, w->a.get(), w->x.get(), false, kTokens * kHidden);
-    if (status) status = run_fuser_block(session, *encoder, *w, encoder_part::kFuser1Depthwise);
-    if (status) status = convert(session, w->a.get(), w->x.get(), true, kTokens * kHidden);
-    if (status) status = run_fuser_block(session, *encoder, *w, encoder_part::kFuser2Depthwise);
-    if (status) status = convert(session, w->a.get(), w->x.get(), true, kTokens * kHidden);
+    e.input = features->embedding_f16.get();
+    e.residual = w->b.get();
+    e.weights = encoder->part<uint8_t>(encoder_part::kPixelProjection);
+    e.output = w->a.get();
+    e.x = w->x.get();
+    status = ProjectionSchedule::run(session, e, kTokens / 32);
+    _Float16 * block_rows[2] = {w->a.get(), w->b.get()};
+    for (int block = 0; status && block < 2; block++) {
+        const int first_part = block == 0 ? encoder_part::kFuser1Depthwise : encoder_part::kFuser2Depthwise;
+        e.input = block_rows[block];
+        e.output = block_rows[block ^ 1];
+        prepare_depthwise(part(first_part), part(first_part + 1), part(first_part + 2), w->depthwise16.get(),
+                          w->depthwise_parameters.get());
+        e.depthwise16 = reinterpret_cast<const _Float16 *>(w->depthwise16.get());
+        e.depthwise_parameters = reinterpret_cast<const float *>(w->depthwise_parameters.get());
+        e.weights = encoder->part<uint8_t>(first_part + 3);
+        e.weights2 = encoder->part<uint8_t>(first_part + 4);
+        e.gelu_table = reinterpret_cast<const _Float16 *>(table);
+        status = FuserSchedule::run(gelu_session, e, kTokens / 32);
+    }
     if (!status) return status;
     timer.lap(stat::kFuserMicroseconds);
 
-    status = gemm_fp16::run(session, f16_gemm(encoder->part<uint8_t>(encoder_part::kOutputProjection), w->a.get(),
-                                              kHidden, kMemoryDimensions, w->output.get()));
-    if (!status) return status;
     _Float16 * slot = bank->features.get() + static_cast<size_t>(a.slot) * kTokens * kMemoryDimensions;
-    OutputJob output{w->output.get(), decoded->object_score > 0.0f ? nullptr : part(encoder_part::kNoObjectSpatial),
-                     slot};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, kTokens / kRowsPerItem, store_memory, &output);
+    e.input = block_rows[0];
+    e.weights = encoder->part<uint8_t>(encoder_part::kOutputProjection);
+    e.output = slot;
+    e.no_object = decoded->object_score > 0.0f ? nullptr : part(encoder_part::kNoObjectSpatial);
+    status = OutputSchedule::run(session, e, kTokens / 32);
     if (!status) return status;
     if (a.features != nullptr) memcpy(a.features, slot, sizeof(_Float16) * kTokens * kMemoryDimensions);
     timer.lap(stat::kOutputMicroseconds);

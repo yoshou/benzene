@@ -6,7 +6,7 @@
 
 #include "dsp/hvx/lane_movement.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/convolution_int8/convolution_int8.h"
+#include "dsp/kernels/convolution_int8.h"
 #include "dsp/models/shared/cell_heatmap.h"
 #include "dsp/models/shared/feature_slots.h"
 #include "dsp/models/shared/layer_weights.h"
@@ -16,6 +16,7 @@
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/pipeline.h"
 #include "dsp/vector_math/functions.h"
 #include "benzene/protocol.h"
 
@@ -32,6 +33,156 @@ namespace convolution_int8 = kernels::convolution_int8;
 constexpr int kCompactWidth = 64;
 constexpr int kBorder = 4;
 
+// A convolution call: the input map, the weight stream, the codes' maps (column block cb's channels at
+// maps[32 cb / map_stride] + (32 cb) % map_stride) or the fp32 rows.
+struct ConvolutionArguments {
+    const uint8_t * input;
+    int height;
+    int width;
+    const uint8_t * weights;
+    uint8_t * maps[2];
+    int map_stride;
+    float * rows;
+    int row_stride;
+    int row_columns;
+    int first_unit;
+    kernels::fetch::Lanes * lanes;  // set by the kernel (1x1 inputs by DMA)
+    uint8_t * pool;
+};
+
+template <int kChannels, int kTaps, int kColumns, bool kPool, int kRowBlocks, int kStripRows = 0>
+struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, kPool, kRowBlocks, kStripRows> {
+    using Arguments = ConvolutionArguments;
+    static const uint8_t * input(const Arguments & a) { return a.input; }
+    static int height(const Arguments & a) { return a.height; }
+    static int width(const Arguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const Arguments &, int) { return Vector<uint8_t>::zero(); }
+    static int first_unit(const Arguments & a) { return a.first_unit; }
+    static const uint8_t * stream(const Arguments & a) { return a.weights; }
+    static uint8_t * maps(const Arguments & a, int cb) {
+        return a.maps[32 * cb / a.map_stride] + 32 * cb % a.map_stride;
+    }
+    static int map_stride(const Arguments & a) { return a.map_stride; }
+    static float * rows(const Arguments & a) { return a.rows; }
+    static int row_stride(const Arguments & a) { return a.row_stride; }
+    static int row_columns(const Arguments & a) { return a.row_columns; }
+};
+
+template <class L>
+runtime::Status codes(runtime::Session & session, const uint8_t * input, int height, int width, const uint8_t * weights,
+                      uint8_t * first_map, uint8_t * second_map, int map_stride) {
+    const ConvolutionArguments a{input, height, width, weights, {first_map, second_map}, map_stride, nullptr, 0, 0, 0};
+    return convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
+}
+
+template <class L>
+runtime::Status float_rows(runtime::Session & session, const uint8_t * input, int height, int width,
+                           const uint8_t * weights, float * rows, int columns) {
+    const ConvolutionArguments a{input, height, width, weights, {}, 0, rows, columns, columns, 0};
+    return convolution_int8::run_rows<L>(session, a);
+}
+
+// The heads in one schedule: detector and descriptor A (3x3, 128 -> 512 channels) with detector B (1x1, A's 256
+// detector channels -> 96 fp32 logits). A's writer puts its detector codes straight into B's activation tiles and its
+// descriptor codes into the descriptor map.
+struct HeadArguments {
+    const uint8_t * input;
+    int height;
+    int width;
+    const uint8_t * weights;
+    const uint8_t * detector_weights;
+    uint8_t * descriptors;
+    float * logits;
+    int first_unit;
+};
+
+struct HeadA : convolution_int8::Shape<128, 9, 1, 512, false, 1> {
+    using Arguments = HeadArguments;
+    static const uint8_t * input(const Arguments & a) { return a.input; }
+    static int height(const Arguments & a) { return a.height; }
+    static int width(const Arguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const Arguments &, int) { return Vector<uint8_t>::zero(); }
+    static int first_unit(const Arguments & a) { return a.first_unit; }
+    static const uint8_t * stream(const Arguments & a) { return a.weights; }
+};
+
+struct HeadB : convolution_int8::Shape<256, 1, 1, 96, false, 1> {
+    using Arguments = HeadArguments;
+    static int height(const Arguments & a) { return a.height; }
+    static int width(const Arguments & a) { return a.width; }
+    static int first_unit(const Arguments & a) { return a.first_unit; }
+    static const uint8_t * stream(const Arguments & a) { return a.detector_weights; }
+    static float * rows(const Arguments & a) { return a.logits; }
+    static int row_stride(const Arguments &) { return 96; }
+    static int row_columns(const Arguments &) { return 96; }
+};
+
+using HeadTiles = convolution_int8::Tiles<HeadA>;
+using DetectorTiles = convolution_int8::Tiles<HeadB>;
+
+struct HeadWrite {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    using Codes = convolution_int8::LinearCodes<HeadA>;
+
+    static void run(const HeadArguments & a, schedule::Unit unit, schedule::In<HeadTiles::Sums> sums,
+                    schedule::Out<DetectorTiles::Activations> detector) {
+        constexpr int kSlices = 4 * convolution_int8::kTileVectors;
+        Codes::Constants constants[16];
+        for (int cb = 0; cb < 16; cb++) Codes::prepare(a, cb, constants[cb]);
+        uint8_t * const descriptors[8] = {a.descriptors,       a.descriptors + 32,  a.descriptors + 64,
+                                          a.descriptors + 96,  a.descriptors + 128, a.descriptors + 160,
+                                          a.descriptors + 192, a.descriptors + 224};
+        const int first = (a.first_unit + unit.index) * 64;
+        int quads = (a.height * a.width - first + 3) / 4;
+        quads = quads > 16 ? 16 : quads;
+        for (int quad = 0; quad < quads; quad++) {
+#pragma clang loop unroll(full)
+            for (int cb = 0; cb < 8; cb++) {
+                Vector<float> rows[4];
+                convolution_int8::quad_sums(sums.data + cb * kSlices, quad, rows);
+                Codes::codes(constants[cb], rows);
+                detector.data[cb * convolution_int8::kTileVectors + quad] = convolution_int8::line_of_rows(rows);
+            }
+#pragma clang loop unroll(full)
+            for (int g = 0; g < 8; g += 4) {
+                Vector<uint8_t> codes[4];
+#pragma clang loop unroll(full)
+                for (int i = 0; i < 4; i++) {
+                    Vector<float> rows[4];
+                    convolution_int8::quad_sums(sums.data + (8 + g + i) * kSlices, quad, rows);
+                    Codes::codes(constants[8 + g + i], rows);
+                    codes[i] = convolution_int8::codes_of_rows(rows);
+                }
+                convolution_int8::store_pixels<4, convolution_int8::StoreLayout::kWhole>(
+                    codes, descriptors + g, 256, static_cast<size_t>(first + 4 * quad));
+            }
+        }
+        for (int quad = quads; quad < 16; quad++) {
+            for (int cb = 0; cb < 8; cb++)
+                detector.data[cb * convolution_int8::kTileVectors + quad] = Vector<uint8_t>::zero();
+        }
+    }
+};
+
+using HeadSchedule = schedule::Pipeline<
+    HeadArguments,
+    schedule::Chain<
+        schedule::Stage<convolution_int8::Im2col<HeadA, HeadTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<convolution_int8::Multiply<HeadA, HeadTiles>, schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<HeadWrite, schedule::OnWorkers<1>, schedule::Ring<3>>,
+        schedule::Stage<convolution_int8::Multiply<HeadB, DetectorTiles>, schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<convolution_int8::WriteRows<HeadB, DetectorTiles>, schedule::OnWorkers<2>>>>;
+
+runtime::Status heads(runtime::Session & session, HeadArguments a) {
+    const int units = HeadTiles::units(a);
+    for (int first = 0; first < units; first += schedule::kMaximumUnits) {
+        a.first_unit = first;
+        const int count = units - first < schedule::kMaximumUnits ? units - first : schedule::kMaximumUnits;
+        if (const runtime::Status status = HeadSchedule::run(session, a, count); !status) return status;
+    }
+    return {};
+}
+
 constexpr int kLocateItemKeypoints = 32;
 
 struct KeypointCells {
@@ -39,17 +190,22 @@ struct KeypointCells {
     float weights[4];
 };
 
+// The heatmap's row stride (VTCM) for images `width` pixels wide.
+inline int heatmap_stride(int width) {
+    return (width + 31) / 32 * 32;
+}
+
 struct Workspace {
     int height;
     int width;
     runtime::HeapArray<uint8_t> image;
     runtime::HeapArray<uint8_t> maps[8];
-    runtime::HeapArray<uint8_t> detector_map;
     runtime::HeapArray<uint8_t> descriptor_map;
     runtime::HeapArray<float> logits;
     runtime::HeapArray<uint8_t> compact_rows;
     runtime::HeapArray<int> cell_rows;  // cell -> compact row (-1: not sampled), all -1 between calls
     runtime::HeapArray<int> row_cells;
+    runtime::HeapArray<float> candidate_rows;  // per thread a heatmap row's copy (CandidateJob::rows)
     runtime::GrowingArray<KeypointCells> keypoint_cells;
     runtime::HeapArray<float> candidate_scores[runtime::kHvxThreads];
     runtime::HeapArray<int> candidate_indices[runtime::kHvxThreads];
@@ -73,14 +229,15 @@ runtime::Status allocate_workspace(Workspace & workspace, int height, int width)
         workspace.maps[i] = runtime::allocate_array<uint8_t>(map_bytes[i] + slack);
         allocated = allocated && workspace.maps[i];
     }
-    workspace.detector_map = runtime::allocate_array<uint8_t>(cells * 256 + slack);
     workspace.descriptor_map = runtime::allocate_array<uint8_t>(cells * 256 + slack);
     workspace.logits = runtime::allocate_array<float>(cells * 96 + 128);
     workspace.compact_rows = runtime::allocate_array<uint8_t>((cells + kCompactWidth) * 256);
     workspace.cell_rows = runtime::allocate_array<int>(cells);
     workspace.row_cells = runtime::allocate_array<int>(cells);
-    allocated = allocated && workspace.detector_map && workspace.descriptor_map && workspace.logits &&
-                workspace.compact_rows && workspace.cell_rows && workspace.row_cells;
+    workspace.candidate_rows =
+        runtime::allocate_array<float>(static_cast<size_t>(runtime::kHvxThreads) * heatmap_stride(width));
+    allocated = allocated && workspace.descriptor_map && workspace.logits && workspace.compact_rows &&
+                workspace.cell_rows && workspace.row_cells && workspace.candidate_rows;
 
     workspace.candidate_capacity = static_cast<int>(pixels / 4);
     for (int thread = 0; thread < runtime::kHvxThreads; thread++) {
@@ -399,15 +556,6 @@ struct DescriptorJob {
     int compact_cells;
 };
 
-// 1 / max(sqrt(lane 0 of sums[i]), 1e-12) in every lane (F.normalize's eps).
-inline void reciprocal_square_roots(const Vector<float> * sums, Vector<float> * reciprocals, int count) {
-    alignas(128) float lanes[4][32];
-    for (int i = 0; i < count; i++) hvx::vector_at<float>(lanes[i]) = sums[i];
-    for (int i = 0; i < count; i++) {
-        reciprocals[i] = Vector<float>::splat(1.0f / sqrtf(lanes[i][0] > 1e-24f ? lanes[i][0] : 1e-24f));
-    }
-}
-
 // As sample_descriptors (s = 8, align_corners): grid = ((k - s / 2 + 0.5) / (dim * s - s / 2 - 0.5)) * 2 - 1.
 void locate_keypoint_cells(void * context, int item, int) {
     const auto * job = static_cast<const DescriptorJob *>(context);
@@ -461,8 +609,8 @@ void normalize_cells(void * context, int item, int) {
     for (int k = 0; k < 8; k++) {
         for (int c = 0; c < 4; c++) sums[c] = sums[c] + cells[c][k] * cells[c][k];
     }
-    for (int c = 0; c < 4; c++) sums[c] = vector_math::sum_to_all_lanes(sums[c]);
-    reciprocal_square_roots(sums, reciprocals, count);
+    for (int c = 0; c < count; c++)
+        reciprocals[c] = vector_math::l2_normalization_scale(vector_math::sum_to_all_lanes(sums[c]));
 
     for (int c = 0; c < count; c++) {
         for (int k = 0; k < 8; k++) cells[c][k] = cells[c][k] * reciprocals[c];
@@ -495,8 +643,8 @@ void sample_descriptors(void * context, int item, int) {
     for (int k = 0; k < 8; k++) {
         for (int p = 0; p < 2; p++) sums[p] = sums[p] + sums_of_corners[p][k] * sums_of_corners[p][k];
     }
-    for (int p = 0; p < 2; p++) sums[p] = vector_math::sum_to_all_lanes(sums[p]);
-    reciprocal_square_roots(sums, reciprocals, count);
+    for (int p = 0; p < count; p++)
+        reciprocals[p] = vector_math::l2_normalization_scale(vector_math::sum_to_all_lanes(sums[p]));
 
     for (int p = 0; p < count; p++) {
         auto * out = hvx::vectors(job->descriptors + static_cast<size_t>(2 * item + p) * 256);
@@ -554,77 +702,57 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const int cell_rows = height / 8;
     const int cell_columns = width / 8;
 
-    struct Layer {
-        int convolution;
-        int height;
-        int width;
-        int channels;
-        int taps;
-        int pool;
-        int N;
-        const uint8_t * input;
-        uint8_t * output;
+    const auto weights = [&](int convolution) { return model.part<uint8_t>(convolution); };
+    const auto lap = [&](runtime::Status & status, int layer) {
+        if (status) timer.lap(stat::kFirstConvolutionMicroseconds + layer);
     };
-    const Layer layers[8] = {
-        {convolution::kConv1a, height, width, 1, 9, 0, 64, workspace.image.get(), maps[0]},
-        {convolution::kConv1b, height, width, 64, 9, 1, 64, maps[0], maps[1]},
-        {convolution::kConv2a, height / 2, width / 2, 64, 9, 0, 64, maps[1], maps[2]},
-        {convolution::kConv2b, height / 2, width / 2, 64, 9, 1, 64, maps[2], maps[3]},
-        {convolution::kConv3a, height / 4, width / 4, 64, 9, 0, 128, maps[3], maps[4]},
-        {convolution::kConv3b, height / 4, width / 4, 128, 9, 1, 128, maps[4], maps[5]},
-        {convolution::kConv4a, cell_rows, cell_columns, 128, 9, 0, 128, maps[5], maps[6]},
-        {convolution::kConv4b, cell_rows, cell_columns, 128, 9, 0, 128, maps[6], maps[7]},
-    };
-    for (int l = 0; l < 8; l++) {
-        convolution_int8::Arguments call;
-        call.input = layers[l].input;
-        call.height = layers[l].height;
-        call.width = layers[l].width;
-        call.channels = layers[l].channels;
-        call.taps = layers[l].taps;
-        call.pool = layers[l].pool;
-        call.weights = model.part<uint8_t>(layers[l].convolution);
-        call.N = layers[l].N;
-        call.uint8_outputs[0] = layers[l].output;
-        call.uint8_output_channels = layers[l].N;
-        status = kernels::convolution_int8::run(session, call);
-        if (!status) return status;
-
-        timer.lap(stat::kFirstConvolutionMicroseconds + l);
+    status = codes<Layer<1, 9, 64, false, 16>>(session, workspace.image.get(), height, width,
+                                               weights(convolution::kConv1a), maps[0], nullptr, 64);
+    lap(status, 0);
+    if (status) {
+        status = codes<Layer<64, 9, 64, true, 8, 16>>(session, maps[0], height, width, weights(convolution::kConv1b),
+                                                      maps[1], nullptr, 64);
+        lap(status, 1);
     }
-
-    {
-        convolution_int8::Arguments call;
-        call.input = maps[7];
-        call.height = cell_rows;
-        call.width = cell_columns;
-        call.channels = 128;
-        call.taps = 9;
-        call.weights = model.part<uint8_t>(convolution::kDetectorAndDescriptorA);
-        call.N = 512;
-        call.uint8_outputs[0] = workspace.detector_map.get();
-        call.uint8_outputs[1] = workspace.descriptor_map.get();
-        call.uint8_output_channels = 256;
-        status = kernels::convolution_int8::run(session, call);
-        if (!status) return status;
+    if (status) {
+        status = codes<Layer<64, 9, 64, false, 8, 16>>(session, maps[1], height / 2, width / 2,
+                                                       weights(convolution::kConv2a), maps[2], nullptr, 64);
+        lap(status, 2);
     }
-    {
-        convolution_int8::Arguments call;
-        call.input = workspace.detector_map.get();
-        call.height = cell_rows;
-        call.width = cell_columns;
-        call.channels = 256;
-        call.taps = 1;
-        call.weights = model.part<uint8_t>(convolution::kDetectorB);
-        call.N = 96;
-        call.output_form = convolution_int8::OutputForm::kRowsF32;
-        call.rows_f32 = workspace.logits.get();
-        status = kernels::convolution_int8::run(session, call);
-        if (!status) return status;
+    if (status) {
+        status = codes<Layer<64, 9, 64, true, 8, 16>>(session, maps[2], height / 2, width / 2,
+                                                      weights(convolution::kConv2b), maps[3], nullptr, 64);
+        lap(status, 3);
     }
+    if (status) {
+        status = codes<Layer<64, 9, 128, false, 4>>(session, maps[3], height / 4, width / 4,
+                                                    weights(convolution::kConv3a), maps[4], nullptr, 128);
+        lap(status, 4);
+    }
+    if (status) {
+        status = codes<Layer<128, 9, 128, true, 4>>(session, maps[4], height / 4, width / 4,
+                                                    weights(convolution::kConv3b), maps[5], nullptr, 128);
+        lap(status, 5);
+    }
+    if (status) {
+        status = codes<Layer<128, 9, 128, false, 1>>(session, maps[5], cell_rows, cell_columns,
+                                                     weights(convolution::kConv4a), maps[6], nullptr, 128);
+        lap(status, 6);
+    }
+    if (status) {
+        status = codes<Layer<128, 9, 128, false, 1>>(session, maps[6], cell_rows, cell_columns,
+                                                     weights(convolution::kConv4b), maps[7], nullptr, 128);
+        lap(status, 7);
+    }
+    if (status) {
+        status = heads(session,
+                       {maps[7], cell_rows, cell_columns, weights(convolution::kDetectorAndDescriptorA),
+                        weights(convolution::kDetectorB), workspace.descriptor_map.get(), workspace.logits.get(), 0});
+    }
+    if (!status) return status;
     timer.lap(stat::kHeadsMicroseconds);
 
-    const int stride = (width + 31) / 32 * 32;
+    const int stride = heatmap_stride(width);
     const size_t map_bytes = static_cast<size_t>(height) * stride * 4;
     const size_t ring_bytes = static_cast<size_t>(kRingRows + 2) * ring_stride(stride) * 4;
     if (4 * map_bytes + 4 * ring_bytes > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
@@ -664,10 +792,8 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     timer.lap(stat::kNmsMicroseconds);
 
     CandidateJob candidate_job{heatmap, maxima, height, width, stride, kBorder, arguments.threshold, {}, &workspace};
-    const runtime::HeapArray<float> rows = runtime::allocate_array<float>(static_cast<size_t>(4) * stride);
-    if (!rows) return std::unexpected(runtime::Error::kNoMemory);
     for (int thread = 0; thread < runtime::kHvxThreads; thread++)
-        candidate_job.rows[thread] = rows.get() + static_cast<size_t>(thread) * stride;
+        candidate_job.rows[thread] = workspace.candidate_rows.get() + static_cast<size_t>(thread) * stride;
     status = runtime::run_parallel(session, runtime::kHvxThreads, collect_candidates, &candidate_job);
     if (!status) return status;
     int candidates = 0;
@@ -754,17 +880,9 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                    static_cast<size_t>(compact_rows * kCompactWidth - compact_cells) * 256);
             runtime::Session below_descriptors =
                 session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - descriptor_bytes));
-            convolution_int8::Arguments call;
-            call.input = workspace.compact_rows.get();
-            call.height = compact_rows;
-            call.width = kCompactWidth;
-            call.channels = 256;
-            call.taps = 1;
-            call.weights = model.part<uint8_t>(convolution::kDescriptorB);
-            call.N = 256;
-            call.output_form = convolution_int8::OutputForm::kRowsF32;
-            call.rows_f32 = descriptor_job.cell_descriptors;
-            status = kernels::convolution_int8::run(below_descriptors, call);
+            status = float_rows<Layer<256, 1, 256, false, 1>>(
+                below_descriptors, workspace.compact_rows.get(), compact_rows, kCompactWidth,
+                weights(convolution::kDescriptorB), descriptor_job.cell_descriptors, 256);
         }
         if (status) {
             status = runtime::parallel_for(session, runtime::kHvxThreads, (compact_cells + 3) / 4, normalize_cells,

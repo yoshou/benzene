@@ -10,8 +10,8 @@
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/reductions.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/convolution_int8/convolution_int8.h"
-#include "dsp/kernels/depthwise_int8/depthwise_int8.h"
+#include "dsp/kernels/convolution_int8.h"
+#include "dsp/kernels/depthwise_int8.h"
 #include "dsp/models/shared/feature_slots.h"
 #include "dsp/models/shared/layer_weights.h"
 #include "dsp/models/shared/vision_transformer.h"
@@ -314,7 +314,9 @@ void vertical_context_row(const ContextJob & job, int i, const float * h0, const
     const auto * t1 = reinterpret_cast<const Vector<float> *>(h1);
     const size_t first_pixel = static_cast<size_t>(i) * a.output_width;
 
-    if (a.feature != nullptr && a.feature_channels == 64 && a.channels == 32 && a.output_channels == 128) {
+    // whole pixels at vector boundaries: plain stores (a masked or unaligned store to DDR is a slow partial-line write)
+    const bool aligned = reinterpret_cast<uintptr_t>(a.output) % 128 == 0;
+    if (aligned && a.feature != nullptr && a.feature_channels == 64 && a.channels == 32 && a.output_channels == 128) {
         const Mask first_half = Mask::first_bytes(64);
         for (int j = 0; j < a.output_width; j++) {
             const Vector<int32_t> words = context_words(t0[j], t1[j], b0, b1, job.R[0], job.Zq[0]);
@@ -323,12 +325,12 @@ void vertical_context_row(const ContextJob & job, int i, const float * h0, const
                 pack_to_uint8_saturating(reinterpret<int16_t>(zero), pack_to_int16_saturating(zero, words));
             const size_t pixel = first_pixel + j;
             const Vector<uint8_t> feature = hvx::load_unaligned(a.feature + pixel * 64);
-            store_unaligned(a.output + pixel * 128, select(first_half, feature, rotate_right_bytes(codes, 64)));
+            hvx::store(a.output + pixel * 128, select(first_half, feature, rotate_right_bytes(codes, 64)));
         }
         return;
     }
 
-    if (a.feature == nullptr && a.channels % 128 == 0 && a.feature_channels % 128 == 0 && tail == 0) {
+    if (aligned && a.feature == nullptr && a.channels % 128 == 0 && a.feature_channels % 128 == 0 && tail == 0) {
         for (int j = 0; j < a.output_width; j++) {
             const size_t pixel = first_pixel + j;
             uint8_t * out = a.output + pixel * a.output_channels + a.feature_channels;
@@ -341,8 +343,8 @@ void vertical_context_row(const ContextJob & job, int i, const float * h0, const
                     const int g = 4 * v + k;
                     words[k] = context_words(u0[g], u1[g], b0, b1, job.R[g], job.Zq[g]);
                 }
-                store_unaligned(out + 128 * v, pack_to_uint8_saturating(pack_to_int16_saturating(words[3], words[2]),
-                                                                        pack_to_int16_saturating(words[1], words[0])));
+                hvx::store(out + 128 * v, pack_to_uint8_saturating(pack_to_int16_saturating(words[3], words[2]),
+                                                                   pack_to_int16_saturating(words[1], words[0])));
             }
         }
         return;
@@ -647,141 +649,207 @@ runtime::Status copy_logits(runtime::Session & session, const float * deltas, in
     return runtime::parallel_for(session, runtime::kHvxThreads, items, copy_logit_block, &job);
 }
 
-constexpr int kMaximumColumns = 512;
+// ---- the int8 convolutions (kernels/convolution_int8.h): 3 x 3 padded with the input's zero point, or 1 x 1, into
+// uint8 maps (`output_channels` apart, the stream's m and b) or fp32 rows (`row_columns` of each row, `row_stride`
+// apart; the stream's S and B)
 
-runtime::Status run_convolution(runtime::Session & session, const convolution_int8::Arguments & arguments) {
-    if (arguments.N <= kMaximumColumns) return kernels::convolution_int8::run(session, arguments);
+struct ConvolutionArguments {
+    const uint8_t * input;
+    int height;
+    int width;
+    const uint8_t * weights;
+    int zero_point;
+    uint8_t * output;
+    int output_channels;
+    float * rows;
+    int row_stride;
+    int row_columns;
+    int first_unit;
+    kernels::fetch::Lanes * lanes;  // set by the kernel (1x1 inputs by DMA)
+    uint8_t * pool;
+};
 
-    if (arguments.output_form != convolution_int8::OutputForm::kUint8Maps || arguments.pool || arguments.N % 128 != 0 ||
-        arguments.uint8_outputs[1] != nullptr || arguments.N > arguments.uint8_output_channels) {
-        return std::unexpected(runtime::Error::kBadParameter);
+template <int kChannels, int kTaps, int kColumns, int kRowBlocks>
+struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRowBlocks> {
+    using Arguments = ConvolutionArguments;
+    static const uint8_t * input(const Arguments & a) { return a.input; }
+    static int height(const Arguments & a) { return a.height; }
+    static int width(const Arguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const Arguments & a, int) {
+        return Vector<uint8_t>::splat(static_cast<uint8_t>(a.zero_point));
     }
+    static int first_unit(const Arguments & a) { return a.first_unit; }
+    static const uint8_t * stream(const Arguments & a) { return a.weights; }
+    static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
+    static int map_stride(const Arguments & a) { return a.output_channels; }
+    static float * rows(const Arguments & a) { return a.rows; }
+    static int row_stride(const Arguments & a) { return a.row_stride; }
+    static int row_columns(const Arguments & a) { return a.row_columns; }
+};
 
-    const int K = arguments.channels == 1 ? 32 : arguments.channels * arguments.taps;
-    const size_t block_bytes = kernels::convolution_int8::weight_stream_bytes(K, 32);
-    for (int first = 0; first < arguments.N; first += kMaximumColumns) {
-        convolution_int8::Arguments chunk = arguments;
-        chunk.N = arguments.N - first < kMaximumColumns ? arguments.N - first : kMaximumColumns;
-        chunk.weights = arguments.weights + static_cast<size_t>(first / 32) * block_bytes;
-        chunk.uint8_outputs[0] = arguments.uint8_outputs[0] + first;
-        const runtime::Status status = kernels::convolution_int8::run(session, chunk);
-        if (!status) return status;
-    }
-    return {};
+// The row blocks of a unit: its activation tiles within a quarter of VTCM's working room.
+template <int kChannels, int kTaps>
+constexpr int kBlocksOf = kChannels * kTaps / 32 >= 144  ? 1
+                          : kChannels * kTaps / 32 >= 64 ? 2
+                                                         : 4;
+
+template <int kChannels, int kTaps, int kColumns>
+using LayerOf = Layer<kChannels, kTaps, kColumns, kBlocksOf<kChannels, kTaps>>;
+
+template <class L>
+runtime::Status codes(runtime::Session & session, const uint8_t * weights, const uint8_t * input, int height, int width,
+                      int zero_point, uint8_t * output, int output_channels) {
+    const ConvolutionArguments a{input, height, width, weights, zero_point, output, output_channels, nullptr, 0, 0, 0};
+    return convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
 }
 
+template <class L>
+runtime::Status float_rows(runtime::Session & session, const uint8_t * weights, const uint8_t * input, int height,
+                           int width, float * rows, int row_stride, int row_columns) {
+    const ConvolutionArguments a{input, height, width, weights, 0, nullptr, 0, rows, row_stride, row_columns, 0};
+    return convolution_int8::run_rows<L>(session, a);
+}
+
+template <int kChannels, int kColumns>
 runtime::Status pointwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input, int height,
-                          int width, int channels, int columns, uint8_t * output, int output_channels,
-                          float * rows = nullptr, int rows_columns = 0) {
-    convolution_int8::Arguments a;
-    a.input = input;
-    a.height = height;
-    a.width = width;
-    a.channels = channels;
-    a.taps = 1;
-    a.weights = weights.part<uint8_t>(convolution_part::kWeights);
-    a.N = columns;
-
-    if (rows != nullptr) {
-        a.output_form = convolution_int8::OutputForm::kRowsF32;
-        a.rows_f32 = rows;
-        a.rows_f32_columns = rows_columns;
-    } else {
-        a.uint8_outputs[0] = output;
-        a.uint8_output_channels = output_channels;
-    }
-    return run_convolution(session, a);
+                          int width, uint8_t * output, int output_channels) {
+    return codes<LayerOf<kChannels, 1, kColumns>>(session, weights.part<uint8_t>(convolution_part::kWeights), input,
+                                                  height, width, 0, output, output_channels);
 }
 
+template <int kChannels, int kColumns>
+runtime::Status pointwise_rows(runtime::Session & session, const LayerWeights & weights, const uint8_t * input,
+                               int height, int width, float * rows, int row_columns) {
+    return float_rows<LayerOf<kChannels, 1, kColumns>>(session, weights.part<uint8_t>(convolution_part::kWeights),
+                                                       input, height, width, rows, row_columns, row_columns);
+}
+
+template <int kChannels>
 runtime::Status depthwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input,
-                          int input_stride, int height, int width, int channels, uint8_t * output) {
-    kernels::depthwise_int8::Arguments a;
-    a.input = input;
-    a.height = height;
-    a.width = width;
-    a.channels = channels;
-    a.weights = weights.part<int8_t>(depthwise_part::kWeights);
-    a.initial = weights.part<int32_t>(depthwise_part::kInitial);
-    a.output_multipliers = weights.part<float>(depthwise_part::kMultipliers);
-    a.output_biases = weights.part<float>(depthwise_part::kBiases);
-    a.zero_points = weights.part<uint8_t>(depthwise_part::kZeroPoints);
-    a.output = output;
-    a.input_stride = input_stride;
-    return kernels::depthwise_int8::run(session, a);
+                          int input_stride, int height, int width, uint8_t * output) {
+    const runtime::HeapObject<kernels::depthwise_int8::Prepared<kChannels>> prepared =
+        runtime::allocate_object<kernels::depthwise_int8::Prepared<kChannels>>(128);
+    if (!prepared) return std::unexpected(runtime::Error::kNoMemory);
+    const kernels::depthwise_int8::Layer layer{
+        weights.part<int8_t>(depthwise_part::kWeights), weights.part<int32_t>(depthwise_part::kInitial),
+        weights.part<float>(depthwise_part::kMultipliers), weights.part<float>(depthwise_part::kBiases),
+        weights.part<uint8_t>(depthwise_part::kZeroPoints)};
+    return kernels::depthwise_int8::run<kChannels>(session, layer, input, height, width, input_stride, output,
+                                                   prepared.get());
 }
 
-// Adds the times of block1, the hidden blocks and the out layers to statistics[0], [1] and [2] (consecutive loma::stat
-// entries), and that of the hidden blocks' depthwise layers (part of the hidden blocks) to *depthwise_statistic.
+// A refiner of kInput input channels, kHidden hidden ones, out.context's kContext columns (0: none) and out.deltas'
+// kDeltas (0: none; kLogit: written as rows of 8). Adds the times of block1, the hidden blocks and the out layers to
+// statistics[0], [1] and [2] (consecutive loma::stat entries), and that of the hidden blocks' depthwise layers (part of
+// the hidden blocks) to *depthwise_statistic.
+template <int kInput, int kHidden, int kContext, int kDeltas, bool kLogit>
 runtime::Status run_refiner(runtime::Session & session, const RefinerArguments & arguments, int32_t * statistics,
                             int32_t * depthwise_statistic) {
-    const bool wide = arguments.hidden >= 128;
-    const int both = 2 * arguments.hidden;
+    constexpr bool kWide = kHidden >= 128;
+    constexpr int kBoth = 2 * kHidden;
     runtime::Result<LayerWeights> weights;
     runtime::StageTimer timer(statistics);
+    const RefinerBuffers & b = arguments.buffers;
+    const int height = arguments.height;
+    const int width = arguments.width;
 
     weights = tensor(session, arguments.references, refiner_part::kBlock1Conv1);
     if (!weights) return std::unexpected(weights.error());
     runtime::Status status =
-        pointwise(session, *weights, arguments.input, arguments.height, arguments.width, arguments.input_channels,
-                  arguments.hidden, arguments.buffers.middle, arguments.hidden);
+        pointwise<kInput, kHidden>(session, *weights, arguments.input, height, width, b.middle, kHidden);
     if (!status) return status;
     weights = tensor(session, arguments.references, refiner_part::kBlock1Conv2);
     if (!weights) return std::unexpected(weights.error());
-    uint8_t * x0 = wide ? arguments.buffers.x_and_x0 + arguments.hidden : arguments.buffers.x0;
-    status = pointwise(session, *weights, arguments.buffers.middle, arguments.height, arguments.width, arguments.hidden,
-                       arguments.hidden, x0, wide ? both : arguments.hidden);
+    uint8_t * x0 = kWide ? b.x_and_x0 + kHidden : b.x0;
+    status = pointwise<kHidden, kHidden>(session, *weights, b.middle, height, width, x0, kWide ? kBoth : kHidden);
     if (!status) return status;
     timer.lap(0);
 
     const uint8_t * block_input = x0;
-    int block_input_stride = wide ? both : arguments.hidden;
+    int block_input_stride = kWide ? kBoth : kHidden;
     for (int block = 0; block < arguments.hidden_blocks; block++) {
         weights = tensor(session, arguments.references, refiner_part::depthwise(block));
         if (!weights) return std::unexpected(weights.error());
         runtime::StageTimer depthwise_timer(depthwise_statistic);
-        status = depthwise(session, *weights, block_input, block_input_stride, arguments.height, arguments.width,
-                           arguments.hidden, arguments.buffers.middle);
+        status = depthwise<kHidden>(session, *weights, block_input, block_input_stride, height, width, b.middle);
         if (!status) return status;
         depthwise_timer.lap(0);
 
         const bool last = block + 1 == arguments.hidden_blocks;
-        uint8_t * output = last && wide     ? arguments.buffers.x_and_x0
-                           : block % 2 == 0 ? arguments.buffers.hidden_a
-                                            : arguments.buffers.hidden_b;
+        uint8_t * output = last && kWide ? b.x_and_x0 : block % 2 == 0 ? b.hidden_a : b.hidden_b;
         weights = tensor(session, arguments.references, refiner_part::pointwise(block));
         if (!weights) return std::unexpected(weights.error());
-        status = pointwise(session, *weights, arguments.buffers.middle, arguments.height, arguments.width,
-                           arguments.hidden, arguments.hidden, output, last && wide ? both : arguments.hidden);
+        status = pointwise<kHidden, kHidden>(session, *weights, b.middle, height, width, output,
+                                             last && kWide ? kBoth : kHidden);
         if (!status) return status;
         block_input = output;
-        block_input_stride = arguments.hidden;
+        block_input_stride = kHidden;
     }
 
-    const int pixels = arguments.height * arguments.width;
-    if (!wide) {
-        status = concatenate(session, block_input, arguments.hidden, x0, arguments.hidden, pixels,
-                             arguments.buffers.x_and_x0, both);
+    const int pixels = height * width;
+    if (!kWide) {
+        status = concatenate(session, block_input, kHidden, x0, kHidden, pixels, b.x_and_x0, kBoth);
         if (!status) return status;
     }
     timer.lap(1);
 
-    const bool with_context = arguments.context_columns > 0;
-    if (with_context) {
+    if constexpr (kContext > 0) {
         weights = tensor(session, arguments.references, refiner_part::context(arguments.hidden_blocks));
         if (!weights) return std::unexpected(weights.error());
-        status = pointwise(session, *weights, arguments.buffers.x_and_x0, arguments.height, arguments.width, both,
-                           arguments.context_columns, nullptr, 0, arguments.context_rows);
+        status = pointwise_rows<kBoth, kContext>(session, *weights, b.x_and_x0, height, width, arguments.context_rows,
+                                                 kContext);
         if (!status) return status;
     }
-    if (arguments.delta_columns > 0) {
-        weights = tensor(session, arguments.references, refiner_part::deltas(arguments.hidden_blocks, with_context));
+    if constexpr (kDeltas > 0) {
+        weights = tensor(session, arguments.references, refiner_part::deltas(arguments.hidden_blocks, kContext > 0));
         if (!weights) return std::unexpected(weights.error());
-        status = pointwise(session, *weights, arguments.buffers.x_and_x0, arguments.height, arguments.width, both,
-                           arguments.delta_columns, nullptr, 0, arguments.delta_rows, arguments.logit ? 8 : 0);
+        const ConvolutionArguments a{b.x_and_x0,
+                                     height,
+                                     width,
+                                     weights->part<uint8_t>(convolution_part::kWeights),
+                                     0,
+                                     nullptr,
+                                     0,
+                                     arguments.delta_rows,
+                                     kLogit ? 8 : kDeltas,
+                                     kLogit ? 8 : kDeltas,
+                                     0};
+        status = convolution_int8::run_rows<LayerOf<kBoth, 1, kDeltas>>(session, a);
         if (!status) return status;
     }
     timer.lap(2);
     return {};
+}
+
+// The refiner of the arguments' shape (the detector's and the descriptor's scales).
+runtime::Status run_refiner(runtime::Session & session, const RefinerArguments & r, int32_t * statistics,
+                            int32_t * depthwise_statistic) {
+    const auto shape = [&](int input, int hidden, int context, int deltas, bool logit) {
+        return r.input_channels == input && r.hidden == hidden && r.context_columns == context &&
+               r.delta_columns == deltas && r.logit == logit;
+    };
+    if (shape(512, 512, 256, 32, true))
+        return run_refiner<512, 512, 256, 32, true>(session, r, statistics, depthwise_statistic);
+    if (shape(512, 256, 128, 32, true))
+        return run_refiner<512, 256, 128, 32, true>(session, r, statistics, depthwise_statistic);
+    if (shape(256, 64, 32, 32, true))
+        return run_refiner<256, 64, 32, 32, true>(session, r, statistics, depthwise_statistic);
+    if (shape(128, 32, 0, 32, true))
+        return run_refiner<128, 32, 0, 32, true>(session, r, statistics, depthwise_statistic);
+    if (shape(1024, 768, 512, 256, false)) {
+        return run_refiner<1024, 768, 512, 256, false>(session, r, statistics, depthwise_statistic);
+    }
+    if (shape(1024, 512, 256, 256, false)) {
+        return run_refiner<1024, 512, 256, 256, false>(session, r, statistics, depthwise_statistic);
+    }
+    if (shape(512, 256, 128, 256, false)) {
+        return run_refiner<512, 256, 128, 256, false>(session, r, statistics, depthwise_statistic);
+    }
+    if (shape(256, 64, 32, 0, false))
+        return run_refiner<256, 64, 32, 0, false>(session, r, statistics, depthwise_statistic);
+    if (shape(128, 32, 0, 0, false))
+        return run_refiner<128, 32, 0, 0, false>(session, r, statistics, depthwise_statistic);
+    return std::unexpected(runtime::Error::kBadParameter);
 }
 
 struct DetectorWorkspace {
@@ -818,24 +886,15 @@ runtime::Status allocate_detector_workspace(DetectorWorkspace & workspace, size_
     return {};
 }
 
-runtime::Status detector_encoder_convolution(runtime::Session & session, const int32_t * references, int layer,
-                                             const uint8_t * input, int height, int width, int channels, int zero_point,
-                                             int columns, uint8_t * output, int output_channels) {
-    const runtime::Result<LayerWeights> weights = tensor(session, references, loma::detector_encoder(layer));
+// Encoder layer `layer` (3 x 3) of kChannels -> kColumns.
+template <int kChannels, int kColumns>
+runtime::Status encoder_convolution(runtime::Session & session, const int32_t * references, int tensor_index,
+                                    const uint8_t * input, int height, int width, int zero_point, uint8_t * output,
+                                    int output_channels) {
+    const runtime::Result<LayerWeights> weights = tensor(session, references, tensor_index);
     if (!weights) return std::unexpected(weights.error());
-
-    convolution_int8::Arguments a;
-    a.input = input;
-    a.height = height;
-    a.width = width;
-    a.channels = channels;
-    a.taps = 9;
-    a.zero_point = zero_point;
-    a.weights = weights->part<uint8_t>(convolution_part::kWeights);
-    a.N = columns;
-    a.uint8_outputs[0] = output;
-    a.uint8_output_channels = output_channels;
-    return run_convolution(session, a);
+    return codes<LayerOf<kChannels, 9, kColumns>>(session, weights->part<uint8_t>(convolution_part::kWeights), input,
+                                                  height, width, zero_point, output, output_channels);
 }
 
 runtime::Status run_detector(runtime::Session & session, const int32_t * references, const uint8_t * gray, int height,
@@ -860,23 +919,24 @@ runtime::Status run_detector(runtime::Session & session, const int32_t * referen
     uint8_t * pooled = w.refiner.middle.get();
     uint8_t * e0 = w.e0.get();
 
-    status = detector_encoder_convolution(session, references, 0, gray, height, width, 1, image_zero_point, 64, e0, 64);
+    status = encoder_convolution<1, 64>(session, references, loma::detector_encoder(0), gray, height, width,
+                                        image_zero_point, e0, 64);
     if (!status) return status;
     status = max_pool(session, e0, height, width, 64, 64, pooled);
     if (!status) return status;
-    status = detector_encoder_convolution(session, references, 1, pooled, h2, w2, 64, 0, 128, in2, 256);
+    status = encoder_convolution<64, 128>(session, references, loma::detector_encoder(1), pooled, h2, w2, 0, in2, 256);
     if (!status) return status;
     status = max_pool(session, in2, h2, w2, 128, 256, pooled);
     if (!status) return status;
-    status = detector_encoder_convolution(session, references, 2, pooled, h4, w4, 128, 0, 256, e2, 256);
+    status = encoder_convolution<128, 256>(session, references, loma::detector_encoder(2), pooled, h4, w4, 0, e2, 256);
     if (!status) return status;
-    status = detector_encoder_convolution(session, references, 3, e2, h4, w4, 256, 0, 256, in4, 512);
+    status = encoder_convolution<256, 256>(session, references, loma::detector_encoder(3), e2, h4, w4, 0, in4, 512);
     if (!status) return status;
     status = max_pool(session, in4, h4, w4, 256, 512, pooled);
     if (!status) return status;
-    status = detector_encoder_convolution(session, references, 4, pooled, h8, w8, 256, 0, 512, e4, 512);
+    status = encoder_convolution<256, 512>(session, references, loma::detector_encoder(4), pooled, h8, w8, 0, e4, 512);
     if (!status) return status;
-    status = detector_encoder_convolution(session, references, 5, e4, h8, w8, 512, 0, 512, e5, 512);
+    status = encoder_convolution<512, 512>(session, references, loma::detector_encoder(5), e4, h8, w8, 0, e5, 512);
     if (!status) return status;
     encoder_timer.lap(stat::kDetectorEncoderMicroseconds);
 
@@ -1448,25 +1508,6 @@ runtime::Status allocate_descriptor_workspace(DescriptorWorkspace & workspace, s
     return {};
 }
 
-runtime::Status descriptor_encoder_convolution(runtime::Session & session, const int32_t * references, int layer,
-                                               const uint8_t * input, int height, int width, int channels, int columns,
-                                               uint8_t * output, int output_channels) {
-    const runtime::Result<LayerWeights> weights = tensor(session, references, loma::descriptor_encoder(layer));
-    if (!weights) return std::unexpected(weights.error());
-
-    convolution_int8::Arguments a;
-    a.input = input;
-    a.height = height;
-    a.width = width;
-    a.channels = channels;
-    a.taps = 9;
-    a.weights = weights->part<uint8_t>(convolution_part::kWeights);
-    a.N = columns;
-    a.uint8_outputs[0] = output;
-    a.uint8_output_channels = output_channels;
-    return run_convolution(session, a);
-}
-
 struct Sample {
     int corners[kCorners];
     float weights[kCorners];
@@ -1569,17 +1610,16 @@ runtime::Status sparse_deltas(runtime::Session & session, const DescriptorWorksp
     const runtime::Status gathered = runtime::parallel_for(session, runtime::kHvxThreads, items, gather_rows, &gather);
     if (!gathered) return gathered;
 
-    convolution_int8::Arguments a;
-    a.input = workspace.gathered.get();
-    a.height = items;
-    a.width = kGatherWidth;
-    a.channels = channels;
-    a.taps = 1;
-    a.weights = weights->part<uint8_t>(convolution_part::kWeights);
-    a.N = kDimensions;
-    a.output_form = convolution_int8::OutputForm::kRowsF32;
-    a.rows_f32 = rows;
-    return run_convolution(session, a);
+    const uint8_t * stream = weights->part<uint8_t>(convolution_part::kWeights);
+    if (channels == 128) {
+        return float_rows<LayerOf<128, 1, kDimensions>>(session, stream, workspace.gathered.get(), items, kGatherWidth,
+                                                        rows, kDimensions, kDimensions);
+    }
+    if (channels == 64) {
+        return float_rows<LayerOf<64, 1, kDimensions>>(session, stream, workspace.gathered.get(), items, kGatherWidth,
+                                                       rows, kDimensions, kDimensions);
+    }
+    return std::unexpected(runtime::Error::kBadParameter);
 }
 
 // Per keypoint, F1 = upsampled F2 + D1 at its corners, from F2 = upsampled F4 + D2 at their 1/2 pixels; the corners
@@ -1724,35 +1764,40 @@ runtime::Status run_descriptor(runtime::Session & session, const int32_t * refer
     uint8_t * pooled = w.refiner.middle.get();
     uint8_t * f1 = w.f1.get();
 
-    status = descriptor_encoder_convolution(session, references, 0, gray, height, width, 1, 64, e0, 64);
+    status =
+        encoder_convolution<1, 64>(session, references, loma::descriptor_encoder(0), gray, height, width, 0, e0, 64);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 1, e0, height, width, 64, 64, f1, 64);
+    status =
+        encoder_convolution<64, 64>(session, references, loma::descriptor_encoder(1), e0, height, width, 0, f1, 64);
     if (!status) return status;
     status = max_pool(session, f1, height, width, 64, 64, pooled);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 2, pooled, h2, w2, 64, 128, t2, 128);
+    status = encoder_convolution<64, 128>(session, references, loma::descriptor_encoder(2), pooled, h2, w2, 0, t2, 128);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 3, t2, h2, w2, 128, 128, in2, 256);
+    status = encoder_convolution<128, 128>(session, references, loma::descriptor_encoder(3), t2, h2, w2, 0, in2, 256);
     if (!status) return status;
     status = max_pool(session, in2, h2, w2, 128, 256, pooled);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 4, pooled, h4, w4, 128, 256, t4a, 256);
+    status =
+        encoder_convolution<128, 256>(session, references, loma::descriptor_encoder(4), pooled, h4, w4, 0, t4a, 256);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 5, t4a, h4, w4, 256, 256, t4b, 256);
+    status = encoder_convolution<256, 256>(session, references, loma::descriptor_encoder(5), t4a, h4, w4, 0, t4b, 256);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 6, t4b, h4, w4, 256, 256, t4a, 256);
+    status = encoder_convolution<256, 256>(session, references, loma::descriptor_encoder(6), t4b, h4, w4, 0, t4a, 256);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 7, t4a, h4, w4, 256, 256, in4, 512);
+    status = encoder_convolution<256, 256>(session, references, loma::descriptor_encoder(7), t4a, h4, w4, 0, in4, 512);
     if (!status) return status;
     status = max_pool(session, in4, h4, w4, 256, 512, pooled);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 8, pooled, h8, w8, 256, 512, t8a, 512);
+    status =
+        encoder_convolution<256, 512>(session, references, loma::descriptor_encoder(8), pooled, h8, w8, 0, t8a, 512);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 9, t8a, h8, w8, 512, 512, t8b, 512);
+    status = encoder_convolution<512, 512>(session, references, loma::descriptor_encoder(9), t8a, h8, w8, 0, t8b, 512);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 10, t8b, h8, w8, 512, 512, t8a, 512);
+    status = encoder_convolution<512, 512>(session, references, loma::descriptor_encoder(10), t8b, h8, w8, 0, t8a, 512);
     if (!status) return status;
-    status = descriptor_encoder_convolution(session, references, 11, t8a, h8, w8, 512, 512, in8, 1024);
+    status =
+        encoder_convolution<512, 512>(session, references, loma::descriptor_encoder(11), t8a, h8, w8, 0, in8, 1024);
     if (!status) return status;
     encoder_timer.lap(stat::kDescriptorEncoderMicroseconds);
 

@@ -4,20 +4,21 @@
 //            the stream (its inputs of the last three tokens kept in the state)
 //   decay    exp(-exp(A_log[h]) * softplus(f_proj(x) + dt_bias)); beta = sigmoid(b_proj(x))
 //   q, k     per head / sqrt(sum x^2 + 1e-6); q times 1 / 8
-//   o        the gated delta rule (kernels::gated_delta_rule), its state the stream's
+//   o        the gated delta rule (kernels/gated_delta_rule.h), its state the stream's
 //   output   o_proj(RMSNorm(o; 1e-5) * o_norm.weight * sigmoid(g_proj(x))) per head
 // The tokens go in chunks of a frame's tokens; the projections q / k / v are one W8A8 GEMM on norm1's fp16 output
-// (times its inverse smoothing vector), f_proj / g_proj / b_proj fp16 GEMMs on the same rows.
+// (times its inverse smoothing vector), f_proj / g_proj / b_proj fp16 GEMMs (kernels/conv_fp16.h 1 x 1) on the same
+// rows.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/gated_delta_rule/gated_delta_rule.h"
-#include "dsp/kernels/gemm_fp16/gemm_fp16.h"
-#include "dsp/kernels/gemm_w8a8/gemm_w8a8.h"
-#include "dsp/kernels/layer_norm/layer_norm.h"
+#include "dsp/kernels/conv_fp16.h"
+#include "dsp/kernels/gated_delta_rule.h"
+#include "dsp/kernels/layer_norm.h"
+#include "dsp/kernels/w8a8.h"
 #include "dsp/models/horizonstream/state.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
@@ -30,8 +31,7 @@ namespace {
 
 namespace kda_part = protocol::horizonstream::kda_part;
 namespace frames_stat = protocol::horizonstream::frames_stat;
-namespace gemm = kernels::gemm_w8a8;
-namespace gemm_fp16 = kernels::gemm_fp16;
+namespace conv = kernels::conv_fp16;
 using hvx::Vector;
 using vector_math::exponential;
 using vector_math::sigmoid;
@@ -133,12 +133,9 @@ void output_token(void * context, int t, int) {
     const auto * gamma = hvx::vectors(job->norm_gamma);
     auto * out = hvx::vectors(b.output.get() + static_cast<size_t>(t) * kHidden);
     for (int h = 0; h < kHeads; h++) {
-        const Vector<float> a = o[2 * h];
-        const Vector<float> c = o[2 * h + 1];
-        const Vector<float> mean_square = vector_math::sum_to_all_lanes(a * a + c * c) * (1.0f / kHeadDimensions);
-        const Vector<float> inverse = vector_math::precise_reciprocal_square_root(mean_square + 1e-5f);
-        out[h] = to_float16(a * inverse * gamma[0] * sigmoid(gate[2 * h]),
-                            c * inverse * gamma[1] * sigmoid(gate[2 * h + 1]));
+        Vector<float> y[2];
+        kernels::layer_norm::rms_normalize_row<2>(o + 2 * h, y, gamma, 1e-5f);
+        out[h] = to_float16(y[0] * sigmoid(gate[2 * h]), y[1] * sigmoid(gate[2 * h + 1]));
     }
 }
 
@@ -154,64 +151,61 @@ void convert_low_rank(void * context, int t, int) {
     hvx::vectors(b.low_rank_f16[1].get() + static_cast<size_t>(t) * kLowRank)[0] = to_float16(row[2], row[3]);
 }
 
-runtime::Status gemm_f16(runtime::Session & session, const _Float16 * input, int row_stride, int M, int K, int N,
-                         const uint8_t * weights, float * out) {
-    gemm_fp16::Arguments call;
-    call.input_rows = input;
-    call.row_stride = row_stride;
-    call.weights = weights;
-    call.M = M;
-    call.K = K;
-    call.N = N;
-    call.output_form = gemm_fp16::OutputForm::kRowsF32Activation;
-    call.rows_f32 = out;
-    return gemm_fp16::run(session, call);
+struct NormJob {
+    const float * x;  // the chunk's rows
+    int rows;
+    const float * gamma;
+    const float * beta;
+    _Float16 * out;
+};
+
+// LayerNorm (two passes, as kernels/layer_norm.h) of a quad of the chunk's rows into fp16 (a short last quad repeats
+// its last row).
+void normalize_quad(void * context, int quad, int) {
+    const auto * job = static_cast<const NormJob *>(context);
+    const Vector<float> * inputs[4];
+    Vector<_Float16> * outputs[4];
+    for (int r = 0; r < 4; r++) {
+        const int row = 4 * quad + r < job->rows ? 4 * quad + r : job->rows - 1;
+        inputs[r] = hvx::vectors(job->x + static_cast<size_t>(row) * kHidden);
+        outputs[r] = hvx::vectors(job->out + static_cast<size_t>(row) * kHidden);
+    }
+    kernels::w8a8::normalize_quad<kHidden>(inputs, hvx::vectors(job->gamma), hvx::vectors(job->beta), 1e-5f, outputs);
+}
+
+// An fp16 GEMM (kernels/conv_fp16.h, 1 x 1) of `rows` rows of kK into f32 rows of kN.
+template <int kK, int kN>
+runtime::Status gemm_f16(runtime::Session & session, const _Float16 * input, int rows, const uint8_t * weights,
+                         float * out) {
+    return conv::run<conv::Shape<kK, 1, 1, 1, kN, 4, false, true>, conv::ToF32Rows<kN>>(session, {input, 1, rows, kK},
+                                                                                        1, rows, weights, {out});
 }
 
 // One chunk of tokens [first, first + count) of w->x.
 runtime::Status run_chunk(runtime::Session & session, Buffers & b, vision_transformer::Workspace * w,
                           const LayerWeights & layer, float * state, int first, int count) {
-    kernels::layer_norm::Arguments norm;
-    norm.rows = count;
-    norm.channels = kHidden;
-    norm.input.f32 = w->x.get() + static_cast<size_t>(first) * kHidden;
-    norm.input.stride = kHidden;
-    norm.gamma = layer.part<float>(kda_part::kNorm1Gamma);
-    norm.beta = layer.part<float>(kda_part::kNorm1Beta);
-    norm.epsilon = 1e-5f;
-    norm.f16 = b.normalized.get();
-    norm.f16_stride = kHidden;
-    runtime::Status status = kernels::layer_norm::run(session, norm);
+    NormJob norm{w->x.get() + static_cast<size_t>(first) * kHidden, count, layer.part<float>(kda_part::kNorm1Gamma),
+                 layer.part<float>(kda_part::kNorm1Beta), b.normalized.get()};
+    runtime::Status status =
+        runtime::parallel_for(session, runtime::kHvxThreads, (count + 3) / 4, normalize_quad, &norm);
     if (!status) return status;
 
-    {
-        gemm::Input input;
-        input.form = gemm::InputForm::kRowsF16Scaled;
-        input.rows_f16 = b.normalized.get();
-        input.column_scale = layer.part<float>(kda_part::kQkvInverseScale);
-        input.row_stride = kHidden;
-        gemm::Output output;
-        output.form = gemm::OutputForm::kRowsF32Activation;
-        output.rows_f32 = b.projections.get() + static_cast<size_t>(kCarried) * kKdaProjections;
-        status = gemm::run(session, {.M = count,
-                                     .K = kHidden,
-                                     .N = kKdaProjections,
-                                     .weights = layer.gemm(kda_part::kQkvWeights, kda_part::kQkvScales),
-                                     .input = input,
-                                     .output = output});
-        if (!status) return status;
-    }
-    status = gemm_f16(session, b.normalized.get(), kHidden, count, kHidden, kLowRankColumns,
-                      layer.part<uint8_t>(kda_part::kLowRankWeights), b.low_rank.get());
+    status = vision_transformer::linear<kHidden, kKdaProjections, false>(
+        session, w->row_scales.get(), b.normalized.get(), count, layer.part<float>(kda_part::kQkvInverseScale),
+        {layer.part<uint8_t>(kda_part::kQkvWeights), layer.part<float>(kda_part::kQkvScales)}, nullptr,
+        b.projections.get() + static_cast<size_t>(kCarried) * kKdaProjections);
+    if (!status) return status;
+    status = gemm_f16<kHidden, kLowRankColumns>(session, b.normalized.get(), count,
+                                                layer.part<uint8_t>(kda_part::kLowRankWeights), b.low_rank.get());
     if (!status) return status;
     LowRankJob low_rank{&b};
     status = runtime::parallel_for(session, runtime::kHvxThreads, count, convert_low_rank, &low_rank);
     if (!status) return status;
-    status = gemm_f16(session, b.low_rank_f16[0].get(), kLowRank, count, kLowRank, kHidden,
-                      layer.part<uint8_t>(kda_part::kDecayWeights), b.decay.get());
+    status = gemm_f16<kLowRank, kHidden>(session, b.low_rank_f16[0].get(), count,
+                                         layer.part<uint8_t>(kda_part::kDecayWeights), b.decay.get());
     if (!status) return status;
-    status = gemm_f16(session, b.low_rank_f16[1].get(), kLowRank, count, kLowRank, kHidden,
-                      layer.part<uint8_t>(kda_part::kOutputGateWeights), b.gate.get());
+    status = gemm_f16<kLowRank, kHidden>(session, b.low_rank_f16[1].get(), count,
+                                         layer.part<uint8_t>(kda_part::kOutputGateWeights), b.gate.get());
     if (!status) return status;
 
     PrepareJob prepare{&b, layer.part<float>(kda_part::kConvolutions), layer.part<float>(kda_part::kDecayRates),
@@ -219,42 +213,18 @@ runtime::Status run_chunk(runtime::Session & session, Buffers & b, vision_transf
     status = runtime::parallel_for(session, runtime::kHvxThreads, count, prepare_token, &prepare);
     if (!status) return status;
 
-    kernels::gated_delta_rule::Arguments recurrence;
-    recurrence.tokens = count;
-    recurrence.heads = kHeads;
-    recurrence.key_dimensions = kHeadDimensions;
-    recurrence.value_dimensions = kHeadDimensions;
-    recurrence.token_stride = kHidden;
-    recurrence.key_head_stride = kHeadDimensions;
-    recurrence.value_head_stride = kHeadDimensions;
-    recurrence.q = b.q.get();
-    recurrence.k = b.k.get();
-    recurrence.v = b.v.get();
-    recurrence.decay = b.decay.get();
-    recurrence.beta = b.beta.get();
-    recurrence.state = state;
-    recurrence.o = b.o.get();
-    status = kernels::gated_delta_rule::run(session, recurrence);
+    status = kernels::gated_delta_rule::run(session, {count, kHidden, b.q.get(), b.k.get(), b.v.get(), b.decay.get(),
+                                                      b.beta.get(), kHeads, state, b.o.get()});
     if (!status) return status;
 
     OutputJob output_job{&b, layer.part<float>(kda_part::kOutputNormGamma)};
     status = runtime::parallel_for(session, runtime::kHvxThreads, count, output_token, &output_job);
     if (!status) return status;
 
-    gemm::Input input;
-    input.form = gemm::InputForm::kRowsF16Scaled;
-    input.rows_f16 = b.output.get();
-    input.column_scale = layer.part<float>(kda_part::kOutputInverseScale);
-    input.row_stride = kHidden;
-    gemm::Output output;
-    output.form = gemm::OutputForm::kRowsF32Accumulate;
-    output.rows_f32 = w->x.get() + static_cast<size_t>(first) * kHidden;
-    status = gemm::run(session, {.M = count,
-                                 .K = kHidden,
-                                 .N = kHidden,
-                                 .weights = layer.gemm(kda_part::kOutputWeights, kda_part::kOutputScales),
-                                 .input = input,
-                                 .output = output});
+    status = vision_transformer::linear<kHidden, kHidden, true>(
+        session, w->row_scales.get(), b.output.get(), count, layer.part<float>(kda_part::kOutputInverseScale),
+        {layer.part<uint8_t>(kda_part::kOutputWeights), layer.part<float>(kda_part::kOutputScales)}, nullptr,
+        w->x.get() + static_cast<size_t>(first) * kHidden);
     if (!status) return status;
 
     // the chunk's last inputs carry to the next one
@@ -283,9 +253,12 @@ runtime::Status run_kda_block(runtime::Session & session, State & state, vision_
 
     const runtime::Status mlp = vision_transformer::run_mlp(
         session, w,
-        {layer.part<float>(kda_part::kNorm2Gamma), layer.part<float>(kda_part::kNorm2Beta),
-         layer.gemm(kda_part::kFc1Weights, kda_part::kFc1Scales), layer.part<float>(kda_part::kFc1Bias),
-         layer.gemm(kda_part::kFc2Weights, kda_part::kFc2Scales), layer.part<float>(kda_part::kFc2Bias),
+        {layer.part<float>(kda_part::kNorm2Gamma),
+         layer.part<float>(kda_part::kNorm2Beta),
+         {layer.part<uint8_t>(kda_part::kFc1Weights), layer.part<float>(kda_part::kFc1Scales)},
+         layer.part<float>(kda_part::kFc1Bias),
+         {layer.part<uint8_t>(kda_part::kFc2Weights), layer.part<float>(kda_part::kFc2Scales)},
+         layer.part<float>(kda_part::kFc2Bias),
          layer.part<float>(kda_part::kFc2InverseScale)},
         1e-5f, nullptr);
     if (!mlp) return mlp;

@@ -20,8 +20,8 @@
 
 #include "dsp/hvx/reductions.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/gemm_fp16/gemm_fp16.h"
-#include "dsp/kernels/gemm_w8a8/gemm_w8a8.h"
+#include "dsp/kernels/conv_fp16.h"
+#include "dsp/kernels/layer_norm.h"
 #include "dsp/models/abot_recon/abot_recon.h"
 #include "dsp/models/abot_recon/state.h"
 #include "dsp/runtime/stage_timer.h"
@@ -39,7 +39,7 @@ namespace refiner_part = protocol::abot_recon::refiner_part;
 namespace temporal_part = protocol::abot_recon::temporal_part;
 namespace head_part = protocol::abot_recon::head_part;
 namespace head_stat = protocol::abot_recon::head_stat;
-namespace gemm = kernels::gemm_w8a8;
+namespace conv = kernels::conv_fp16;
 using hvx::Vector;
 using protocol::abot_recon::kBlockReferences;
 using protocol::abot_recon::kHeadBlocks;
@@ -67,22 +67,12 @@ runtime::Status run_head_decoder(runtime::Session & session, State & state, cons
     if (!head) return std::unexpected(head.error());
     runtime::StageTimer timer(statistics);
     {
-        gemm::Input input;
-        input.form = gemm::InputForm::kRowsF16Scaled;
-        input.rows_f16 = state.output.get();
-        input.column_scale = head->part<float>(head_part::kInputInverseScale);
-        input.row_stride = kOutputWidth;
-        gemm::Output output;
-        output.form = gemm::OutputForm::kRowsF32Activation;
-        output.rows_f32 = w.x.get();
-        output.bias = head->part<float>(head_part::kInputBias);
-        const runtime::Status status =
-            gemm::run(session, {.M = state.tokens,
-                                .K = kOutputWidth,
-                                .N = kHidden,
-                                .weights = head->gemm(head_part::kInputWeights, head_part::kInputScales),
-                                .input = input,
-                                .output = output});
+        static_assert(kOutputWidth == 2 * kHidden);
+        const runtime::Status status = vision_transformer::linear<kOutputWidth, kHidden, false>(
+            session, w.row_scales.get(), state.output.get(), state.tokens,
+            head->part<float>(head_part::kInputInverseScale),
+            {head->part<uint8_t>(head_part::kInputWeights), head->part<float>(head_part::kInputScales)},
+            head->part<float>(head_part::kInputBias), w.x.get());
         if (!status) return status;
     }
     timer.lap(head_stat::kProjectionsMicroseconds);
@@ -100,18 +90,14 @@ runtime::Status run_head_decoder(runtime::Session & session, State & state, cons
         auto * row = hvx::vectors(state.head_rows.get() + static_cast<size_t>(token) * kHidden);
         for (int k = 0; k < kHidden / 64; k++) row[k] = to_float16(x[2 * k], x[2 * k + 1]);
     }
-    kernels::gemm_fp16::Arguments projection;
-    projection.input_rows = state.head_rows.get();
-    projection.row_stride = kHidden;
-    projection.weights = head->part<uint8_t>(head_part::kOutputWeights);
-    projection.M = state.tokens;
-    projection.K = kHidden;
-    projection.N = width;
-    projection.output_form = kernels::gemm_fp16::OutputForm::kRowsF16;
-    projection.f16_groups[0] = state.head_output.get();
-    projection.f16_group_width = width;
-    projection.f16_row_stride = width;
-    const runtime::Status status = kernels::gemm_fp16::run(session, projection);
+    const conv::Pixels rows{state.head_rows.get(), 1, state.tokens, kHidden};
+    const uint8_t * weights = head->part<uint8_t>(head_part::kOutputWeights);
+    const runtime::Status status =
+        width == kHidden
+            ? conv::run<conv::Shape<kHidden, 1, 1, 1, kHidden, 4, false, true>, conv::ToRows<kHidden>>(
+                  session, rows, 1, state.tokens, weights, {state.head_output.get(), nullptr, nullptr})
+            : conv::run<conv::Shape<kHidden, 1, 1, 1, kCameraWidth, 4, false, true>, conv::ToRows<kCameraWidth>>(
+                  session, rows, 1, state.tokens, weights, {state.head_output.get(), nullptr, nullptr});
     if (!status) return status;
     output_timer.lap(head_stat::kProjectionsMicroseconds);
     return {};
@@ -124,16 +110,17 @@ runtime::Status run_head_decoder(runtime::Session & session, State & state, cons
 runtime::Status project_patches(runtime::Session & session, State & state, const int32_t * references, int channels) {
     const runtime::Result<LayerWeights> head = layer_in_model(session, references + kHeadBlocks * kBlockReferences);
     if (!head) return std::unexpected(head.error());
-    kernels::gemm_fp16::Arguments projection;
-    projection.input_rows = state.head_output.get() + static_cast<size_t>(kRegisterTokens) * kHidden;
-    projection.row_stride = kHidden;
-    projection.weights = head->part<uint8_t>(head_part::kPredictionWeights);
-    projection.M = state.patches;
-    projection.K = kHidden;
-    projection.N = padded_columns(channels);
-    projection.output_form = kernels::gemm_fp16::OutputForm::kRowsF32Activation;
-    projection.rows_f32 = state.prediction.get();
-    return kernels::gemm_fp16::run(session, projection);
+    const conv::Pixels rows{state.head_output.get() + static_cast<size_t>(kRegisterTokens) * kHidden, 1, state.patches,
+                            kHidden};
+    const uint8_t * weights = head->part<uint8_t>(head_part::kPredictionWeights);
+    constexpr int kPointColumns = (kPointChannels * kPixels + 31) / 32 * 32;
+    constexpr int kConfidenceColumns = (kPixels + 31) / 32 * 32;
+    return channels == kPointChannels ? conv::run<conv::Shape<kHidden, 1, 1, 1, kPointColumns, 4, false, true>,
+                                                  conv::ToF32Rows<kPointColumns>>(session, rows, 1, state.patches,
+                                                                                  weights, {state.prediction.get()})
+                                      : conv::run<conv::Shape<kHidden, 1, 1, 1, kConfidenceColumns, 4, false, true>,
+                                                  conv::ToF32Rows<kConfidenceColumns>>(
+                                            session, rows, 1, state.patches, weights, {state.prediction.get()});
 }
 
 struct PixelJob {
@@ -213,19 +200,10 @@ runtime::Status linear(runtime::Session & session, const float * weights, const 
                                  linear_rows, &job);
 }
 
-// LayerNorm (epsilon 1e-5) of x [n] into y.
+// LayerNorm (epsilon 1e-5) of x [n] (a multiple of 32) into y.
 void layer_norm(const float * x, const float * gamma, const float * beta, int n, float * y) {
-    double sum = 0.0;
-    double squares = 0.0;
-    for (int i = 0; i < n; i++) {
-        sum += x[i];
-        squares += static_cast<double>(x[i]) * x[i];
-    }
-    const double mean = sum / n;
-    const double variance = squares / n - mean * mean;
-    const auto inverse = static_cast<float>(1.0 / sqrt((variance > 0.0 ? variance : 0.0) + 1e-5));
-    const auto m = static_cast<float>(mean);
-    for (int i = 0; i < n; i++) y[i] = (x[i] - m) * inverse * gamma[i] + beta[i];
+    kernels::layer_norm::normalize_row(hvx::vectors(x), hvx::vectors(y), hvx::vectors(gamma), hvx::vectors(beta), 1e-5f,
+                                       n / 32);
 }
 
 // (a, b, b - a, b * a)

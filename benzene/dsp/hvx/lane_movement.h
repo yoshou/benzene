@@ -92,6 +92,17 @@ BENZENE_VECTOR_FUNCTION Vector<Lane> interleave_halves(Vector<Lane> v) {
     }
 }
 
+// The inverse: the even lanes, then the odd lanes.
+template <class Lane>
+BENZENE_VECTOR_FUNCTION Vector<Lane> deinterleave_halves(Vector<Lane> v) {
+    if constexpr (sizeof(Lane) == 2) {
+        return {Q6_Vh_vdeal_Vh(v.bits)};
+    } else {
+        static_assert(sizeof(Lane) == 1, "1- or 2-byte lanes");
+        return {Q6_Vb_vdeal_Vb(v.bits)};
+    }
+}
+
 // Byte 4i + r of out[n] = byte 32n + i of v_r (byte lanes): the four vectors interleaved lane by lane.
 template <class Lane>
 inline void interleave_four(Vector<Lane> v0, Vector<Lane> v1, Vector<Lane> v2, Vector<Lane> v3, Vector<Lane> * out) {

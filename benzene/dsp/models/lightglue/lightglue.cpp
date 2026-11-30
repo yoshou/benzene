@@ -15,8 +15,9 @@
 #include "dsp/hvx/scalar_math.h"
 #include "dsp/hvx/transpose.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/flash_attention/flash_attention.h"
-#include "dsp/kernels/gemm_fp16/gemm_fp16.h"
+#include "dsp/kernels/attention.h"
+#include "dsp/kernels/fp16_tile.h"
+#include "dsp/kernels/rows.h"
 #include "dsp/models/lightglue/layer_norm_gelu.h"
 #include "dsp/models/shared/feature_slots.h"
 #include "dsp/models/shared/layer_weights.h"
@@ -35,7 +36,6 @@ namespace {
 
 namespace part = protocol::lightglue::part;
 namespace stat = protocol::lightglue::stat;
-namespace gemm_fp16 = kernels::gemm_fp16;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
@@ -138,8 +138,8 @@ struct RotationJob {
 
 constexpr int kRotationRowsPerItem = 8;
 
-// Attention over heads of 64 dimensions; as kernels::flash_attention::Segments, the queries of segment i attend to the
-// keys of segment key_segments[i].
+// Attention over heads of 64 dimensions; the queries of segment i attend to the keys of segment key_segments[i]
+// (nullptr: its own).
 struct PreciseAttentionArguments {
     const _Float16 * queries;  // token rows [tokens][row_stride], head h's dimensions from halfword 64 h
     const _Float16 * keys;
@@ -157,9 +157,9 @@ struct BlockPipelineArguments {
     _Float16 * attention_output;  // O rows [rows][Shape::kAttentionRowStride]
     _Float16 * token_rows;        // x rows [rows][Shape::kTokenRowStride]
     int rows;                     // a multiple of 32, at most kMaximumTokens
-    // fp16 GEMM weight streams (kernels::gemm_fp16 layout): out projection (K = the O row width, N = D), FFN1 (K 2D,
-    // N 2D), FFN2 (K 2D, N D), and the next block's projections (K = the x row width, N = 32 projection_blocks) or
-    // nullptr
+    // fp16 GEMM weight streams (the fp16 weight stream, kernels/fp16_tile.h): out projection (K = the O row width, N =
+    // D), FFN1 (K 2D, N 2D), FFN2 (K 2D, N D), and the next block's projections (K = the x row width, N = 32
+    // projection_blocks) or nullptr
     const uint8_t * weights[4];
     const float * layer_norm;  // gamma [2D] | beta [2D]
     // the projections' column blocks (3D / 32 self, 2D / 32 cross), into projection_rows[block / (D / 32)] (rows of
@@ -215,8 +215,9 @@ constexpr int similarity_k_tiles() {
     return Shape::kTokenRowStride / 32;
 }
 
-// Image 1's projected descriptors d1^T as the similarity GEMM's weight stream (kernels::gemm_fp16 layout): per
-// 32-key block similarity_k_tiles() tiles (dimension pairs x keys) + an output block (scale 1, bias 0).
+// Image 1's projected descriptors d1^T as the similarity GEMM's weight stream (the fp16 weight stream,
+// kernels/fp16_tile.h): per 32-key block similarity_k_tiles() tiles (dimension pairs x keys) + an output block (scale
+// 1, bias 0).
 struct SimilarityWeightsJob {
     const _Float16 * second_image_descriptors;  // [n1p][Shape::kTokenRowStride]
     hvx::Vector<uint32_t> * stream;
@@ -795,7 +796,7 @@ struct ProjectionInputTiles : TileBuffer<PipelineTiles<Shape>::kProjectionInput>
 template <class Shape>
 struct ProjectionOutputTiles : TileBuffer<PipelineTiles<Shape>::kProjectionOutput> {};
 
-// kernels::gemm_fp16's layout: per column block, its k tiles and its output block.
+// The fp16 weight stream (kernels/fp16_tile.h): per column block, its k tiles and its output block.
 template <int kKTiles, int kColumnBlocks>
 struct PackedWeights : schedule::Weights<static_cast<size_t>(kColumnBlocks) * (kKTiles + 1) * kTileBytes> {
     static constexpr int kK = kKTiles;
@@ -1020,6 +1021,328 @@ runtime::Status run_block_pipeline(runtime::Session & session, const BlockPipeli
     }
 
     return BlockSchedule<Shape>::run(session, arguments, arguments.rows / 32, projections ? 7 : 5);
+}
+
+// ---- the projections outside the block pipeline and the similarity
+
+struct ProjectionArguments {
+    const _Float16 * input;  // rows of input_stride halfwords
+    int input_stride;
+    const uint8_t * weights;
+    _Float16 * output;  // rows of output_stride halfwords
+    int output_stride;
+    float * similarity;  // fp32 rows [n0p][columns]
+    int columns;
+    const uint8_t * similarity_weights;  // VTCM: the second image's descriptors as a weight stream
+};
+
+template <int kColumns>
+struct ProjectionInput : TileBuffer<kColumns / 32> {};
+template <int kColumns>
+struct ProjectionOutput : TileBuffer<kColumns / 32> {};
+template <int kInput, int kOutput>
+struct ProjectionStream : PackedWeights<kInput / 32, kOutput / 32> {
+    static const uint8_t * source(const ProjectionArguments & a) { return a.weights; }
+};
+
+template <int kColumns>
+struct GatherProjectionRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const ProjectionArguments & a, schedule::Unit unit,
+                    schedule::Out<ProjectionInput<kColumns>> tiles) {
+        const _Float16 * rows = a.input + static_cast<size_t>(32 * unit.index) * a.input_stride;
+        for (int line = 0; line < 16; line++) {
+            kernels::rows::pair_to_tiles<kColumns>(rows + static_cast<size_t>(2 * line) * a.input_stride,
+                                                   rows + static_cast<size_t>(2 * line + 1) * a.input_stride,
+                                                   tiles.data, line);
+        }
+    }
+};
+
+template <int kColumns>
+struct WriteProjectionRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const ProjectionArguments & a, schedule::Unit unit,
+                    schedule::In<ProjectionOutput<kColumns>> tiles) {
+        _Float16 * rows = a.output + static_cast<size_t>(32 * unit.index) * a.output_stride;
+        for (int line = 0; line < 16; line++) {
+            kernels::rows::tiles_to_pair<kColumns>(tiles.data, line,
+                                                   rows + static_cast<size_t>(2 * line) * a.output_stride,
+                                                   rows + static_cast<size_t>(2 * line + 1) * a.output_stride);
+        }
+    }
+};
+
+template <int kInput, int kOutput>
+using ProjectionSchedule = schedule::Pipeline<
+    ProjectionArguments,
+    schedule::Chain<schedule::Stage<GatherProjectionRows<kInput>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<MatmulTile<ProjectionInput<kInput>, ProjectionStream<kInput, kOutput>,
+                                               ProjectionOutput<kOutput>>,
+                                    schedule::OnDriver<0>, schedule::Ring<3>>,
+                    schedule::Stage<WriteProjectionRows<kOutput>, schedule::OnWorkers<1>>>>;
+
+// The first block's q / k / v before any block pipeline made them: the x rows through the projection stages of the
+// block pipeline.
+template <class Shape>
+struct GatherTokenTiles {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit,
+                    schedule::Out<ProjectionInputTiles<Shape>> tiles) {
+        const _Float16 * rows = arguments.token_rows + static_cast<size_t>(32 * unit.index) * Shape::kTokenRowStride;
+        for (int line = 0; line < 16; line++) {
+            kernels::rows::pair_to_tiles<Shape::kTokenRowStride>(
+                rows + static_cast<size_t>(2 * line) * Shape::kTokenRowStride,
+                rows + static_cast<size_t>(2 * line + 1) * Shape::kTokenRowStride, tiles.data, line);
+        }
+    }
+};
+
+template <class Shape>
+using FirstProjectionSchedule = schedule::Pipeline<
+    BlockPipelineArguments,
+    schedule::Chain<schedule::Stage<GatherTokenTiles<Shape>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver<0>, schedule::Ring<3>>,
+                    schedule::Stage<ProjectionRowsTile<Shape>, schedule::OnWorkers<1>>>>;
+
+// The similarity sim = d0 d1^T (fp32): the first image's projected descriptors times the stream of the second's.
+constexpr int kSimilarityColumnBlocks = kMaximumTokens / 32;
+
+struct SimilarityOutput : TileBuffer<kSimilarityColumnBlocks> {};
+
+template <class Shape>
+struct SimilarityTile {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+
+    static void run(const ProjectionArguments & a, schedule::In<ProjectionInput<Shape::kTokenRowStride>> inputs,
+                    schedule::Out<SimilarityOutput> outputs) {
+        constexpr int kKTiles = similarity_k_tiles<Shape>();
+        hmx::clear_fp16_accumulator();
+        for (int cb = 0; cb < a.columns / 32; cb++) {
+            kernels::fp16_tile::multiply(inputs.data,
+                                         a.similarity_weights + static_cast<size_t>(cb) * (kKTiles + 1) * kTileBytes,
+                                         kKTiles, outputs.data + static_cast<size_t>(cb) * kTileVectors);
+        }
+    }
+};
+
+struct WriteSimilarity {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const ProjectionArguments & a, schedule::Unit unit, schedule::In<SimilarityOutput> outputs) {
+        for (int cb = 0; cb < a.columns / 32; cb++) {
+            const Vector<_Float16> * tile = outputs.data + static_cast<size_t>(cb) * kTileVectors;
+            for (int line = 0; line < 16; line++) {
+                const VectorPair<_Float16> rows = deinterleave(tile[line], tile[line]);
+                for (int p = 0; p < 2; p++) {
+                    const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
+                    hvx::vector_at<float>(a.similarity + row * a.columns + 32 * cb) =
+                        to_float32(p != 0 ? rows.high() : rows.low()).low();
+                }
+            }
+        }
+    }
+};
+
+template <class Shape>
+using SimilaritySchedule =
+    schedule::Pipeline<ProjectionArguments,
+                       schedule::Chain<schedule::Stage<GatherProjectionRows<Shape::kTokenRowStride>,
+                                                       schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                       schedule::Stage<SimilarityTile<Shape>, schedule::OnDriver<0>, schedule::Ring<2>>,
+                                       schedule::Stage<WriteSimilarity, schedule::OnWorkers<1>>>>;
+
+// ---- the attention: per group of heads their K and V^T tiles packed into VTCM, then every (head, query block) of the
+// group against its segment's keys
+
+struct AttentionArguments {
+    const _Float16 * queries;  // rows of Shape::kAttentionRowStride
+    const _Float16 * keys;
+    const _Float16 * values;
+    _Float16 * outputs;
+    Vector<_Float16> *
+        key_tiles;  // VTCM: per head of the group its K [key block][d tile], then its V^T [d tile][key block]
+    Vector<_Float16> * value_tiles;
+    int head;         // the group's first
+    int heads;        // in the group
+    int packed_head;  // the first head of the tiles in VTCM
+    int blocks;       // N / 32
+    bool cross;       // the queries of segment i attend to the keys of segment 1 - i
+    int first_image_tokens;
+    int second_image_first_row;
+    int second_image_tokens;
+};
+
+// A head's columns of 32 rows (stride kAttentionRowStride) transposed: tile t of its dimensions at tiles + t stride.
+template <class Shape>
+void transposed_tiles(const _Float16 * rows, Vector<_Float16> * tiles, size_t stride) {
+    constexpr int kDTiles = Shape::kHeadDimensions / 32;
+    for (int t = 0; t < kDTiles; t += 2) {
+        kernels::attention::transpose_row_block(rows + 32 * t, Shape::kAttentionRowStride, tiles + t * stride,
+                                                t + 1 < kDTiles ? tiles + (t + 1) * stride : nullptr);
+    }
+}
+
+template <class Shape>
+struct PackKeys {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr int kDTiles = Shape::kHeadDimensions / 32;
+
+    // The head's columns of the block's rows (stride kAttentionRowStride) as its kDTiles tiles.
+    static void tiles_of(const _Float16 * rows, int head, Vector<_Float16> * tiles) {
+        const _Float16 * first = rows + static_cast<size_t>(head) * Shape::kHeadStride;
+        for (int line = 0; line < 16; line++) {
+            const Vector<_Float16> * even =
+                hvx::vectors(first + static_cast<size_t>(2 * line) * Shape::kAttentionRowStride);
+            const Vector<_Float16> * odd = even + Shape::kAttentionRowStride / 64;
+            for (int v = 0; v < kDTiles / 2; v++) {
+                const VectorPair<_Float16> lines = kernels::fp16_tile::lines_of_rows(even[v], odd[v]);
+                tiles[(2 * v) * kTileVectors + line] = lines.low();
+                tiles[(2 * v + 1) * kTileVectors + line] = lines.high();
+            }
+            if constexpr (kDTiles % 2 != 0) {
+                tiles[(kDTiles - 1) * kTileVectors + line] =
+                    kernels::fp16_tile::lines_of_rows(even[kDTiles / 2], odd[kDTiles / 2]).low();
+            }
+        }
+    }
+
+    // Key block `unit` of every head of the group: its K tiles and its V^T tiles.
+    static void run(const AttentionArguments & a, schedule::Unit unit) {
+        const size_t first = 32 * static_cast<size_t>(unit.index) * Shape::kAttentionRowStride;
+        const size_t head_tiles = static_cast<size_t>(a.blocks) * kDTiles;
+        for (int h = 0; h < a.heads; h++) {
+            tiles_of(a.keys + first, a.head + h,
+                     a.key_tiles + (h * head_tiles + static_cast<size_t>(unit.index) * kDTiles) * kTileVectors);
+            transposed_tiles<Shape>(a.values + first + static_cast<size_t>(a.head + h) * Shape::kHeadStride,
+                                    a.value_tiles + (h * head_tiles + unit.index) * kTileVectors,
+                                    static_cast<size_t>(a.blocks) * kTileVectors);
+        }
+    }
+};
+
+template <class Shape>
+using PackSchedule =
+    schedule::Pipeline<AttentionArguments, schedule::Chain<schedule::Stage<PackKeys<Shape>, schedule::OnWorkers<0>>>>;
+
+// Unit u: head a.head + u / blocks, query block u % blocks; at most kKeys keys per segment.
+template <class Shape, int kKeys>
+struct AttentionLayout {
+    using Arguments = AttentionArguments;
+    static constexpr int kDTiles = Shape::kHeadDimensions / 32;
+    struct Queries : TileBuffer<kDTiles + 1> {};
+    struct Scores : TileBuffer<kKeys / 32> {};
+    struct Probabilities : TileBuffer<kKeys / 32 + 1> {};
+    struct Outputs : TileBuffer<kDTiles> {};
+    static kernels::attention::KeyRange keys(const Arguments & a, int unit) {
+        const int h = unit / a.blocks;
+        const int block = unit - h * a.blocks;
+        const int image = 32 * block >= a.second_image_first_row ? 1 : 0;
+        const int segment = a.cross ? 1 - image : image;
+        const int first_block = segment != 0 ? a.second_image_first_row / 32 : 0;
+        const int keys = segment != 0 ? a.second_image_tokens : a.first_image_tokens;
+        const size_t head_tiles = static_cast<size_t>(a.blocks) * kDTiles;
+        const size_t packed = static_cast<size_t>(a.head - a.packed_head + h);
+        return {(keys + 31) / 32, keys, packed * head_tiles + static_cast<size_t>(first_block) * kDTiles,
+                packed * head_tiles + static_cast<size_t>(first_block)};
+    }
+    static const Vector<_Float16> * key_tiles(const Arguments & a) { return a.key_tiles; }
+    static const Vector<_Float16> * value_tiles(const Arguments & a) { return a.value_tiles; }
+    static int value_stride(const Arguments & a) { return a.blocks; }
+};
+
+// The rows of unit u's head and query block.
+template <class Shape>
+inline size_t head_rows(const AttentionArguments & a, int unit) {
+    const int h = unit / a.blocks;
+    return 32 * static_cast<size_t>(unit - h * a.blocks) * Shape::kAttentionRowStride +
+           static_cast<size_t>(a.head + h) * Shape::kHeadStride;
+}
+
+template <class Shape, class Layout>
+struct HeadQueries {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr int kDTiles = Shape::kHeadDimensions / 32;
+
+    static void run(const AttentionArguments & a, schedule::Unit unit,
+                    schedule::Out<typename Layout::Queries> queries) {
+        transposed_tiles<Shape>(a.queries + head_rows<Shape>(a, unit.index), queries.data, kTileVectors);
+        kernels::attention::write_score_block(queries.data + kDTiles * kTileVectors, Shape::kHeadDimensions);
+    }
+};
+
+template <class Shape, class Layout>
+struct HeadOutputs {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr int kDTiles = Shape::kHeadDimensions / 32;
+
+    static void run(const AttentionArguments & a, schedule::Unit unit, schedule::In<typename Layout::Outputs> outputs) {
+        _Float16 * rows = a.outputs + head_rows<Shape>(a, unit.index);
+        for (int t = 0; t < kDTiles; t += 2) {
+            kernels::attention::untranspose_row_block(outputs.data + t * kTileVectors,
+                                                      t + 1 < kDTiles ? outputs.data + (t + 1) * kTileVectors : nullptr,
+                                                      rows + 32 * t, Shape::kAttentionRowStride);
+        }
+    }
+};
+
+// Segments of at most 1024 keys: score buffers deep enough for every worker to run a softmax; longer ones with two.
+template <class Shape, int kKeys>
+using AttentionSchedule = schedule::Pipeline<
+    AttentionArguments,
+    schedule::Chain<
+        schedule::Stage<HeadQueries<Shape, AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<kernels::attention::RegionScores<AttentionLayout<Shape, kKeys>>, schedule::OnDriver<0>,
+                        schedule::Ring<kKeys <= 1024   ? 6
+                                       : kKeys <= 2048 ? 4
+                                                       : 2>>,
+        schedule::Stage<kernels::attention::Softmax<AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<1>,
+                        schedule::Ring<kKeys <= 1024   ? 6
+                                       : kKeys <= 2048 ? 4
+                                                       : 2>>,
+        schedule::Stage<kernels::attention::RegionValues<AttentionLayout<Shape, kKeys>>, schedule::OnDriver<1>,
+                        schedule::Ring<2>>,
+        schedule::Stage<HeadOutputs<Shape, AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<2>>>>;
+
+// The attention of every head: the queries of segment i against the keys of its own segment (self) or of the other
+// (cross). The heads' K / V^T tiles at the top of the session's VTCM (all of them if the pipelines keep 1.25 MB below,
+// else per group), the pipelines below them; per group of heads (at most kMaximumUnits units) one run.
+template <class Shape>
+runtime::Status attend(runtime::Session & session, AttentionArguments a) {
+    constexpr int kDTiles = Shape::kHeadDimensions / 32;
+    constexpr size_t kPipelineBytes = static_cast<size_t>(5) << 18;
+    const int group =
+        schedule::kMaximumUnits / a.blocks < Shape::kHeads ? schedule::kMaximumUnits / a.blocks : Shape::kHeads;
+    const size_t head_bytes = 2 * static_cast<size_t>(a.blocks) * kDTiles * kTileBytes;
+    const bool all = Shape::kHeads * head_bytes + kPipelineBytes <= session.vtcm_bytes();
+    const int packed = all ? Shape::kHeads : group;
+    const size_t region = packed * head_bytes;
+    if (region > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
+    uint8_t * tiles = session.vtcm() + session.vtcm_bytes() - region;
+    a.key_tiles = reinterpret_cast<Vector<_Float16> *>(tiles);
+    a.value_tiles = a.key_tiles + static_cast<size_t>(packed) * a.blocks * kDTiles * kTileVectors;
+    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - region));
+    const int longest = a.first_image_tokens > a.second_image_tokens ? a.first_image_tokens : a.second_image_tokens;
+    for (int head = 0; head < Shape::kHeads; head += group) {
+        runtime::Status status;
+        if (!all || head == 0) {
+            a.head = head;
+            a.heads = packed < Shape::kHeads - head ? packed : Shape::kHeads - head;
+            a.packed_head = head;
+            status = PackSchedule<Shape>::run(below, a, a.blocks);
+            if (!status) return status;
+        }
+        a.head = head;
+        a.heads = Shape::kHeads - head < group ? Shape::kHeads - head : group;
+        status = longest <= 1024   ? AttentionSchedule<Shape, 1024>::run(below, a, a.heads * a.blocks)
+                 : longest <= 2048 ? AttentionSchedule<Shape, 2048>::run(below, a, a.heads * a.blocks)
+                                   : AttentionSchedule<Shape, kMaximumTokens>::run(below, a, a.heads * a.blocks);
+        if (!status) return status;
+    }
+    return {};
 }
 
 // The finite fp16 values in increasing order, k in [-0x7BFF, 0x7BFF].
@@ -1493,8 +1816,6 @@ struct Workspace {
     runtime::HeapArray<float> matchability_logits;
     runtime::HeapArray<_Float16> ddr_token_rows;
     runtime::HeapArray<_Float16> ddr_attention_rows;
-    runtime::HeapArray<uint8_t> packed_keys;
-    runtime::HeapArray<uint8_t> packed_values;
     runtime::HeapArray<float> ddr_similarity;  // [n0p][n1p], n0p + n1p <= kMaximumTokens
 };
 
@@ -1528,9 +1849,6 @@ runtime::Status allocate_workspace(Workspace & workspace) {
     return {};
 }
 
-constexpr size_t kPackedTileBytes = static_cast<size_t>(SuperPointLightGlue::kHeads) * (kMaximumTokens / 32) *
-                                    (SuperPointLightGlue::kHeadDimensions / 32) * 2048;
-
 runtime::Status allocate_ddr_rows(Workspace & workspace) {
     if (workspace.ddr_token_rows.get()) return {};
 
@@ -1538,14 +1856,10 @@ runtime::Status allocate_ddr_rows(Workspace & workspace) {
     const size_t row_values = kMaximumTokenRowStride;
     bool allocated = runtime::allocate(workspace.ddr_token_rows, rows * row_values);
     allocated &= runtime::allocate(workspace.ddr_attention_rows, 3 * rows * row_values);
-    allocated &= runtime::allocate(workspace.packed_keys, kPackedTileBytes, 4096);
-    allocated &= runtime::allocate(workspace.packed_values, kPackedTileBytes, 4096);
     allocated &= runtime::allocate(workspace.ddr_similarity, rows / 2 * (rows / 2));
     if (!allocated) {
         workspace.ddr_token_rows.reset();
         workspace.ddr_attention_rows.reset();
-        workspace.packed_keys.reset();
-        workspace.packed_values.reset();
         workspace.ddr_similarity.reset();
         return std::unexpected(runtime::Error::kNoMemory);
     }
@@ -1699,19 +2013,17 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     if (!status) return status;
     if constexpr (Shape::kInputProjection) {
         zero_rows(X, Shape::kTokenRowStride, 0, N, Shape::kDimensions / 64, kTokenVectors);  // columns >= D stay zero
-        gemm_fp16::Arguments projection;
-        projection.input_rows = Q;
-        projection.row_stride = Shape::kInputDimensions;
-        projection.input_in_vtcm = rows_in_vtcm;
-        projection.weights = weights.part<uint8_t>(protocol::lightglue::input_projection_reference(Shape::kLayers));
-        projection.M = N;
-        projection.K = Shape::kInputDimensions;
-        projection.N = Shape::kDimensions;
-        projection.f16_groups[0] = X;
-        projection.f16_group_width = Shape::kDimensions;
-        projection.f16_row_stride = Shape::kTokenRowStride;
-        projection.skip_cache_flush = true;
-        status = kernels::gemm_fp16::run(kernel_session, projection);
+        const ProjectionArguments projection{
+            Q,
+            Shape::kInputDimensions,
+            weights.part<uint8_t>(protocol::lightglue::input_projection_reference(Shape::kLayers)),
+            X,
+            Shape::kTokenRowStride,
+            nullptr,
+            0,
+            nullptr};
+        status =
+            ProjectionSchedule<Shape::kInputDimensions, Shape::kDimensions>::run(kernel_session, projection, N / 32);
         if (!status) return status;
         zero_rows(X, Shape::kTokenRowStride, n0, n0p, 0, kTokenVectors);  // the projection put its bias there
         zero_rows(X, Shape::kTokenRowStride, n0p + n1, N, 0, kTokenVectors);
@@ -1758,22 +2070,16 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
 
         for (int block = 0; block < 2; block++) {
             if (!projections_ready) {
-                gemm_fp16::Arguments projection;
-                projection.input_rows = X;
-                projection.row_stride = Shape::kTokenRowStride;
-                projection.input_in_vtcm = rows_in_vtcm;
-                projection.weights = block_part(weights, layer, block, part::kQkv);
-                projection.M = N;
-                projection.K = Shape::kTokenRowStride;  // whole rows: the export pads K with zero weights
-                projection.N = (block != 0 ? 2 : 3) * Shape::kDimensions;
-                projection.f16_groups[0] = Q;
-                projection.f16_groups[1] = block != 0 ? V : K;
-                projection.f16_groups[2] = V;
-                projection.f16_group_width = Shape::kDimensions;
-                projection.f16_row_stride = Shape::kAttentionRowStride;
-                projection.skip_cache_flush = true;
+                BlockPipelineArguments projection{};
+                projection.token_rows = X;
+                projection.rows = N;
+                projection.weights[3] = block_part(weights, layer, block, part::kQkv);
+                projection.projection_blocks = (block != 0 ? 2 : 3) * Shape::kTiles;
+                projection.projection_rows[0] = Q;
+                projection.projection_rows[1] = block != 0 ? V : K;
+                projection.projection_rows[2] = V;
                 runtime::StageTimer qkv_timer(arguments.statistics);
-                status = kernels::gemm_fp16::run(kernel_session, projection);
+                status = FirstProjectionSchedule<Shape>::run(kernel_session, projection, N / 32);
                 qkv_timer.lap(stat::kQkvGemmMicroseconds);
                 if (!status) return status;
             }
@@ -1785,28 +2091,14 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
                 zero_rows(rows, Shape::kAttentionRowStride, n0p + n1, N, 0, kAttentionVectors);
             }
 
-            const auto attend = [&](_Float16 * keys, const kernels::flash_attention::Segments & segments) {
-                namespace attention = kernels::flash_attention;
-                attention::Arguments call{
-                    .source = rows_in_vtcm ? attention::Source::kRowsInVtcm : attention::Source::kRows,
-                    .queries = N,
-                    .keys = N,
-                    .query_heads = Shape::kHeads,
-                    .kv_heads = Shape::kHeads,
-                    .head_dimensions = Shape::kHeadDimensions,
-                    .segments = &segments,
-                    .q = Q,
-                    .k = keys,
-                    .v = V,
-                    .o = O};
-                if (rows_in_vtcm) {
-                    call.row_layout = {Shape::kAttentionRowStride, Shape::kHeadStride};
-                } else {
-                    call.tiles = {workspace.packed_keys.get(), workspace.packed_values.get(), N / 32};
-                }
-                return attention::run(kernel_session, call);
-            };
-
+            AttentionArguments attention{};
+            attention.queries = Q;
+            attention.values = V;
+            attention.outputs = O;
+            attention.blocks = N / 32;
+            attention.first_image_tokens = n0;
+            attention.second_image_first_row = n0p;
+            attention.second_image_tokens = n1;
             if (block == 0) {
                 RotationJob rotation_job{Q, K, workspace.rotary_table.get(), N, workspace.table_rows.get()};
                 status = runtime::parallel_for(session, runtime::kHvxThreads,
@@ -1815,21 +2107,24 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
                 attention_timer.lap(stat::kHvxPassesMicroseconds);
                 if (!status) return status;
 
-                const kernels::flash_attention::Segments segments{2, first_tokens, token_counts, nullptr};
                 const PreciseAttentionArguments precise{
                     Q, K, V, O, Shape::kAttentionRowStride, Shape::kHeads, 2, first_tokens, token_counts, nullptr};
                 const runtime::Result<bool> precisely = runs_precisely<Variant<kModel>>(session, precise);
                 if (!precisely) return std::unexpected(precisely.error());
-                status = *precisely ? run_precise_attention(kernel_session, precise) : attend(K, segments);
+                attention.keys = K;
+                status = *precisely ? run_precise_attention(kernel_session, precise)
+                                    : attend<Shape>(kernel_session, attention);
             } else {
                 attention_timer.lap(stat::kHvxPassesMicroseconds);
                 const int key_segments[2] = {1, 0};
-                const kernels::flash_attention::Segments segments{2, first_tokens, token_counts, key_segments};
                 const PreciseAttentionArguments precise{
                     Q, Q, V, O, Shape::kAttentionRowStride, Shape::kHeads, 2, first_tokens, token_counts, key_segments};
                 const runtime::Result<bool> precisely = runs_precisely<Variant<kModel>>(session, precise);
                 if (!precisely) return std::unexpected(precisely.error());
-                status = *precisely ? run_precise_attention(kernel_session, precise) : attend(Q, segments);
+                attention.keys = Q;
+                attention.cross = true;
+                status = *precisely ? run_precise_attention(kernel_session, precise)
+                                    : attend<Shape>(kernel_session, attention);
             }
             attention_timer.lap(stat::kAttentionMicroseconds);
             if (!status) return status;
@@ -1951,20 +2246,17 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
         zero_rows(workspace.projected_descriptors.get(), Shape::kTokenRowStride, 0, N, Shape::kDimensions / 64,
                   kTokenVectors);
     }
-    gemm_fp16::Arguments final_projection;
-    final_projection.input_rows = X;
-    final_projection.row_stride = Shape::kTokenRowStride;
-    final_projection.input_in_vtcm = rows_in_vtcm;
-    final_projection.weights =
-        weights.part<uint8_t>(protocol::lightglue::final_projection_reference(Shape::kLayers, last_layer));
-    final_projection.M = N;
-    final_projection.K = Shape::kTokenRowStride;
-    final_projection.N = Shape::kDimensions;
-    final_projection.f16_groups[0] = workspace.projected_descriptors.get();
-    final_projection.f16_group_width = Shape::kDimensions;
-    final_projection.f16_row_stride = Shape::kTokenRowStride;
-    final_projection.skip_cache_flush = true;
-    status = kernels::gemm_fp16::run(kernel_session, final_projection);
+    const ProjectionArguments final_projection{
+        X,
+        Shape::kTokenRowStride,
+        weights.part<uint8_t>(protocol::lightglue::final_projection_reference(Shape::kLayers, last_layer)),
+        workspace.projected_descriptors.get(),
+        Shape::kTokenRowStride,
+        nullptr,
+        0,
+        nullptr};
+    status =
+        ProjectionSchedule<Shape::kTokenRowStride, Shape::kDimensions>::run(kernel_session, final_projection, N / 32);
     if (!status) return status;
 
     if constexpr (Variant<kModel>::kMatchability) {
@@ -1997,17 +2289,15 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     status =
         runtime::parallel_for(session, runtime::kHvxThreads, n1p / 32, write_similarity_weights<Shape>, &weights_job);
     if (!status) return status;
-    gemm_fp16::Arguments similarity_gemm;
-    similarity_gemm.input_rows = workspace.projected_descriptors.get();
-    similarity_gemm.row_stride = Shape::kTokenRowStride;
-    similarity_gemm.weights = similarity_weights;
-    similarity_gemm.M = n0p;
-    similarity_gemm.K = Shape::kTokenRowStride;
-    similarity_gemm.N = n1p;
-    similarity_gemm.output_form = kernels::gemm_fp16::OutputForm::kRowsF32Activation;
-    similarity_gemm.rows_f32 = similarity;
-    similarity_gemm.skip_cache_flush = true;
-    status = kernels::gemm_fp16::run(similarity_session, similarity_gemm);
+    const ProjectionArguments similarity_gemm{workspace.projected_descriptors.get(),
+                                              Shape::kTokenRowStride,
+                                              nullptr,
+                                              nullptr,
+                                              0,
+                                              similarity,
+                                              n1p,
+                                              similarity_weights};
+    status = SimilaritySchedule<Shape>::run(similarity_session, similarity_gemm, n0p / 32);
     if (!status) return status;
 
     timer.lap(stat::kFinalProjectionMicroseconds);

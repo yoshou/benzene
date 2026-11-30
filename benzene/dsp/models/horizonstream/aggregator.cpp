@@ -22,14 +22,11 @@
 #include <memory>
 #include <new>
 
-#include "dsp/hvx/reductions.h"
-#include "dsp/hvx/scalar_math.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/flash_attention/flash_attention.h"
-#include "dsp/kernels/gemm_fp16/gemm_fp16.h"
-#include "dsp/kernels/gemm_w8a8/gemm_w8a8.h"
+#include "dsp/kernels/layer_norm.h"
 #include "dsp/models/horizonstream/horizonstream.h"
 #include "dsp/models/horizonstream/state.h"
+#include "dsp/models/shared/segment_attention.h"
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
@@ -40,11 +37,9 @@
 namespace benzene::models::horizonstream {
 namespace {
 
-namespace attention = kernels::flash_attention;
 namespace block_part = protocol::horizonstream::block_part;
 namespace block_stat = protocol::block_stat;
 namespace frames_stat = protocol::horizonstream::frames_stat;
-namespace gemm = kernels::gemm_w8a8;
 namespace tail_part = protocol::horizonstream::tail_part;
 namespace vt_part = protocol::vision_transformer::block_part;
 using hvx::Vector;
@@ -54,12 +49,12 @@ using protocol::vision_transformer::BlockKind;
 
 constexpr int kDinov2Blocks = 24;
 constexpr int kDinov2Special = protocol::horizonstream::kDinov2SpecialTokens;
-using vision_transformer::kMlpChunkTokens;
 constexpr int kRopeAxes = 3;
 constexpr int kMaximumSegments = kMaximumFrames * (1 + kWindow);
 constexpr int kMaximumRanges = kMaximumSegments * (kKvCacheFrames + 3);
 constexpr int kGatePartTokens = 128;  // a gate's tokens in parts of at most this many, summed in parallel
 constexpr int kVectors = kHidden / 32;
+constexpr size_t kTileHalfwords = 1024;
 
 // The head's 3D RoPE lanes on the DSP: per half (lanes 0..31, 32..63) and lane pair (i, i + 16) its axis (0 time, 1
 // row, 2 column, -1 none) and frequency index j: 1 / 100^(2 j / kRotated[axis]). The checkout rotates the halves
@@ -108,25 +103,23 @@ struct Workspace {
     int frames;
     int tokens;
     int layout_rows;
-    vision_transformer::Workspace blocks;  // x, the input tiles, the DMA rings, the MLP's hand-over tiles
-    runtime::HeapArray<uint8_t> query_tiles;
-    runtime::HeapArray<uint8_t> key_tiles;
-    runtime::HeapArray<uint8_t> value_tiles;
-    runtime::HeapArray<_Float16> attention_output;  // [layout_rows][kHidden]
-    runtime::HeapArray<int> layout_tokens;          // layout row -> token (-1: padding)
-    runtime::HeapArray<int> token_rows;             // token -> layout row
-    runtime::HeapArray<int16_t> rope_positions;     // [layout_rows][3]
+    // x, the attention's Q^T / K / V^T tiles and output rows (attention layout), the MLP's buffers
+    vision_transformer::Workspace blocks;
+    runtime::HeapArray<int> layout_tokens;       // layout row -> token (-1: padding)
+    runtime::HeapArray<int> token_rows;          // token -> layout row
+    runtime::HeapArray<int16_t> rope_positions;  // [layout_rows][3]
     int segments;
     int segment_first[kMaximumSegments];
     int segment_tokens[kMaximumSegments];
     int range_first[kMaximumSegments];
     int range_counts[kMaximumSegments];
-    attention::KeyRange ranges[kMaximumRanges];
+    segment_attention::KeyRange ranges[kMaximumRanges];
     int gate_first[kMaximumSegments];  // the gate's tokens [first, + count) of x per segment
     int gate_count[kMaximumSegments];
     // segment s's gate tokens in parts gate_part_first[s] .. gate_part_first[s + 1] - 1 of kGatePartTokens tokens
     int gate_part_first[kMaximumSegments + 1];
     runtime::HeapArray<float> gate_sums;  // [parts][kHidden]: per part the sum of norm1's output over its tokens
+    runtime::HeapArray<float> gate_rows;  // per thread a token's norm1 output
     alignas(128) float gates[kMaximumSegments * kHeads];
     runtime::HeapArray<float> readout_frame;  // [frames][kKeptWidth]: the readout token after frame | global block 23
 };
@@ -150,28 +143,15 @@ runtime::Status allocate_workspace(Workspace * w, const State & state, int frame
     w->layout_rows = frames * state.frame_rows;
     const auto tokens = static_cast<size_t>(w->tokens);
     const auto rows = static_cast<size_t>(w->layout_rows);
-    const size_t rows64 = ((tokens > rows ? tokens : rows) + 63) / 64 * 64;
-    const size_t tile_bytes = static_cast<size_t>(kHeads) * (rows / 32) * 2 * 2048;
-    vision_transformer::Workspace & b = w->blocks;
-    b.tokens = w->tokens;
-    bool allocated =
-        runtime::allocate(b.x, tokens * kHidden) && runtime::allocate(b.input_tiles, rows64 * kHidden, 4096) &&
-        runtime::allocate(b.input_row_scales, rows64) &&
-        runtime::allocate(b.handover_tiles, static_cast<size_t>(kMlpChunkTokens) * kMlpHidden) &&
-        runtime::allocate(b.handover_row_scales, kMlpChunkTokens) &&
-        runtime::allocate(b.handover_inverse_bits, kMlpChunkTokens) &&
-        runtime::allocate(w->query_tiles, tile_bytes, 4096) && runtime::allocate(w->key_tiles, tile_bytes, 4096) &&
-        runtime::allocate(w->value_tiles, tile_bytes, 4096) && runtime::allocate(w->attention_output, rows * kHidden) &&
-        runtime::allocate(w->layout_tokens, rows) && runtime::allocate(w->token_rows, tokens) &&
-        runtime::allocate(w->rope_positions, rows * kRopeAxes) &&
-        runtime::allocate(w->gate_sums, (tokens / kGatePartTokens + kMaximumSegments) * kHidden) &&
-        runtime::allocate(w->readout_frame, static_cast<size_t>(frames) * kKeptWidth);
-    for (runtime::HeapObject<runtime::DmaRing> & ring : b.rings) {
-        ring = runtime::allocate_object<runtime::DmaRing>(64);
-        allocated = allocated && ring;
-    }
+    runtime::Status status = vision_transformer::allocate_workspace(&w->blocks, w->tokens, w->layout_rows);
+    if (!status) return status;
+    w->blocks.tokens = w->tokens;
+    const bool allocated = runtime::allocate(w->layout_tokens, rows) && runtime::allocate(w->token_rows, tokens) &&
+                           runtime::allocate(w->rope_positions, rows * kRopeAxes) &&
+                           runtime::allocate(w->gate_sums, (tokens / kGatePartTokens + kMaximumSegments) * kHidden) &&
+                           runtime::allocate(w->gate_rows, static_cast<size_t>(runtime::kHvxThreads) * kHidden) &&
+                           runtime::allocate(w->readout_frame, static_cast<size_t>(frames) * kKeptWidth);
     if (!allocated) return std::unexpected(runtime::Error::kNoMemory);
-    b.handover = {b.handover_tiles.get(), b.handover_row_scales.get(), b.handover_inverse_bits.get()};
     return {};
 }
 
@@ -285,8 +265,8 @@ void plan_gate_parts(Workspace * w, bool shared) {
     }
 }
 
-// A part's sum of norm1(x) over its tokens.
-void sum_gate_part(void * context, int part, int) {
+// A part's sum of norm1(x) over its tokens (LayerNorm as kernels/layer_norm.h).
+void sum_gate_part(void * context, int part, int thread) {
     const auto * job = static_cast<const GateJob *>(context);
     Workspace * w = job->workspace;
     int segment = 0;
@@ -296,22 +276,13 @@ void sum_gate_part(void * context, int part, int) {
     const int end = first + kGatePartTokens < end_of_segment ? first + kGatePartTokens : end_of_segment;
     const auto * gamma = hvx::vectors(job->gamma);
     const auto * beta = hvx::vectors(job->beta);
+    auto * normalized = hvx::vectors(w->gate_rows.get() + static_cast<size_t>(thread) * kHidden);
     Vector<float> sum[kVectors];
     for (int c = 0; c < kVectors; c++) sum[c] = Vector<float>::zero();
     for (int token = first; token < end; token++) {
-        const auto * x = hvx::vectors(w->blocks.x.get() + static_cast<size_t>(token) * kHidden);
-        Vector<float> s = Vector<float>::zero();
-        Vector<float> q = Vector<float>::zero();
-        for (int c = 0; c < kVectors; c++) {
-            s = s + x[c];
-            q = q + x[c] * x[c];
-        }
-        const float mean = hvx::horizontal_sum(s) * (1.0f / kHidden);
-        const float variance = hvx::horizontal_sum(q) * (1.0f / kHidden) - mean * mean;
-        const Vector<float> inverse =
-            Vector<float>::splat(hvx::reciprocal_square_root((variance > 0 ? variance : 0) + 1e-5f));
-        const Vector<float> negative = Vector<float>::splat(-mean);
-        for (int c = 0; c < kVectors; c++) sum[c] = sum[c] + ((x[c] + negative) * inverse * gamma[c] + beta[c]);
+        kernels::layer_norm::normalize_row<kVectors>(
+            hvx::vectors(w->blocks.x.get() + static_cast<size_t>(token) * kHidden), normalized, gamma, beta, 1e-5f);
+        for (int c = 0; c < kVectors; c++) sum[c] = sum[c] + normalized[c];
     }
     auto * out = hvx::vectors(w->gate_sums.get() + static_cast<size_t>(part) * kHidden);
     for (int c = 0; c < kVectors; c++) out[c] = sum[c];
@@ -362,11 +333,11 @@ void copy_value_rows(void * context, int item, int) {
     for (int h = 0; h < kHeads; h++) {
         const float gate = w->gates[h];  // the shared gate
         for (int dt = 0; dt < 2; dt++) {
-            const auto * values = reinterpret_cast<const _Float16 *>(
-                w->value_tiles.get() + ((static_cast<size_t>(h) * 2 + dt) * stride + tile) * 2048);
+            const _Float16 * values =
+                w->blocks.value_tiles.get() + ((static_cast<size_t>(h) * 2 + dt) * stride + tile) * kTileHalfwords;
             for (int key = 0; key < kPoseTokens; key++) {
-                _Float16 * out =
-                    w->attention_output.get() + static_cast<size_t>(first_row + key) * kHidden + h * 64 + dt * 32;
+                _Float16 * out = w->blocks.attention_output.get() + static_cast<size_t>(first_row + key) * kHidden +
+                                 h * 64 + dt * 32;
                 for (int d = 0; d < 32; d++) {
                     out[d] = static_cast<_Float16>(static_cast<float>(values[(d / 2) * 64 + key * 2 + d % 2]) * gate);
                 }
@@ -385,21 +356,12 @@ struct CacheJob {
 
 void copy_to_cache(void * context, int item, int) {
     const auto * job = static_cast<const CacheJob *>(context);
-    const Workspace * w = job->workspace;
     const State & state = *job->state;
     const int f = item / kHeads;
-    const int h = item % kHeads;
-    const int stride = w->layout_rows / 32;
-    const int capacity = kKvCacheFrames * state.patch_tiles;
-    const int source_tile = f * state.frame_rows / 32;
-    const int slot_tile = (state.frames_seen + f) % kKvCacheFrames * state.patch_tiles;
-    const size_t tiles = state.patch_tiles;
-    memcpy(state.cache_keys[job->layer] + (static_cast<size_t>(h) * capacity + slot_tile) * 2 * 2048,
-           w->key_tiles.get() + (static_cast<size_t>(h) * stride + source_tile) * 2 * 2048, tiles * 2 * 2048);
-    for (int dt = 0; dt < 2; dt++) {
-        memcpy(state.cache_values[job->layer] + ((static_cast<size_t>(h) * 2 + dt) * capacity + slot_tile) * 2048,
-               w->value_tiles.get() + ((static_cast<size_t>(h) * 2 + dt) * stride + source_tile) * 2048, tiles * 2048);
-    }
+    vision_transformer::copy_to_cache(job->workspace->blocks, item % kHeads, job->workspace->layout_rows / 32,
+                                      f * state.frame_rows / 32, state.patch_tiles, state.cache_keys[job->layer],
+                                      state.cache_values[job->layer], kKvCacheFrames * state.patch_tiles,
+                                      (state.frames_seen + f) % kKvCacheFrames * state.patch_tiles);
 }
 
 // --- the kept outputs
@@ -438,39 +400,11 @@ void keep_frame(void * context, int f, int) {
 runtime::Status run_block(runtime::Session & session, State & state, Workspace * w, const LayerWeights & layer,
                           bool global, bool first_chunk, int cache_layer, int32_t * statistics) {
     runtime::StageTimer timer(statistics);
-    runtime::Status status = vision_transformer::normalize(session, &w->blocks, layer.part<float>(vt_part::kNorm1Gamma),
-                                                           layer.part<float>(vt_part::kNorm1Beta), 1e-5f,
-                                                           w->layout_tokens.get(), w->layout_rows);
+    const vision_transformer::Rope rope{kRopeAxes, w->rope_positions.get(), state.rope_table.get(),
+                                        state.rope_table_positions};
+    runtime::Status status = vision_transformer::qkv(session, layer, &w->blocks, w->layout_tokens.get(), w->layout_rows,
+                                                     layer.part<float>(vt_part::kQkNorm), rope, 1e-5f);
     if (!status) return status;
-    timer.lap(block_stat::kNorm1Microseconds);
-
-    {
-        gemm::Input input;
-        input.form = gemm::InputForm::kPrequantizedTiles;
-        input.tiles = w->blocks.input_tiles.get();
-        input.tile_row_scales = w->blocks.input_row_scales.get();
-        gemm::Output output;
-        output.form = gemm::OutputForm::kAttentionTiles64;
-        output.bias = layer.part<float>(vt_part::kQkvBias);
-        output.attention_q = w->query_tiles.get();
-        output.attention_k = w->key_tiles.get();
-        output.attention_v = w->value_tiles.get();
-        output.attention_group_blocks = kHidden / 32;
-        output.attention_key_tile_stride = w->layout_rows / 32;
-        output.qk_norm_parameters = layer.part<float>(vt_part::kQkNorm);
-        output.qk_norm_epsilon = 1e-5f;
-        output.rope_positions = w->rope_positions.get();
-        output.rope_table = state.rope_table.get();
-        output.rope_table_positions = state.rope_table_positions;
-        output.rope_axes = kRopeAxes;
-        status = gemm::run(session, {.M = w->layout_rows,
-                                     .K = kHidden,
-                                     .N = 3 * kHidden,
-                                     .weights = layer.gemm(vt_part::kQkvWeights, vt_part::kQkvScales),
-                                     .input = input,
-                                     .output = output});
-        if (!status) return status;
-    }
     timer.lap(block_stat::kQkvMicroseconds);
 
     if (global) {
@@ -492,57 +426,21 @@ runtime::Status run_block(runtime::Session & session, State & state, Workspace *
     if (!status) return status;
     timer.lap(frames_stat::kGateMicroseconds);
 
-    {
-        attention::Segments segments;
-        segments.count = w->segments;
-        segments.first_tokens = w->segment_first;
-        segments.token_counts = w->segment_tokens;
-        segments.key_ranges = w->ranges;
-        segments.key_range_first = w->range_first;
-        segments.key_range_counts = w->range_counts;
-        segments.output_scales = w->gates;
-        const int capacity = kKvCacheFrames * state.patch_tiles;
-        status = attention::run(session,
-                                {.source = attention::Source::kTiles,
-                                 .queries = w->layout_rows,
-                                 .keys = w->layout_rows,
-                                 .query_heads = kHeads,
-                                 .kv_heads = kHeads,
-                                 .head_dimensions = kHeadDimensions,
-                                 .segments = &segments,
-                                 .o = w->attention_output.get(),
-                                 .tiles = {w->key_tiles.get(), w->value_tiles.get(), w->layout_rows / 32},
-                                 .query_tiles = w->query_tiles.get(),
-                                 .cache = {state.cache_keys[cache_layer], state.cache_values[cache_layer], capacity}});
+    const segment_attention::Segments segments{w->segments,     w->segment_first, w->segment_tokens, w->range_first,
+                                               w->range_counts, w->ranges,        w->gates,          nullptr};
+    status = segment_attention::attend(
+        session, &w->blocks, w->layout_rows, segments,
+        {state.cache_keys[cache_layer], state.cache_values[cache_layer], kKvCacheFrames * state.patch_tiles});
+    if (!status) return status;
+    if (global && first_chunk) {
+        SelfJob self{w, &state};
+        status = runtime::parallel_for(session, runtime::kHvxThreads, w->frames * state.window, copy_value_rows, &self);
         if (!status) return status;
-        if (global && first_chunk) {
-            SelfJob self{w, &state};
-            status =
-                runtime::parallel_for(session, runtime::kHvxThreads, w->frames * state.window, copy_value_rows, &self);
-            if (!status) return status;
-        }
     }
     timer.lap(block_stat::kAttentionMicroseconds);
 
-    {
-        gemm::Input input;
-        input.form = gemm::InputForm::kRowsF16Scaled;
-        input.rows_f16 = w->attention_output.get();
-        input.row_map = w->token_rows.get();
-        input.column_scale = layer.part<float>(vt_part::kOutputInverseScale);
-        input.row_stride = kHidden;
-        gemm::Output output;
-        output.form = gemm::OutputForm::kRowsF32Accumulate;
-        output.rows_f32 = w->blocks.x.get();
-        output.bias = layer.part<float>(vt_part::kOutputBias);
-        status = gemm::run(session, {.M = w->tokens,
-                                     .K = kHidden,
-                                     .N = kHidden,
-                                     .weights = layer.gemm(vt_part::kOutputWeights, vt_part::kOutputScales),
-                                     .input = input,
-                                     .output = output});
-        if (!status) return status;
-    }
+    status = vision_transformer::project(session, layer, &w->blocks, w->token_rows.get());
+    if (!status) return status;
     timer.lap(block_stat::kOutputMicroseconds);
 
     CacheJob cache_job{w, &state, cache_layer};

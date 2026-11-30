@@ -13,10 +13,9 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/kernels/flash_attention/flash_attention.h"
-#include "dsp/kernels/gemm_w8a8/gemm_w8a8.h"
 #include "dsp/models/abot_recon/abot_recon.h"
 #include "dsp/models/abot_recon/state.h"
+#include "dsp/models/shared/segment_attention.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
@@ -26,10 +25,8 @@
 namespace benzene::models::abot_recon {
 namespace {
 
-namespace attention = kernels::flash_attention;
 namespace block_stat = protocol::block_stat;
 namespace frame_stat = protocol::abot_recon::frame_stat;
-namespace gemm = kernels::gemm_w8a8;
 namespace tail_part = protocol::abot_recon::tail_part;
 namespace vt_part = protocol::vision_transformer::block_part;
 using protocol::abot_recon::kBlockReferences;
@@ -56,8 +53,8 @@ PairAxis pair_axis(int pair) {
     return {2, pair - 21, 22};
 }
 
-// The table entry of axis `axis` at `position` (gemm_w8a8 Output::rope_axes): the angles in double precision, as the
-// checkout's float64 tables, rounded to f32.
+// The table entry of axis `axis` at `position` (vision_transformer::Rope axes 3): the angles in double precision, as
+// the checkout's float64 tables, rounded to f32.
 void fill_rope_entry(float * entry, int axis, double position) {
     for (int half = 0; half < 2; half++) {
         float * cosines = entry + 64 * half;
@@ -95,17 +92,9 @@ struct CacheJob {
 void copy_to_cache(void * context, int head, int) {
     const auto * job = static_cast<const CacheJob *>(context);
     const State & state = *job->state;
-    const vision_transformer::Workspace & w = state.blocks;
-    const int stride = state.frame_tiles;
-    const int capacity = kKvCacheFrames * state.frame_tiles;
-    const int slot_tile = cache_row(state, state.frames_seen) / 32;
-    const size_t tiles = state.frame_tiles;
-    memcpy(state.cache_keys[job->layer] + (static_cast<size_t>(head) * capacity + slot_tile) * 2 * 2048,
-           w.key_tiles.get() + static_cast<size_t>(head) * stride * 2 * 2048, tiles * 2 * 2048);
-    for (int dt = 0; dt < 2; dt++) {
-        memcpy(state.cache_values[job->layer] + ((static_cast<size_t>(head) * 2 + dt) * capacity + slot_tile) * 2048,
-               w.value_tiles.get() + (static_cast<size_t>(head) * 2 + dt) * stride * 2048, tiles * 2048);
-    }
+    vision_transformer::copy_to_cache(state.blocks, head, state.frame_tiles, 0, state.frame_tiles,
+                                      state.cache_keys[job->layer], state.cache_values[job->layer],
+                                      kKvCacheFrames * state.frame_tiles, cache_row(state, state.frames_seen) / 32);
 }
 
 // --- the DINOv2 blocks, then the decoder's input tokens in x
@@ -155,51 +144,19 @@ runtime::Status run_block(runtime::Session & session, State & state, const Layer
     vision_transformer::Workspace & w = state.blocks;
     const int layout_rows = w.frame_layout_rows;
     runtime::StageTimer timer(statistics);
-    runtime::Status status =
-        vision_transformer::normalize(session, &w, layer.part<float>(vt_part::kNorm1Gamma),
-                                      layer.part<float>(vt_part::kNorm1Beta), 1e-6f, w.frame_rows.get(), layout_rows);
+    const vision_transformer::Rope rope =
+        form.global ? vision_transformer::Rope{kRopeAxes, state.rope_positions.get(), state.rope_table.get(),
+                                               state.rope_table_positions}
+                    : vision_transformer::Rope{2, w.frame_positions.get(), w.rope_table.get(), w.rope_positions};
+    runtime::Status status = vision_transformer::qkv(session, layer, &w, w.frame_rows.get(), layout_rows,
+                                                     form.qk_norm ? layer.part<float>(vt_part::kQkNorm) : nullptr, rope,
+                                                     1e-6f, form.gated ? state.gates.get() : nullptr);
     if (!status) return status;
-    timer.lap(block_stat::kNorm1Microseconds);
-
-    {
-        gemm::Input input;
-        input.form = gemm::InputForm::kPrequantizedTiles;
-        input.tiles = w.input_tiles.get();
-        input.tile_row_scales = w.input_row_scales.get();
-        gemm::Output output;
-        output.form = gemm::OutputForm::kAttentionTiles64;
-        output.bias = layer.part<float>(vt_part::kQkvBias);
-        output.attention_q = w.query_tiles.get();
-        output.attention_k = w.key_tiles.get();
-        output.attention_v = w.value_tiles.get();
-        output.attention_gates = form.gated ? state.gates.get() : nullptr;
-        output.attention_group_blocks = kHidden / 32;
-        output.attention_key_tile_stride = layout_rows / 32;
-        output.qk_norm_parameters = form.qk_norm ? layer.part<float>(vt_part::kQkNorm) : nullptr;
-        output.qk_norm_epsilon = 1e-5f;
-        if (form.global) {
-            output.rope_positions = state.rope_positions.get();
-            output.rope_table = state.rope_table.get();
-            output.rope_table_positions = state.rope_table_positions;
-            output.rope_axes = kRopeAxes;
-        } else {
-            output.rope_positions = w.frame_positions.get();
-            output.rope_table = w.rope_table.get();
-            output.rope_table_positions = w.rope_positions;
-        }
-        status = gemm::run(session, {.M = layout_rows,
-                                     .K = kHidden,
-                                     .N = (form.gated ? 4 : 3) * kHidden,
-                                     .weights = layer.gemm(vt_part::kQkvWeights, vt_part::kQkvScales),
-                                     .input = input,
-                                     .output = output});
-        if (!status) return status;
-    }
     timer.lap(block_stat::kQkvMicroseconds);
 
     {
         // the global block's keys: the cached frames from the oldest on, then the frame's own (the checkout's order)
-        attention::KeyRange ranges[kKvCacheFrames + 1];
+        segment_attention::KeyRange ranges[kKvCacheFrames + 1];
         int range_count = 0;
         if (form.global) {
             const int cached = state.frames_seen < kKvCacheFrames ? state.frames_seen : kKvCacheFrames;
@@ -208,53 +165,28 @@ runtime::Status run_block(runtime::Session & session, State & state, const Layer
             }
         }
         ranges[range_count++] = {0, 0, state.tokens};
-        const int first_token = 0;
+        const int first_row = 0;
         const int range_first = 0;
-        attention::Segments segments;
-        segments.count = 1;
-        segments.first_tokens = &first_token;
-        segments.token_counts = &state.tokens;
-        segments.key_ranges = ranges;
-        segments.key_range_first = &range_first;
-        segments.key_range_counts = &range_count;
-        segments.output_gates = form.gated ? state.gates.get() : nullptr;
-        const int capacity = kKvCacheFrames * state.frame_tiles;
-        attention::KeyValueTiles cache{};
-        if (form.global) cache = {state.cache_keys[form.cache_layer], state.cache_values[form.cache_layer], capacity};
-        status = attention::run(session, {.source = attention::Source::kTiles,
-                                          .queries = layout_rows,
-                                          .keys = layout_rows,
-                                          .query_heads = kHeads,
-                                          .kv_heads = kHeads,
-                                          .head_dimensions = kHeadDimensions,
-                                          .segments = &segments,
-                                          .o = w.attention_output.get(),
-                                          .tiles = {w.key_tiles.get(), w.value_tiles.get(), layout_rows / 32},
-                                          .query_tiles = w.query_tiles.get(),
-                                          .cache = cache});
+        const segment_attention::Segments segments{1,
+                                                   &first_row,
+                                                   &state.tokens,
+                                                   &range_first,
+                                                   &range_count,
+                                                   ranges,
+                                                   nullptr,
+                                                   form.gated ? state.gates.get() : nullptr};
+        segment_attention::Cache cache{};
+        if (form.global) {
+            cache = {state.cache_keys[form.cache_layer], state.cache_values[form.cache_layer],
+                     kKvCacheFrames * state.frame_tiles};
+        }
+        status = segment_attention::attend(session, &w, layout_rows, segments, cache);
         if (!status) return status;
     }
     timer.lap(block_stat::kAttentionMicroseconds);
 
-    {
-        gemm::Input input;
-        input.form = gemm::InputForm::kRowsF16Scaled;
-        input.rows_f16 = w.attention_output.get();
-        input.row_map = w.token_frame_rows.get();
-        input.column_scale = layer.part<float>(vt_part::kOutputInverseScale);
-        input.row_stride = kHidden;
-        gemm::Output output;
-        output.form = gemm::OutputForm::kRowsF32Accumulate;
-        output.rows_f32 = w.x.get();
-        output.bias = layer.part<float>(vt_part::kOutputBias);
-        status = gemm::run(session, {.M = w.tokens,
-                                     .K = kHidden,
-                                     .N = kHidden,
-                                     .weights = layer.gemm(vt_part::kOutputWeights, vt_part::kOutputScales),
-                                     .input = input,
-                                     .output = output});
-        if (!status) return status;
-    }
+    status = vision_transformer::project(session, layer, &w, w.token_frame_rows.get());
+    if (!status) return status;
     timer.lap(block_stat::kOutputMicroseconds);
 
     if (form.global) {

@@ -1,4 +1,4 @@
-"""The W8A8 GEMM (benzene/dsp/kernels/gemm_w8a8): its weight stream.
+"""The W8A8 GEMM (benzene/dsp/kernels/w8a8.h): its weight stream.
 
 Weight stream, per 32-output-column block:
   K/32 int8 weight tiles of 1 KB, byte (k/4)*128 + c*4 + k%4 (k = input index within the tile,

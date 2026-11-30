@@ -15,16 +15,18 @@
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/scalar_math.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/convolution_int8/convolution_int8.h"
+#include "dsp/kernels/convolution_int8.h"
 #include "dsp/models/shared/cell_heatmap.h"
 #include "dsp/models/shared/feature_slots.h"
 #include "dsp/models/shared/layer_weights.h"
+#include "dsp/models/shared/score_sort.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/pipeline.h"
 #include "dsp/vector_math/functions.h"
 #include "benzene/protocol.h"
 
@@ -1023,7 +1025,7 @@ void collect_candidates(void * job_pointer, int thread) {
     workspace.candidate_counts[thread] = count;
 }
 
-// Stable LSD radix sort by descending score on ~bits: the bit patterns of floats > 0 order as their values.
+// A band's candidates by descending score (models/shared/score_sort.h).
 void sort_band(void * job_pointer, int thread) {
     Workspace & workspace = *static_cast<Workspace *>(job_pointer);
     const int count = workspace.candidate_counts[thread];
@@ -1032,37 +1034,11 @@ void sort_band(void * job_pointer, int thread) {
     float * other_scores = workspace.candidate_scratch_scores[thread].get();
     int32_t * other_positions = workspace.candidate_scratch_positions[thread].get();
 
-    int histograms[4][256] = {};
-    for (int c = 0; c < count; c++) {
-        const uint32_t key = ~std::bit_cast<uint32_t>(scores[c]);
-        histograms[0][key & 255]++;
-        histograms[1][(key >> 8) & 255]++;
-        histograms[2][(key >> 16) & 255]++;
-        histograms[3][key >> 24]++;
-    }
-
-    for (int digit = 0; digit < 4 && count > 1; digit++) {
-        const int shift = 8 * digit;
-        int * histogram = histograms[digit];
-        if (histogram[(~std::bit_cast<uint32_t>(scores[0]) >> shift) & 255] == count) continue;
-
-        int offset = 0;
-        for (int d = 0; d < 256; d++) {
-            const int n = histogram[d];
-            histogram[d] = offset;
-            offset += n;
-        }
-        for (int c = 0; c < count; c++) {
-            const int slot = histogram[(~std::bit_cast<uint32_t>(scores[c]) >> shift) & 255]++;
-            other_scores[slot] = scores[c];
-            other_positions[slot] = positions[c];
-        }
-        std::swap(scores, other_scores);
-        std::swap(positions, other_positions);
-    }
-
-    workspace.sorted_scores[thread] = scores;
-    workspace.sorted_positions[thread] = positions;
+    float * sorted_scores;
+    int32_t * sorted_positions;
+    sort_descending(scores, positions, other_scores, other_positions, count, &sorted_scores, &sorted_positions);
+    workspace.sorted_scores[thread] = sorted_scores;
+    workspace.sorted_positions[thread] = sorted_positions;
 }
 
 struct DescriptorJob {
@@ -1075,13 +1051,6 @@ struct DescriptorJob {
     _Float16 * descriptors;
     const Workspace * workspace;
 };
-
-inline Vector<float> inverse_norm(Vector<float> sum) {
-    alignas(128) float lanes[32];
-    store(lanes, sum);
-    const float norm = sqrtf(lanes[0]);
-    return Vector<float>::splat(1.0f / (norm > 1e-12f ? norm : 1e-12f));
-}
 
 void normalize_cells(void * context, int item, int) {
     const auto * job = static_cast<const DescriptorJob *>(context);
@@ -1096,8 +1065,7 @@ void normalize_cells(void * context, int item, int) {
         sums = slide_down(sum, sums, 4);  // lane i: cell i after the 32
     }
 
-    // 1 / max(norm, 1e-12), F.normalize's eps
-    const Vector<float> reciprocal = min(vector_math::precise_reciprocal_square_root(sums), 1e12f);
+    const Vector<float> reciprocal = vector_math::l2_normalization_scale(sums);
     alignas(128) float scales[32];
     store(scales, reciprocal);
 
@@ -1151,52 +1119,65 @@ void sample_descriptors(void * context, int item, int) {
             sample[1] = sample[1] + row_sum[1] * weight;
         }
 
-        const Vector<float> scale =
-            inverse_norm(vector_math::sum_to_all_lanes(sample[0] * sample[0] + sample[1] * sample[1]));
+        const Vector<float> scale = vector_math::l2_normalization_scale(
+            vector_math::sum_to_all_lanes(sample[0] * sample[0] + sample[1] * sample[1]));
         const VectorPair<float> dealt = deinterleave(sample[1] * scale, sample[0] * scale);
         store_unaligned(job->descriptors + static_cast<size_t>(k) * 64,
                         to_float16_interleaved(dealt.low(), dealt.high()));
     }
 }
 
-struct Convolution {
-    int tensor;
+// A convolution call: the input map (zero_point: its padding code), the weight stream, the codes' map of kColumns
+// channels or the fp32 rows of kColumns, and the multipliers / biases replacing the stream's (nullptr: the stream's).
+struct ConvolutionArguments {
+    const uint8_t * input;
     int height;
     int width;
-    int channels;
-    int taps;
-    int stride;
+    const uint8_t * weights;
     int zero_point;
-    int N;
-    const uint8_t * input;
     uint8_t * output;
-    float * rows_f32;
+    float * rows;
+    const float * multipliers;
+    const float * biases;
+    int first_unit;
+    kernels::fetch::Lanes * lanes;  // set by the kernel (1x1 inputs by DMA)
+    uint8_t * pool;
 };
 
-runtime::Status run_convolution(runtime::Session & session, const LayerWeights & model, const Convolution & c,
-                                const float * multipliers = nullptr, const float * biases = nullptr) {
-    convolution_int8::Arguments arguments;
-    arguments.input = c.input;
-    arguments.height = c.height;
-    arguments.width = c.width;
-    arguments.channels = c.channels;
-    arguments.taps = c.taps;
-    arguments.stride = c.stride;
-    arguments.zero_point = c.zero_point;
-    arguments.weights = model.part<uint8_t>(c.tensor);
-    arguments.N = c.N;
+template <int kChannels, int kTaps, int kStride, int kColumns, int kRowBlocks>
+struct Layer : convolution_int8::Shape<kChannels, kTaps, kStride, kColumns, false, kRowBlocks> {
+    using Arguments = ConvolutionArguments;
+    static const uint8_t * input(const Arguments & a) { return a.input; }
+    static int height(const Arguments & a) { return a.height; }
+    static int width(const Arguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const Arguments & a, int) { return Vector<uint8_t>::splat(a.zero_point); }
+    static int first_unit(const Arguments & a) { return a.first_unit; }
+    static const uint8_t * stream(const Arguments & a) { return a.weights; }
+    static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
+    static int map_stride(const Arguments &) { return kColumns; }
+    static const float * multipliers(const Arguments & a) { return a.multipliers; }
+    static const float * biases(const Arguments & a) { return a.biases; }
+    static float * rows(const Arguments & a) { return a.rows; }
+    static int row_stride(const Arguments &) { return kColumns; }
+    static int row_columns(const Arguments &) { return kColumns; }
+};
 
-    if (c.output != nullptr) {
-        arguments.uint8_outputs[0] = c.output;
-        arguments.uint8_output_channels = c.N;
-        arguments.output_multipliers = multipliers;
-        arguments.output_biases = biases;
-    } else {
-        arguments.output_form = convolution_int8::OutputForm::kRowsF32;
-        arguments.rows_f32 = c.rows_f32;
-    }
+using Pointwise = Layer<64, 1, 1, 64, 1>;
 
-    return kernels::convolution_int8::run(session, arguments);
+template <class L>
+runtime::Status codes(runtime::Session & session, const LayerWeights & model, int tensor, const uint8_t * input,
+                      int height, int width, int zero_point, uint8_t * output) {
+    const ConvolutionArguments a{input,   height,  width, model.part<uint8_t>(tensor), zero_point, output, nullptr,
+                                 nullptr, nullptr, 0};
+    return convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
+}
+
+template <class L>
+runtime::Status float_rows(runtime::Session & session, const LayerWeights & model, int tensor, const uint8_t * input,
+                           int height, int width, float * rows) {
+    const ConvolutionArguments a{input,   height,  width, model.part<uint8_t>(tensor), 0, nullptr, rows,
+                                 nullptr, nullptr, 0};
+    return convolution_int8::run_rows<L>(session, a);
 }
 
 // One call at a time: the calls share the session's state.
@@ -1292,26 +1273,49 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const int h16 = height / 16;
     const int w16 = width / 16;
 
-    const Convolution backbone[] = {
-        {tensor::kBlock2Layer0, h4, w4, 32, 9, 1, 128, 32, workspace.block2_input.get(), maps[kBlock2First], nullptr},
-        {tensor::kBlock2Layer1, h4, w4, 32, 9, 1, 0, 32, maps[kBlock2First], maps[kBlock2Second], nullptr},
-        {tensor::kBlock3Layer0, h4, w4, 32, 9, 2, 0, 64, maps[kBlock2Second], maps[kBlock3First], nullptr},
-        {tensor::kBlock3Layer1, h8, w8, 64, 9, 1, 0, 64, maps[kBlock3First], maps[kBlock3Second], nullptr},
-        {tensor::kBlock3Layer2, h8, w8, 64, 1, 1, 0, 64, maps[kBlock3Second], maps[kX3], nullptr},
-        {tensor::kBlock4Layer0, h8, w8, 64, 9, 2, 0, 64, maps[kX3], maps[kBlock4First], nullptr},
-        {tensor::kBlock4Layer1, h16, w16, 64, 9, 1, 0, 64, maps[kBlock4First], maps[kBlock4Second], nullptr},
-        {tensor::kBlock4Layer2, h16, w16, 64, 9, 1, 0, 64, maps[kBlock4Second], maps[kX4], nullptr},
-        {tensor::kBlock5Layer0, h16, w16, 64, 9, 2, 0, 128, maps[kX4], maps[kBlock5First], nullptr},
-        {tensor::kBlock5Layer1, height / 32, width / 32, 128, 9, 1, 0, 128, maps[kBlock5First], maps[kBlock5Second],
-         nullptr},
-        {tensor::kBlock5Layer2, height / 32, width / 32, 128, 9, 1, 0, 128, maps[kBlock5Second], maps[kBlock5Third],
-         nullptr},
-        {tensor::kBlock5Layer3, height / 32, width / 32, 128, 1, 1, 0, 64, maps[kBlock5Third], maps[kX5], nullptr},
-    };
-    for (const Convolution & c : backbone) {
-        status = run_convolution(session, model, c);
-        if (!status) return status;
+    using Block2 = Layer<32, 9, 1, 32, 4>;
+    using Block3 = Layer<64, 9, 1, 64, 1>;
+    using Block5 = Layer<128, 9, 1, 128, 1>;
+    const uint8_t * block2_input = workspace.block2_input.get();
+    status = codes<Block2>(session, model, tensor::kBlock2Layer0, block2_input, h4, w4, 128, maps[kBlock2First]);
+    if (status)
+        status =
+            codes<Block2>(session, model, tensor::kBlock2Layer1, maps[kBlock2First], h4, w4, 0, maps[kBlock2Second]);
+    if (status) {
+        status = codes<Layer<32, 9, 2, 64, 1>>(session, model, tensor::kBlock3Layer0, maps[kBlock2Second], h4, w4, 0,
+                                               maps[kBlock3First]);
     }
+    if (status)
+        status =
+            codes<Block3>(session, model, tensor::kBlock3Layer1, maps[kBlock3First], h8, w8, 0, maps[kBlock3Second]);
+    if (status)
+        status = codes<Pointwise>(session, model, tensor::kBlock3Layer2, maps[kBlock3Second], h8, w8, 0, maps[kX3]);
+    if (status) {
+        status = codes<Layer<64, 9, 2, 64, 1>>(session, model, tensor::kBlock4Layer0, maps[kX3], h8, w8, 0,
+                                               maps[kBlock4First]);
+    }
+    if (status)
+        status =
+            codes<Block3>(session, model, tensor::kBlock4Layer1, maps[kBlock4First], h16, w16, 0, maps[kBlock4Second]);
+    if (status)
+        status = codes<Block3>(session, model, tensor::kBlock4Layer2, maps[kBlock4Second], h16, w16, 0, maps[kX4]);
+    if (status) {
+        status = codes<Layer<64, 9, 2, 128, 1>>(session, model, tensor::kBlock5Layer0, maps[kX4], h16, w16, 0,
+                                                maps[kBlock5First]);
+    }
+    const int h32 = height / 32;
+    const int w32 = width / 32;
+    if (status)
+        status =
+            codes<Block5>(session, model, tensor::kBlock5Layer1, maps[kBlock5First], h32, w32, 0, maps[kBlock5Second]);
+    if (status)
+        status =
+            codes<Block5>(session, model, tensor::kBlock5Layer2, maps[kBlock5Second], h32, w32, 0, maps[kBlock5Third]);
+    if (status) {
+        status = codes<Layer<128, 1, 1, 64, 1>>(session, model, tensor::kBlock5Layer3, maps[kBlock5Third], h32, w32, 0,
+                                                maps[kX5]);
+    }
+    if (!status) return status;
     timer.lap(stat::kBackboneMicroseconds);
 
     const auto * fusion_scales = model.part<float>(tensor::kFusionScales);
@@ -1322,15 +1326,15 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     status = runtime::parallel_for(session, runtime::kHvxThreads, h8, fusion_row, &fusion_job);
     if (!status) return status;
 
-    const Convolution fusion[] = {
-        {tensor::kFusionLayer0, h8, w8, 64, 9, 1, 0, 64, maps[kFusionInput], maps[kBlock3First], nullptr},
-        {tensor::kFusionLayer1, h8, w8, 64, 9, 1, 0, 64, maps[kBlock3First], maps[kBlock3Second], nullptr},
-        {tensor::kFusionLayer2, h8, w8, 64, 1, 1, 0, 64, maps[kBlock3Second], nullptr, workspace.descriptor_map.get()},
-    };
-    for (const Convolution & c : fusion) {
-        status = run_convolution(session, model, c);
-        if (!status) return status;
+    status = codes<Block3>(session, model, tensor::kFusionLayer0, maps[kFusionInput], h8, w8, 0, maps[kBlock3First]);
+    if (status)
+        status =
+            codes<Block3>(session, model, tensor::kFusionLayer1, maps[kBlock3First], h8, w8, 0, maps[kBlock3Second]);
+    if (status) {
+        status = float_rows<Pointwise>(session, model, tensor::kFusionLayer2, maps[kBlock3Second], h8, w8,
+                                       workspace.descriptor_map.get());
     }
+    if (!status) return status;
     timer.lap(stat::kFusionMicroseconds);
 
     const int cells = h8 * w8;
@@ -1348,7 +1352,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     {
         const uint8_t * keypoint_tensor = model.part<uint8_t>(tensor::kKeypointLayer0);
         const auto * constants =
-            reinterpret_cast<const float *>(keypoint_tensor + kernels::convolution_int8::weight_stream_bytes(64, 64));
+            reinterpret_cast<const float *>(keypoint_tensor + Pointwise::kColumnBlocks * Pointwise::kColumnBlockBytes);
         const auto * tap_sums = reinterpret_cast<const int32_t *>(constants + 128);
         for (int n = 0; n < 64; n++) {
             const float multiplier = constants[n] * normalization->inverse_std;
@@ -1359,23 +1363,39 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
         }
     }
 
-    const Convolution heads[] = {
-        {tensor::kHeatmapLayer0, h8, w8, 64, 1, 1, 128, 64, maps[kHeatmapInput], maps[kHeadScratch], nullptr},
-        {tensor::kHeatmapLayer1, h8, w8, 64, 1, 1, 0, 64, maps[kHeadScratch], maps[kFusionInput], nullptr},
-        {tensor::kHeatmapLayer2, h8, w8, 64, 1, 1, 0, 32, maps[kFusionInput], nullptr,
-         workspace.reliability_rows.get()},
-        {tensor::kKeypointLayer0, h8, w8, 64, 1, 1, 0, 64, maps[kKeypointInput], maps[kHeadScratch], nullptr},
-        {tensor::kKeypointLayer1, h8, w8, 64, 1, 1, 0, 64, maps[kHeadScratch], maps[kFusionInput], nullptr},
-        {tensor::kKeypointLayer2, h8, w8, 64, 1, 1, 0, 64, maps[kFusionInput], maps[kHeadScratch], nullptr},
-        {tensor::kKeypointLayer3, h8, w8, 64, 1, 1, 0, kLogitColumns, maps[kHeadScratch], nullptr,
-         workspace.logits.get()},
-    };
-    for (const Convolution & c : heads) {
-        const bool normalized = c.tensor == tensor::kKeypointLayer0;
-        status = run_convolution(session, model, c, normalized ? workspace.keypoint_multipliers.get() : nullptr,
-                                 normalized ? workspace.keypoint_biases.get() : nullptr);
-        if (!status) return status;
+    status =
+        codes<Pointwise>(session, model, tensor::kHeatmapLayer0, maps[kHeatmapInput], h8, w8, 128, maps[kHeadScratch]);
+    if (status)
+        status =
+            codes<Pointwise>(session, model, tensor::kHeatmapLayer1, maps[kHeadScratch], h8, w8, 0, maps[kFusionInput]);
+    if (status) {
+        status = float_rows<Layer<64, 1, 1, kReliabilityColumns, 1>>(
+            session, model, tensor::kHeatmapLayer2, maps[kFusionInput], h8, w8, workspace.reliability_rows.get());
     }
+    if (status) {
+        const ConvolutionArguments a{maps[kKeypointInput],
+                                     h8,
+                                     w8,
+                                     model.part<uint8_t>(tensor::kKeypointLayer0),
+                                     0,
+                                     maps[kHeadScratch],
+                                     nullptr,
+                                     workspace.keypoint_multipliers.get(),
+                                     workspace.keypoint_biases.get(),
+                                     0};
+        status = convolution_int8::run_codes<Pointwise, convolution_int8::OverriddenCodes<Pointwise>>(session, a);
+    }
+    if (status)
+        status = codes<Pointwise>(session, model, tensor::kKeypointLayer1, maps[kHeadScratch], h8, w8, 0,
+                                  maps[kFusionInput]);
+    if (status)
+        status = codes<Pointwise>(session, model, tensor::kKeypointLayer2, maps[kFusionInput], h8, w8, 0,
+                                  maps[kHeadScratch]);
+    if (status) {
+        status = float_rows<Layer<64, 1, 1, kLogitColumns, 1>>(session, model, tensor::kKeypointLayer3,
+                                                               maps[kHeadScratch], h8, w8, workspace.logits.get());
+    }
+    if (!status) return status;
     timer.lap(stat::kHeadsMicroseconds);
 
     const int stride = (width + 31) / 32 * 32;
@@ -1412,25 +1432,34 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     status = runtime::run_parallel(session, runtime::kHvxThreads, sort_band, &workspace);
     if (!status) return status;
 
-    int band_next[runtime::kHvxThreads] = {};
+    // the bands merged by score (ties: the earlier band), their heads' scores and positions held as values
+    const float * band_scores[runtime::kHvxThreads];
+    const int32_t * band_positions[runtime::kHvxThreads];
+    int band_left[runtime::kHvxThreads];
+    float heads[runtime::kHvxThreads];
+    for (int band = 0; band < runtime::kHvxThreads; band++) {
+        band_scores[band] = workspace.sorted_scores[band];
+        band_positions[band] = workspace.sorted_positions[band];
+        band_left[band] = workspace.candidate_counts[band];
+        heads[band] = band_left[band] > 0 ? band_scores[band][0] : 0.0f;
+    }
+    float * keypoints = features->keypoints.get();
+    float * scores = arguments.scores;
     int count = 0;
     while (count < max_keypoints) {
         int best = -1;
-        float best_score = 0.0f;
         for (int band = 0; band < runtime::kHvxThreads; band++) {
-            if (band_next[band] == workspace.candidate_counts[band]) continue;
-            const float score = workspace.sorted_scores[band][band_next[band]];
-            if (best < 0 || score > best_score) {
-                best = band;
-                best_score = score;
-            }
+            if (band_left[band] > 0 && (best < 0 || heads[band] > heads[best])) best = band;
         }
         if (best < 0) break;
 
-        const int32_t position = workspace.sorted_positions[best][band_next[best]++];
-        features->keypoints[2 * count] = static_cast<float>(position & 0xffff);
-        features->keypoints[2 * count + 1] = static_cast<float>(position >> 16);
-        arguments.scores[count++] = best_score;
+        const float best_score = heads[best];
+        const int32_t position = *band_positions[best]++;
+        band_scores[best]++;
+        if (--band_left[best] > 0) heads[best] = *band_scores[best];
+        keypoints[2 * count] = static_cast<float>(position & 0xffff);
+        keypoints[2 * count + 1] = static_cast<float>(position >> 16);
+        scores[count++] = best_score;
     }
     memcpy(arguments.keypoints, features->keypoints.get(), static_cast<size_t>(count) * 8);
     statistics[stat::kKeypoints] = count;

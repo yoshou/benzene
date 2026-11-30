@@ -16,16 +16,6 @@ set(RUNTIME_SOURCES
     runtime/int8_scale_table.cpp
     runtime/session.cpp
     runtime/thread_pool.cpp)
-set(KERNEL_SOURCES
-    kernels/gemm_w8a8/gemm_w8a8.cpp
-    kernels/flash_attention/flash_attention.cpp
-    kernels/gemm_fp16/gemm_fp16.cpp
-    kernels/convolution_int8/convolution_int8.cpp
-    kernels/depthwise_fp16/depthwise_fp16.cpp
-    kernels/depthwise_int8/depthwise_int8.cpp
-    kernels/gated_delta_rule/gated_delta_rule.cpp
-    kernels/gemv/gemv.cpp
-    kernels/layer_norm/layer_norm.cpp)
 set(MODEL_SOURCES
     models/abot_recon/decoder.cpp
     models/abot_recon/heads.cpp
@@ -47,6 +37,7 @@ set(MODEL_SOURCES
     models/shared/cell_heatmap.cpp
     models/shared/dpt_head.cpp
     models/shared/feature_slots.cpp
+    models/shared/segment_attention.cpp
     models/shared/vision_transformer.cpp
     models/superpoint/superpoint.cpp
     models/vggt/vggt.cpp
@@ -64,7 +55,7 @@ set(RPC_SOURCES
     rpc/vggt_calls.cpp)
 
 set(SKEL benzene_skel)
-add_library(${SKEL} SHARED ${RUNTIME_SOURCES} ${KERNEL_SOURCES} ${MODEL_SOURCES} ${RPC_SOURCES}
+add_library(${SKEL} SHARED ${RUNTIME_SOURCES} ${MODEL_SOURCES} ${RPC_SOURCES}
             ${CMAKE_CURRENT_BINARY_DIR}/benzene_skel.c)
 target_compile_definitions(${SKEL} PRIVATE NDEBUG=1)
 # the kernels use the IEEE sf / hf HVX instructions (v75 executes them; without the flag the backend cannot select them)

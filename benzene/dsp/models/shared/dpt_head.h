@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-#include "dsp/kernels/gemm_fp16/gemm_fp16.h"
+#include "dsp/kernels/conv_fp16.h"
 #include "dsp/models/shared/layer_weights.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
@@ -14,7 +14,7 @@ namespace benzene::models::dpt_head {
 // The DPT head of VGGT's architecture (protocol::dpt_head) on a transformer's kKeptOutputs kept outputs (fp16 rows of
 // 2048, frame | global block outputs), for the heads built on it (VGGT's depth and point heads, AnySplat's Gaussian
 // head): the trunk from the kept outputs to output_conv1, the upsampling of its features to the image with the UV
-// position embedding, and the convolutions as fp16 GEMMs. The heads' own parts are the callers'.
+// position embedding, its convolutions on kernels/conv_fp16.h. The heads' own parts are the callers'.
 
 constexpr int kKeptOutputs = 4;
 constexpr int kFeatures = 256;      // the fusion's channels
@@ -52,8 +52,6 @@ struct Workspace {
     runtime::HeapArray<_Float16> image_features;  // [height][width][kHeadFeatures]
     runtime::HeapArray<float> column_positions;
     runtime::HeapArray<float> row_positions;
-    runtime::HeapArray<int> stride2_taps;
-    runtime::HeapArray<int> transposed_rows[2];
 };
 
 // The values of the UV position tables of a patch grid with patch_size pixels per patch
@@ -76,13 +74,8 @@ runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, 
 // the others by row), into w->image_features; accumulate: added to what w->image_features holds.
 runtime::Status upsample_to_image(runtime::Session & session, Workspace * w, bool accumulate);
 
-// One convolution as the fp16 GEMM: `output` with its output fields set (f16_output, or the fp32 rows).
-runtime::Status convolve(runtime::Session & session, const uint8_t * weights, const _Float16 * input, int row_stride,
-                         const int * input_map, int taps, bool relu_input, int M, int K, int N,
-                         kernels::gemm_fp16::Arguments output, int tap_width);
-runtime::Status convolve(runtime::Session & session, const HeadWeights & head, int which, const _Float16 * input,
-                         int row_stride, const int * input_map, int taps, bool relu_input, int M, int K, int N,
-                         kernels::gemm_fp16::Arguments output, int tap_width);
+// Convolution `which` of the head: its weight stream.
+const uint8_t * convolution_weights(const HeadWeights & head, int which);
 
 // A prediction head (protocol::dpt_head::prediction_part: VGGT's depth and point heads, HorizonStream's depth head) on
 // one frame: run_trunk on its patch tokens (first_token of each kept output on), upsample_to_image, output_conv2.0 with
@@ -92,9 +85,5 @@ runtime::Status convolve(runtime::Session & session, const HeadWeights & head, i
 runtime::Status run_prediction(runtime::Session & session, const HeadWeights & head, Workspace * w,
                                const _Float16 * const kept[kKeptOutputs], int first_token, int channels, float * out,
                                int32_t * statistics);
-
-// fp16 rows [M][channels] (+ residual, relu'd when relu_residual; + second_residual; then relu).
-kernels::gemm_fp16::Arguments f16_output(_Float16 * out, int channels, const _Float16 * residual, bool relu_residual,
-                                         const _Float16 * second_residual, bool relu);
 
 }  // namespace benzene::models::dpt_head

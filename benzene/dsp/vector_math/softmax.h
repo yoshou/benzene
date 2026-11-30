@@ -9,7 +9,8 @@ namespace benzene::vector_math {
 
 using hvx::Vector;
 
-// P = 2^(x - I) in place over `tiles` tiles of 16 fp16 vectors (64 scores each).
+// P = 2^(x - I) of `tiles` tiles of 16 fp16 vectors (64 scores each) from `scores` into `probabilities` (may be the
+// same).
 // - low_clamp = I - 26 as fp16 (the clamp of x).
 // - exponent_bias = I - 12 (int16 lanes; both lanes of a query hold its I).
 // - sums: four f32 accumulators of the unrounded results over the lane pairs (lane q = query q).
@@ -19,8 +20,9 @@ using hvx::Vector;
 // 3. exponent + n - I + 12 on the bits (the field stays >= 0).
 // 4. x 2^-12 by the fp16 product. It denormalizes correctly (results below 2^-14) and rounds the clamp value 2^-26 to
 //    an exact 0, so masked scores (-65504) need no zeroing afterwards.
-BENZENE_VECTOR_FUNCTION void softmax_exp2(Vector<_Float16> * __restrict scores, int tiles, Vector<_Float16> low_clamp,
-                                          Vector<int16_t> exponent_bias, Vector<float> sums[4]) {
+BENZENE_VECTOR_FUNCTION void softmax_exp2(const Vector<_Float16> * scores, Vector<_Float16> * probabilities, int tiles,
+                                          Vector<_Float16> low_clamp, Vector<int16_t> exponent_bias,
+                                          Vector<float> sums[4]) {
     constexpr int kBatch = 8;  // vectors through each step together: covers the instruction latency
     constexpr int kTileVectors = 16;
     const auto two_to_minus_12 = Vector<_Float16>::splat_bits(0x0C00);
@@ -34,7 +36,8 @@ BENZENE_VECTOR_FUNCTION void softmax_exp2(Vector<_Float16> * __restrict scores, 
     Vector<float> sum3 = sums[3];
 
     for (int tile = 0; tile < tiles; tile++) {
-        Vector<_Float16> * vectors = scores + tile * kTileVectors;
+        const Vector<_Float16> * vectors = scores + tile * kTileVectors;
+        Vector<_Float16> * results = probabilities + tile * kTileVectors;
         for (int first = 0; first < kTileVectors; first += kBatch) {
             Vector<_Float16> x[kBatch];
             Vector<int16_t> n[kBatch];
@@ -66,7 +69,7 @@ BENZENE_VECTOR_FUNCTION void softmax_exp2(Vector<_Float16> * __restrict scores, 
                 sum3 = dot_product_accumulate(sum3, q[k + 3], two_to_minus_12);
             }
 
-            for (int k = 0; k < kBatch; k++) vectors[first + k] = q[k] * two_to_minus_12;
+            for (int k = 0; k < kBatch; k++) results[first + k] = q[k] * two_to_minus_12;
         }
     }
 

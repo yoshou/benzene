@@ -49,12 +49,12 @@ struct State {
     // frame_tiles][2], V^T tiles [kHeads][2][kKvCacheFrames * frame_tiles]
     uint8_t * cache_keys[kKvCacheLayers];
     uint8_t * cache_values[kKvCacheLayers];
-    // The global blocks' 3D RoPE (gemm_w8a8 Output::rope_axes 3): per axis (time, row, column) and position 128 values;
-    // the time axis's position 0 is the current frame's
+    // The global blocks' 3D RoPE (vision_transformer::Rope axes 3): per axis (time, row, column) and position 128
+    // values; the time axis's position 0 is the current frame's
     runtime::HeapArray<float> rope_table;
     int rope_table_positions;
     runtime::HeapArray<int16_t> rope_positions;  // [frame_tiles * 32][3]
-    runtime::HeapArray<_Float16> gates;          // [frame_tiles * 32][kHidden]: a block's attention output gates
+    runtime::HeapArray<float> gates;             // [kHeads][frame_tiles * 32][64]: a block's attention output gates
 
     // The last frame call's decoder output (the heads' input) [tokens][kOutputWidth]
     runtime::HeapArray<_Float16> output;

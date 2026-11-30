@@ -105,6 +105,14 @@ class alignas(64) DmaRing {
         while (popped_ != pushed_) pop();
     }
 
+    // drain() by a stall of the thread until its DMA is idle: no polling beside the other threads.
+    void wait_idle() {
+        uint32_t state;
+        asm volatile("%0 = dmwait" : "=r"(state)::"memory");
+        (void)state;
+        popped_ = pushed_;
+    }
+
   private:
     DmaDescriptor descriptors_[kCapacity];
     DmaDescriptor * tail_;

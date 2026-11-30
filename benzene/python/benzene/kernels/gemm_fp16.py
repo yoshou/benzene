@@ -1,4 +1,4 @@
-"""The fp16 HMX GEMM (benzene/dsp/kernels/gemm_fp16): its weight stream and the convolutions' weight layout."""
+"""The fp16 HMX GEMM (benzene/dsp/kernels/fp16_tile.h): its weight stream and the convolutions' weight layout."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import numpy as np
 
 
 def gemm_fp16_stream(w: np.ndarray, b: np.ndarray) -> bytes:
-    """fp32 weight [N, K] (N, K multiples of 32) + bias [N] -> the fp16 HMX GEMM stream (benzene dsp/kernels/gemm_fp16): per
-    32-column block K/32 weight tiles of 2 KB, byte (k/2)*128 + c*4 + (k%2)*2, then a 2 KB store block whose first 32
-    words are (fp16 scale 1.0 | fp16 bias << 16)."""
+    """fp32 weight [N, K] (N, K multiples of 32) + bias [N] -> the fp16 HMX GEMM stream (benzene
+    dsp/kernels/fp16_tile.h): per 32-column block K/32 weight tiles of 2 KB, byte (k/2)*128 + c*4 + (k%2)*2, then a 2 KB
+    store block whose first 32 words are (fp16 scale 1.0 | fp16 bias << 16)."""
     n, k = w.shape
     assert n % 32 == 0 and k % 32 == 0
     h = w.astype(np.float16)

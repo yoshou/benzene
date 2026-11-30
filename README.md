@@ -95,19 +95,19 @@ compared with the same recipe run in PyTorch, unless the entry names another ref
 
 | Model (recipe) | Input | Time on the DSP | Device vs PyTorch |
 |---|---|---|---|
-| SuperPoint + LightGlue (`dev+fp16`) | 480×640, up to 1024 keypoints | SuperPoint 8.3 ms; LightGlue 22–27 ms, adaptive 14–15 ms | keypoints at the same pixels, scores and descriptors equal to rounding; matches: precision 98.4%, recall 98.7% (adaptive 99.5%, 98.8%) |
-| XFeat + LighterGlue (`dev+fp16`) | 480×640, 1024 keypoints | XFeat 3.9 ms; LighterGlue 7.0–9.8 ms, adaptive 5.3–8.3 ms | same as SuperPoint's; matches 98.2%, 98.3% (adaptive 97.6%, 98.2%) |
-| ALIKED + LightGlue (`dev+fp16`) | 480×640, up to 1024 keypoints | ALIKED 27.7 ms; LightGlue 12–20 ms, adaptive 7–12 ms | keypoints, scores and descriptors bit for bit; matches 99.1%, 99.3% (adaptive 99.6%, 99.5%) |
-| LoMa (`dev+w8a8+fp16`) | detector 1024×768, descriptor 644×476 | 441 ms per image, matcher 151 ms, 1.03 s per pair | keypoints and probabilities bit for bit; matches 98.4%, 98.3% |
-| VGGT-1B (`w8a8_tfc`) | 8 frames 392×518 (8328 tokens) | transformer 4.47 s, heads 1.53 s (camera 0.08, depth 0.74, points 0.70) | vs fp32: depth 0.34%, points 0.77%, rotation 0.11°; pose AUC@30 0.917 (fp32 0.917) |
-| AnySplat (`w8a8_tfc`) | 8 frames 448×448 (8232 tokens) | transformer 4.39 s, heads 1.93 s (camera 0.08, depth 0.75, Gaussians 1.10) | vs fp32: renders PSNR 25.3 dB, depth 1.0%, rotation 0.77°; vs the held-out views PSNR 14.4 dB (fp32 14.5) |
-| HorizonStream (`w8a8_tfc`) | 52-frame streams 378×518 (1320 tokens per frame) | first chunk (10 frames) 8.81 s; per later frame 1.05 s, heads 0.19 s (camera 0.10, depth 0.08) | vs fp32: depth 0.32%, metric scale 0.23%, trajectory rotation 0.24°, translation 0.45%; ATE 0.020 m (fp32 0.019) |
-| ABot-Recon (`w8a8_th`) | 52-frame streams 280×504 (725 tokens per frame) | per frame 382 ms, heads 66 ms (camera 25, points 42) | vs fp32: depth 0.27%, trajectory rotation 0.17°, translation 0.39%; ATE 0.025 m (fp32 0.025) |
-| SAM 2.1 Hiera-S (`fp16`) | 30 videos (1999 frames, 1–5 objects), frames at 1024×1024 | image encoder 216 ms per frame; per object and frame 246 ms (memory attention 192, mask decoder 22, memory encoder 32) | vs fp32: masks IoU 0.999; J&F 0.895 from the first frame's masks, 0.848 from their boxes (fp32 0.895, 0.848) |
-| Cosmos3-Edge vision (`w8a8_sq05s_gptq`) | 8 images, 9600 patches | 1.33 s | relative RMS error 6.6%; vs fp32 6.7% (PyTorch 6.8%) |
-| Cosmos3-Edge LLM prefill | 1024 tokens | 288 ms | relative RMS error 6.7%; vs fp32 7.3% (PyTorch 6.9%) |
-| Cosmos3-Edge LLM decode | 5 tokens after a 2490-token video prompt | 48.1 ms per token; 4-bit decode weights 31.6 ms | vs BF16: KL 0.0034, top-1 100% (PyTorch 0.012, 83%); 4-bit 0.037, 83% |
-| Cosmos3-Edge answers (`generate`) | 8 samples, one image each, 293–337 prompt tokens | vision 0.22 s, prefill 0.11 s, 44.9 ms per token (4-bit decode weights 27.9 ms) | 1 of 8 answers identical, 31% common prefix, first-token KL 0.036 (4-bit: 1 of 8, 35%, 0.038) |
+| SuperPoint + LightGlue (`dev+fp16`) | 480×640, up to 1024 keypoints | SuperPoint 7.1 ms; LightGlue 21–26 ms, adaptive 14–16 ms | keypoints at the same pixels, scores and descriptors equal to rounding; matches: precision 98.9%, recall 99.1% (adaptive 99.4%, 99.1%) |
+| XFeat + LighterGlue (`dev+fp16`) | 480×640, 1024 keypoints | XFeat 2.9 ms; LighterGlue 6.5–9.3 ms, adaptive 5.0–8.4 ms | same as SuperPoint's; matches 98.3%, 98.5% (adaptive 97.9%, 98.0%) |
+| ALIKED + LightGlue (`dev+fp16`) | 480×640, up to 1024 keypoints | ALIKED 23.4 ms; LightGlue 12–19 ms, adaptive 7–13 ms | keypoints, scores and descriptors bit for bit; matches 99.0%, 99.2% (adaptive 99.2%, 99.2%) |
+| LoMa (`dev+w8a8+fp16`) | detector 1024×768, descriptor 644×476 | 399 ms per image, matcher 145 ms, 0.94 s per pair | keypoints and probabilities bit for bit; matches 98.4%, 97.9% |
+| VGGT-1B (`w8a8_tfc`) | 8 frames 392×518 (8328 tokens) | transformer 3.94 s, heads 1.32 s (camera 0.05, depth 0.66, points 0.61) | vs fp32: depth 0.38%, points 0.80%, rotation 0.07°; pose AUC@30 0.915 (fp32 0.917) |
+| AnySplat (`w8a8_tfc`) | 8 frames 448×448 (8232 tokens) | transformer 3.87 s, heads 1.51 s (camera 0.05, depth 0.64, Gaussians 0.82) | vs fp32: renders PSNR 25.4 dB, depth 0.59%, rotation 0.41°; vs the held-out views PSNR 14.4 dB (fp32 14.5) |
+| HorizonStream (`w8a8_tfc`) | 52-frame streams 378×518 (1320 tokens per frame) | first chunk (10 frames) 7.93 s; per later frame 0.98 s, heads 0.12 s (camera 0.05, depth 0.07) | vs fp32: depth 0.37%, metric scale 0.22%, trajectory rotation 0.22°, translation 0.44%; ATE 0.020 m (fp32 0.019) |
+| ABot-Recon (`w8a8_th`) | 52-frame streams 280×504 (725 tokens per frame) | per frame 339 ms, heads 61 ms (camera 23, points 38) | vs fp32: depth 0.29%, trajectory rotation 0.19°, translation 0.46%; ATE 0.025 m (fp32 0.025) |
+| SAM 2.1 Hiera-S (`fp16`) | 30 videos (1999 frames, 1–5 objects), frames at 1024×1024 | image encoder 154 ms per frame; per object and frame 199 ms (memory attention 160, mask decoder 15, memory encoder 25) | vs fp32: masks IoU 0.999; J&F 0.895 from the first frame's masks, 0.848 from their boxes (fp32 0.895, 0.848) |
+| Cosmos3-Edge vision (`w8a8_sq05s_gptq`) | 8 images, 9600 patches | 1.23 s | relative RMS error 6.5%; vs fp32 6.4% (PyTorch 6.8%) |
+| Cosmos3-Edge LLM prefill | 1024 tokens | 267 ms | relative RMS error 6.4%; vs fp32 7.1% (PyTorch 6.9%) |
+| Cosmos3-Edge LLM decode | 5 tokens after a 2490-token video prompt | 44.1 ms per token; 4-bit decode weights 28.6 ms | vs BF16: KL 0.0057, top-1 100% (PyTorch 0.012, 83%); 4-bit 0.041, 67% |
+| Cosmos3-Edge answers (`generate`) | 8 samples, one image each, 293–337 prompt tokens | vision 0.19 s, prefill 0.10 s, 40.5 ms per token (4-bit decode weights 24.9 ms) | 0 of 8 answers identical, 18% common prefix, first-token KL 0.087 (4-bit: 1 of 8, 30%, 0.085) |
 
 The checks, with `PYTHONPATH` and `PY` as above (Cosmos3-Edge's need its exported model files in `~/cosmos3_edge` on
 the board):

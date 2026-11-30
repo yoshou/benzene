@@ -2,7 +2,6 @@
 
 #include <cstdint>
 
-#include "dsp/kernels/gemm_w8a8/gemm_w8a8.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
 
@@ -17,10 +16,6 @@ struct LayerWeights {
     template <typename T>
     const T * part(int which) const {
         return reinterpret_cast<const T *>(blob + offsets[which]);
-    }
-
-    kernels::gemm_w8a8::Weights gemm(int stream_part, int scales_part) const {
-        return {part<uint8_t>(stream_part), part<float>(scales_part)};
     }
 };
 

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "dsp/kernels/conv_fp16.h"
 #include "dsp/models/shared/dpt_head.h"
 #include "dsp/models/shared/layer_weights.h"
 #include "dsp/models/vggt/vggt.h"
@@ -18,6 +19,7 @@
 namespace benzene::models::anysplat {
 namespace {
 
+namespace conv = kernels::conv_fp16;
 namespace convolution = protocol::dpt_head::convolution;
 namespace dpt_stat = protocol::dpt_head::stat;
 namespace gaussian_stat = protocol::anysplat::gaussian_stat;
@@ -36,7 +38,6 @@ struct GaussianWorkspace {
     int width;
     runtime::HeapArray<_Float16> hidden;  // output_conv2.0's output [pixels][dpt_head::kHeadFeatures]
     runtime::HeapArray<_Float16> strips;  // the merger's strips [pixels][kMergerStrip] (zeros past 3 x 7)
-    runtime::HeapArray<int> taps;         // per pixel and window row: the strip of that image row (-1: outside)
     _Float16 pixel_values[256];           // u / 255 of every pixel value u
 };
 
@@ -47,7 +48,6 @@ runtime::Status allocate_gaussian_workspace(GaussianWorkspace * g, int height, i
     const size_t pixels = static_cast<size_t>(height) * width;
     bool allocated = runtime::allocate(g->hidden, pixels * dpt_head::kHeadFeatures);
     allocated &= runtime::allocate(g->strips, pixels * kMergerStrip);
-    allocated &= runtime::allocate(g->taps, pixels * kMergerKernel);
     if (!allocated) {
         *g = GaussianWorkspace{};
         return std::unexpected(runtime::Error::kNoMemory);
@@ -55,15 +55,6 @@ runtime::Status allocate_gaussian_workspace(GaussianWorkspace * g, int height, i
     g->height = height;
     g->width = width;
     memset(g->strips.get(), 0, pixels * kMergerStrip * sizeof(_Float16));
-    for (int y = 0; y < height; y++) {
-        for (int x = 0; x < width; x++) {
-            for (int ky = 0; ky < kMergerKernel; ky++) {
-                const int source = y + ky - kHalf;
-                g->taps[(static_cast<size_t>(y) * width + x) * kMergerKernel + ky] =
-                    source >= 0 && source < height ? source * width + x : -1;
-            }
-        }
-    }
     for (int u = 0; u < 256; u++) g->pixel_values[u] = static_cast<_Float16>(static_cast<float>(u) / 255.0f);
     return {};
 }
@@ -144,24 +135,26 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     StripJob strip_job{arguments.image, g->pixel_values, g->strips.get(), H, W};
     status = runtime::parallel_for(session, runtime::kHvxThreads, H, make_strips, &strip_job);
     if (!status) return status;
-    status = dpt_head::convolve(
-        session, own.part<uint8_t>(head_part::kMergerWeights), g->strips.get(), kMergerStrip, g->taps.get(),
-        kMergerKernel, false, H * W, kMergerInputs, dpt_head::kHeadFeatures,
-        dpt_head::f16_output(w->image_features.get(), dpt_head::kHeadFeatures, nullptr, false, nullptr, true), 0);
+    // the merger: per window row the strip of the pixel that many rows away, then ReLU
+    static_assert(kMergerInputs == kMergerKernel * kMergerStrip);
+    status = conv::run<conv::Shape<kMergerStrip, kMergerKernel, 1, 1, dpt_head::kHeadFeatures, 8>,
+                       conv::ToRows<dpt_head::kHeadFeatures, false, true>>(
+        session, {g->strips.get(), H, W, kMergerStrip}, H, W, own.part<uint8_t>(head_part::kMergerWeights),
+        {w->image_features.get(), nullptr, nullptr});
     if (!status) return status;
     timer.lap(gaussian_stat::kMergerMicroseconds);
     status = dpt_head::upsample_to_image(session, w, true);
     if (!status) return status;
     timer.lap(dpt_stat::kElementwiseMicroseconds);
-    status = dpt_head::convolve(
-        session, head, convolution::kOutputConv2, w->image_features.get(), dpt_head::kHeadFeatures, nullptr, 9, false,
-        H * W, 9 * dpt_head::kHeadFeatures, dpt_head::kHeadFeatures,
-        dpt_head::f16_output(g->hidden.get(), dpt_head::kHeadFeatures, nullptr, false, nullptr, true), W);
+    status = conv::run<conv::Shape<dpt_head::kHeadFeatures, 3, 3, 1, dpt_head::kHeadFeatures, 8>,
+                       conv::ToRows<dpt_head::kHeadFeatures, false, true>>(
+        session, {w->image_features.get(), H, W, dpt_head::kHeadFeatures}, H, W,
+        dpt_head::convolution_weights(head, convolution::kOutputConv2), {g->hidden.get(), nullptr, nullptr});
     if (!status) return status;
-    status = dpt_head::convolve(
-        session, own.part<uint8_t>(head_part::kOutputWeights), g->hidden.get(), dpt_head::kHeadFeatures, nullptr, 1,
-        false, H * W, dpt_head::kHeadFeatures, kGaussianOutputChannels,
-        dpt_head::f16_output(arguments.out, kGaussianOutputChannels, nullptr, false, nullptr, false), 0);
+    status = conv::run<conv::Shape<dpt_head::kHeadFeatures, 1, 1, 1, kGaussianOutputChannels, 4, false, true>,
+                       conv::ToRows<kGaussianOutputChannels>>(session, {g->hidden.get(), H, W, dpt_head::kHeadFeatures},
+                                                              H, W, own.part<uint8_t>(head_part::kOutputWeights),
+                                                              {arguments.out, nullptr, nullptr});
     if (!status) return status;
     timer.lap(dpt_stat::kOutputConvolutionsMicroseconds);
     call_timer.lap(dpt_stat::kTotalMicroseconds);

@@ -5,9 +5,8 @@
 #include <cstring>
 
 #include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/reductions.h"
-#include "dsp/hvx/scalar_math.h"
 #include "dsp/hvx/vector.h"
+#include "dsp/kernels/layer_norm.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/vector_math/functions.h"
@@ -19,35 +18,18 @@ namespace convolution = protocol::dpt_head::convolution;
 namespace convolution_part = protocol::dpt_head::convolution_part;
 namespace dpt_stat = protocol::dpt_head::stat;
 namespace prediction_part = protocol::dpt_head::prediction_part;
-namespace gemm_fp16 = kernels::gemm_fp16;
+namespace conv = kernels::conv_fp16;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
 
 constexpr int kProjectChannels[4] = {256, 512, 1024, 1024};
+constexpr int kMaximumImageColumns = 4096;
 
 // The session's workspace (Session::state's key).
 struct SessionWorkspace {
     Workspace workspace;
 };
-
-runtime::HeapArray<int> make_tap_map(int input_rows, int input_columns, int stride, int output_rows,
-                                     int output_columns) {
-    runtime::HeapArray<int> map = runtime::allocate_array<int>(static_cast<size_t>(output_rows) * output_columns * 9);
-    if (!map) return map;
-
-    for (int oy = 0; oy < output_rows; oy++) {
-        for (int ox = 0; ox < output_columns; ox++) {
-            for (int tap = 0; tap < 9; tap++) {
-                const int iy = oy * stride - 1 + tap / 3;
-                const int ix = ox * stride - 1 + tap % 3;
-                map[(static_cast<size_t>(oy) * output_columns + ox) * 9 + tap] =
-                    (iy >= 0 && iy < input_rows && ix >= 0 && ix < input_columns) ? iy * input_columns + ix : -1;
-            }
-        }
-    }
-    return map;
-}
 
 struct NormJob {
     const _Float16 * source;
@@ -57,33 +39,13 @@ struct NormJob {
     int first_row;
 };
 
-void normalize_row(void * context, int row, int) {
+// LayerNorm (kernels/layer_norm.h) of a row of 2048 fp16 values, in f32.
+void normalize_token(void * context, int row, int) {
     const auto * job = static_cast<const NormJob *>(context);
     const auto * x = hvx::vectors(job->source + static_cast<size_t>(job->first_row + row) * 2048);
     hvx::prefetch_to_l2(x + 32, 4096, 4096, 1);
-
-    Vector<float> sum = Vector<float>::zero();
-    Vector<float> square = Vector<float>::zero();
-    for (int k = 0; k < 32; k++) {
-        const VectorPair<float> values = to_float32(x[k]);
-        sum = sum + values.low() + values.high();
-        square = square + values.low() * values.low() + values.high() * values.high();
-    }
-
-    const float mean = hvx::horizontal_sum(sum) * (1.0f / 2048);
-    const float variance = hvx::horizontal_sum(square) * (1.0f / 2048) - mean * mean;
-    const Vector<float> inverse =
-        Vector<float>::splat(hvx::reciprocal_square_root((variance > 0 ? variance : 0) + 1e-5f));
-    const Vector<float> negative = Vector<float>::splat(-mean);
-
-    const auto * gamma = hvx::vectors(job->gamma);
-    const auto * beta = hvx::vectors(job->beta);
-    auto * out = hvx::vectors(job->destination + static_cast<size_t>(row) * 2048);
-    for (int k = 0; k < 32; k++) {
-        const VectorPair<float> values = to_float32(x[k]);
-        out[k] = to_float16((values.low() + negative) * inverse * gamma[2 * k] + beta[2 * k],
-                            (values.high() + negative) * inverse * gamma[2 * k + 1] + beta[2 * k + 1]);
-    }
+    kernels::layer_norm::normalize_f16_row<64>(x, hvx::vectors(job->destination + static_cast<size_t>(row) * 2048),
+                                               hvx::vectors(job->gamma), hvx::vectors(job->beta), 1e-5f);
 }
 
 struct ResampleJob {
@@ -96,7 +58,9 @@ struct ResampleJob {
     int channels;
     const float * column_positions;  // final resampling: + position embedding (channels < 64 by column, >= 64 by row)
     const float * row_positions;
-    bool accumulate;  // + the destination's values (before the position embedding)
+    bool accumulate;                 // + the destination's values (before the position embedding)
+    const int * column_sources;      // per output column x0, x1
+    const float * column_fractions;  // per output column lx
 };
 
 // Bilinear, align_corners=True.
@@ -109,17 +73,21 @@ void resample_row(void * context, int oy, int) {
     const int y1 = y0 + 1 < job->input_rows ? y0 + 1 : y0;
     const float ly = fy - static_cast<float>(y0);
     const int vectors = job->channels / 64;
-    hvx::prefetch_to_l2(job->source + static_cast<size_t>(y0) * job->input_columns * job->channels,
-                        static_cast<uint32_t>(job->input_columns) * job->channels * 2,
-                        static_cast<uint32_t>(y1 - y0) * job->input_columns * job->channels * 2, 2);
+    if (job->accumulate) {  // the row's destination, read back (pixels as the box's rows: a row passes 64 KB)
+        hvx::prefetch_to_l2(job->destination + static_cast<size_t>(oy) * job->output_columns * job->channels,
+                            static_cast<uint32_t>(job->channels) * 2, static_cast<uint32_t>(job->channels) * 2,
+                            static_cast<uint32_t>(job->output_columns));
+        // the source rows by the hardware prefetcher (a thread's next prefetch cancels a running one)
+    } else {
+        hvx::prefetch_to_l2(job->source + static_cast<size_t>(y0) * job->input_columns * job->channels,
+                            static_cast<uint32_t>(job->input_columns) * job->channels * 2,
+                            static_cast<uint32_t>(y1 - y0) * job->input_columns * job->channels * 2, 2);
+    }
 
     for (int ox = 0; ox < job->output_columns; ox++) {
-        const float fx = job->output_columns > 1 ? static_cast<float>(ox) * static_cast<float>(job->input_columns - 1) /
-                                                       static_cast<float>(job->output_columns - 1)
-                                                 : 0.0f;
-        const int x0 = static_cast<int>(fx);
-        const int x1 = x0 + 1 < job->input_columns ? x0 + 1 : x0;
-        const float lx = fx - static_cast<float>(x0);
+        const int x0 = job->column_sources[2 * ox];
+        const int x1 = job->column_sources[2 * ox + 1];
+        const float lx = job->column_fractions[ox];
         const Vector<float> w00 = Vector<float>::splat((1 - ly) * (1 - lx));
         const Vector<float> w01 = Vector<float>::splat((1 - ly) * lx);
         const Vector<float> w10 = Vector<float>::splat(ly * (1 - lx));
@@ -159,24 +127,51 @@ void resample_row(void * context, int oy, int) {
     }
 }
 
+// The output columns' sources and fractions once per call (as resample_row's rows).
+struct ColumnTable {
+    int sources[2 * kMaximumImageColumns];
+    float fractions[kMaximumImageColumns];
+};
+
 runtime::Status resample(runtime::Session & session, const _Float16 * source, int input_rows, int input_columns,
                          _Float16 * destination, int output_rows, int output_columns, int channels,
                          const float * column_positions, const float * row_positions, bool accumulate = false) {
-    ResampleJob job{source,         destination, input_rows,       input_columns, output_rows,
-                    output_columns, channels,    column_positions, row_positions, accumulate};
+    ColumnTable * table = session.state<ColumnTable>();
+    if (table == nullptr || output_columns > kMaximumImageColumns) return std::unexpected(runtime::Error::kNoMemory);
+    for (int ox = 0; ox < output_columns; ox++) {
+        const float fx = output_columns > 1 ? static_cast<float>(ox) * static_cast<float>(input_columns - 1) /
+                                                  static_cast<float>(output_columns - 1)
+                                            : 0.0f;
+        const int x0 = static_cast<int>(fx);
+        table->sources[2 * ox] = x0;
+        table->sources[2 * ox + 1] = x0 + 1 < input_columns ? x0 + 1 : x0;
+        table->fractions[ox] = fx - static_cast<float>(x0);
+    }
+    ResampleJob job{source,   destination,      input_rows,    input_columns, output_rows,    output_columns,
+                    channels, column_positions, row_positions, accumulate,    table->sources, table->fractions};
     return runtime::parallel_for(session, runtime::kHvxThreads, output_rows, resample_row, &job);
 }
 
-// conv2(relu(conv1(relu(x)))) + relu(x) [+ skip]: DPT's inplace ReLU also rectifies the residual.
+// Convolution `which` of the head with shape S and writer W on `input` (pixels of S::kC channels).
+template <class S, class W>
+runtime::Status convolve(runtime::Session & session, const HeadWeights & head, int which, const _Float16 * input,
+                         int rows, int columns, int output_rows, int output_columns,
+                         const typename W::Arguments & out) {
+    return conv::run<S, W>(session, {input, rows, columns, S::kC}, output_rows, output_columns,
+                           convolution_weights(head, which), out);
+}
+
+template <int kTaps, int kRows, bool kReluInput = false>
+using Features = conv::Shape<kFeatures, kTaps, kTaps, 1, kFeatures, kRows, kReluInput, true>;
+
+// conv2(relu(conv1(relu(x)))) + relu(x) [+ skip] on a grid: DPT's inplace ReLU also rectifies the residual.
 runtime::Status residual_conv_unit(runtime::Session & session, const HeadWeights & head, int conv1, const _Float16 * x,
-                                   int pixels, int tap_width, const _Float16 * skip, _Float16 * temporary,
-                                   _Float16 * out) {
-    const runtime::Status first =
-        convolve(session, head, conv1, x, kFeatures, nullptr, 9, 1, pixels, 9 * kFeatures, kFeatures,
-                 f16_output(temporary, kFeatures, nullptr, 0, nullptr, 1), tap_width);
+                                   int rows, int columns, const _Float16 * skip, _Float16 * temporary, _Float16 * out) {
+    const runtime::Status first = convolve<Features<3, 4, true>, conv::ToRows<kFeatures, false, true>>(
+        session, head, conv1, x, rows, columns, rows, columns, {temporary, nullptr, nullptr});
     if (!first) return first;
-    return convolve(session, head, conv1 + 1, temporary, kFeatures, nullptr, 9, 0, pixels, 9 * kFeatures, kFeatures,
-                    f16_output(out, kFeatures, x, 1, skip, 0), tap_width);
+    return convolve<Features<3, 4>, conv::ToRows<kFeatures, true>>(session, head, conv1 + 1, temporary, rows, columns,
+                                                                   rows, columns, {out, x, skip});
 }
 
 runtime::Status allocate_workspace(Workspace * w, int patch_rows, int patch_columns, int patch_size,
@@ -212,19 +207,9 @@ runtime::Status allocate_workspace(Workspace * w, int patch_rows, int patch_colu
     allocated &= runtime::allocate(w->image_features, H * W * kHeadFeatures);
     allocated &= runtime::allocate(w->column_positions, W * 64);
     allocated &= runtime::allocate(w->row_positions, H * 64);
-    allocated &= runtime::allocate(w->transposed_rows[0], patches);
-    allocated &= runtime::allocate(w->transposed_rows[1], patches);
-    w->stride2_taps = make_tap_map(patch_rows, patch_columns, 2, w->stride2_rows, w->stride2_columns);
-    if (!allocated || !w->stride2_taps) {
+    if (!allocated) {
         *w = Workspace{};
         return std::unexpected(runtime::Error::kNoMemory);
-    }
-
-    for (int i = 0; i < patch_rows; i++) {  // transposed convolutions: input pixel -> its tap (0, 0) output row
-        for (int j = 0; j < patch_columns; j++) {
-            w->transposed_rows[0][i * patch_columns + j] = 4 * i * 4 * patch_columns + 4 * j;
-            w->transposed_rows[1][i * patch_columns + j] = 2 * i * 2 * patch_columns + 2 * j;
-        }
     }
 
     const float * table = position_tables;
@@ -266,29 +251,42 @@ struct LastConvolutionJob {
     int pixels;
 };
 
+// Lane p of the result: the sum of v[p]'s lanes (v overwritten), halving the vectors by adding their interleaved
+// halves.
+template <int kBytes = 4, int kCount = 32>
+[[gnu::always_inline]] inline Vector<float> lane_sums(Vector<float> (&v)[32]) {
+    if constexpr (kCount == 1) {
+        return v[0];
+    } else {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < kCount / 2; k++) {
+            const VectorPair<float> pair = hvx::interleave_chunks<kBytes>(v[2 * k + 1], v[2 * k]);
+            v[k] = pair.low() + pair.high();
+        }
+        return lane_sums<2 * kBytes, kCount / 2>(v);
+    }
+}
+
+// 32 pixels: per output channel the dot products of their hidden rows (lane p: pixel p), the activations, then
+// out[pixel][channel].
 void last_convolution(void * context, int item, int) {
     const auto * job = static_cast<const LastConvolutionJob *>(context);
     const Vector<float> log2e = Vector<float>::splat(1.4426950408889634f);
     const Vector<float> one = Vector<float>::splat(1.0f);
     const Vector<float> sign_bit = Vector<float>::splat_bits(0x80000000u);
     const Vector<float> magnitude_mask = Vector<float>::splat_bits(0x7fffffffu);
-    const Mask last_lane = Mask::first_bytes(124);
-    alignas(128) float results[4][32];
     const int first_pixel = item * 32;
     const int pixels = job->pixels - first_pixel < 32 ? job->pixels - first_pixel : 32;
-    hvx::prefetch_to_l2(job->hidden_rows + static_cast<size_t>(first_pixel) * 32, 4096, 4096, 1);
+    const Vector<float> * hidden = hvx::vectors(job->hidden_rows + static_cast<size_t>(first_pixel) * 32);
+    hvx::prefetch_to_l2(hidden + 32, 4096, 4096, 1);
 
+    Vector<float> results[4];
     for (int o = 0; o < job->channels; o++) {
         const Vector<float> weights = hvx::load(job->weights + o * 32);
-        Vector<float> sums = Vector<float>::zero();
-        // pixel p's dot product (in every lane) shifts in at lane 31: after the 32 pixels lane p holds pixel p
-        for (int p = 0; p < 32; p++) {
-            const Vector<float> sum = vector_math::sum_to_all_lanes(
-                hvx::load(job->hidden_rows + static_cast<size_t>(first_pixel + (p < pixels ? p : 0)) * 32) * weights);
-            sums = select(last_lane, rotate_right_bytes(sums, 4), sum);
-        }
-
-        Vector<float> y = sums + job->bias[o];
+        Vector<float> products[32];
+#pragma clang loop unroll(full)
+        for (int p = 0; p < 32; p++) products[p] = hidden[p < pixels ? p : 0] * weights;
+        Vector<float> y = lane_sums(products) + job->bias[o];
         if (o == job->channels - 1 || job->channels == 2) {  // confidence: 1 + exp; depth: exp
             const Vector<float> e = vector_math::exp2(y * log2e);
             y = o == job->channels - 1 ? e + one : e;
@@ -296,12 +294,30 @@ void last_convolution(void * context, int item, int) {
             const Vector<float> e = vector_math::exp2((y & magnitude_mask) * log2e) - one;
             y = e | (y & sign_bit);
         }
-        store(results[o], y);
+        results[o] = y;
     }
 
+    float * out = job->out + static_cast<size_t>(first_pixel) * job->channels;
+    if (pixels == 32) {  // the channels interleaved per pixel
+        const VectorPair<float> low = hvx::interleave(results[1], results[0]);
+        if (job->channels == 2) {
+            hvx::store_unaligned(out, low.low());
+            hvx::store_unaligned(out + 32, low.high());
+            return;
+        }
+        const VectorPair<float> high = hvx::interleave(results[3], results[2]);
+        const VectorPair<float> first = hvx::interleave_chunks<8>(high.low(), low.low());
+        const VectorPair<float> second = hvx::interleave_chunks<8>(high.high(), low.high());
+        hvx::store_unaligned(out, first.low());
+        hvx::store_unaligned(out + 32, first.high());
+        hvx::store_unaligned(out + 64, second.low());
+        hvx::store_unaligned(out + 96, second.high());
+        return;
+    }
+    alignas(128) float values[4][32];
+    for (int o = 0; o < job->channels; o++) hvx::store(values[o], results[o]);
     for (int p = 0; p < pixels; p++) {
-        for (int o = 0; o < job->channels; o++)
-            job->out[static_cast<size_t>(first_pixel + p) * job->channels + o] = results[o][p];
+        for (int o = 0; o < job->channels; o++) out[p * job->channels + o] = values[o][p];
     }
 }
 
@@ -350,112 +366,84 @@ runtime::Result<Workspace *> session_workspace(runtime::Session & session, int p
     return w;
 }
 
-runtime::Status convolve(runtime::Session & session, const uint8_t * weights, const _Float16 * input, int row_stride,
-                         const int * input_map, int taps, bool relu_input, int M, int K, int N,
-                         gemm_fp16::Arguments output, int tap_width) {
-    output.input_rows = input;
-    output.row_stride = row_stride;
-    output.input_map = input_map;
-    output.taps = taps;
-    output.relu_input = relu_input;
-    output.weights = weights;
-    output.tap_width = tap_width;
-    output.M = M;
-    output.K = K;
-    output.N = N;
-    return kernels::gemm_fp16::run(session, output);
-}
-
-runtime::Status convolve(runtime::Session & session, const HeadWeights & head, int which, const _Float16 * input,
-                         int row_stride, const int * input_map, int taps, bool relu_input, int M, int K, int N,
-                         gemm_fp16::Arguments output, int tap_width) {
-    return convolve(session, head.parts[which].part<uint8_t>(convolution_part::kWeights), input, row_stride, input_map,
-                    taps, relu_input, M, K, N, output, tap_width);
-}
-
-gemm_fp16::Arguments f16_output(_Float16 * out, int channels, const _Float16 * residual, bool relu_residual,
-                                const _Float16 * second_residual, bool relu) {
-    gemm_fp16::Arguments output;
-    output.f16_groups[0] = out;
-    output.f16_group_width = channels;
-    output.residual = residual;
-    output.relu_residual = relu_residual;
-    output.second_residual = second_residual;
-    output.activation = relu ? gemm_fp16::Activation::kRelu : gemm_fp16::Activation::kNone;
-    return output;
+const uint8_t * convolution_weights(const HeadWeights & head, int which) {
+    return head.parts[which].part<uint8_t>(convolution_part::kWeights);
 }
 
 runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, Workspace * w,
                           const _Float16 * const kept[kKeptOutputs], int first_token, const float * norm_gamma,
                           const float * norm_beta, int32_t * statistics) {
-    const int patches = w->patch_rows * w->patch_columns;
-    const int stride2_pixels = w->stride2_rows * w->stride2_columns;
+    const int H = w->patch_rows;
+    const int W = w->patch_columns;
+    const int patches = H * W;
+    const int H2 = w->stride2_rows;
+    const int W2 = w->stride2_columns;
     runtime::Status status;
     runtime::StageTimer timer(statistics);
 
     for (int k = 0; k < kKeptOutputs; k++) {
         NormJob norm_job{kept[k], norm_gamma, norm_beta, w->normalized.get(), first_token};
-        status = runtime::parallel_for(session, runtime::kHvxThreads, patches, normalize_row, &norm_job);
+        status = runtime::parallel_for(session, runtime::kHvxThreads, patches, normalize_token, &norm_job);
         if (!status) return status;
         timer.lap(dpt_stat::kElementwiseMicroseconds);
-        status = convolve(
-            session, head, convolution::kProject0 + k, w->normalized.get(), 2048, nullptr, 1, 0, patches, 2048,
-            kProjectChannels[k],
-            f16_output(w->projected[k].get(), kProjectChannels[k], nullptr, 0, w->project_positions[k].get(), 0), 0);
+        const conv::ToRows<256>::Arguments out{w->projected[k].get(), nullptr, w->project_positions[k].get()};
+        const _Float16 * normalized = w->normalized.get();
+        const int which = convolution::kProject0 + k;
+        switch (k) {
+            case 0:
+                status = convolve<conv::Shape<2048, 1, 1, 1, 256, 1, false, true>, conv::ToRows<256>>(
+                    session, head, which, normalized, H, W, H, W, out);
+                break;
+            case 1:
+                status = convolve<conv::Shape<2048, 1, 1, 1, 512, 1, false, true>, conv::ToRows<512>>(
+                    session, head, which, normalized, H, W, H, W, {out.out, nullptr, out.second});
+                break;
+            default:
+                status = convolve<conv::Shape<2048, 1, 1, 1, 1024, 1, false, true>, conv::ToRows<1024>>(
+                    session, head, which, normalized, H, W, H, W, {out.out, nullptr, out.second});
+                break;
+        }
         if (!status) return status;
         timer.lap(dpt_stat::kProjectsMicroseconds);
     }
 
-    {
-        gemm_fp16::Arguments resize0;
-        resize0.f16_group_width = 256;
-        resize0.output_map = w->transposed_rows[0].get();
-        for (int t = 0; t < 16; t++)
-            resize0.f16_groups[t] = w->layer1.get() + (static_cast<size_t>(t / 4) * 4 * w->patch_columns + t % 4) * 256;
-        gemm_fp16::Arguments resize1;
-        resize1.f16_group_width = 512;
-        resize1.output_map = w->transposed_rows[1].get();
-        for (int t = 0; t < 4; t++)
-            resize1.f16_groups[t] = w->layer2.get() + (static_cast<size_t>(t / 2) * 2 * w->patch_columns + t % 2) * 512;
-        status = convolve(session, head, convolution::kResize0, w->projected[0].get(), 256, nullptr, 1, 0, patches, 256,
-                          16 * 256, resize0, 0);
-        if (!status) return status;
-        status = convolve(session, head, convolution::kResize1, w->projected[1].get(), 512, nullptr, 1, 0, patches, 512,
-                          4 * 512, resize1, 0);
-        if (!status) return status;
-        status =
-            convolve(session, head, convolution::kResize3, w->projected[3].get(), 1024, w->stride2_taps.get(), 9, 0,
-                     stride2_pixels, 9 * 1024, 1024, f16_output(w->layer4.get(), 1024, nullptr, 0, nullptr, 0), 0);
-        if (!status) return status;
-    }
+    status = convolve<conv::Shape<256, 1, 1, 1, 16 * 256, 1, false, true>, conv::ToTransposed<4, 256>>(
+        session, head, convolution::kResize0, w->projected[0].get(), H, W, H, W, {w->layer1.get(), W});
+    if (!status) return status;
+    status = convolve<conv::Shape<512, 1, 1, 1, 4 * 512, 1, false, true>, conv::ToTransposed<2, 512>>(
+        session, head, convolution::kResize1, w->projected[1].get(), H, W, H, W, {w->layer2.get(), W});
+    if (!status) return status;
+    status = convolve<conv::Shape<1024, 3, 3, 2, 1024, 1, false, true>, conv::ToRows<1024>>(
+        session, head, convolution::kResize3, w->projected[3].get(), H, W, H2, W2, {w->layer4.get(), nullptr, nullptr});
+    if (!status) return status;
     timer.lap(dpt_stat::kProjectsMicroseconds);
 
-    status = convolve(session, head, convolution::kLayer1Rn, w->layer1.get(), 256, nullptr, 9, 0, 16 * patches, 9 * 256,
-                      kFeatures, f16_output(w->fusion_inputs[0].get(), kFeatures, nullptr, 0, nullptr, 0),
-                      4 * w->patch_columns);
+    status = convolve<conv::Shape<256, 3, 3, 1, kFeatures, 4, false, true>, conv::ToRows<kFeatures>>(
+        session, head, convolution::kLayer1Rn, w->layer1.get(), 4 * H, 4 * W, 4 * H, 4 * W,
+        {w->fusion_inputs[0].get(), nullptr, nullptr});
     if (!status) return status;
-    status = convolve(session, head, convolution::kLayer2Rn, w->layer2.get(), 512, nullptr, 9, 0, 4 * patches, 9 * 512,
-                      kFeatures, f16_output(w->fusion_inputs[1].get(), kFeatures, nullptr, 0, nullptr, 0),
-                      2 * w->patch_columns);
+    status = convolve<conv::Shape<512, 3, 3, 1, kFeatures, 2, false, true>, conv::ToRows<kFeatures>>(
+        session, head, convolution::kLayer2Rn, w->layer2.get(), 2 * H, 2 * W, 2 * H, 2 * W,
+        {w->fusion_inputs[1].get(), nullptr, nullptr});
     if (!status) return status;
-    status =
-        convolve(session, head, convolution::kLayer3Rn, w->projected[2].get(), 1024, nullptr, 9, 0, patches, 9 * 1024,
-                 kFeatures, f16_output(w->fusion_inputs[2].get(), kFeatures, nullptr, 0, nullptr, 0), w->patch_columns);
+    status = convolve<conv::Shape<1024, 3, 3, 1, kFeatures, 1, false, true>, conv::ToRows<kFeatures>>(
+        session, head, convolution::kLayer3Rn, w->projected[2].get(), H, W, H, W,
+        {w->fusion_inputs[2].get(), nullptr, nullptr});
     if (!status) return status;
-    status = convolve(session, head, convolution::kLayer4Rn, w->layer4.get(), 1024, nullptr, 9, 0, stride2_pixels,
-                      9 * 1024, kFeatures, f16_output(w->fusion_inputs[3].get(), kFeatures, nullptr, 0, nullptr, 0),
-                      w->stride2_columns);
+    status = convolve<conv::Shape<1024, 3, 3, 1, kFeatures, 1, false, true>, conv::ToRows<kFeatures>>(
+        session, head, convolution::kLayer4Rn, w->layer4.get(), H2, W2, H2, W2,
+        {w->fusion_inputs[3].get(), nullptr, nullptr});
     if (!status) return status;
     timer.lap(dpt_stat::kLayerRnMicroseconds);
 
-    status = residual_conv_unit(session, head, convolution::kRefine4Unit2Conv1, w->fusion_inputs[3].get(),
-                                stride2_pixels, w->stride2_columns, nullptr, w->temporary.get(), w->fused.get());
+    status = residual_conv_unit(session, head, convolution::kRefine4Unit2Conv1, w->fusion_inputs[3].get(), H2, W2,
+                                nullptr, w->temporary.get(), w->fused.get());
     if (!status) return status;
-    status = resample(session, w->fused.get(), w->stride2_rows, w->stride2_columns, w->upsampled.get(), w->patch_rows,
-                      w->patch_columns, kFeatures, nullptr, nullptr);
+    status = resample(session, w->fused.get(), H2, W2, w->upsampled.get(), H, W, kFeatures, nullptr, nullptr);
     if (!status) return status;
-    status = convolve(session, head, convolution::kRefine4Output, w->upsampled.get(), kFeatures, nullptr, 1, 0, patches,
-                      kFeatures, kFeatures, f16_output(w->fusion_output.get(), kFeatures, nullptr, 0, nullptr, 0), 0);
+    status = convolve<Features<1, 4>, conv::ToRows<kFeatures>>(session, head, convolution::kRefine4Output,
+                                                               w->upsampled.get(), H, W, H, W,
+                                                               {w->fusion_output.get(), nullptr, nullptr});
     if (!status) return status;
 
     constexpr int kRefineFirstConvolution[3] = {convolution::kRefine3Unit1Conv1, convolution::kRefine2Unit1Conv1,
@@ -464,34 +452,28 @@ runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, 
                                         w->fusion_inputs[0].get()};
     constexpr int kScales[3] = {1, 2, 4};
     for (int level = 0; level < 3; level++) {
-        const int rows = w->patch_rows * kScales[level];
-        const int columns = w->patch_columns * kScales[level];
-        const int pixels = rows * columns;
-        const int output_rows = 2 * rows;
-        const int output_columns = 2 * columns;
+        const int rows = H * kScales[level];
+        const int columns = W * kScales[level];
         const int first = kRefineFirstConvolution[level];
-
-        status = residual_conv_unit(session, head, first, layer_inputs[level], pixels, columns, w->fusion_output.get(),
+        status = residual_conv_unit(session, head, first, layer_inputs[level], rows, columns, w->fusion_output.get(),
                                     w->temporary.get(), w->fused.get());
         if (!status) return status;
-
-        status = residual_conv_unit(session, head, first + 2, w->fused.get(), pixels, columns, nullptr,
+        status = residual_conv_unit(session, head, first + 2, w->fused.get(), rows, columns, nullptr,
                                     w->temporary.get(), w->refined.get());
         if (!status) return status;
-
-        status = resample(session, w->refined.get(), rows, columns, w->upsampled.get(), output_rows, output_columns,
+        status = resample(session, w->refined.get(), rows, columns, w->upsampled.get(), 2 * rows, 2 * columns,
                           kFeatures, nullptr, nullptr);
         if (!status) return status;
-        status = convolve(session, head, first + 4, w->upsampled.get(), kFeatures, nullptr, 1, 0,
-                          output_rows * output_columns, kFeatures, kFeatures,
-                          f16_output(w->fusion_output.get(), kFeatures, nullptr, 0, nullptr, 0), 0);
+        status = convolve<Features<1, 4>, conv::ToRows<kFeatures>>(session, head, first + 4, w->upsampled.get(),
+                                                                   2 * rows, 2 * columns, 2 * rows, 2 * columns,
+                                                                   {w->fusion_output.get(), nullptr, nullptr});
         if (!status) return status;
     }
     timer.lap(dpt_stat::kRefineNetsMicroseconds);
 
-    status = convolve(session, head, convolution::kOutputConv1, w->fusion_output.get(), kFeatures, nullptr, 9, 0,
-                      64 * patches, 9 * kFeatures, kHeadFeatures,
-                      f16_output(w->head_features.get(), kHeadFeatures, nullptr, 0, nullptr, 0), 8 * w->patch_columns);
+    status = convolve<conv::Shape<kFeatures, 3, 3, 1, kHeadFeatures, 8>, conv::ToRows<kHeadFeatures>>(
+        session, head, convolution::kOutputConv1, w->fusion_output.get(), 8 * H, 8 * W, 8 * H, 8 * W,
+        {w->head_features.get(), nullptr, nullptr});
     if (!status) return status;
     timer.lap(dpt_stat::kOutputConvolutionsMicroseconds);
     return {};
@@ -523,12 +505,9 @@ runtime::Status run_prediction(runtime::Session & session, const HeadWeights & h
     status = upsample_to_image(session, w, false);
     if (!status) return status;
     timer.lap(dpt_stat::kElementwiseMicroseconds);
-    gemm_fp16::Arguments output;
-    output.output_form = gemm_fp16::OutputForm::kRowsF32Activation;
-    output.activation = gemm_fp16::Activation::kRelu;
-    output.rows_f32 = hidden_rows;
-    status = convolve(session, head, convolution::kOutputConv2, w->image_features.get(), kHeadFeatures, nullptr, 9, 0,
-                      image_pixels, 9 * kHeadFeatures, 32, output, w->width);
+    status = convolve<conv::Shape<kHeadFeatures, 3, 3, 1, 32, 8>, conv::ToF32Relu>(
+        session, head, convolution::kOutputConv2, w->image_features.get(), w->height, w->width, w->height, w->width,
+        {hidden_rows});
     if (!status) return status;
     timer.lap(dpt_stat::kOutputConvolutionsMicroseconds);
 

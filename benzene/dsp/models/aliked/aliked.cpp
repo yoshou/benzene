@@ -18,8 +18,9 @@
 #include "dsp/hvx/scalar_math.h"
 #include "dsp/hvx/transpose.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/convolution_int8/convolution_int8.h"
+#include "dsp/kernels/convolution_int8.h"
 #include "dsp/models/shared/feature_slots.h"
+#include "dsp/models/shared/score_sort.h"
 #include "dsp/models/shared/layer_weights.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
@@ -27,6 +28,7 @@
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/pipeline.h"
 #include "dsp/vector_math/functions.h"
 #include "benzene/protocol.h"
 
@@ -1305,40 +1307,6 @@ void collect_candidates(void * job_pointer, int band) {
     job->counts[band] = count;
 }
 
-// A stable LSD radix sort on ~bits: for scores >= 0 it orders by descending score.
-void sort_descending(float * scores, int32_t * positions, float * other_scores, int32_t * other_positions, int count,
-                     float ** sorted_scores, int32_t ** sorted_positions) {
-    int histograms[4][256] = {};
-    for (int c = 0; c < count; c++) {
-        const uint32_t key = ~std::bit_cast<uint32_t>(scores[c]);
-        for (int digit = 0; digit < 4; digit++) histograms[digit][(key >> (8 * digit)) & 255]++;
-    }
-
-    for (int digit = 0; digit < 4 && count > 1; digit++) {
-        const int shift = 8 * digit;
-        int * histogram = histograms[digit];
-        if (histogram[(~std::bit_cast<uint32_t>(scores[0]) >> shift) & 255] == count) continue;
-
-        int offset = 0;
-        for (int d = 0; d < 256; d++) {
-            const int n = histogram[d];
-            histogram[d] = offset;
-            offset += n;
-        }
-
-        for (int c = 0; c < count; c++) {
-            const int slot = histogram[(~std::bit_cast<uint32_t>(scores[c]) >> shift) & 255]++;
-            other_scores[slot] = scores[c];
-            other_positions[slot] = positions[c];
-        }
-        std::swap(scores, other_scores);
-        std::swap(positions, other_positions);
-    }
-
-    *sorted_scores = scores;
-    *sorted_positions = positions;
-}
-
 struct RefinementJob {
     const DetectionArguments * a;
     const int32_t * positions;
@@ -1721,7 +1689,7 @@ void normalize_batch(Vector<float> * vectors, int count) {
     }
     if (count < 32) sums = slide_down(Vector<float>::zero(), sums, 4 * (32 - count));  // lane i: vector i
 
-    const Vector<float> reciprocal = min(vector_math::precise_reciprocal_square_root(sums), 1e12f);
+    const Vector<float> reciprocal = vector_math::l2_normalization_scale(sums);
     alignas(128) float scales[32];
     store(scales, reciprocal);
 
@@ -1978,28 +1946,77 @@ void normalize_descriptors(void * context, int item, int thread) {
     }
 }
 
-runtime::Status descriptor_convolution(runtime::Session & session, const uint8_t * input, int rows, int row_width,
-                                       int channels, const uint8_t * weights, int N, const uint8_t * aux,
-                                       uint8_t * codes, float * rows_f32) {
-    convolution_int8::Arguments c;
-    c.input = input;
-    c.height = rows / row_width;
-    c.width = row_width;
-    c.channels = channels;
-    c.taps = 1;
-    c.weights = weights;
-    c.N = N;
+// A convolution call: the input map (`padding`: its padding pixel's codes, 3x3 only), the weight stream, the SELU
+// constants ([kSeluConstantCount][N], column order) with the codes' map of output_channels channels, or the fp32 rows
+// (row_stride floats, the first row_columns of them).
+struct ConvolutionArguments {
+    const uint8_t * input;
+    int height;
+    int width;
+    const uint8_t * weights;
+    const uint8_t * padding;
+    const float * selu;
+    uint8_t * output;
+    int output_channels;
+    float * rows;
+    int row_stride;
+    int row_columns;
+    int first_unit;
+    kernels::fetch::Lanes * lanes;  // set by the kernel (1x1 inputs by DMA)
+    uint8_t * pool;
+};
 
-    if (codes != nullptr) {
-        c.uint8_outputs[0] = codes;
-        c.uint8_output_channels = N;
-        c.requantization = convolution_int8::Requantization::kSelu;
-        c.selu_constants = reinterpret_cast<const float *>(aux);
-    } else {
-        c.output_form = convolution_int8::OutputForm::kRowsF32;
-        c.rows_f32 = rows_f32;
+template <int kChannels, int kTaps, int kColumns, int kRowBlocks, int kStripRows = 0>
+struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRowBlocks, kStripRows> {
+    using Arguments = ConvolutionArguments;
+    static const uint8_t * input(const Arguments & a) { return a.input; }
+    static int height(const Arguments & a) { return a.height; }
+    static int width(const Arguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const Arguments & a, int g) {
+        alignas(128) uint8_t bytes[128] = {};
+        if (a.padding != nullptr)
+            memcpy(bytes, a.padding + 128 * g, kChannels - 128 * g < 128 ? kChannels - 128 * g : 128);
+        return hvx::load<uint8_t>(bytes);
     }
-    return kernels::convolution_int8::run(session, c);
+    static int first_unit(const Arguments & a) { return a.first_unit; }
+    static const uint8_t * stream(const Arguments & a) { return a.weights; }
+    static const float * selu(const Arguments & a) { return a.selu; }
+    static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
+    static int map_stride(const Arguments & a) { return a.output_channels; }
+    static float * rows(const Arguments & a) { return a.rows; }
+    static int row_stride(const Arguments & a) { return a.row_stride; }
+    static int row_columns(const Arguments & a) { return a.row_columns; }
+};
+
+// SELU codes of a layer whose aux tensor holds its SELU constants, then (3x3) its padding pixel.
+template <class L>
+runtime::Status selu_codes(runtime::Session & session, const uint8_t * input, int height, int width,
+                           const uint8_t * weights, const uint8_t * aux, uint8_t * output, int output_channels) {
+    const size_t constants =
+        hvx::round_up<size_t>(static_cast<size_t>(convolution_int8::kSeluConstantCount) * L::kColumns * 4, 128);
+    const ConvolutionArguments a{input,
+                                 height,
+                                 width,
+                                 weights,
+                                 L::kTaps == 9 ? aux + constants : nullptr,
+                                 reinterpret_cast<const float *>(aux),
+                                 output,
+                                 output_channels,
+                                 nullptr,
+                                 0,
+                                 0,
+                                 0};
+    return convolution_int8::run_codes<L, convolution_int8::SeluCodes<L>>(session, a);
+}
+
+// fp32 rows (padding: the 3x3 padding pixel).
+template <class L>
+runtime::Status float_rows(runtime::Session & session, const uint8_t * input, int height, int width,
+                           const uint8_t * weights, const uint8_t * padding, float * rows, int row_stride,
+                           int row_columns) {
+    const ConvolutionArguments a{input,   height, width, weights,    padding,     nullptr,
+                                 nullptr, 0,      rows,  row_stride, row_columns, 0};
+    return convolution_int8::run_rows<L>(session, a);
 }
 
 runtime::Status run_descriptors(runtime::Session & session, const DescriptorArguments & arguments) {
@@ -2031,11 +2048,12 @@ runtime::Status run_descriptors(runtime::Session & session, const DescriptorArgu
     if (!status) return status;
     timer.lap(stat::kDescriptorPatchesMicroseconds);
 
-    status = descriptor_convolution(session, arguments.patches, rows, 32, kPatchBytes, arguments.offset0_weights, 32,
-                                    arguments.offset0_aux, arguments.hidden, nullptr);
+    status =
+        selu_codes<Layer<kPatchBytes, 1, 32, 1>>(session, arguments.patches, rows / 32, 32, arguments.offset0_weights,
+                                                 arguments.offset0_aux, arguments.hidden, 32);
     if (!status) return status;
-    status = descriptor_convolution(session, arguments.hidden, rows, 32, 32, arguments.offset2_weights, 32, nullptr,
-                                    nullptr, arguments.offsets);
+    status = float_rows<Layer<32, 1, 32, 1>>(session, arguments.hidden, rows / 32, 32, arguments.offset2_weights,
+                                             nullptr, arguments.offsets, 32, 32);
     if (!status) return status;
     timer.lap(stat::kDescriptorConvolutionsMicroseconds);
 
@@ -2076,11 +2094,13 @@ runtime::Status run_descriptors(runtime::Session & session, const DescriptorArgu
     if (!status) return status;
     timer.lap(stat::kDescriptorSamplesMicroseconds);
 
-    status = descriptor_convolution(session, arguments.samples, rows * kSamples, 64, 128, arguments.features_weights,
-                                    128, arguments.features_aux, arguments.features, nullptr);
+    status =
+        selu_codes<Layer<128, 1, 128, 4>>(session, arguments.samples, rows * kSamples / 64, 64,
+                                          arguments.features_weights, arguments.features_aux, arguments.features, 128);
     if (!status) return status;
-    status = descriptor_convolution(session, arguments.features, rows, 32, kSamples * 128,
-                                    arguments.aggregation_weights, 128, nullptr, nullptr, arguments.descriptors_f32);
+    status = float_rows<Layer<kSamples * 128, 1, 128, 1>>(session, arguments.features, rows / 32, 32,
+                                                          arguments.aggregation_weights, nullptr,
+                                                          arguments.descriptors_f32, 128, 128);
     if (!status) return status;
     timer.lap(stat::kDescriptorConvolutionsMicroseconds);
 
@@ -2262,85 +2282,27 @@ runtime::Status allocate_keypoint_buffers(Workspace & workspace, int max_keypoin
     return {};
 }
 
-struct Convolution {
-    int weights;
-    int aux;
-    const uint8_t * input;
-    int height;
-    int width;
-    int channels;
-    int taps;
-    int N;
-    bool selu;
-    uint8_t * output;
-    int output_channels;
-    float * rows_f32;
-    int rows_f32_columns;
-};
-
-runtime::Status run_convolution(runtime::Session & session, const LayerWeights & model, const Convolution & c) {
-    convolution_int8::Arguments a;
-    a.input = c.input;
-    a.height = c.height;
-    a.width = c.width;
-    a.channels = c.channels;
-    a.taps = c.taps;
-    a.weights = model.part<uint8_t>(c.weights);
-    a.N = c.N;
-
-    const uint8_t * aux = c.aux >= 0 ? model.part<uint8_t>(c.aux) : nullptr;
-    if (c.selu) {
-        a.requantization = convolution_int8::Requantization::kSelu;
-        a.selu_constants = reinterpret_cast<const float *>(aux);
-        a.uint8_outputs[0] = c.output;
-        a.uint8_output_channels = c.output_channels;
-    } else {
-        a.output_form = convolution_int8::OutputForm::kRowsF32;
-        a.rows_f32 = c.rows_f32;
-        a.rows_f32_columns = c.rows_f32_columns;
-    }
-
-    if (c.taps == 9) {
-        const size_t constants =
-            c.selu ? hvx::round_up<size_t>(static_cast<size_t>(convolution_int8::kSeluConstantCount) * c.N * 4,
-                                           hvx::kVectorBytes)
-                   : 0;
-        a.padding = aux + constants;
-    }
-    return kernels::convolution_int8::run(session, a);
-}
-
+// A deformable layer: the 3x3 offsets (fp32 rows of 32) of its input, the sampled columns, then the 1x1 SELU layer.
+template <int kChannels, int kColumnStride, int kN>
 runtime::Status run_deformable(runtime::Session & session, const Workspace & workspace, const LayerWeights & model,
                                int offset_tensor, int layer_tensor, const uint8_t * input, int height, int width,
-                               int channels, const uint8_t * residual, int residual_channels, int column_stride, int N,
-                               uint8_t * output, int32_t * statistics) {
-    const Convolution offsets{offset_tensor,
-                              offset_tensor + 1,
-                              input,
-                              height,
-                              width,
-                              channels,
-                              9,
-                              32,
-                              false,
-                              nullptr,
-                              0,
-                              workspace.offsets.get(),
-                              0};
-    runtime::Status status = run_convolution(session, model, offsets);
+                               const uint8_t * residual, int residual_channels, uint8_t * output,
+                               int32_t * statistics) {
+    const uint8_t * padding = model.part<uint8_t>(offset_tensor + 1);
+    runtime::Status status = float_rows<Layer<kChannels, 9, 32, 1>>(
+        session, input, height, width, model.part<uint8_t>(offset_tensor), padding, workspace.offsets.get(), 32, 32);
     if (!status) return status;
 
-    const uint8_t * padding = model.part<uint8_t>(offset_tensor + 1);
     alignas(128) float zero[128];
-    for (int c = 0; c < channels; c++) zero[c] = static_cast<float>(padding[c]);
+    for (int c = 0; c < kChannels; c++) zero[c] = static_cast<float>(padding[c]);
 
-    const size_t dequantized_bytes = (static_cast<size_t>(height) * width + 1) * channels * 4;
+    const size_t dequantized_bytes = (static_cast<size_t>(height) * width + 1) * kChannels * 4;
     float * dequantized = dequantized_bytes <= session.vtcm_bytes() ? reinterpret_cast<float *>(session.vtcm())
                                                                     : workspace.dequantized.get();
     DeformableArguments sampling{input,
                                  height,
                                  width,
-                                 channels,
+                                 kChannels,
                                  zero,
                                  workspace.offsets.get(),
                                  dequantized,
@@ -2348,34 +2310,24 @@ runtime::Status run_deformable(runtime::Session & session, const Workspace & wor
                                  residual,
                                  residual_channels,
                                  workspace.columns.get(),
-                                 column_stride};
+                                 kColumnStride};
     runtime::StageTimer sampling_timer(statistics);
     status = run_deformable_sampling(session, sampling);
     sampling_timer.lap(stat::kDeformableSamplingMicroseconds);
     if (!status) return status;
 
-    const Convolution layer{layer_tensor,
-                            layer_tensor + 1,
-                            workspace.columns.get(),
-                            height,
-                            width,
-                            column_stride,
-                            1,
-                            N,
-                            true,
-                            output,
-                            N,
-                            nullptr,
-                            0};
-    return run_convolution(session, model, layer);
+    return selu_codes<Layer<kColumnStride, 1, kN, 1>>(session, workspace.columns.get(), height, width,
+                                                      model.part<uint8_t>(layer_tensor),
+                                                      model.part<uint8_t>(layer_tensor + 1), output, kN);
 }
 
+// Score part k: the first 8 of 32 columns as fp32 rows of 8.
+template <int kRowBlocks>
 runtime::Status run_score_part(runtime::Session & session, const Workspace & workspace, const LayerWeights & model,
                                int k, int height, int width) {
-    const Convolution part{
-        tensor::kScoreHead0Part1 + k, -1, workspace.aggregations[k].get(), height, width, 32, 1, 32, false, nullptr, 0,
-        workspace.parts[k].get(),     8};
-    return run_convolution(session, model, part);
+    return float_rows<Layer<32, 1, 32, kRowBlocks>>(session, workspace.aggregations[k].get(), height, width,
+                                                    model.part<uint8_t>(tensor::kScoreHead0Part1 + k), nullptr,
+                                                    workspace.parts[k].get(), 8, 8);
 }
 
 uint8_t * image_origin(const Workspace & workspace) {
@@ -2452,19 +2404,17 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     if (!status) return status;
     block1_parts.lap(stat::kBlock1Conv1Microseconds);
 
-    const Convolution block1_layers[] = {
-        {tensor::kBlock1Conv2, tensor::kBlock1Conv2Aux, workspace.block1_mid.get(), height, width, 32, 9, 32, true,
-         workspace.x1.get(), 32, nullptr, 0},
-        {tensor::kConv1, tensor::kConv1Aux, workspace.x1.get(), height, width, 32, 1, 32, true,
-         workspace.aggregations[0].get(), 32, nullptr, 0},
-    };
-    const int block1_statistics[2] = {stat::kBlock1Conv2Microseconds, stat::kConv1Microseconds};
-    for (int i = 0; i < 2; i++) {
-        status = run_convolution(session, model, block1_layers[i]);
-        if (!status) return status;
-        block1_parts.lap(block1_statistics[i]);
-    }
-    status = run_score_part(session, workspace, model, 0, height, width);
+    status = selu_codes<Layer<32, 9, 32, 8>>(session, workspace.block1_mid.get(), height, width,
+                                             model.part<uint8_t>(tensor::kBlock1Conv2),
+                                             model.part<uint8_t>(tensor::kBlock1Conv2Aux), workspace.x1.get(), 32);
+    if (!status) return status;
+    block1_parts.lap(stat::kBlock1Conv2Microseconds);
+    status =
+        selu_codes<Layer<32, 1, 32, 8>>(session, workspace.x1.get(), height, width, model.part<uint8_t>(tensor::kConv1),
+                                        model.part<uint8_t>(tensor::kConv1Aux), workspace.aggregations[0].get(), 32);
+    if (!status) return status;
+    block1_parts.lap(stat::kConv1Microseconds);
+    status = run_score_part<8>(session, workspace, model, 0, height, width);
     if (!status) return status;
     block1_parts.lap(stat::kPart1Microseconds);
     timer.lap(stat::kBlock1Microseconds);
@@ -2481,22 +2431,22 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     status = run_average_pool(session, pool1);
     if (!status) return status;
 
-    const Convolution block2_layers[] = {
-        {tensor::kBlock2Conv1, tensor::kBlock2Conv1Aux, workspace.x1_pool.get(), height / 2, width / 2, 32, 9, 32, true,
-         workspace.block2_concatenated.get(), 64, nullptr, 0},
-        {tensor::kBlock2Conv2, tensor::kBlock2Conv2Aux, workspace.block2_concatenated.get(), height / 2, width / 2, 64,
-         9, 32, true, workspace.x2.get(), 32, nullptr, 0},
-        {tensor::kConv2, tensor::kConv2Aux, workspace.x2.get(), height / 2, width / 2, 32, 1, 32, true,
-         workspace.aggregations[1].get(), 32, nullptr, 0},
-    };
     runtime::StageTimer block2_parts(statistics);
-    const int block2_statistics[2] = {stat::kBlock2Conv1Microseconds, stat::kBlock2Conv2Microseconds};
-    for (int i = 0; i < 3; i++) {
-        status = run_convolution(session, model, block2_layers[i]);
-        if (!status) return status;
-        if (i < 2) block2_parts.lap(block2_statistics[i]);
-    }
-    status = run_score_part(session, workspace, model, 1, height / 2, width / 2);
+    status = selu_codes<Layer<32, 9, 32, 8>>(
+        session, workspace.x1_pool.get(), height / 2, width / 2, model.part<uint8_t>(tensor::kBlock2Conv1),
+        model.part<uint8_t>(tensor::kBlock2Conv1Aux), workspace.block2_concatenated.get(), 64);
+    if (!status) return status;
+    block2_parts.lap(stat::kBlock2Conv1Microseconds);
+    status = selu_codes<Layer<64, 9, 32, 8, 16>>(session, workspace.block2_concatenated.get(), height / 2, width / 2,
+                                                 model.part<uint8_t>(tensor::kBlock2Conv2),
+                                                 model.part<uint8_t>(tensor::kBlock2Conv2Aux), workspace.x2.get(), 32);
+    if (!status) return status;
+    block2_parts.lap(stat::kBlock2Conv2Microseconds);
+    status = selu_codes<Layer<32, 1, 32, 8>>(
+        session, workspace.x2.get(), height / 2, width / 2, model.part<uint8_t>(tensor::kConv2),
+        model.part<uint8_t>(tensor::kConv2Aux), workspace.aggregations[1].get(), 32);
+    if (!status) return status;
+    status = run_score_part<8>(session, workspace, model, 1, height / 2, width / 2);
     if (!status) return status;
     timer.lap(stat::kBlock2Microseconds);
 
@@ -2507,32 +2457,21 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     if (!status) return status;
 
     runtime::StageTimer block3_timer(statistics);
-    status = run_deformable(session, workspace, model, tensor::kBlock3Conv1Offset, tensor::kBlock3Conv1,
-                            workspace.x2_pool.get(), height / 8, width / 8, 32, nullptr, 0, 384, 64,
-                            workspace.block3_mid.get(), statistics);
+    status = run_deformable<32, 384, 64>(session, workspace, model, tensor::kBlock3Conv1Offset, tensor::kBlock3Conv1,
+                                         workspace.x2_pool.get(), height / 8, width / 8, nullptr, 0,
+                                         workspace.block3_mid.get(), statistics);
     if (!status) return status;
-    status = run_deformable(session, workspace, model, tensor::kBlock3Conv2Offset, tensor::kBlock3Conv2,
-                            workspace.block3_mid.get(), height / 8, width / 8, 64, workspace.x2_pool.get(), 32, 640, 64,
-                            workspace.x3.get(), statistics);
+    status = run_deformable<64, 640, 64>(session, workspace, model, tensor::kBlock3Conv2Offset, tensor::kBlock3Conv2,
+                                         workspace.block3_mid.get(), height / 8, width / 8, workspace.x2_pool.get(), 32,
+                                         workspace.x3.get(), statistics);
     if (!status) return status;
     block3_timer.lap(stat::kBlock3Microseconds);
 
-    const Convolution conv3{tensor::kConv3,
-                            tensor::kConv3Aux,
-                            workspace.x3.get(),
-                            height / 8,
-                            width / 8,
-                            64,
-                            1,
-                            32,
-                            true,
-                            workspace.aggregations[2].get(),
-                            32,
-                            nullptr,
-                            0};
-    status = run_convolution(session, model, conv3);
+    status = selu_codes<Layer<64, 1, 32, 1>>(
+        session, workspace.x3.get(), height / 8, width / 8, model.part<uint8_t>(tensor::kConv3),
+        model.part<uint8_t>(tensor::kConv3Aux), workspace.aggregations[2].get(), 32);
     if (!status) return status;
-    status = run_score_part(session, workspace, model, 2, height / 8, width / 8);
+    status = run_score_part<1>(session, workspace, model, 2, height / 8, width / 8);
     if (!status) return status;
 
     const PoolingArguments pool3{
@@ -2540,31 +2479,20 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
         workspace.x3_pool.get(), nullptr};
     status = run_average_pool(session, pool3);
     if (!status) return status;
-    status = run_deformable(session, workspace, model, tensor::kBlock4Conv1Offset, tensor::kBlock4Conv1,
-                            workspace.x3_pool.get(), height / 32, width / 32, 64, nullptr, 0, 640, 128,
-                            workspace.block4_mid.get(), statistics);
+    status = run_deformable<64, 640, 128>(session, workspace, model, tensor::kBlock4Conv1Offset, tensor::kBlock4Conv1,
+                                          workspace.x3_pool.get(), height / 32, width / 32, nullptr, 0,
+                                          workspace.block4_mid.get(), statistics);
     if (!status) return status;
-    status = run_deformable(session, workspace, model, tensor::kBlock4Conv2Offset, tensor::kBlock4Conv2,
-                            workspace.block4_mid.get(), height / 32, width / 32, 128, workspace.x3_pool.get(), 64, 1280,
-                            128, workspace.x4.get(), statistics);
+    status = run_deformable<128, 1280, 128>(session, workspace, model, tensor::kBlock4Conv2Offset, tensor::kBlock4Conv2,
+                                            workspace.block4_mid.get(), height / 32, width / 32,
+                                            workspace.x3_pool.get(), 64, workspace.x4.get(), statistics);
     if (!status) return status;
 
-    const Convolution conv4{tensor::kConv4,
-                            tensor::kConv4Aux,
-                            workspace.x4.get(),
-                            height / 32,
-                            width / 32,
-                            128,
-                            1,
-                            32,
-                            true,
-                            workspace.aggregations[3].get(),
-                            32,
-                            nullptr,
-                            0};
-    status = run_convolution(session, model, conv4);
+    status = selu_codes<Layer<128, 1, 32, 1>>(
+        session, workspace.x4.get(), height / 32, width / 32, model.part<uint8_t>(tensor::kConv4),
+        model.part<uint8_t>(tensor::kConv4Aux), workspace.aggregations[3].get(), 32);
     if (!status) return status;
-    status = run_score_part(session, workspace, model, 3, height / 32, width / 32);
+    status = run_score_part<1>(session, workspace, model, 3, height / 32, width / 32);
     if (!status) return status;
     timer.lap(stat::kDeformableMicroseconds);
 
