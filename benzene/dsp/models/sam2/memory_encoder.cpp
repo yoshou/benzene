@@ -320,10 +320,10 @@ using DownsamplerSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<
         schedule::Stage<GatherTaps, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_fp16::Matmul<TapTiles, EncoderWeights<kTapTiles, kHiddenTiles>, DownsampledTiles>,
+        schedule::Stage<gemm_fp16::Multiply<TapTiles, EncoderWeights<kTapTiles, kHiddenTiles>, DownsampledTiles>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<NormalizeGelu, schedule::OnWorkers<1>, schedule::Ring<3>>,
-        schedule::Stage<gemm_fp16::Matmul<NormalizedTiles, EncoderWeights2<kHiddenTiles, kHiddenTiles>, OutputTiles>,
+        schedule::Stage<gemm_fp16::Multiply<NormalizedTiles, EncoderWeights2<kHiddenTiles, kHiddenTiles>, OutputTiles>,
                         schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<WriteF16<OutputTiles, kHidden>, schedule::OnWorkers<2>>>>;
 
@@ -365,7 +365,7 @@ using ProjectionSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<
         schedule::Stage<GatherF16<PixelTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_fp16::Matmul<PixelTiles, EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles>,
+        schedule::Stage<gemm_fp16::Multiply<PixelTiles, EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<WriteProjected, schedule::OnWorkers<1>>>>;
 
@@ -493,16 +493,16 @@ struct AccumulateFuser {
 
 using FuserSchedule = schedule::Pipeline<
     EncoderArguments,
-    schedule::Chain<
-        schedule::Stage<DepthwiseNorm, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_fp16::Matmul<FuserInputTiles, EncoderWeights<kHiddenTiles, kFuserTiles>, FuserHiddenTiles>,
-                        schedule::OnDriver<0>, schedule::Ring<2>>,
-        schedule::Stage<activations::Gelu<FuserHiddenTiles, FuserActivatedTiles>, schedule::OnWorkers<1>,
-                        schedule::Ring<2>>,
-        schedule::Stage<
-            gemm_fp16::Matmul<FuserActivatedTiles, EncoderWeights2<kFuserTiles, kHiddenTiles>, FuserOutputTiles>,
-            schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<AccumulateFuser, schedule::OnWorkers<2>>>>;
+    schedule::Chain<schedule::Stage<DepthwiseNorm, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<gemm_fp16::Multiply<FuserInputTiles, EncoderWeights<kHiddenTiles, kFuserTiles>,
+                                                        FuserHiddenTiles>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<activations::Gelu<FuserHiddenTiles, FuserActivatedTiles>, schedule::OnWorkers<1>,
+                                    schedule::Ring<2>>,
+                    schedule::Stage<gemm_fp16::Multiply<FuserActivatedTiles, EncoderWeights2<kFuserTiles, kHiddenTiles>,
+                                                        FuserOutputTiles>,
+                                    schedule::OnDriver<1>, schedule::Ring<3>>,
+                    schedule::Stage<AccumulateFuser, schedule::OnWorkers<2>>>>;
 
 // The memory features into the slot: + no_obj_embed_spatial without the object, rounded to bf16 (to nearest even),
 // held in fp16 (explicit conversions: see to_f16_rows in mask_decoder.cpp).
@@ -534,8 +534,8 @@ struct WriteMemory {
 using OutputSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<schedule::Stage<GatherF16<PixelTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Matmul<PixelTiles, EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>,
-                                                      MemoryTiles>,
+                    schedule::Stage<gemm_fp16::Multiply<
+                                        PixelTiles, EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>, MemoryTiles>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<WriteMemory, schedule::OnWorkers<1>>>>;
 

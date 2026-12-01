@@ -19,15 +19,15 @@ using primitives::depthwise_int8::Prepared;
 constexpr size_t kVtcmBudget = size_t{7} << 20;  // a call's VTCM: the bands' slots and the prepared weights
 
 template <int kC>
-using Schedule =
-    schedule::Pipeline<primitives::depthwise_int8::Arguments<kC>,
-                       schedule::Chain<schedule::Stage<primitives::depthwise_int8::Band<kC>, schedule::OnWorkers<0>>>>;
+using Schedule = schedule::Pipeline<
+    primitives::depthwise_int8::Arguments<kC>,
+    schedule::Chain<schedule::Stage<primitives::depthwise_int8::Convolution<kC>, schedule::OnWorkers<0>>>>;
 
-// The layer on the map (input_stride bytes per pixel, the first kC channels) into output [height][width][kC]: its
+// The layer on the map (input_stride bytes per pixel, the first kC channels) into out [height][width][kC]: its
 // weights prepared into `prepared` (the caller's) and copied into a frame's region, then a band per lane.
 template <int kC>
 runtime::Status run(runtime::Session & session, const Layer & layer, const uint8_t * input, int height, int width,
-                    int input_stride, uint8_t * output, Prepared<kC> * prepared) {
+                    int input_stride, uint8_t * out, Prepared<kC> * prepared) {
     using hvx::Vector;
     using primitives::depthwise_int8::Arguments;
     using primitives::depthwise_int8::band_memory;
@@ -48,7 +48,7 @@ runtime::Status run(runtime::Session & session, const Layer & layer, const uint8
     const auto * from = reinterpret_cast<const Vector<uint8_t> *>(prepared);
     auto * to = reinterpret_cast<Vector<uint8_t> *>(frame.template get<PreparedRegion<kC>>());
     for (size_t v = 0; v < kPreparedBytes / 128; v++) to[v] = from[v];
-    const Arguments<kC> a{input, height, width, input_stride, output, slot_bytes, bands};
+    const Arguments<kC> a{input, height, width, input_stride, out, slot_bytes, bands};
     return Schedule<kC>::run(frame, a, bands);
 }
 

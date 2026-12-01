@@ -30,10 +30,11 @@
 //                       in the frame free its slots
 //   Held<R>             region R of the frame the run is in (VTCM kept from run to run), on either engine
 //   Local<S>            the thread's scratch S: in DDR (Scratch) or in VTCM (Staging)
-// The schedule decides the rest: the stages and the primitives fused into each, the thread a stage runs on, its split,
-// the depth of its ring to the next stage and the order in which the threads look for work. The VTCM layout and the DMA
-// order follow from it. A run takes any number of units; a frame keeps its regions at the top of VTCM for the runs in
-// it, below them.
+// bound by their types, a run taking them in the order: the arguments, the unit, the part, what it reads, what it
+// writes, its scratch. The schedule decides the rest: the stages and the primitives fused into each, the thread a stage
+// runs on, its split, the depth of its ring to the next stage and the order in which the threads look for work. The
+// VTCM layout and the DMA order follow from it. A run takes any number of units; a frame keeps its regions at the top
+// of VTCM for the runs in it, below them.
 namespace benzene::schedule {
 
 enum class Engine : uint8_t {

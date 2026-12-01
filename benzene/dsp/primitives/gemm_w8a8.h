@@ -25,15 +25,15 @@ using tiles::int8::quad_values;
 
 // ---- few rows (at most 64 kRowBlocks) against a large weight stream: the stream in runs of the column blocks that fit
 // VTCM, each run's blocks and the rows' activation tiles resident (DMA); per unit a group of kGroup column blocks times
-// the rows on HMX, then the f32 values of its columns. The layer L gives: Arguments; kK, kN, kGroup, kRowBlocks;
+// the rows on HMX, then the f32 values of its columns. The layout L gives: Arguments; kK, kN, kGroup, kRowBlocks;
 // stream(a), tiles(a) (per row block its kK / 32 activation tiles, tiles::int8::quantize_rows), row_scales(a), rows(a),
 // column_scales(a), bias(a) (nullptr: none); write(a, row, column, values) of 32 columns' values
 // sum * row scale * column scale + bias.
 
-// A run: the layer's column blocks [first_block, first_block + blocks).
+// A run: the column blocks [first_block, first_block + blocks) of the call's arguments.
 template <class L>
 struct GroupRun {
-    const typename L::Arguments * layer;
+    const typename L::Arguments * arguments;
     int first_block;
     int blocks;
 };
@@ -45,16 +45,17 @@ constexpr int kRunBlocks = static_cast<int>(kRunBytes / column_block_bytes<L::kK
 
 template <class L>
 struct RowTiles : schedule::Weights<static_cast<size_t>(L::kRowBlocks) * (L::kK / 32) * kBytes> {
-    static const uint8_t * source(const GroupRun<L> & r) { return L::tiles(*r.layer); }
+    static const uint8_t * source(const GroupRun<L> & r) { return L::tiles(*r.arguments); }
     static uint32_t bytes(const GroupRun<L> & r) {
-        return static_cast<uint32_t>((L::rows(*r.layer) + 63) / 64 * (L::kK / 32) * kBytes);
+        return static_cast<uint32_t>((L::rows(*r.arguments) + 63) / 64 * (L::kK / 32) * kBytes);
     }
 };
 
+// The run's column blocks of the weight stream.
 template <class L>
-struct RunBlocks : schedule::Weights<static_cast<size_t>(kRunBlocks<L>) * column_block_bytes<L::kK>()> {
+struct RunWeights : schedule::Weights<static_cast<size_t>(kRunBlocks<L>) * column_block_bytes<L::kK>()> {
     static const uint8_t * source(const GroupRun<L> & r) {
-        return L::stream(*r.layer) + static_cast<size_t>(r.first_block) * column_block_bytes<L::kK>();
+        return L::stream(*r.arguments) + static_cast<size_t>(r.first_block) * column_block_bytes<L::kK>();
     }
     static uint32_t bytes(const GroupRun<L> & r) {
         return static_cast<uint32_t>(static_cast<size_t>(r.blocks) * column_block_bytes<L::kK>());
@@ -69,10 +70,11 @@ struct GroupMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
     static void run(const GroupRun<L> & r, schedule::Unit unit, schedule::Resident<RowTiles<L>> tiles,
-                    schedule::Resident<RunBlocks<L>> blocks, schedule::Out<GroupSums<L>> sums) {
+                    schedule::Resident<RunWeights<L>> weights, schedule::Out<GroupSums<L>> sums) {
         hmx::clear_integer_accumulator();
-        const int row_blocks = (L::rows(*r.layer) + 63) / 64;
-        const uint8_t * group = blocks.data + static_cast<size_t>(unit.index) * L::kGroup * column_block_bytes<L::kK>();
+        const int row_blocks = (L::rows(*r.arguments) + 63) / 64;
+        const uint8_t * group =
+            weights.data + static_cast<size_t>(unit.index) * L::kGroup * column_block_bytes<L::kK>();
         for (int rb = 0; rb < row_blocks; rb++) {
             multiply<L::kK>(reinterpret_cast<const Vector<uint8_t> *>(tiles.data) +
                                 static_cast<size_t>(rb) * (L::kK / 32) * kVectors,
@@ -86,7 +88,7 @@ struct GroupWrite {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const GroupRun<L> & r, schedule::Unit unit, schedule::In<GroupSums<L>> sums) {
-        const typename L::Arguments & a = *r.layer;
+        const typename L::Arguments & a = *r.arguments;
         const int rows = L::rows(a);
         for (int block = 0; block < L::kGroup; block++) {
             const int column = 32 * (r.first_block + unit.index * L::kGroup + block);
@@ -126,10 +128,11 @@ template <class L>
 struct ChunkTiles : schedule::Region<Vector<uint8_t>, static_cast<size_t>(L::kChunkBlocks) * (L::kK / 32) * kVectors> {
 };
 
-// A chunk of a streamed GEMM: row blocks [first_row_block, + row_blocks), its runs' segments from first_segment.
+// A chunk of a streamed GEMM: row blocks [first_row_block, + row_blocks) of the call's arguments, its runs' segments
+// from first_segment.
 template <class L>
 struct StreamRun {
-    const typename L::Arguments * layer;
+    const typename L::Arguments * arguments;
     int first_row_block;
     int row_blocks;
     int first_segment;
@@ -188,17 +191,18 @@ struct StreamMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
     static void run(const StreamRun<L> & r, schedule::Unit unit, schedule::Held<ChunkTiles<L>> tiles,
-                    schedule::Streamed<RunStream<L>> blocks, schedule::Out<StreamSums<L>> sums) {
+                    schedule::Streamed<RunStream<L>> weights, schedule::Out<StreamSums<L>> sums) {
         const StreamUnit u = stream_unit(r, unit.index);
         hmx::clear_integer_accumulator();
         multiply_deep<L::kK>(
-            tiles.data + static_cast<size_t>(u.row_block - r.first_row_block) * (L::kK / 32) * kVectors, blocks.data,
+            tiles.data + static_cast<size_t>(u.row_block - r.first_row_block) * (L::kK / 32) * kVectors, weights.data,
             u.column_block - u.run * L::kRunBlocks, L::kGroup, sums.data);
     }
 };
 
-// A writer into f32 rows (L::Arguments: out, rows, stride, row_scales, column_scales, bias, nullptr: none): x[row] += v
-// (+ bias) for the rows below `rows` (`stride` apart), or y[row] = v (+ bias) without kAccumulate.
+// A writer into f32 rows, the layout giving out(a), out_stride(a) (floats from one row to the next), rows(a),
+// row_scales(a), column_scales(a), bias(a) (nullptr: none): out[row] += v (+ bias) for the rows below rows(a), or
+// out[row] = v (+ bias) without kAccumulate.
 template <class L, bool kAccumulate>
 struct StreamWriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -206,31 +210,31 @@ struct StreamWriteRows {
     template <int kParts>
     static void run(const StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<StreamSums<L>> sums) {
-        const typename L::Arguments & a = *r.layer;
+        const typename L::Arguments & a = *r.arguments;
         const int block = stream_row_block(r, unit.index);
         const int column = 32 * stream_column_block(r, unit.index);
         const int first_quad = 16 * part.index / kParts;
         const int end_quad = 16 * (part.index + 1) / kParts;
         if (kAccumulate) {  // the part's rows of the group's columns
             const int first = 64 * block + 4 * first_quad;
-            const int end = 64 * block + 4 * end_quad < a.rows ? 64 * block + 4 * end_quad : a.rows;
+            const int end = 64 * block + 4 * end_quad < L::rows(a) ? 64 * block + 4 * end_quad : L::rows(a);
             if (first < end) {
-                hvx::prefetch_to_l2(a.out + static_cast<size_t>(first) * a.stride + column, 128 * L::kGroup,
-                                    4 * a.stride, static_cast<uint32_t>(end - first));
+                hvx::prefetch_to_l2(L::out(a) + static_cast<size_t>(first) * L::out_stride(a) + column, 128 * L::kGroup,
+                                    4 * L::out_stride(a), static_cast<uint32_t>(end - first));
             }
         }
         for (int quad = first_quad; quad < end_quad; quad++) {
             const int first = 64 * block + 4 * quad;
-            if (first >= a.rows) break;
-            const int rows = a.rows - first < 4 ? a.rows - first : 4;
+            if (first >= L::rows(a)) break;
+            const int rows = L::rows(a) - first < 4 ? L::rows(a) - first : 4;
             for (int b = 0; b < L::kGroup; b++) {
                 Vector<float> v[4];
-                quad_values(sums.data + static_cast<size_t>(b) * kSumVectors, quad, a.row_scales + first,
-                            hvx::load(a.column_scales + column + 32 * b),
-                            a.bias != nullptr ? hvx::load(a.bias + column + 32 * b) : Vector<float>::zero(), v);
+                quad_values(sums.data + static_cast<size_t>(b) * kSumVectors, quad, L::row_scales(a) + first,
+                            hvx::load(L::column_scales(a) + column + 32 * b),
+                            L::bias(a) != nullptr ? hvx::load(L::bias(a) + column + 32 * b) : Vector<float>::zero(), v);
                 for (int row = 0; row < rows; row++) {
                     Vector<float> * out =
-                        hvx::vectors(a.out + static_cast<size_t>(first + row) * a.stride + column) + b;
+                        hvx::vectors(L::out(a) + static_cast<size_t>(first + row) * L::out_stride(a) + column) + b;
                     *out = kAccumulate ? *out + v[row] : v[row];
                 }
             }
@@ -240,8 +244,8 @@ struct StreamWriteRows {
 
 // ---- resident GEMMs: per unit 64 rows (L::Tiles, their kK / 32 activation tiles) times every column block of the
 // stream, resident in VTCM in the deep layout (DeepWeights), the sums (L::Sums, kSumVectors per column block) written
-// into f32 rows (DeepWriteRows). The layer L gives: Arguments; Tiles; Sums; stream(a); for DeepWriteRows token(a, row)
-// (-1: none), x(a), kStride, kAccumulate, row_scales(a), column_scales(a), bias(a) (nullptr: none).
+// into f32 rows (DeepWriteRows). The layout L gives: Arguments; kK; kN; Tiles; Sums; stream(a); for DeepWriteRows
+// token(a, row) (-1: none), out(a), out_stride(a), row_scales(a), column_scales(a), bias(a) (nullptr: none).
 
 // The row of quad `quad` + 1 of the part's quads [first_quad, end_quad) of the unit: past the part's last quad, the
 // part's first quad of the next unit (rows prefetched a quad ahead: a thread's next prefetch cancels a running one).
@@ -251,80 +255,81 @@ inline int next_quad_row(int unit, int quad, int first_quad, int end_quad) {
 
 // A GEMM's weight stream (L::stream(a)) in the deep layout (multiply_deep): resident, a transfer per column
 // block, progressive.
-template <class L, int kK, int kColumns>
-struct DeepWeights : schedule::Weights<static_cast<size_t>(kColumns / 32 + 1) / 2 * 2 * column_block_bytes<kK>()> {
+template <class L>
+struct DeepWeights : schedule::Weights<static_cast<size_t>(L::kN / 32 + 1) / 2 * 2 * column_block_bytes<L::kK>()> {
     static constexpr bool kProgressive = true;
-    static int transfers(const typename L::Arguments &) { return kColumns / 32; }
+    static int transfers(const typename L::Arguments &) { return L::kN / 32; }
     static schedule::Transfer transfer(const typename L::Arguments & a, int block) {
-        return deep_transfer<kK>(L::stream(a), block);
+        return deep_transfer<L::kK>(L::stream(a), block);
     }
 };
 
-// HMX: the unit's 64 rows times every column block of the weights in the deep layout. The layer's first unit
+// HMX: the unit's 64 rows times every column block of the weights in the deep layout. The call's first unit
 // multiplies each pair of column blocks as it arrives (the workers' first stage runs meanwhile).
-template <class L, int kK, int kColumns>
+template <class L>
 struct DeepMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-    static constexpr int kBlocks = kColumns / 32;
+    static constexpr int kBlocks = L::kN / 32;
 
     static void run(const typename L::Arguments &, schedule::Unit unit, schedule::In<typename L::Tiles> tiles,
-                    schedule::Resident<DeepWeights<L, kK, kColumns>> weights, schedule::Out<typename L::Sums> sums) {
+                    schedule::Resident<DeepWeights<L>> weights, schedule::Out<typename L::Sums> sums) {
         hmx::clear_integer_accumulator();
         if (unit.index != 0) {
-            multiply_deep<kK>(tiles.data, weights.data, 0, kBlocks, sums.data);
+            multiply_deep<L::kK>(tiles.data, weights.data, 0, kBlocks, sums.data);
             return;
         }
         for (int block = 0; block < kBlocks; block += 2) {
             const int count = kBlocks - block < 2 ? kBlocks - block : 2;
             weights.wait(block + count - 1);
-            multiply_deep<kK>(tiles.data, weights.data, block, count,
-                              sums.data + static_cast<size_t>(block) * kSumVectors);
+            multiply_deep<L::kK>(tiles.data, weights.data, block, count,
+                                 sums.data + static_cast<size_t>(block) * kSumVectors);
         }
     }
 };
 
-// The values of quads [first_quad, end_quad) of the unit into f32 rows: x[token] (+)= v + bias for its GEMM rows
-// (L::token(a, row), -1: none), L::kStride apart (L::kAccumulate: added).
-template <class L, int kColumns>
-inline void write_deep_rows(const typename L::Arguments & a, int unit, int first_quad, int end_quad,
-                            const Vector<uint8_t> * __restrict sums) {
-    for (int quad = first_quad; quad < end_quad; quad++) {
-        const int next = L::token(a, next_quad_row(unit, quad, first_quad, end_quad));
-        if (next >= 0 && L::kAccumulate) {
-            hvx::prefetch_to_l2(L::x(a) + static_cast<size_t>(next) * L::kStride, L::kStride * 4, L::kStride * 4, 4);
-        }
-        alignas(128) float row_scales[4];
-        int tokens[4];
-        for (int r = 0; r < 4; r++) {
-            row_scales[r] = L::row_scales(a)[64 * unit + 4 * quad + r];
-            tokens[r] = L::token(a, 64 * unit + 4 * quad + r);
-        }
-        if (tokens[0] < 0) continue;
-        for (int cb = 0; cb < kColumns / 32; cb++) {
-            Vector<float> rows[4];
-            quad_values(sums + static_cast<size_t>(cb) * kSumVectors, quad, row_scales,
-                        hvx::load(L::column_scales(a) + 32 * cb),
-                        L::bias(a) != nullptr ? hvx::load(L::bias(a) + 32 * cb) : Vector<float>::zero(), rows);
-#pragma clang loop unroll(full)
-            for (int r = 0; r < 4; r++) {
-                if (tokens[r] < 0) continue;
-                Vector<float> & out = hvx::vectors(L::x(a) + static_cast<size_t>(tokens[r]) * L::kStride)[cb];
-                out = L::kAccumulate ? out + rows[r] : rows[r];
-            }
-        }
-    }
-}
-
-// Split by quads.
-template <class L, int kColumns>
+// A writer into f32 rows, split by quads: out(a)[token] += v + bias for the GEMM rows' tokens (L::token(a, row), -1:
+// none), out_stride(a) floats apart, or out(a)[token] = v + bias without kAccumulate.
+template <class L, bool kAccumulate>
 struct DeepWriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<typename L::Sums> sums) {
-        write_deep_rows<L, kColumns>(a, unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts,
-                                     sums.data);
+        write_quads(a, unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts, sums.data);
+    }
+
+    // Quads [first_quad, end_quad) of the unit (inline specified: the inliner's hint, which a function defined in its
+    // class does not get).
+    static inline void write_quads(const typename L::Arguments & a, int unit, int first_quad, int end_quad,
+                                   const Vector<uint8_t> * __restrict sums) {
+        for (int quad = first_quad; quad < end_quad; quad++) {
+            const int next = L::token(a, next_quad_row(unit, quad, first_quad, end_quad));
+            if (next >= 0 && kAccumulate) {
+                hvx::prefetch_to_l2(L::out(a) + static_cast<size_t>(next) * L::out_stride(a), L::out_stride(a) * 4,
+                                    L::out_stride(a) * 4, 4);
+            }
+            alignas(128) float row_scales[4];
+            int tokens[4];
+            for (int r = 0; r < 4; r++) {
+                row_scales[r] = L::row_scales(a)[64 * unit + 4 * quad + r];
+                tokens[r] = L::token(a, 64 * unit + 4 * quad + r);
+            }
+            if (tokens[0] < 0) continue;
+            for (int cb = 0; cb < L::kN / 32; cb++) {
+                Vector<float> rows[4];
+                quad_values(sums + static_cast<size_t>(cb) * kSumVectors, quad, row_scales,
+                            hvx::load(L::column_scales(a) + 32 * cb),
+                            L::bias(a) != nullptr ? hvx::load(L::bias(a) + 32 * cb) : Vector<float>::zero(), rows);
+#pragma clang loop unroll(full)
+                for (int r = 0; r < 4; r++) {
+                    if (tokens[r] < 0) continue;
+                    Vector<float> & out =
+                        hvx::vectors(L::out(a) + static_cast<size_t>(tokens[r]) * L::out_stride(a))[cb];
+                    out = kAccumulate ? out + rows[r] : rows[r];
+                }
+            }
+        }
     }
 };
 

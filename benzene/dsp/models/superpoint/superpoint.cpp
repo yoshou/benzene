@@ -65,9 +65,9 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, kPool, kRo
         return a.maps[32 * cb / a.map_stride] + 32 * cb % a.map_stride;
     }
     static int map_stride(const Arguments & a) { return a.map_stride; }
-    static float * rows(const Arguments & a) { return a.rows; }
-    static int row_stride(const Arguments & a) { return a.row_stride; }
-    static int row_columns(const Arguments & a) { return a.row_columns; }
+    static float * out(const Arguments & a) { return a.rows; }
+    static int out_stride(const Arguments & a) { return a.row_stride; }
+    static int out_columns(const Arguments & a) { return a.row_columns; }
 };
 
 template <class L>
@@ -111,9 +111,9 @@ struct HeadB : convolution_int8::Shape<256, 1, 1, 96, false, 1> {
     static int height(const Arguments & a) { return a.height; }
     static int width(const Arguments & a) { return a.width; }
     static const uint8_t * stream(const Arguments & a) { return a.detector_weights; }
-    static float * rows(const Arguments & a) { return a.logits; }
-    static int row_stride(const Arguments &) { return 96; }
-    static int row_columns(const Arguments &) { return 96; }
+    static float * out(const Arguments & a) { return a.logits; }
+    static int out_stride(const Arguments &) { return 96; }
+    static int out_columns(const Arguments &) { return 96; }
 };
 
 using HeadTiles = convolution_int8::Flat<HeadA>;

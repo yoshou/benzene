@@ -331,23 +331,22 @@ struct QueryArrange {
 using SelfQkvSchedule =
     schedule::Pipeline<LayerArguments,
                        schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<gemm_fp16::Matmul<HiddenTiles, QkvWeights, QkvTiles>,
+                                       schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>,
                                                        schedule::OnDriver<0>, schedule::Ring<3>>,
                                        schedule::Stage<SelfArrange, schedule::OnWorkers<1>>>>;
 
 using FirstSelfQkvSchedule =
     schedule::Pipeline<LayerArguments,
                        schedule::Chain<schedule::Stage<NormalizeX<true>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<gemm_fp16::Matmul<HiddenTiles, QkvWeights, QkvTiles>,
+                                       schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>,
                                                        schedule::OnDriver<0>, schedule::Ring<3>>,
                                        schedule::Stage<SelfArrange, schedule::OnWorkers<1>>>>;
 
-using CrossQuerySchedule =
-    schedule::Pipeline<LayerArguments,
-                       schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<gemm_fp16::Matmul<HiddenTiles, SquareWeights, QueryOutputTiles>,
-                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
-                                       schedule::Stage<QueryArrange, schedule::OnWorkers<1>>>>;
+using CrossQuerySchedule = schedule::Pipeline<
+    LayerArguments, schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, SquareWeights, QueryOutputTiles>,
+                                                    schedule::OnDriver<0>, schedule::Ring<3>>,
+                                    schedule::Stage<QueryArrange, schedule::OnWorkers<1>>>>;
 
 // The attention of a query block against the keys in the VTCM region.
 struct AttentionLayout {
@@ -413,7 +412,7 @@ using SelfAttentionSchedule = schedule::Pipeline<
                     schedule::Stage<attention::Softmax<AttentionLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
                     schedule::Stage<attention::HeldValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
                     schedule::Stage<OutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<2>>,
-                    schedule::Stage<gemm_fp16::Matmul<ProjectionInput, SquareWeights, ProjectionOutput>,
+                    schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>,
                                     schedule::OnDriver<2>, schedule::Ring<2>>,
                     schedule::Stage<AccumulateProjection, schedule::OnWorkers<3>>>>;
 
@@ -460,8 +459,8 @@ using MemoryKvSchedule = schedule::Pipeline<
     LayerArguments,
     schedule::Chain<
         schedule::Stage<GatherMemory, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<schedule::Fuse<gemm_fp16::Matmul<KeyInputTiles, MemoryKeyWeights, MemoryKeyTiles>,
-                                       gemm_fp16::Matmul<ValueInputTiles, MemoryValueWeights, MemoryValueTiles>>,
+        schedule::Stage<schedule::Fuse<gemm_fp16::Multiply<KeyInputTiles, MemoryKeyWeights, MemoryKeyTiles>,
+                                       gemm_fp16::Multiply<ValueInputTiles, MemoryValueWeights, MemoryValueTiles>>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<MemoryArrange, schedule::OnWorkers<1>>>>;
 
@@ -471,7 +470,7 @@ struct PassSoftmax {
 
     static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<AttentionLayout::Scores> scores,
                     schedule::Out<AttentionLayout::Probabilities> probabilities) {
-        attention::softmax(scores.data, probabilities.data, a.keys,
+        attention::softmax(scores.data, a.keys, probabilities.data,
                            hvx::vectors(a.statistics + static_cast<size_t>(unit.index) * 4 * 32));
     }
 };
@@ -482,14 +481,14 @@ struct MergePass {
 
     static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<AttentionLayout::Outputs> outputs) {
         alignas(128) float weights[2][32];
-        attention::merge_weights(a.statistics + static_cast<size_t>(unit.index) * 4 * 32, a.first_pass, weights);
+        attention::merge_weights(a.first_pass, a.statistics + static_cast<size_t>(unit.index) * 4 * 32, weights);
         for (int pair = 0; pair < kHiddenTiles / 2; pair++) {
             Words o[32];
             fp16::untranspose_rows(outputs.data + (2 * pair) * kVectors, outputs.data + (2 * pair + 1) * kVectors, o);
             for (int q = 0; q < 32; q++) {
                 Vector<float> * state =
                     hvx::vectors(a.state + (32 * static_cast<size_t>(unit.index) + q) * kHidden + 64 * pair);
-                attention::merge_row(state, hvx::reinterpret<_Float16>(o[q]), weights, q, a.first_pass);
+                attention::merge_row(hvx::reinterpret<_Float16>(o[q]), weights, q, a.first_pass, state);
             }
         }
     }
@@ -523,10 +522,11 @@ struct StateTiles {
 };
 
 using CrossProjectionSchedule = schedule::Pipeline<
-    LayerArguments, schedule::Chain<schedule::Stage<StateTiles, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                    schedule::Stage<gemm_fp16::Matmul<ProjectionInput, SquareWeights, ProjectionOutput>,
-                                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                                    schedule::Stage<AccumulateProjection, schedule::OnWorkers<1>>>>;
+    LayerArguments,
+    schedule::Chain<schedule::Stage<StateTiles, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>,
+                                    schedule::OnDriver<0>, schedule::Ring<3>>,
+                    schedule::Stage<AccumulateProjection, schedule::OnWorkers<1>>>>;
 
 // ---- the MLP: norm3, fc1 with ReLU, fc2 into x (the last layer: then the final norm into the conditioned embedding)
 
@@ -557,16 +557,15 @@ struct AccumulateMlp {
 };
 
 template <bool kLast>
-using MlpSchedule =
-    schedule::Pipeline<LayerArguments,
-                       schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<gemm_fp16::Matmul<HiddenTiles, Fc1Weights, MlpHiddenTiles>,
-                                                       schedule::OnDriver<0>, schedule::Ring<2>>,
-                                       schedule::Stage<activations::Relu<MlpHiddenTiles, MlpActivatedTiles>,
-                                                       schedule::OnWorkers<1>, schedule::Ring<2>>,
-                                       schedule::Stage<gemm_fp16::Matmul<MlpActivatedTiles, Fc2Weights, MlpOutputTiles>,
-                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
-                                       schedule::Stage<AccumulateMlp<kLast>, schedule::OnWorkers<2>>>>;
+using MlpSchedule = schedule::Pipeline<
+    LayerArguments, schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, Fc1Weights, MlpHiddenTiles>,
+                                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                                    schedule::Stage<activations::Relu<MlpHiddenTiles, MlpActivatedTiles>,
+                                                    schedule::OnWorkers<1>, schedule::Ring<2>>,
+                                    schedule::Stage<gemm_fp16::Multiply<MlpActivatedTiles, Fc2Weights, MlpOutputTiles>,
+                                                    schedule::OnDriver<1>, schedule::Ring<3>>,
+                                    schedule::Stage<AccumulateMlp<kLast>, schedule::OnWorkers<2>>>>;
 
 struct LayerRun {
     runtime::Session & session;

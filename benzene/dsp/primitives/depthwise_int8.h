@@ -55,7 +55,7 @@ struct Arguments {
     int height;
     int width;
     int input_stride;   // bytes from one input pixel to the next (kC for kC < 128)
-    uint8_t * output;   // [height][width][kC]
+    uint8_t * out;      // [height][width][kC]
     size_t slot_bytes;  // of a lane's three slots (BandMemory in them)
     int bands;
 };
@@ -128,7 +128,7 @@ inline BandMemory band_memory(int width) {
 // group is built once (the band's first A besides); its input rows come into a staging by the lane's DMA (through
 // L2) while the block before is convolved.
 template <int kC>
-struct Band {
+struct Convolution {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kSpanPixels = kC >= 128 ? 1 : 128 / kC;
     static constexpr int kSpanGroups = kC >= 128 ? kC / 128 : 1;
@@ -264,7 +264,7 @@ struct Band {
                              const Vector<uint8_t> * group_b, int y, int j, Vector<uint8_t> * scratch) {
         const int width = a.width;
         const int spans = (width + 3) / 4;
-        uint8_t * out = a.output + static_cast<size_t>(y) * width * kC;
+        uint8_t * out = a.out + static_cast<size_t>(y) * width * kC;
         for (int k = 0; k < kChunks<kC>; k++) {
             Vector<int8_t> wa[5];
             Vector<int8_t> wb[5];

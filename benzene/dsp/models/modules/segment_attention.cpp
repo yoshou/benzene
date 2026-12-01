@@ -24,7 +24,7 @@ using vision_transformer::kHidden;
 using Words = fp16::Words;
 
 constexpr int kHeadTiles = kHeadDimensions / 32;
-constexpr int kMostPasses = 16;
+constexpr int kMaximumPasses = 16;
 
 // The calls' units (Session::state), pass by pass: pass p's units pass_first[p] .. pass_first[p + 1] - 1, each a query
 // block of a segment with more than p passes; per segment its passes.
@@ -34,7 +34,7 @@ struct Units {
     runtime::HeapArray<int16_t> segments;
     runtime::HeapArray<int16_t> blocks;
     runtime::HeapArray<int16_t> passes;
-    int pass_first[kMostPasses + 1];
+    int pass_first[kMaximumPasses + 1];
 };
 
 // Unit u of a run is the pass's entry u % head_units (the units' entry pass_unit + u % head_units) of head `head` +
@@ -209,14 +209,14 @@ struct WriteRows {
         Words rows[32];
         fp16::untranspose_rows(in.data, in.data + 16, rows);
         alignas(128) float weights[2][32];
-        if (passes > 1) attention::merge_weights(pass_statistics(a, block), a.pass == 0, weights);
+        if (passes > 1) attention::merge_weights(a.pass == 0, pass_statistics(a, block), weights);
         for (int r = 0; r < 32 && 32 * block + r < end; r++) {
             const int row = 32 * block + r;
             Vector<_Float16> values = hvx::reinterpret<_Float16>(rows[r]);
             if (passes > 1) {
                 const VectorPair<float> merged = attention::merge_row(
-                    hvx::vectors(a.w->attention_state.get() + static_cast<size_t>(row) * kHeadDimensions), values,
-                    weights, r, a.pass == 0);
+                    values, weights, r, a.pass == 0,
+                    hvx::vectors(a.w->attention_state.get() + static_cast<size_t>(row) * kHeadDimensions));
                 if (a.pass < passes - 1) continue;
                 values = to_float16(merged.low(), merged.high());
             }
@@ -384,7 +384,7 @@ runtime::Status attend(runtime::Session & session, vision_transformer::Workspace
     }
     if (chosen < 0) return std::unexpected(runtime::Error::kNoMemory);
     const int pass_blocks = kChoices[chosen][0];
-    if (passes > kMostPasses) return std::unexpected(runtime::Error::kBadParameter);
+    if (passes > kMaximumPasses) return std::unexpected(runtime::Error::kBadParameter);
     int count = 0;
     for (int segment = 0; segment < s.count; segment++) count += (s.rows[segment] + 31) / 32 * passes;
     if (!plan_units(units, s, count, passes, pass_blocks)) return std::unexpected(runtime::Error::kNoMemory);

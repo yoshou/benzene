@@ -523,9 +523,9 @@ using ImageSchedule = schedule::Pipeline<
     schedule::Chain<
         schedule::Stage<GatherImage, schedule::OnWorkers<0>, schedule::Ring<3>>,
         schedule::Stage<
-            schedule::Fuse<gemm_fp16::Matmul<ImageInputA, KeyQueryWeights<ArrangeImage<kQueries>::kKeyQueryTiles>,
-                                             KeyQueryOutput<ArrangeImage<kQueries>::kKeyQueryTiles>>,
-                           gemm_fp16::Matmul<ImageInputB, ValueWeights, ValueOutput>>,
+            schedule::Fuse<gemm_fp16::Multiply<ImageInputA, KeyQueryWeights<ArrangeImage<kQueries>::kKeyQueryTiles>,
+                                               KeyQueryOutput<ArrangeImage<kQueries>::kKeyQueryTiles>>,
+                           gemm_fp16::Multiply<ImageInputB, ValueWeights, ValueOutput>>,
             schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<ArrangeImage<kQueries>, schedule::OnWorkers<1>>>>;
 
@@ -661,8 +661,8 @@ struct HeadScoresOf {
                     schedule::Out<HeadScores> scores) {
         hmx::clear_fp16_accumulator();
         for (int head = 0; head < kHeads; head++) {
-            attention::scores(keys.data + head * kVectors, queries.data + head * 2 * kVectors, 1, 1,
-                              scores.data + head * kVectors);
+            attention::multiply_keys(keys.data + head * kVectors, queries.data + head * 2 * kVectors, 1, 1,
+                                     scores.data + head * kVectors);
         }
     }
 };
@@ -673,7 +673,7 @@ struct HeadSoftmax {
     static void run(const ImageToTokenArguments & a, schedule::In<HeadScores> scores,
                     schedule::Out<HeadProbabilities> probabilities) {
         for (int head = 0; head < kHeads; head++) {
-            attention::softmax(scores.data + head * kVectors, probabilities.data + head * 2 * kVectors, a.keys);
+            attention::softmax(scores.data + head * kVectors, a.keys, probabilities.data + head * 2 * kVectors);
         }
     }
 };
@@ -685,8 +685,8 @@ struct HeadValues {
                     schedule::Out<HeadOutputs> outputs) {
         hmx::clear_fp16_accumulator();
         for (int head = 0; head < kHeads; head++) {
-            attention::values(values.data + head * kVectors, kVectors, probabilities.data + head * 2 * kVectors, 1, 1,
-                              outputs.data + head * kVectors);
+            attention::multiply_values(values.data + head * kVectors, kVectors,
+                                       probabilities.data + head * 2 * kVectors, 1, 1, outputs.data + head * kVectors);
         }
     }
 };
@@ -741,7 +741,7 @@ using ImageToTokenSchedule = schedule::Pipeline<
                     schedule::Stage<HeadSoftmax, schedule::OnWorkers<1>, schedule::Ring<3>>,
                     schedule::Stage<HeadValues, schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<HeadOutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Matmul<ImageOutputInput, ImageOutputWeights, ImageOutputTiles>,
+                    schedule::Stage<gemm_fp16::Multiply<ImageOutputInput, ImageOutputWeights, ImageOutputTiles>,
                                     schedule::OnDriver<2>, schedule::Ring<3>>,
                     schedule::Stage<AccumulateNorm4, schedule::OnWorkers<3>>>>;
 
@@ -866,9 +866,9 @@ using UpscalingSchedule = schedule::Pipeline<
     UpscalingArguments,
     schedule::Chain<
         schedule::Stage<GatherUpscaling<kInputChannels, kRowBlocks>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_fp16::Matmul<UpscalingInput<kInputChannels, kRowBlocks>,
-                                          UpscalingWeights<kInputChannels, kOutputChannels, kRowBlocks>,
-                                          UpscalingOutput<4 * kOutputChannels, kRowBlocks>, kRowBlocks>,
+        schedule::Stage<gemm_fp16::Multiply<UpscalingInput<kInputChannels, kRowBlocks>,
+                                            UpscalingWeights<kInputChannels, kOutputChannels, kRowBlocks>,
+                                            UpscalingOutput<4 * kOutputChannels, kRowBlocks>, kRowBlocks>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<WriteUpscaled<kOutputChannels, kGridSide, kRowBlocks, kNormalized>, schedule::OnWorkers<1>>>>;
 

@@ -73,7 +73,7 @@ constexpr int kQueryWidth = kQueryHeads * kHeadDimensions;
 constexpr int kKvWidth = kKvHeads * kHeadDimensions;
 constexpr int kQkvColumns = kQueryWidth + 2 * kKvWidth;
 constexpr int kLlmMlpHidden = 9216;
-constexpr int kMostKeyBlocks = 128;  // a prefill's tokens / 32
+constexpr int kMaximumKeyBlocks = 128;  // a prefill's tokens / 32
 constexpr int kMaximumKvCacheLayers = 64;
 
 constexpr int kVisionHeads = 16;
@@ -335,7 +335,7 @@ struct WriteHidden {
     template <int kParts>
     static void write(const gemm_w8a8::StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
                       schedule::In<gemm_w8a8::StreamSums<L>> in, const _Float16 * table) {
-        const typename L::Arguments & a = *r.layer;
+        const typename L::Arguments & a = *r.arguments;
         const Handover & h = a.handover;
         const int block = gemm_w8a8::stream_row_block(r, unit.index);
         const int column_block = gemm_w8a8::stream_column_block(r, unit.index);
@@ -416,13 +416,13 @@ struct GemmArguments {
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;  // nullptr: none
-    float * out;         // WriteRows
+    float * out;         // StreamWriteRows
     int stride;
     Handover handover;        // WriteHidden
     const float * smoothing;  // the next GEMM's inverse smoothing (WriteHidden)
 };
 
-// A streamed GEMM layout of kKValue x kNValue (its chunks' tiles normalized, or a handover's), a writer W.
+// A streamed GEMM layout of kKValue x kNValue (its chunks' tiles normalized, or a handover's), its writer Writer.
 template <int kKValue, int kNValue, int kGroupValue, int kRunBlocksValue, int kChunkBlocksValue,
           template <class> class Writer>
 struct Gemm {
@@ -433,6 +433,12 @@ struct Gemm {
     static constexpr int kRunBlocks = kRunBlocksValue;
     static constexpr int kChunkBlocks = kChunkBlocksValue;
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
+    static int rows(const Arguments & a) { return a.rows; }
+    static const float * row_scales(const Arguments & a) { return a.row_scales; }
+    static const float * column_scales(const Arguments & a) { return a.column_scales; }
+    static const float * bias(const Arguments & a) { return a.bias; }
+    static float * out(const Arguments & a) { return a.out; }
+    static int out_stride(const Arguments & a) { return a.stride; }
     static int row_blocks(const Arguments & a) { return (a.rows + 63) / 64; }
     template <class F>
     static runtime::Status load(F & frame, const Arguments & a, int first_row_block, int row_blocks) {
@@ -527,7 +533,7 @@ template <int kParts>
 void WriteQkv::run(const gemm_w8a8::StreamRun<QkvLayout> & r, schedule::Unit unit, schedule::Part<kParts> part,
                    schedule::In<gemm_w8a8::StreamSums<QkvLayout>> sums) {
     static_assert(kParts == 4);
-    const QkvArguments & a = *r.layer;
+    const QkvArguments & a = *r.arguments;
     const int block = 2 * gemm_w8a8::stream_row_block(r, unit.index) + part.index / 2;
     if (block >= a.blocks) return;
     const int pair = part.index % 2;
@@ -637,8 +643,8 @@ struct CausalLayout {
     using Arguments = CausalArguments;
     static constexpr int kDTiles = kHeadTiles;
     struct Queries : fp16::Buffer<kHeadTiles + 1> {};
-    struct Scores : fp16::Buffer<kMostKeyBlocks> {};
-    struct Probabilities : fp16::Buffer<kMostKeyBlocks + 1> {};
+    struct Scores : fp16::Buffer<kMaximumKeyBlocks> {};
+    struct Probabilities : fp16::Buffer<kMaximumKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
     using KeyValues = HeadKeyValues<CausalArguments, &CausalArguments::kv_head>;
     static attention::KeyRuns runs(const Arguments & a, int unit, const uint8_t * slot) {
@@ -697,7 +703,7 @@ using CausalSchedule = schedule::Pipeline<
 runtime::Status causal_attention(runtime::Session & session, const _Float16 * queries, const _Float16 * keys,
                                  const _Float16 * values, int tokens, _Float16 * outputs) {
     const int blocks = (tokens + 31) / 32;
-    if (blocks > kMostKeyBlocks) return std::unexpected(runtime::Error::kBadParameter);
+    if (blocks > kMaximumKeyBlocks) return std::unexpected(runtime::Error::kBadParameter);
     const size_t halfwords = static_cast<size_t>(blocks) * kHeadTiles * fp16::kHalfwords;
     const HeadTiles tiles{keys, values, halfwords};
     schedule::Frame<CausalLayout::KeyValues> frame(
@@ -1123,7 +1129,7 @@ void merge_chunks(const DecodeAttentionArguments & a, _Float16 * outputs) {
             }
             float kept;
             float added;
-            attention::merge_part(running, total, offset, sum, kept, added);
+            attention::merge_part(offset, sum, running, total, kept, added);
             const Vector<float> keep = Vector<float>::splat(kept);
             const Vector<float> add = Vector<float>::splat(added);
             for (int t = 0; t < kHeadTiles; t++) merged[t] = merged[t] * keep + hvx::vectors(partial)[1 + t] * add;
@@ -1394,7 +1400,7 @@ template <int kParts>
 void WriteVisionQkv::run(const gemm_w8a8::StreamRun<VisionQkvLayout> & r, schedule::Unit unit,
                          schedule::Part<kParts> part, schedule::In<gemm_w8a8::StreamSums<VisionQkvLayout>> sums) {
     static_assert(kParts == 4 && kVisionHeads == 16);
-    const VisionQkvArguments & a = *r.layer;
+    const VisionQkvArguments & a = *r.arguments;
     const VisionWorkspace & w = *a.w;
     const int blocks = w.layout_rows / 32;
     const int row_block = gemm_w8a8::stream_row_block(r, unit.index);
@@ -1713,7 +1719,7 @@ runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights &
 
 runtime::Status run_prefill(runtime::Session & session, const PrefillArguments & arguments) {
     const int layers = arguments.layers;
-    if (layers < 1 || arguments.tokens < 1 || (arguments.tokens + 31) / 32 > kMostKeyBlocks) {
+    if (layers < 1 || arguments.tokens < 1 || (arguments.tokens + 31) / 32 > kMaximumKeyBlocks) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     for (int index = 0; index < layers; index++) {

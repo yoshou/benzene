@@ -104,6 +104,12 @@ struct Flat {
     }
 };
 
+// A pixel of the convolution grid.
+struct GridPixel {
+    int y;
+    int x;
+};
+
 // Strips: unit u is grid rows [y, y + kStripRows) of column segment c, u = g segments + c,
 // y = g kStripRows; segment c starts at column 64 c (the last one at width - 64, overlapping its neighbour).
 template <class L>
@@ -125,16 +131,15 @@ struct Strips {
     static int units(const typename L::Arguments & a) {
         return (L::height(a) + kOutputTiles - 1) / kOutputTiles * segments(a);
     }
-    static void origin(const typename L::Arguments & a, int unit, int & y, int & x) {
+    // The unit's first grid pixel.
+    static GridPixel origin(const typename L::Arguments & a, int unit) {
         const int count = segments(a);
-        y = unit / count * kOutputTiles;
-        x = unit % count * 64;
-        if (x > L::width(a) - 64) x = L::width(a) - 64;
+        GridPixel pixel{unit / count * kOutputTiles, unit % count * 64};
+        if (pixel.x > L::width(a) - 64) pixel.x = L::width(a) - 64;
+        return pixel;
     }
     static int output_tiles(const typename L::Arguments & a, int unit) {
-        int y;
-        int x;
-        origin(a, unit, y, x);
+        const int y = origin(a, unit).y;
         return L::height(a) - y < kOutputTiles ? L::height(a) - y : kOutputTiles;
     }
 };
@@ -449,9 +454,7 @@ struct Im2col {
     // The unit's kStripRows + 2 input rows, each one's three column taps for the 16 quads of the segment.
     static void strip(const typename L::Arguments & a, int unit, Vector<uint8_t> * __restrict activations) {
         prefetch_strip(a, unit + runtime::kHvxThreads);
-        int y;
-        int x;
-        G::origin(a, unit, y, x);
+        const auto [y, x] = G::origin(a, unit);
         const int height = L::height(a);
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
         const Pairs padding = padding_pairs<L>(a);
@@ -470,9 +473,7 @@ struct Im2col {
     // The input box of a strip unit (the one the thread likely takes next) into L2.
     static void prefetch_strip(const typename L::Arguments & a, int unit) {
         if (unit >= G::units(a)) return;
-        int y;
-        int x;
-        G::origin(a, unit, y, x);
+        const auto [y, x] = G::origin(a, unit);
         const int first_row = y > 0 ? y - 1 : 0;
         const int end_row = y + G::kOutputTiles + 1 < L::height(a) ? y + G::kOutputTiles + 1 : L::height(a);
         const int first_column = x >= 2 ? x - 2 : 0;
@@ -937,15 +938,15 @@ struct Im2col {
 template <class L, class G>
 struct StagedIm2col : Im2col<L, G> {
     static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::Out<typename G::Activations> activations, schedule::Local<schedule::LaneRing> ring,
+                    schedule::Out<typename G::Activations> activations, schedule::Local<schedule::LaneRing> lane_ring,
                     schedule::Local<StageSlots<L>> slots) {
-        Im2col<L, G>::staged_row_blocks(a, unit.index, activations.data, *ring.data, slots.data);
+        Im2col<L, G>::staged_row_blocks(a, unit.index, activations.data, *lane_ring.data, slots.data);
     }
 };
 
 // The layer's weight stream as resident weights.
 template <class L>
-struct WeightStream : schedule::Weights<static_cast<size_t>(L::kColumnBlocks) * L::kColumnBlockBytes> {
+struct Weights : schedule::Weights<static_cast<size_t>(L::kColumnBlocks) * L::kColumnBlockBytes> {
     static const uint8_t * source(const typename L::Arguments & a) { return L::stream(a); }
 };
 
@@ -955,7 +956,7 @@ struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
     static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::In<typename G::Activations> activations, schedule::Resident<WeightStream<L>> weights,
+                    schedule::In<typename G::Activations> activations, schedule::Resident<Weights<L>> weights,
                     schedule::Out<typename G::Sums> sums) {
         hmx::clear_integer_accumulator();
         const int per_load = hmx::tiles_per_load(L::kKTiles);
@@ -1192,9 +1193,9 @@ struct WriteCodes {
         constexpr size_t kTileSums = static_cast<size_t>(kColumnBlocks) * 4 * kVectors;
         constexpr size_t kBlockSums = 4 * kVectors;
         if constexpr (G::kStrips) {
-            int y;
-            int x;
-            G::origin(a, unit, y, x);
+            const GridPixel origin = G::origin(a, unit);
+            const int y = origin.y;
+            const int x = origin.x;
             const int rows = G::output_tiles(a, unit);
             const int width = L::width(a);
             if constexpr (L::kPool) {
@@ -1330,8 +1331,8 @@ struct SeluCodes {
     static bool increasing(const Constants &) { return false; }  // the exponent's polynomial need not be
 };
 
-// fp32 rows sum * scale + bias (the stream's: 32 scales, then 32 biases per column block) into L::rows(a) + pixel *
-// L::row_stride(a) (128-byte aligned rows), the first L::row_columns(a) columns (at most kColumns).
+// fp32 rows sum * scale + bias (the stream's: 32 scales, then 32 biases per column block) into L::out(a) + pixel *
+// L::out_stride(a) (128-byte aligned rows), the first L::out_columns(a) columns (at most kColumns).
 template <class L, class G>
 struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -1340,9 +1341,9 @@ struct WriteRows {
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename G::Sums> sums) {
         static_assert(!L::kPool && !G::kStrips);
         const int pixels = output_height<L>(a) * output_width<L>(a);
-        const int columns = L::row_columns(a);
-        const int stride = L::row_stride(a);
-        float * const out = L::rows(a);
+        const int columns = L::out_columns(a);
+        const int stride = L::out_stride(a);
+        float * const out = L::out(a);
         Vector<float> scales[kColumnBlocks];
         Vector<float> biases[kColumnBlocks];
         Mask kept[kColumnBlocks];

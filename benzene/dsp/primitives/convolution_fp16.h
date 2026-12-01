@@ -16,8 +16,8 @@
 // each with its own tiles per tap. Each tap's tiles go against the tap's weight tiles (the weight stream,
 // python/benzene/kernels/gemm_fp16.py, K tap-major), resident in runs of column blocks (a pipeline run each, the
 // weights progressive: its first unit multiplies each column block as it arrives). The output tiles are written
-// back by the writer W: W::write(arguments, position, column, row, columns) of one output pixel's `columns` (64, or 32
-// for a last odd column block) columns from `column`, fp16.
+// back by the writer: Writer::write(arguments, position, column, row, columns) of one output pixel's `columns` (64, or
+// 32 for a last odd column block) columns from `column`, fp16.
 namespace benzene::primitives::convolution_fp16 {
 
 namespace fp16 = tiles::fp16;
@@ -33,8 +33,8 @@ alignas(128) inline constexpr _Float16 kZeroPixel[kMaximumChannels] = {};
 // NHWC fp16 pixels, `stride` halfwords apart (the shape's channels; aligned to 128 bytes, as the pixels' base).
 struct Pixels {
     const _Float16 * data;
-    int rows;
-    int columns;
+    int height;
+    int width;
     int stride;
 };
 
@@ -70,14 +70,14 @@ struct Shape {
 
 // A run: every unit against column blocks [first_block, first_block + blocks); strip u is output rows (u / segments)
 // kRows on of column segment u % segments.
-template <class S, class W>
+template <class S, class Writer>
 struct Run {
     Pixels input;
-    int output_rows;
-    int output_columns;
+    int output_height;
+    int output_width;
     int segments;
     const uint8_t * stream;
-    typename W::Arguments out;
+    typename Writer::Arguments out;
     int first_block;
     int blocks;
 };
@@ -95,45 +95,45 @@ struct Position {
 };
 
 // The unit's first output pixel.
-template <class S, class W>
-[[gnu::always_inline]] inline Position unit_origin(const Run<S, W> & r, int unit) {
+template <class S, class Writer>
+[[gnu::always_inline]] inline Position unit_origin(const Run<S, Writer> & r, int unit) {
     if constexpr (S::kFlat) {
         const int pixel = unit * S::kRows * 32;
-        const int y = pixel / r.output_columns;
-        return {pixel, y, pixel - y * r.output_columns};
+        const int y = pixel / r.output_width;
+        return {pixel, y, pixel - y * r.output_width};
     }
     const int y = unit / r.segments * S::kRows;
     const int x = unit % r.segments * 32;
-    return {y * r.output_columns + x, y, x};
+    return {y * r.output_width + x, y, x};
 }
 
-// The next output pixel of a flat block.
-[[gnu::always_inline]] inline void step(Position & position, int columns) {
+// The next output pixel of a flat block (an output grid `width` pixels wide).
+[[gnu::always_inline]] inline void step(Position & position, int width) {
     position.pixel++;
-    if (++position.x == columns) {
+    if (++position.x == width) {
         position.x = 0;
         position.y++;
     }
 }
 
 // The output pixel `pixels` on (one division).
-[[gnu::always_inline]] inline Position advance(const Position & position, int pixels, int columns) {
+[[gnu::always_inline]] inline Position advance(const Position & position, int pixels, int width) {
     const int pixel = position.pixel + pixels;
-    const int y = pixel / columns;
-    return {pixel, y, pixel - y * columns};
+    const int y = pixel / width;
+    return {pixel, y, pixel - y * width};
 }
 
 // The unit's tile sets (strips: input row, kernel column; flat: block, tap), split by them; each part prefetches its
 // sets' input of the next unit (a thread's next prefetch cancels a running one).
-template <class S, class W>
-struct BuildTiles {
+template <class S, class Writer>
+struct Im2col {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     // The input of tile sets [first_set, end_set) of the unit at `origin`, as one box: of a strip, the sets' input rows
     // under the segment (with the kernel's columns); flat, the sets' blocks' input rows (with the kernel's; within one
     // output row the blocks' columns, else whole rows), a 1 x 1 kernel's as the pixels themselves.
-    static void prefetch_sets(const Run<S, W> & r, const Position & origin, int first_set, int end_set) {
-        const int pixels = r.output_rows * r.output_columns;
+    static void prefetch_sets(const Run<S, Writer> & r, const Position & origin, int first_set, int end_set) {
+        const int pixels = r.output_height * r.output_width;
         if (origin.pixel >= pixels || first_set >= end_set) return;
         const uint32_t pixel_bytes = static_cast<uint32_t>(r.input.stride) * sizeof(_Float16);
         int y;
@@ -150,13 +150,13 @@ struct BuildTiles {
                                     pixel_bytes, static_cast<uint32_t>(end - first));
                 return;
             }
-            const int row = first / r.output_columns;
-            const int last_row = (end - 1) / r.output_columns;
+            const int row = first / r.output_width;
+            const int last_row = (end - 1) / r.output_width;
             y = row * S::kStride - S::kTapRows / 2;
             end_y = last_row * S::kStride + S::kTapRows / 2 + 1;
-            x = row == last_row ? (first - row * r.output_columns) * S::kStride - S::kTapColumns / 2 : 0;
-            end_x = row == last_row ? (end - 1 - row * r.output_columns) * S::kStride + S::kTapColumns / 2 + 1
-                                    : r.input.columns;
+            x = row == last_row ? (first - row * r.output_width) * S::kStride - S::kTapColumns / 2 : 0;
+            end_x = row == last_row ? (end - 1 - row * r.output_width) * S::kStride + S::kTapColumns / 2 + 1
+                                    : r.input.width;
         } else {
             y = origin.y * S::kStride - S::kTapRows / 2 + first_set / S::kTapColumns;
             end_y = origin.y * S::kStride - S::kTapRows / 2 + (end_set - 1) / S::kTapColumns + 1;
@@ -164,13 +164,13 @@ struct BuildTiles {
             end_x = x + 31 * S::kStride + S::kTapColumns;
         }
         y = y > 0 ? y : 0;
-        end_y = end_y < r.input.rows ? end_y : r.input.rows;
+        end_y = end_y < r.input.height ? end_y : r.input.height;
         x = x > 0 ? x : 0;
-        end_x = end_x < r.input.columns ? end_x : r.input.columns;
+        end_x = end_x < r.input.width ? end_x : r.input.width;
         if (end_y <= y || end_x <= x) return;
-        hvx::prefetch_to_l2(r.input.data + (static_cast<size_t>(y) * r.input.columns + x) * r.input.stride,
+        hvx::prefetch_to_l2(r.input.data + (static_cast<size_t>(y) * r.input.width + x) * r.input.stride,
                             static_cast<uint32_t>(end_x - x) * pixel_bytes,
-                            static_cast<uint32_t>(r.input.columns) * pixel_bytes, static_cast<uint32_t>(end_y - y));
+                            static_cast<uint32_t>(r.input.width) * pixel_bytes, static_cast<uint32_t>(end_y - y));
     }
 
     // A tile set from 32 pixels kStride pixels apart from `first` (rows of kChannels channels).
@@ -193,48 +193,49 @@ struct BuildTiles {
     }
 
     // The input pixel (y, x) of a valid output pixel, or the zero pixel.
-    [[gnu::always_inline]] static const Vector<_Float16> * source(const Run<S, W> & r, bool valid, int y, int x) {
-        return hvx::vectors(valid && y >= 0 && y < r.input.rows && x >= 0 && x < r.input.columns
-                                ? r.input.data + (static_cast<size_t>(y) * r.input.columns + x) * r.input.stride
+    [[gnu::always_inline]] static const Vector<_Float16> * source(const Run<S, Writer> & r, bool valid, int y, int x) {
+        return hvx::vectors(valid && y >= 0 && y < r.input.height && x >= 0 && x < r.input.width
+                                ? r.input.data + (static_cast<size_t>(y) * r.input.width + x) * r.input.stride
                                 : kZeroPixel);
     }
 
     template <int kParts>
-    static void run(const Run<S, W> & r, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::Out<Activations<S>> tiles) {
+    static void run(const Run<S, Writer> & r, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::Out<Activations<S>> activations) {
         const Position origin = unit_origin(r, unit.index);
         const int first_set = S::kTileSets * part.index / kParts;
         const int end_set = S::kTileSets * (part.index + 1) / kParts;
         prefetch_sets(r, unit_origin(r, unit.index + 1), first_set, end_set);  // the part's of the next unit
-        const int pixels = r.output_rows * r.output_columns;
+        const int pixels = r.output_height * r.output_width;
         for (int set = first_set; set < end_set; set++) {
             const Vector<_Float16> * sources[32];
             if constexpr (S::kFlat) {  // block set / kTaps, tap set % kTaps
                 const int tap = set % S::kTaps;
                 const int dy = tap / S::kTapColumns - S::kTapRows / 2;
                 const int dx = tap % S::kTapColumns - S::kTapColumns / 2;
-                Position at = advance(origin, set / S::kTaps * 32, r.output_columns);
+                Position at = advance(origin, set / S::kTaps * 32, r.output_width);
                 for (int p = 0; p < 32; p++) {
                     const int y = at.y * S::kStride + dy;
                     const int x = at.x * S::kStride + dx;
                     sources[p] = source(r, at.pixel < pixels, y, x);
-                    step(at, r.output_columns);
+                    step(at, r.output_width);
                 }
             } else {  // input row set / kTapColumns, kernel column set % kTapColumns
                 const int y = origin.y * S::kStride - S::kTapRows / 2 + set / S::kTapColumns;
                 const int x = origin.x * S::kStride + set % S::kTapColumns - S::kTapColumns / 2;
-                Vector<_Float16> * out = tiles.data + static_cast<size_t>(set) * S::kChannelTiles * fp16::kVectors;
-                if (y >= 0 && y < r.input.rows && x >= 0 && x + 31 * S::kStride < r.input.columns &&
-                    origin.x + 32 <= r.output_columns) {  // the 32 pixels inside: kStride pixels apart
-                    lines(hvx::vectors(r.input.data + (static_cast<size_t>(y) * r.input.columns + x) * S::kChannels),
+                Vector<_Float16> * out =
+                    activations.data + static_cast<size_t>(set) * S::kChannelTiles * fp16::kVectors;
+                if (y >= 0 && y < r.input.height && x >= 0 && x + 31 * S::kStride < r.input.width &&
+                    origin.x + 32 <= r.output_width) {  // the 32 pixels inside: kStride pixels apart
+                    lines(hvx::vectors(r.input.data + (static_cast<size_t>(y) * r.input.width + x) * S::kChannels),
                           out);
                     continue;
                 }
                 for (int p = 0; p < 32; p++) {
-                    sources[p] = source(r, origin.x + p < r.output_columns, y, x + p * S::kStride);
+                    sources[p] = source(r, origin.x + p < r.output_width, y, x + p * S::kStride);
                 }
             }
-            Vector<_Float16> * out = tiles.data + static_cast<size_t>(set) * S::kChannelTiles * fp16::kVectors;
+            Vector<_Float16> * out = activations.data + static_cast<size_t>(set) * S::kChannelTiles * fp16::kVectors;
             for (int pair = 0; pair < S::kChannels / 64; pair++) {
 #pragma clang loop unroll(full)
                 for (int line = 0; line < 16; line++) {
@@ -254,11 +255,11 @@ struct BuildTiles {
 };
 
 // The run's column blocks of the weight stream: a transfer per block.
-template <class S, class W>
+template <class S, class Writer>
 struct RunWeights : schedule::Weights<static_cast<size_t>(S::kRunBlocks) * S::kColumnBlockBytes> {
     static constexpr bool kProgressive = true;
-    static int transfers(const Run<S, W> & r) { return r.blocks; }
-    static schedule::Transfer transfer(const Run<S, W> & r, int block) {
+    static int transfers(const Run<S, Writer> & r) { return r.blocks; }
+    static schedule::Transfer transfer(const Run<S, Writer> & r, int block) {
         constexpr uint32_t kBytes = static_cast<uint32_t>(S::kColumnBlockBytes);
         return {static_cast<size_t>(block) * kBytes,
                 r.stream + (static_cast<size_t>(r.first_block) + block) * kBytes,
@@ -270,12 +271,12 @@ struct RunWeights : schedule::Weights<static_cast<size_t>(S::kRunBlocks) * S::kC
 };
 
 // HMX: per output row of the unit and column block of the run, every tap's tile set times the tap's weight tiles.
-template <class S, class W>
+template <class S, class Writer>
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const Run<S, W> & r, schedule::Unit unit, schedule::In<Activations<S>> tiles,
-                    schedule::Resident<RunWeights<S, W>> run_weights, schedule::Out<Outputs<S>> out) {
+    static void run(const Run<S, Writer> & r, schedule::Unit unit, schedule::In<Activations<S>> activations,
+                    schedule::Resident<RunWeights<S, Writer>> weights, schedule::Out<Outputs<S>> outputs) {
         hmx::clear_fp16_accumulator();
         constexpr int kPerLoad = hmx::tiles_per_load(S::kChannelTiles);
         const int blocks = r.blocks;
@@ -283,16 +284,16 @@ struct Multiply {
         int rows = S::kRows;  // those with output pixels
         if constexpr (S::kFlat) {
             const int first = unit.index * 32 * S::kRows;
-            const int left = (r.output_rows * r.output_columns - first + 31) / 32;
+            const int left = (r.output_height * r.output_width - first + 31) / 32;
             rows = left < rows ? left : rows;
         } else {
-            const int left = r.output_rows - unit_origin(r, unit.index).y;
+            const int left = r.output_height - unit_origin(r, unit.index).y;
             rows = left < rows ? left : rows;
         }
         for (int row = 0; row < rows; row++) {
             for (int column = 0; column < blocks; column++) {
-                if (placing && row == 0) run_weights.wait(column);
-                const uint8_t * weights = run_weights.data + column * S::kColumnBlockBytes;
+                if (placing && row == 0) weights.wait(column);
+                const uint8_t * block = weights.data + column * S::kColumnBlockBytes;
                 for (int tap = 0; tap < S::kTaps; tap++) {
                     const int set =
                         S::kFlat ? row * S::kTaps + tap
@@ -300,40 +301,41 @@ struct Multiply {
                     for (int first = 0; first < S::kChannelTiles; first += kPerLoad) {
                         const int count = S::kChannelTiles - first < kPerLoad ? S::kChannelTiles - first : kPerLoad;
                         hmx::multiply_fp16(
-                            tiles.data + (static_cast<size_t>(set) * S::kChannelTiles + first) * fp16::kVectors,
-                            weights + (static_cast<size_t>(tap) * S::kChannelTiles + first) * fp16::kBytes,
+                            activations.data + (static_cast<size_t>(set) * S::kChannelTiles + first) * fp16::kVectors,
+                            block + (static_cast<size_t>(tap) * S::kChannelTiles + first) * fp16::kBytes,
                             static_cast<uint32_t>(count) * fp16::kBytes - 1);
                     }
                 }
-                hmx::load_output_block(weights + static_cast<size_t>(S::kTaps) * S::kChannelTiles * fp16::kBytes);
-                hmx::store_fp16(out.data + (static_cast<size_t>(row) * S::kRunBlocks + column) * fp16::kVectors);
+                hmx::load_output_block(block + static_cast<size_t>(S::kTaps) * S::kChannelTiles * fp16::kBytes);
+                hmx::store_fp16(outputs.data + (static_cast<size_t>(row) * S::kRunBlocks + column) * fp16::kVectors);
             }
         }
     }
 };
 
-// The unit's output tiles to W, pixel by pixel (64 columns: two column blocks, or one and zeros when kColumns is 32).
-template <class S, class W>
-struct WriteTiles {
+// The unit's output tiles to the writer, pixel by pixel (64 columns: two column blocks, or one and zeros when kColumns
+// is 32).
+template <class S, class Writer>
+struct Write {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const Run<S, W> & r, schedule::Unit unit, schedule::In<Outputs<S>> in) {
+    static void run(const Run<S, Writer> & r, schedule::Unit unit, schedule::In<Outputs<S>> outputs) {
         const Position origin = unit_origin(r, unit.index);
-        const int pixels = r.output_rows * r.output_columns;
+        const int pixels = r.output_height * r.output_width;
         for (int row = 0; row < S::kRows; row++) {
             // the row's first pixel and its pixels (a strip's row ends at the grid's)
             Position first;
             int count;
             if constexpr (S::kFlat) {
-                first = advance(origin, 32 * row, r.output_columns);
+                first = advance(origin, 32 * row, r.output_width);
                 count = pixels - first.pixel < 32 ? pixels - first.pixel : 32;
             } else {
-                first = {origin.pixel + row * r.output_columns, origin.y + row, origin.x};
+                first = {origin.pixel + row * r.output_width, origin.y + row, origin.x};
                 count =
-                    first.y < r.output_rows ? (r.output_columns - origin.x < 32 ? r.output_columns - origin.x : 32) : 0;
+                    first.y < r.output_height ? (r.output_width - origin.x < 32 ? r.output_width - origin.x : 32) : 0;
             }
             if (count <= 0) break;
-            const Vector<_Float16> * tiles = in.data + static_cast<size_t>(row) * S::kRunBlocks * fp16::kVectors;
+            const Vector<_Float16> * tiles = outputs.data + static_cast<size_t>(row) * S::kRunBlocks * fp16::kVectors;
             for (int column = 0; column < r.blocks; column += 2) {
                 const Vector<_Float16> * a = tiles + static_cast<size_t>(column) * fp16::kVectors;
                 const Vector<_Float16> * b = column + 1 < r.blocks ? a + fp16::kVectors : nullptr;
@@ -343,11 +345,11 @@ struct WriteTiles {
                 for (int line = 0; 2 * line < count; line++) {
                     const VectorPair<_Float16> rows =
                         fp16::rows_of_lines(a[line], b != nullptr ? b[line] : Vector<_Float16>::zero());
-                    W::write(r.out, at, channel, rows.low(), columns);
-                    step(at, r.output_columns);
+                    Writer::write(r.out, at, channel, rows.low(), columns);
+                    step(at, r.output_width);
                     if (2 * line + 1 >= count) break;
-                    W::write(r.out, at, channel, rows.high(), columns);
-                    step(at, r.output_columns);
+                    Writer::write(r.out, at, channel, rows.high(), columns);
+                    step(at, r.output_width);
                 }
             }
         }
@@ -409,7 +411,7 @@ template <int kKernel, int kChannels>
 struct ToTransposed {
     struct Arguments {
         _Float16 * out;
-        int input_columns;
+        int input_width;
     };
 
     [[gnu::always_inline]] static void write(const Arguments & a, const Position & position, int column,
@@ -417,7 +419,7 @@ struct ToTransposed {
         const int tap = column / kChannels;
         const int y = position.y * kKernel + tap / kKernel;
         const int x = position.x * kKernel + tap % kKernel;
-        hvx::store(a.out + (static_cast<size_t>(y) * a.input_columns * kKernel + x) * kChannels + column % kChannels,
+        hvx::store(a.out + (static_cast<size_t>(y) * a.input_width * kKernel + x) * kChannels + column % kChannels,
                    row);
     }
 };

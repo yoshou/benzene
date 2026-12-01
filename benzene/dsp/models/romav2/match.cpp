@@ -235,11 +235,11 @@ struct MatchSoftmax {
                     schedule::Out<MatchLayout::Probabilities> out) {
         const attention::KeyRange range = MatchLayout::keys(a, unit.index);
         if (a.passes == 1) {
-            attention::softmax(in.data, out.data, range.keys);
+            attention::softmax(in.data, range.keys, out.data);
             return;
         }
         Vector<float> statistics[2];
-        attention::softmax(in.data, out.data, range.keys, statistics);
+        attention::softmax(in.data, range.keys, out.data, statistics);
         float * s = block_statistics(a, unit.index);
         hvx::store(s, statistics[0]);
         hvx::store(s + 32, statistics[1]);
@@ -260,7 +260,7 @@ struct MatchRows {
         const bool first_pass = a.pass == 0;
         const bool last_pass = a.pass + 1 == a.passes;
         alignas(128) float weights[2][32];
-        if (a.passes > 1) attention::merge_weights(block_statistics(a, block), first_pass, weights);
+        if (a.passes > 1) attention::merge_weights(first_pass, block_statistics(a, block), weights);
         auto * rows = reinterpret_cast<_Float16 *>(scratch.data);
         for (int chunk = 0; chunk < rv::kMatchWidth / 64; chunk++) {
             fp16::untranspose_row_block(in.data + 2 * chunk * fp16::kVectors,
@@ -276,7 +276,7 @@ struct MatchRows {
                     continue;
                 }
                 const VectorPair<float> merged =
-                    attention::merge_row(hvx::vectors(a.state + at), row, weights, r, first_pass);
+                    attention::merge_row(row, weights, r, first_pass, hvx::vectors(a.state + at));
                 if (last_pass) {
                     auto * out = hvx::vectors(a.outputs + at);
                     out[0] = merged.low();

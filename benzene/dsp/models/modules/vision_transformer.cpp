@@ -187,6 +187,8 @@ struct QkvLayout {
     using Arguments = QkvArguments;
     static constexpr int kGroups = kGroupsValue;
     static constexpr int kHidden = kWidth;
+    static constexpr int kK = kWidth;
+    static constexpr int kN = kGroups * kWidth;
     struct Tiles : int8::Buffer<kHidden / 32> {};
     struct Sums : int8::SumBuffer<kGroups * kHidden / 32> {};
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
@@ -370,11 +372,11 @@ struct QkvTiles {
 template <int kGroups, int kWidth>
 using QkvSchedule = schedule::Pipeline<
     QkvArguments,
-    schedule::Chain<schedule::Stage<NormTiles<QkvLayout<kGroups, kWidth>>, schedule::OnWorkers<1>, schedule::Split<4>,
-                                    schedule::Ring<12>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<QkvLayout<kGroups, kWidth>, kWidth, kGroups * kWidth>,
-                                    schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<QkvTiles<kGroups, kWidth>, schedule::OnWorkers<0>, schedule::Split<4>>>>;
+    schedule::Chain<
+        schedule::Stage<NormTiles<QkvLayout<kGroups, kWidth>>, schedule::OnWorkers<1>, schedule::Split<4>,
+                        schedule::Ring<12>>,
+        schedule::Stage<gemm_w8a8::DeepMultiply<QkvLayout<kGroups, kWidth>>, schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<QkvTiles<kGroups, kWidth>, schedule::OnWorkers<0>, schedule::Split<4>>>>;
 
 // ---- the attention of one head: its K / V^T tiles copied into VTCM, per query block its segment's keys in passes of
 // kKeyPass keys (the passes merged by their offsets and sums)
@@ -460,11 +462,11 @@ struct PassSoftmax {
                     schedule::Out<typename Layout::Probabilities> out) {
         const attention::KeyRange range = Layout::keys(a, unit.index);
         if (a.single) {
-            attention::softmax(in.data, out.data, range.keys);
+            attention::softmax(in.data, range.keys, out.data);
             return;
         }
         Vector<float> statistics[2];
-        attention::softmax(in.data, out.data, range.keys, statistics);
+        attention::softmax(in.data, range.keys, out.data, statistics);
         float * s = pass_statistics(a, unit.index);
         hvx::store(s, statistics[0]);
         hvx::store(s + 32, statistics[1]);
@@ -491,11 +493,11 @@ struct WriteHeadRows {
         float * s = pass_statistics(a, block);
         const bool last = a.segment_blocks - a.pass_first <= Layout::kPass;
         alignas(128) float weights[2][32];
-        attention::merge_weights(s, a.first_pass, weights);
+        attention::merge_weights(a.first_pass, s, weights);
         for (int r = 0; r < 32; r++) {
             const VectorPair<float> merged =
-                attention::merge_row(hvx::vectors(a.state + (static_cast<size_t>(32) * block + r) * kHeadDimensions),
-                                     hvx::reinterpret<_Float16>(rows[r]), weights, r, a.first_pass);
+                attention::merge_row(hvx::reinterpret<_Float16>(rows[r]), weights, r, a.first_pass,
+                                     hvx::vectors(a.state + (static_cast<size_t>(32) * block + r) * kHeadDimensions));
             if (last) hvx::vectors(out + static_cast<size_t>(r) * kWidth)[0] = to_float16(merged.low(), merged.high());
         }
     }
@@ -573,21 +575,20 @@ struct ProjectionArguments {
 template <int kK>
 struct ProjectionTiles : int8::Buffer<kK / 32> {};
 
-// kK-wide fp16 rows times kColumns columns into f32 rows kColumns apart, added to them (kAccumulate) or in their place.
-template <int kKValue, int kColumnsValue, bool kAccumulateValue>
+// kK-wide fp16 rows times kN columns into f32 rows kN apart.
+template <int kKValue, int kNValue>
 struct ProjectionLayout {
     using Arguments = ProjectionArguments;
     static constexpr int kK = kKValue;
-    static constexpr int kColumns = kColumnsValue;
-    static constexpr int kStride = kColumnsValue;
-    static constexpr bool kAccumulate = kAccumulateValue;
+    static constexpr int kN = kNValue;
     using Tiles = ProjectionTiles<kK>;
-    struct Sums : int8::SumBuffer<kColumns / 32> {};
+    struct Sums : int8::SumBuffer<kN / 32> {};
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
     static float * row_scales(const Arguments & a) { return a.row_scales; }
     static const float * column_scales(const Arguments & a) { return a.column_scales; }
     static const float * bias(const Arguments & a) { return a.bias; }
-    static float * x(const Arguments & a) { return a.x; }
+    static float * out(const Arguments & a) { return a.x; }
+    static int out_stride(const Arguments &) { return kN; }
     static int token(const Arguments & a, int row) { return row < a.tokens ? row : -1; }
 };
 
@@ -637,9 +638,9 @@ template <int kK, int kColumns, bool kAccumulate>
 using ProjectionSchedule = schedule::Pipeline<
     ProjectionArguments,
     schedule::Chain<schedule::Stage<ScaledTiles<kK>, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<ProjectionLayout<kK, kColumns, kAccumulate>, kK, kColumns>,
-                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_w8a8::DeepWriteRows<ProjectionLayout<kK, kColumns, kAccumulate>, kColumns>,
+                    schedule::Stage<gemm_w8a8::DeepMultiply<ProjectionLayout<kK, kColumns>>, schedule::OnDriver<0>,
+                                    schedule::Ring<3>>,
+                    schedule::Stage<gemm_w8a8::DeepWriteRows<ProjectionLayout<kK, kColumns>, kAccumulate>,
                                     schedule::OnWorkers<1>, schedule::Split<4>>>>;
 
 // ---- the MLP of kH -> kM -> kH: norm2, fc1, GELU (table) and fc2's inverse smoothing into fc2's activation tiles
@@ -669,6 +670,8 @@ template <int kH, int kM>
 struct Fc1Layout {
     using Arguments = Fc1Arguments;
     static constexpr int kHidden = kH;
+    static constexpr int kK = kH;
+    static constexpr int kN = kM;
     struct Tiles : int8::Buffer<kH / 32> {};
     struct Sums : int8::SumBuffer<kM / 32> {};
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
@@ -782,7 +785,7 @@ using Fc1Schedule = schedule::Pipeline<
     Fc1Arguments,
     schedule::Chain<schedule::Stage<NormTiles<Fc1Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Split<4>,
                                     schedule::Ring<(kM > 4096 ? 3 : 6)>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<Fc1Layout<kH, kM>, kH, kM>, schedule::OnDriver<0>,
+                    schedule::Stage<gemm_w8a8::DeepMultiply<Fc1Layout<kH, kM>>, schedule::OnDriver<0>,
                                     schedule::Ring<(kM > 4096 ? 2 : 3)>>,
                     schedule::Stage<Fc1Hidden<Fc1Layout<kH, kM>, kM>, schedule::OnWorkers<1>, schedule::Split<4>>>>;
 
@@ -800,15 +803,16 @@ struct Fc2Arguments {
 template <int kH, int kM>
 struct Fc2Layout {
     using Arguments = Fc2Arguments;
-    static constexpr int kStride = kH;
-    static constexpr bool kAccumulate = true;
+    static constexpr int kK = kM;
+    static constexpr int kN = kH;
     struct Tiles : int8::Buffer<kM / 32> {};
     struct Sums : int8::SumBuffer<kH / 32> {};
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
     static float * row_scales(const Arguments & a) { return a.hidden_scales; }
     static const float * column_scales(const Arguments & a) { return a.column_scales; }
     static const float * bias(const Arguments & a) { return a.bias; }
-    static float * x(const Arguments & a) { return a.x; }
+    static float * out(const Arguments & a) { return a.x; }
+    static int out_stride(const Arguments &) { return kH; }
     static int token(const Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
 };
 
@@ -827,8 +831,9 @@ using Fc2Schedule = schedule::Pipeline<
     Fc2Arguments,
     schedule::Chain<
         schedule::Stage<LoadHiddenTiles<Fc2Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_w8a8::DeepMultiply<Fc2Layout<kH, kM>, kM, kH>, schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_w8a8::DeepWriteRows<Fc2Layout<kH, kM>, kH>, schedule::OnWorkers<1>, schedule::Split<4>>>>;
+        schedule::Stage<gemm_w8a8::DeepMultiply<Fc2Layout<kH, kM>>, schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<gemm_w8a8::DeepWriteRows<Fc2Layout<kH, kM>, true>, schedule::OnWorkers<1>,
+                        schedule::Split<4>>>>;
 
 // ---- normalize(): the input tiles of other GEMMs (DDR)
 
@@ -951,8 +956,8 @@ template <int kInputs>
 using EmbeddingSchedule = schedule::Pipeline<
     EmbeddingArguments,
     schedule::Chain<schedule::Stage<GatherPatches<kInputs>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Matmul<typename EmbeddingLayout<kInputs>::Input,
-                                                      typename EmbeddingLayout<kInputs>::Stream, EmbeddingOutput>,
+                    schedule::Stage<gemm_fp16::Multiply<typename EmbeddingLayout<kInputs>::Input,
+                                                        typename EmbeddingLayout<kInputs>::Stream, EmbeddingOutput>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<WritePatchRows, schedule::OnWorkers<1>>>>;
 

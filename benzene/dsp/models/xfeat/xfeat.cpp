@@ -1153,9 +1153,9 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, kStride, kColumns, fals
     static int map_stride(const Arguments &) { return kColumns; }
     static const float * multipliers(const Arguments & a) { return a.multipliers; }
     static const float * biases(const Arguments & a) { return a.biases; }
-    static float * rows(const Arguments & a) { return a.rows; }
-    static int row_stride(const Arguments &) { return kColumns; }
-    static int row_columns(const Arguments &) { return kColumns; }
+    static float * out(const Arguments & a) { return a.rows; }
+    static int out_stride(const Arguments &) { return kColumns; }
+    static int out_columns(const Arguments &) { return kColumns; }
 };
 
 using Pointwise = Layer<64, 1, 1, 64, 1>;

@@ -1979,9 +1979,9 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRo
     static const float * selu(const Arguments & a) { return a.selu; }
     static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
     static int map_stride(const Arguments & a) { return a.output_channels; }
-    static float * rows(const Arguments & a) { return a.rows; }
-    static int row_stride(const Arguments & a) { return a.row_stride; }
-    static int row_columns(const Arguments & a) { return a.row_columns; }
+    static float * out(const Arguments & a) { return a.rows; }
+    static int out_stride(const Arguments & a) { return a.row_stride; }
+    static int out_columns(const Arguments & a) { return a.row_columns; }
 };
 
 // SELU codes of a layer whose aux tensor holds its SELU constants, then (3x3) its padding pixel.

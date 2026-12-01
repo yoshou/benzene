@@ -20,7 +20,7 @@ template <class Input, class Output>
 struct Gelu {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(schedule::In<Input> input, schedule::Out<Output> output, schedule::Held<GeluTable> table) {
+    static void run(schedule::In<Input> input, schedule::Held<GeluTable> table, schedule::Out<Output> output) {
         for (size_t i = 0; i < Input::kCount; i++) {
             vector_math::gelu_from_table(table.data, input.data[i], output.data + i);
         }

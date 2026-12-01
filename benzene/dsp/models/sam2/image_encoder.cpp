@@ -395,8 +395,9 @@ struct WindowScores {
             const Vector<_Float16> * values = keys + static_cast<size_t>(B::kKeyChunk) * kVectors;
             Vector<_Float16> * out = scores.data + static_cast<size_t>(chunk) * B::kScoreChunk * kVectors;
             for (int block = 0; block < B::kQueryBlocks; block++) {
-                attention::scores(keys, in + static_cast<size_t>(block) * (kHeadTiles + 1) * kVectors, kHeadTiles,
-                                  B::kKeyBlocks, out + static_cast<size_t>(block) * B::kKeyBlocks * kVectors);
+                attention::multiply_keys(keys, in + static_cast<size_t>(block) * (kHeadTiles + 1) * kVectors,
+                                         kHeadTiles, B::kKeyBlocks,
+                                         out + static_cast<size_t>(block) * B::kKeyBlocks * kVectors);
             }
             Vector<_Float16> * copies = out + static_cast<size_t>(B::kQueryBlocks) * B::kKeyBlocks * kVectors;
             for (int tile = 0; tile < B::kKeyChunk; tile++) {
@@ -417,8 +418,8 @@ struct WindowSoftmax {
             const Vector<_Float16> * in = scores.data + static_cast<size_t>(chunk) * B::kScoreChunk * kVectors;
             Vector<_Float16> * out = probabilities.data + static_cast<size_t>(chunk) * B::kProbabilityChunk * kVectors;
             for (int block = 0; block < B::kQueryBlocks; block++) {
-                attention::softmax(in + static_cast<size_t>(block) * B::kKeyBlocks * kVectors,
-                                   out + static_cast<size_t>(block) * (B::kKeyBlocks + 1) * kVectors, B::kWindowTokens);
+                attention::softmax(in + static_cast<size_t>(block) * B::kKeyBlocks * kVectors, B::kWindowTokens,
+                                   out + static_cast<size_t>(block) * (B::kKeyBlocks + 1) * kVectors);
             }
             const Vector<_Float16> * values = in + static_cast<size_t>(B::kQueryBlocks) * B::kKeyBlocks * kVectors;
             Vector<_Float16> * copies = out + static_cast<size_t>(B::kQueryBlocks) * (B::kKeyBlocks + 1) * kVectors;
@@ -441,9 +442,9 @@ struct WindowValues {
                 in + static_cast<size_t>(B::kQueryBlocks) * (B::kKeyBlocks + 1) * kVectors;
             Vector<_Float16> * out = outputs.data + static_cast<size_t>(chunk) * B::kOutputChunk * kVectors;
             for (int block = 0; block < B::kQueryBlocks; block++) {
-                attention::values(values, static_cast<size_t>(B::kKeyBlocks) * kVectors,
-                                  in + static_cast<size_t>(block) * (B::kKeyBlocks + 1) * kVectors, kHeadTiles,
-                                  B::kKeyBlocks, out + static_cast<size_t>(block) * kHeadTiles * kVectors);
+                attention::multiply_values(values, static_cast<size_t>(B::kKeyBlocks) * kVectors,
+                                           in + static_cast<size_t>(block) * (B::kKeyBlocks + 1) * kVectors, kHeadTiles,
+                                           B::kKeyBlocks, out + static_cast<size_t>(block) * kHeadTiles * kVectors);
             }
         }
     }
@@ -498,13 +499,13 @@ using FusedWindowSchedule = schedule::Pipeline<
         std::conditional_t<
             B::kPools,
             schedule::Stage<
-                schedule::Fuse<gemm_fp16::Matmul<NormTiles<B, kWindowsPerUnit>, QkvWeights<B, kWindowsPerUnit>,
-                                                 QkvTiles<B, kWindowsPerUnit>, kWindowsPerUnit * B::kKeyBlocks>,
-                               gemm_fp16::Matmul<NormTiles<B, kWindowsPerUnit>, ShortcutWeights<B, kWindowsPerUnit>,
-                                                 ShortcutTiles<B, kWindowsPerUnit>, kWindowsPerUnit * B::kKeyBlocks>>,
+                schedule::Fuse<gemm_fp16::Multiply<NormTiles<B, kWindowsPerUnit>, QkvWeights<B, kWindowsPerUnit>,
+                                                   QkvTiles<B, kWindowsPerUnit>, kWindowsPerUnit * B::kKeyBlocks>,
+                               gemm_fp16::Multiply<NormTiles<B, kWindowsPerUnit>, ShortcutWeights<B, kWindowsPerUnit>,
+                                                   ShortcutTiles<B, kWindowsPerUnit>, kWindowsPerUnit * B::kKeyBlocks>>,
                 schedule::OnDriver<0>, schedule::Ring<2>>,
-            schedule::Stage<gemm_fp16::Matmul<NormTiles<B, kWindowsPerUnit>, QkvWeights<B, kWindowsPerUnit>,
-                                              QkvTiles<B, kWindowsPerUnit>, kWindowsPerUnit * B::kKeyBlocks>,
+            schedule::Stage<gemm_fp16::Multiply<NormTiles<B, kWindowsPerUnit>, QkvWeights<B, kWindowsPerUnit>,
+                                                QkvTiles<B, kWindowsPerUnit>, kWindowsPerUnit * B::kKeyBlocks>,
                             schedule::OnDriver<0>, schedule::Ring<2>>>,
         schedule::Stage<
             std::conditional_t<B::kPools, ArrangePooledInPlace<B, kWindowsPerUnit>, ArrangeInPlace<B, kWindowsPerUnit>>,
@@ -524,10 +525,10 @@ using WindowQkvSchedule = schedule::Pipeline<
             B::kPools,
             schedule::Stage<
                 schedule::Fuse<
-                    gemm_fp16::Matmul<NormTiles<B, 1>, QkvWeights<B, 1>, QkvTiles<B, 1>, B::kKeyBlocks>,
-                    gemm_fp16::Matmul<NormTiles<B, 1>, ShortcutWeights<B, 1>, ShortcutTiles<B, 1>, B::kKeyBlocks>>,
+                    gemm_fp16::Multiply<NormTiles<B, 1>, QkvWeights<B, 1>, QkvTiles<B, 1>, B::kKeyBlocks>,
+                    gemm_fp16::Multiply<NormTiles<B, 1>, ShortcutWeights<B, 1>, ShortcutTiles<B, 1>, B::kKeyBlocks>>,
                 schedule::OnDriver<0>, schedule::Ring<2>>,
-            schedule::Stage<gemm_fp16::Matmul<NormTiles<B, 1>, QkvWeights<B, 1>, QkvTiles<B, 1>, B::kKeyBlocks>,
+            schedule::Stage<gemm_fp16::Multiply<NormTiles<B, 1>, QkvWeights<B, 1>, QkvTiles<B, 1>, B::kKeyBlocks>,
                             schedule::OnDriver<0>, schedule::Ring<2>>>,
         schedule::Stage<std::conditional_t<B::kPools, ArrangePooledToMemory<B>, ArrangeToMemory<B>>,
                         schedule::OnWorkers<1>>>>;
@@ -615,7 +616,7 @@ template <class B>
 using GlobalQkvSchedule = schedule::Pipeline<
     GlobalArguments,
     schedule::Chain<schedule::Stage<GlobalNorm<B>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Matmul<GlobalNormTiles<B>, GlobalQkvWeights<B>, GlobalQkvTiles<B>>,
+                    schedule::Stage<gemm_fp16::Multiply<GlobalNormTiles<B>, GlobalQkvWeights<B>, GlobalQkvTiles<B>>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<GlobalArrange<B>, schedule::OnWorkers<1>>>>;
 
@@ -808,17 +809,17 @@ using MlpSchedule = schedule::Pipeline<
     MlpArguments,
     schedule::Chain<
         schedule::Stage<GatherAttended<B, kRowBlocks>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_fp16::Matmul<ProjectionInput<B, kRowBlocks>, ProjectionWeights<B, kRowBlocks>,
-                                          ProjectionOutput<B, kRowBlocks>, kRowBlocks>,
+        schedule::Stage<gemm_fp16::Multiply<ProjectionInput<B, kRowBlocks>, ProjectionWeights<B, kRowBlocks>,
+                                            ProjectionOutput<B, kRowBlocks>, kRowBlocks>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<ResidualNorm<B, kRowBlocks, kResidual32>, schedule::OnWorkers<1>, schedule::Ring<2>>,
-        schedule::Stage<gemm_fp16::Matmul<Norm2Tiles<B, kRowBlocks>, Fc1Weights<B, kRowBlocks>,
-                                          HiddenTiles<B, kRowBlocks>, kRowBlocks>,
+        schedule::Stage<gemm_fp16::Multiply<Norm2Tiles<B, kRowBlocks>, Fc1Weights<B, kRowBlocks>,
+                                            HiddenTiles<B, kRowBlocks>, kRowBlocks>,
                         schedule::OnDriver<1>, schedule::Ring<2>>,
         schedule::Stage<activations::Gelu<HiddenTiles<B, kRowBlocks>, ActivatedTiles<B, kRowBlocks>>,
                         schedule::OnWorkers<2>, schedule::Ring<2>>,
-        schedule::Stage<gemm_fp16::Matmul<ActivatedTiles<B, kRowBlocks>, Fc2Weights<B, kRowBlocks>,
-                                          Fc2Output<B, kRowBlocks>, kRowBlocks>,
+        schedule::Stage<gemm_fp16::Multiply<ActivatedTiles<B, kRowBlocks>, Fc2Weights<B, kRowBlocks>,
+                                            Fc2Output<B, kRowBlocks>, kRowBlocks>,
                         schedule::OnDriver<2>, schedule::Ring<3>>,
         schedule::Stage<Residual<B, kRowBlocks, kResidual32>, schedule::OnWorkers<3>>>>;
 
@@ -867,10 +868,10 @@ using MlpUpSchedule = schedule::Pipeline<
     MlpArguments,
     schedule::Chain<
         schedule::Stage<GatherAttended<B, 1>, schedule::OnWorkers<0>, schedule::Ring<2>>,
-        schedule::Stage<gemm_fp16::Matmul<ProjectionInput<B, 1>, ProjectionWeights<B, 1>, ProjectionOutput<B, 1>, 1>,
+        schedule::Stage<gemm_fp16::Multiply<ProjectionInput<B, 1>, ProjectionWeights<B, 1>, ProjectionOutput<B, 1>, 1>,
                         schedule::OnDriver<0>, schedule::Ring<2>>,
         schedule::Stage<ResidualNorm<B, 1, false>, schedule::OnWorkers<1>, schedule::Ring<2>>,
-        schedule::Stage<gemm_fp16::Matmul<Norm2Tiles<B, 1>, Fc1Weights<B, 1>, HiddenTiles<B, 1>, 1>,
+        schedule::Stage<gemm_fp16::Multiply<Norm2Tiles<B, 1>, Fc1Weights<B, 1>, HiddenTiles<B, 1>, 1>,
                         schedule::OnDriver<1>, schedule::Ring<2>>,
         schedule::Stage<activations::Gelu<HiddenTiles<B, 1>, ActivatedTiles<B, 1>>, schedule::OnWorkers<2>,
                         schedule::Ring<2>>,
@@ -880,7 +881,7 @@ template <class B>
 using MlpDownSchedule = schedule::Pipeline<
     MlpArguments,
     schedule::Chain<schedule::Stage<GatherHidden<B>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Matmul<ActivatedTiles<B, 1>, Fc2Weights<B, 1>, Fc2Output<B, 1>, 1>,
+                    schedule::Stage<gemm_fp16::Multiply<ActivatedTiles<B, 1>, Fc2Weights<B, 1>, Fc2Output<B, 1>, 1>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<Residual<B, 1, false>, schedule::OnWorkers<1>>>>;
 
@@ -998,9 +999,9 @@ template <int kInputChannels, int kOutputChannels, int kRowBlocks,
 using RowsSchedule = schedule::Pipeline<
     RowsArguments,
     schedule::Chain<schedule::Stage<Gather, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Matmul<InputTiles<kInputChannels, kRowBlocks>,
-                                                      RowWeights<kInputChannels, kOutputChannels, kRowBlocks>,
-                                                      OutputTiles<kOutputChannels, kRowBlocks>, kRowBlocks>,
+                    schedule::Stage<gemm_fp16::Multiply<InputTiles<kInputChannels, kRowBlocks>,
+                                                        RowWeights<kInputChannels, kOutputChannels, kRowBlocks>,
+                                                        OutputTiles<kOutputChannels, kRowBlocks>, kRowBlocks>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<Write, schedule::OnWorkers<1>>>>;
 
