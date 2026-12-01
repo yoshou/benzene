@@ -4,31 +4,33 @@
 
 #include "dsp/hvx/lane_movement.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/fp16_tile.h"
-#include "dsp/kernels/gelu.h"
-#include "dsp/kernels/layer_norm.h"
-#include "dsp/kernels/rows.h"
+#include "dsp/models/layer_weights.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
-#include "dsp/models/shared/layer_weights.h"
+#include "dsp/primitives/activations.h"
+#include "dsp/primitives/gemm_fp16.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tiles/fp16.h"
+#include "dsp/tiles/rows.h"
 #include "dsp/vector_math/functions.h"
+#include "dsp/vector_math/gelu_table.h"
+#include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::sam2 {
 namespace {
 
 namespace encoder_part = protocol::sam2::memory_encoder_part;
-namespace fp16_tile = kernels::fp16_tile;
-namespace gelu = kernels::gelu;
-namespace layer_norm = kernels::layer_norm;
-namespace rows = kernels::rows;
+namespace fp16 = tiles::fp16;
+namespace gemm_fp16 = primitives::gemm_fp16;
+namespace activations = primitives::activations;
+namespace rows = tiles::rows;
 namespace stat = protocol::sam2::memory_encoder_stat;
-using fp16_tile::kVectors;
+using fp16::kVectors;
 using hvx::Vector;
 using hvx::VectorPair;
 using protocol::sam2::kGrid;
@@ -239,24 +241,24 @@ struct EncoderArguments {
     const float * no_object;  // the output: no_obj_embed_spatial, or nullptr
 };
 
-struct TapTiles : fp16_tile::Buffer<kTapTiles> {};
-struct DownsampledTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct NormalizedTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct OutputTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct PixelTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct ProjectedTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct FuserInputTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct FuserHiddenTiles : fp16_tile::Buffer<kFuserTiles> {};
-struct FuserActivatedTiles : fp16_tile::Buffer<kFuserTiles> {};
-struct FuserOutputTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct MemoryTiles : fp16_tile::Buffer<kMemoryDimensions / 32> {};
+struct TapTiles : fp16::Buffer<kTapTiles> {};
+struct DownsampledTiles : fp16::Buffer<kHiddenTiles> {};
+struct NormalizedTiles : fp16::Buffer<kHiddenTiles> {};
+struct OutputTiles : fp16::Buffer<kHiddenTiles> {};
+struct PixelTiles : fp16::Buffer<kHiddenTiles> {};
+struct ProjectedTiles : fp16::Buffer<kHiddenTiles> {};
+struct FuserInputTiles : fp16::Buffer<kHiddenTiles> {};
+struct FuserHiddenTiles : fp16::Buffer<kFuserTiles> {};
+struct FuserActivatedTiles : fp16::Buffer<kFuserTiles> {};
+struct FuserOutputTiles : fp16::Buffer<kHiddenTiles> {};
+struct MemoryTiles : fp16::Buffer<kMemoryDimensions / 32> {};
 
 template <int kK, int kN>
-struct EncoderWeights : fp16_tile::Weights<kK, kN> {
+struct EncoderWeights : gemm_fp16::Weights<kK, kN> {
     static const uint8_t * source(const EncoderArguments & a) { return a.weights; }
 };
 template <int kK, int kN>
-struct EncoderWeights2 : fp16_tile::Weights<kK, kN> {
+struct EncoderWeights2 : gemm_fp16::Weights<kK, kN> {
     static const uint8_t * source(const EncoderArguments & a) { return a.weights2; }
 };
 
@@ -293,7 +295,7 @@ struct NormalizeGelu {
         for (int line = 0; line < 16; line++) {
             Vector<float> x[2][kHiddenTiles];
             rows::tile_rows_f32<kHidden>(in.data, line, x[0], x[1]);
-            layer_norm::normalize<2, kHiddenTiles>(x, gamma, beta, kNorm2dEpsilon);
+            vector_math::layer_norm<2, kHiddenTiles>(x, gamma, beta, kNorm2dEpsilon);
             vector_math::gelu_erf_batch<kHiddenTiles>(x[0]);
             vector_math::gelu_erf_batch<kHiddenTiles>(x[1]);
             rows::store_pair_to_tiles<kHidden>(x[0], x[1], out.data, line);
@@ -318,10 +320,10 @@ using DownsamplerSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<
         schedule::Stage<GatherTaps, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<fp16_tile::Matmul<TapTiles, EncoderWeights<kTapTiles, kHiddenTiles>, DownsampledTiles>,
+        schedule::Stage<gemm_fp16::Matmul<TapTiles, EncoderWeights<kTapTiles, kHiddenTiles>, DownsampledTiles>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<NormalizeGelu, schedule::OnWorkers<1>, schedule::Ring<3>>,
-        schedule::Stage<fp16_tile::Matmul<NormalizedTiles, EncoderWeights2<kHiddenTiles, kHiddenTiles>, OutputTiles>,
+        schedule::Stage<gemm_fp16::Matmul<NormalizedTiles, EncoderWeights2<kHiddenTiles, kHiddenTiles>, OutputTiles>,
                         schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<WriteF16<OutputTiles, kHidden>, schedule::OnWorkers<2>>>>;
 
@@ -363,7 +365,7 @@ using ProjectionSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<
         schedule::Stage<GatherF16<PixelTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<fp16_tile::Matmul<PixelTiles, EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles>,
+        schedule::Stage<gemm_fp16::Matmul<PixelTiles, EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<WriteProjected, schedule::OnWorkers<1>>>>;
 
@@ -432,12 +434,12 @@ struct DepthwiseNorm {
                     rows2[0][i] = x[2 * pair][i];
                     rows2[1][i] = x[2 * pair + 1][i];
                 }
-                layer_norm::normalize<2, kHiddenTiles>(rows2, gamma, beta, kNorm2dEpsilon);
+                vector_math::layer_norm<2, kHiddenTiles>(rows2, gamma, beta, kNorm2dEpsilon);
                 const int line = 4 * batch + pair;
                 for (int group = 0; group < kHiddenTiles / 2; group++) {
                     const VectorPair<_Float16> lines =
-                        fp16_tile::lines_of_rows(to_float16_interleaved(rows2[0][2 * group], rows2[0][2 * group + 1]),
-                                                 to_float16_interleaved(rows2[1][2 * group], rows2[1][2 * group + 1]));
+                        fp16::lines_of_rows(to_float16_interleaved(rows2[0][2 * group], rows2[0][2 * group + 1]),
+                                            to_float16_interleaved(rows2[1][2 * group], rows2[1][2 * group + 1]));
                     tiles.data[(2 * group) * kVectors + line] = lines.low();
                     tiles.data[(2 * group + 1) * kVectors + line] = lines.high();
                 }
@@ -468,16 +470,6 @@ void prepare_depthwise(const float * depthwise, const float * gamma, const float
     }
 }
 
-struct FuserGelu {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(schedule::In<FuserHiddenTiles> hidden, schedule::Out<FuserActivatedTiles> activated,
-                    schedule::Held<gelu::Table> table) {
-        for (size_t i = 0; i < FuserHiddenTiles::kCount; i++)
-            gelu::apply(table.data, hidden.data[i], activated.data + i);
-    }
-};
-
 // x += pwconv2 (gamma in its weights); the next block's input a = fp16(x).
 struct AccumulateFuser {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -503,11 +495,12 @@ using FuserSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<
         schedule::Stage<DepthwiseNorm, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<fp16_tile::Matmul<FuserInputTiles, EncoderWeights<kHiddenTiles, kFuserTiles>, FuserHiddenTiles>,
+        schedule::Stage<gemm_fp16::Matmul<FuserInputTiles, EncoderWeights<kHiddenTiles, kFuserTiles>, FuserHiddenTiles>,
                         schedule::OnDriver<0>, schedule::Ring<2>>,
-        schedule::Stage<FuserGelu, schedule::OnWorkers<1>, schedule::Ring<2>>,
+        schedule::Stage<activations::Gelu<FuserHiddenTiles, FuserActivatedTiles>, schedule::OnWorkers<1>,
+                        schedule::Ring<2>>,
         schedule::Stage<
-            fp16_tile::Matmul<FuserActivatedTiles, EncoderWeights2<kFuserTiles, kHiddenTiles>, FuserOutputTiles>,
+            gemm_fp16::Matmul<FuserActivatedTiles, EncoderWeights2<kFuserTiles, kHiddenTiles>, FuserOutputTiles>,
             schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<AccumulateFuser, schedule::OnWorkers<2>>>>;
 
@@ -541,7 +534,7 @@ struct WriteMemory {
 using OutputSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<schedule::Stage<GatherF16<PixelTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<fp16_tile::Matmul<PixelTiles, EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>,
+                    schedule::Stage<gemm_fp16::Matmul<PixelTiles, EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>,
                                                       MemoryTiles>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<WriteMemory, schedule::OnWorkers<1>>>>;
@@ -610,9 +603,9 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     status = ProjectionSchedule::run(session, e, kTokens / 32);
     _Float16 * block_rows[2] = {w->a.get(), w->b.get()};
     if (status) {  // the fuser's blocks in a frame of the GELU table
-        schedule::Frame<gelu::Table> fuser(session);
+        schedule::Frame<activations::GeluTable> fuser(session);
         status = fuser.status();
-        if (status && !gelu::place_table(w->gelu_table, fuser.get<gelu::Table>())) {
+        if (status && !vector_math::place_gelu_table(w->gelu_table, fuser.get<activations::GeluTable>())) {
             status = std::unexpected(runtime::Error::kNoMemory);
         }
         for (int block = 0; status && block < 2; block++) {

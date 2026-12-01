@@ -1,4 +1,4 @@
-"""The int8 HMX convolution (benzene/dsp/kernels/convolution_int8): its weight stream.
+"""The int8 HMX convolution (benzene/dsp/kernels/convolution_int8.h): its weight stream.
 
 Weight stream, per 32-output-channel block:
   KT = ceil(K / 32) weight tiles of 2 KB: 1 KB int8, byte (k/4)*128 + c*4 + k%4, then 1 KB of zeros (weight.b:deep)

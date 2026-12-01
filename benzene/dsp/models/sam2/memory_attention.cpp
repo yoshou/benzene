@@ -5,31 +5,34 @@
 
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/attention.h"
-#include "dsp/kernels/fp16_tile.h"
-#include "dsp/kernels/layer_norm.h"
-#include "dsp/kernels/rows.h"
+#include "dsp/models/layer_weights.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
-#include "dsp/models/shared/layer_weights.h"
+#include "dsp/primitives/activations.h"
+#include "dsp/primitives/attention.h"
+#include "dsp/primitives/gemm_fp16.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tiles/fp16.h"
+#include "dsp/tiles/rows.h"
+#include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::sam2 {
 namespace {
 
-namespace attention = kernels::attention;
+namespace activations = primitives::activations;
+namespace attention = primitives::attention;
 namespace attention_part = protocol::sam2::memory_attention_part;
-namespace fp16_tile = kernels::fp16_tile;
-namespace layer_norm = kernels::layer_norm;
+namespace fp16 = tiles::fp16;
+namespace gemm_fp16 = primitives::gemm_fp16;
 namespace layer_part = protocol::sam2::memory_layer_part;
-namespace rows = kernels::rows;
+namespace rows = tiles::rows;
 namespace stat = protocol::sam2::memory_attention_stat;
-using fp16_tile::kVectors;
+using fp16::kVectors;
 using hvx::Vector;
 using hvx::VectorPair;
 using protocol::sam2::kHidden;
@@ -193,25 +196,25 @@ struct LayerArguments {
     const float * final_beta;
 };
 
-struct HiddenTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct QkvTiles : fp16_tile::Buffer<3 * kHiddenTiles> {};
-struct QueryOutputTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct ProjectionInput : fp16_tile::Buffer<kHiddenTiles> {};
-struct ProjectionOutput : fp16_tile::Buffer<kHiddenTiles> {};
-struct KeyInputTiles : fp16_tile::Buffer<kMemoryTiles> {};
-struct ValueInputTiles : fp16_tile::Buffer<kMemoryTiles> {};
-struct MemoryKeyTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct MemoryValueTiles : fp16_tile::Buffer<kHiddenTiles> {};
-struct MlpHiddenTiles : fp16_tile::Buffer<kMlpTiles> {};
-struct MlpActivatedTiles : fp16_tile::Buffer<kMlpTiles> {};
-struct MlpOutputTiles : fp16_tile::Buffer<kHiddenTiles> {};
+struct HiddenTiles : fp16::Buffer<kHiddenTiles> {};
+struct QkvTiles : fp16::Buffer<3 * kHiddenTiles> {};
+struct QueryOutputTiles : fp16::Buffer<kHiddenTiles> {};
+struct ProjectionInput : fp16::Buffer<kHiddenTiles> {};
+struct ProjectionOutput : fp16::Buffer<kHiddenTiles> {};
+struct KeyInputTiles : fp16::Buffer<kMemoryTiles> {};
+struct ValueInputTiles : fp16::Buffer<kMemoryTiles> {};
+struct MemoryKeyTiles : fp16::Buffer<kHiddenTiles> {};
+struct MemoryValueTiles : fp16::Buffer<kHiddenTiles> {};
+struct MlpHiddenTiles : fp16::Buffer<kMlpTiles> {};
+struct MlpActivatedTiles : fp16::Buffer<kMlpTiles> {};
+struct MlpOutputTiles : fp16::Buffer<kHiddenTiles> {};
 
 template <int kK, int kN>
-struct LayerWeightsOf : fp16_tile::Weights<kK, kN> {
+struct LayerWeightsOf : gemm_fp16::Weights<kK, kN> {
     static const uint8_t * source(const LayerArguments & a) { return a.weights; }
 };
 template <int kK, int kN>
-struct LayerWeights2Of : fp16_tile::Weights<kK, kN> {
+struct LayerWeights2Of : gemm_fp16::Weights<kK, kN> {
     static const uint8_t * source(const LayerArguments & a) { return a.weights2; }
 };
 using QkvWeights = LayerWeightsOf<kHiddenTiles, 3 * kHiddenTiles>;
@@ -256,7 +259,7 @@ struct NormalizeX {
                     for (int i = 0; i < kHiddenTiles; i++) x[p][i] = stream[i];
                 }
             }
-            layer_norm::normalize<2, kHiddenTiles>(x, gamma, beta, kNormEpsilon);
+            vector_math::layer_norm<2, kHiddenTiles>(x, gamma, beta, kNormEpsilon);
             rows::store_pair_to_tiles<kHidden>(x[0], x[1], tiles.data, line);
         }
     }
@@ -268,12 +271,12 @@ inline void write_queries(const Vector<_Float16> * q, const float * rotations, i
         Words rotated[32];
         for (int line = 0; line < 16; line++) {
             const VectorPair<_Float16> pair =
-                fp16_tile::rows_of_lines(q[(2 * group) * kVectors + line], q[(2 * group + 1) * kVectors + line]);
+                fp16::rows_of_lines(q[(2 * group) * kVectors + line], q[(2 * group + 1) * kVectors + line]);
             rotated[2 * line] = hvx::reinterpret<uint32_t>(rotate(pair.low(), rotations, 32 * block + 2 * line, group));
             rotated[2 * line + 1] =
                 hvx::reinterpret<uint32_t>(rotate(pair.high(), rotations, 32 * block + 2 * line + 1, group));
         }
-        attention::transpose_rows(rotated, queries + (2 * group) * kVectors, queries + (2 * group + 1) * kVectors);
+        fp16::transpose_rows(rotated, queries + (2 * group) * kVectors, queries + (2 * group + 1) * kVectors);
     }
     attention::write_score_block(queries + kHiddenTiles * kVectors, kHidden);
 }
@@ -291,16 +294,16 @@ inline void write_keys(const Vector<_Float16> * k, const Vector<_Float16> * v, c
                 key[(2 * group + 1) * kVectors + line] = second[line];
                 continue;
             }
-            const VectorPair<_Float16> pair = fp16_tile::rows_of_lines(first[line], second[line]);
+            const VectorPair<_Float16> pair = fp16::rows_of_lines(first[line], second[line]);
             const VectorPair<_Float16> lines =
-                fp16_tile::lines_of_rows(rotate(pair.low(), rotations, position + 2 * line, group),
-                                         rotate(pair.high(), rotations, position + 2 * line + 1, group));
+                fp16::lines_of_rows(rotate(pair.low(), rotations, position + 2 * line, group),
+                                    rotate(pair.high(), rotations, position + 2 * line + 1, group));
             key[(2 * group) * kVectors + line] = lines.low();
             key[(2 * group + 1) * kVectors + line] = lines.high();
         }
-        fp16_tile::transpose_tile_pair(v + (2 * group) * kVectors, v + (2 * group + 1) * kVectors,
-                                       values + (static_cast<size_t>(2 * group) * kBlocks + block) * kVectors,
-                                       values + (static_cast<size_t>(2 * group + 1) * kBlocks + block) * kVectors);
+        fp16::transpose_tile_pair(v + (2 * group) * kVectors, v + (2 * group + 1) * kVectors,
+                                  values + (static_cast<size_t>(2 * group) * kBlocks + block) * kVectors,
+                                  values + (static_cast<size_t>(2 * group + 1) * kBlocks + block) * kVectors);
     }
 }
 
@@ -328,21 +331,21 @@ struct QueryArrange {
 using SelfQkvSchedule =
     schedule::Pipeline<LayerArguments,
                        schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<fp16_tile::Matmul<HiddenTiles, QkvWeights, QkvTiles>,
+                                       schedule::Stage<gemm_fp16::Matmul<HiddenTiles, QkvWeights, QkvTiles>,
                                                        schedule::OnDriver<0>, schedule::Ring<3>>,
                                        schedule::Stage<SelfArrange, schedule::OnWorkers<1>>>>;
 
 using FirstSelfQkvSchedule =
     schedule::Pipeline<LayerArguments,
                        schedule::Chain<schedule::Stage<NormalizeX<true>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<fp16_tile::Matmul<HiddenTiles, QkvWeights, QkvTiles>,
+                                       schedule::Stage<gemm_fp16::Matmul<HiddenTiles, QkvWeights, QkvTiles>,
                                                        schedule::OnDriver<0>, schedule::Ring<3>>,
                                        schedule::Stage<SelfArrange, schedule::OnWorkers<1>>>>;
 
 using CrossQuerySchedule =
     schedule::Pipeline<LayerArguments,
                        schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<fp16_tile::Matmul<HiddenTiles, SquareWeights, QueryOutputTiles>,
+                                       schedule::Stage<gemm_fp16::Matmul<HiddenTiles, SquareWeights, QueryOutputTiles>,
                                                        schedule::OnDriver<0>, schedule::Ring<3>>,
                                        schedule::Stage<QueryArrange, schedule::OnWorkers<1>>>>;
 
@@ -350,10 +353,10 @@ using CrossQuerySchedule =
 struct AttentionLayout {
     using Arguments = LayerArguments;
     static constexpr int kDTiles = kHiddenTiles;
-    struct Queries : fp16_tile::Buffer<kHiddenTiles + 1> {};
-    struct Scores : fp16_tile::Buffer<kBlocks> {};
-    struct Probabilities : fp16_tile::Buffer<kBlocks + 1> {};
-    struct Outputs : fp16_tile::Buffer<kHiddenTiles> {};
+    struct Queries : fp16::Buffer<kHiddenTiles + 1> {};
+    struct Scores : fp16::Buffer<kBlocks> {};
+    struct Probabilities : fp16::Buffer<kBlocks + 1> {};
+    struct Outputs : fp16::Buffer<kHiddenTiles> {};
     static attention::KeyRange keys(const Arguments & a, int) { return {(a.keys + 31) / 32, a.keys, 0, 0}; }
     using KeyTiles = KeyTileRegion;
     using ValueTiles = ValueTileRegion;
@@ -376,8 +379,8 @@ struct OutputsToTiles {
 
     static void run(schedule::In<AttentionLayout::Outputs> outputs, schedule::Out<ProjectionInput> tiles) {
         for (int tile = 0; tile < kHiddenTiles; tile += 2) {
-            fp16_tile::transpose_tile_pair(outputs.data + tile * kVectors, outputs.data + (tile + 1) * kVectors,
-                                           tiles.data + tile * kVectors, tiles.data + (tile + 1) * kVectors);
+            fp16::transpose_tile_pair(outputs.data + tile * kVectors, outputs.data + (tile + 1) * kVectors,
+                                      tiles.data + tile * kVectors, tiles.data + (tile + 1) * kVectors);
         }
     }
 };
@@ -410,7 +413,7 @@ using SelfAttentionSchedule = schedule::Pipeline<
                     schedule::Stage<attention::Softmax<AttentionLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
                     schedule::Stage<attention::HeldValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
                     schedule::Stage<OutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<2>>,
-                    schedule::Stage<fp16_tile::Matmul<ProjectionInput, SquareWeights, ProjectionOutput>,
+                    schedule::Stage<gemm_fp16::Matmul<ProjectionInput, SquareWeights, ProjectionOutput>,
                                     schedule::OnDriver<2>, schedule::Ring<2>>,
                     schedule::Stage<AccumulateProjection, schedule::OnWorkers<3>>>>;
 
@@ -457,8 +460,8 @@ using MemoryKvSchedule = schedule::Pipeline<
     LayerArguments,
     schedule::Chain<
         schedule::Stage<GatherMemory, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<schedule::Fuse<fp16_tile::Matmul<KeyInputTiles, MemoryKeyWeights, MemoryKeyTiles>,
-                                       fp16_tile::Matmul<ValueInputTiles, MemoryValueWeights, MemoryValueTiles>>,
+        schedule::Stage<schedule::Fuse<gemm_fp16::Matmul<KeyInputTiles, MemoryKeyWeights, MemoryKeyTiles>,
+                                       gemm_fp16::Matmul<ValueInputTiles, MemoryValueWeights, MemoryValueTiles>>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<MemoryArrange, schedule::OnWorkers<1>>>>;
 
@@ -482,8 +485,7 @@ struct MergePass {
         attention::merge_weights(a.statistics + static_cast<size_t>(unit.index) * 4 * 32, a.first_pass, weights);
         for (int pair = 0; pair < kHiddenTiles / 2; pair++) {
             Words o[32];
-            attention::untranspose_rows(outputs.data + (2 * pair) * kVectors, outputs.data + (2 * pair + 1) * kVectors,
-                                        o);
+            fp16::untranspose_rows(outputs.data + (2 * pair) * kVectors, outputs.data + (2 * pair + 1) * kVectors, o);
             for (int q = 0; q < 32; q++) {
                 Vector<float> * state =
                     hvx::vectors(a.state + (32 * static_cast<size_t>(unit.index) + q) * kHidden + 64 * pair);
@@ -522,20 +524,11 @@ struct StateTiles {
 
 using CrossProjectionSchedule = schedule::Pipeline<
     LayerArguments, schedule::Chain<schedule::Stage<StateTiles, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                    schedule::Stage<fp16_tile::Matmul<ProjectionInput, SquareWeights, ProjectionOutput>,
+                                    schedule::Stage<gemm_fp16::Matmul<ProjectionInput, SquareWeights, ProjectionOutput>,
                                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                                     schedule::Stage<AccumulateProjection, schedule::OnWorkers<1>>>>;
 
 // ---- the MLP: norm3, fc1 with ReLU, fc2 into x (the last layer: then the final norm into the conditioned embedding)
-
-struct Relu {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(schedule::In<MlpHiddenTiles> hidden, schedule::Out<MlpActivatedTiles> activated) {
-        for (size_t i = 0; i < MlpHiddenTiles::kCount; i++)
-            activated.data[i] = max(hidden.data[i], Vector<_Float16>::zero());
-    }
-};
 
 template <bool kLast>
 struct AccumulateMlp {
@@ -553,7 +546,7 @@ struct AccumulateMlp {
                     const Vector<float> * stream = hvx::vectors(a.x + (row + p) * kHidden);
                     for (int i = 0; i < kHiddenTiles; i++) x[p][i] = stream[i];
                 }
-                layer_norm::normalize<2, kHiddenTiles>(x, gamma, beta, kNormEpsilon);
+                vector_math::layer_norm<2, kHiddenTiles>(x, gamma, beta, kNormEpsilon);
                 for (int p = 0; p < 2; p++) {
                     Vector<float> * conditioned = hvx::vectors(a.conditioned + (row + p) * kHidden);
                     for (int i = 0; i < kHiddenTiles; i++) conditioned[i] = x[p][i];
@@ -567,10 +560,11 @@ template <bool kLast>
 using MlpSchedule =
     schedule::Pipeline<LayerArguments,
                        schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<fp16_tile::Matmul<HiddenTiles, Fc1Weights, MlpHiddenTiles>,
+                                       schedule::Stage<gemm_fp16::Matmul<HiddenTiles, Fc1Weights, MlpHiddenTiles>,
                                                        schedule::OnDriver<0>, schedule::Ring<2>>,
-                                       schedule::Stage<Relu, schedule::OnWorkers<1>, schedule::Ring<2>>,
-                                       schedule::Stage<fp16_tile::Matmul<MlpActivatedTiles, Fc2Weights, MlpOutputTiles>,
+                                       schedule::Stage<activations::Relu<MlpHiddenTiles, MlpActivatedTiles>,
+                                                       schedule::OnWorkers<1>, schedule::Ring<2>>,
+                                       schedule::Stage<gemm_fp16::Matmul<MlpActivatedTiles, Fc2Weights, MlpOutputTiles>,
                                                        schedule::OnDriver<1>, schedule::Ring<3>>,
                                        schedule::Stage<AccumulateMlp<kLast>, schedule::OnWorkers<2>>>>;
 

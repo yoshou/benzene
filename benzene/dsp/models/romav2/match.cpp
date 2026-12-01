@@ -3,21 +3,21 @@
 
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/attention.h"
-#include "dsp/kernels/conv_fp16.h"
-#include "dsp/kernels/fp16_tile.h"
-#include "dsp/kernels/layer_norm.h"
+#include "dsp/kernels/convolution_fp16.h"
+#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/dpt_head.h"
+#include "dsp/models/modules/vision_transformer.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
-#include "dsp/models/shared/dpt_head.h"
-#include "dsp/models/shared/layer_weights.h"
-#include "dsp/models/shared/vision_transformer.h"
+#include "dsp/primitives/attention.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tiles/fp16.h"
 #include "dsp/vector_math/functions.h"
+#include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::romav2 {
@@ -29,20 +29,18 @@ namespace match_stat = protocol::romav2::match_stat;
 namespace block_stat = protocol::block_stat;
 namespace prediction_part = protocol::dpt_head::prediction_part;
 namespace convolution = protocol::dpt_head::convolution;
-namespace attention = kernels::attention;
-namespace fp16_tile = kernels::fp16_tile;
-namespace conv = kernels::conv_fp16;
+namespace attention = primitives::attention;
+namespace fp16 = tiles::fp16;
+namespace conv = kernels::convolution_fp16;
 using hvx::Vector;
 using hvx::VectorPair;
 using vision_transformer::kNarrowWidth;
 
 constexpr float kMatcherEpsilon = 1e-6f;           // the ViT-B's LayerNorms
 constexpr int kMatchTiles = rv::kMatchWidth / 32;  // the match attention's d tiles
-constexpr int kTileVectors = fp16_tile::kVectors;  // vectors of a tile
-constexpr size_t kTileHalfwords = fp16_tile::kBytes / 2;
-constexpr int kPassBlocks = 16;        // key blocks per pass of the match attention
-constexpr int kStatisticValues = 128;  // per query block: pass offsets, sums, running offsets, sums
-constexpr int kCoarseScale = 4;        // the coarse warp's grid: 4 times the patch grid
+constexpr int kPassBlocks = 16;                    // key blocks per pass of the match attention
+constexpr int kStatisticValues = 128;              // per query block: pass offsets, sums, running offsets, sums
+constexpr int kCoarseScale = 4;                    // the coarse warp's grid: 4 times the patch grid
 
 int round_up(int value, int multiple) {
     return (value + multiple - 1) / multiple * multiple;
@@ -87,8 +85,8 @@ void final_norm_row(void * context, int token, int) {
     const auto * x = hvx::vectors(job->x + static_cast<size_t>(token) * kNarrowWidth);
     hvx::prefetch_to_l2(x + kNarrowWidth / 32, kNarrowWidth * 4, kNarrowWidth * 4, 1);
     Vector<float> y[kNarrowWidth / 32];
-    kernels::layer_norm::normalize_row<kNarrowWidth / 32>(x, y, hvx::vectors(job->gamma), hvx::vectors(job->beta),
-                                                          kMatcherEpsilon);
+    vector_math::layer_norm_row<kNarrowWidth / 32>(x, y, hvx::vectors(job->gamma), hvx::vectors(job->beta),
+                                                   kMatcherEpsilon);
     auto * out = hvx::vectors(job->rows + static_cast<size_t>(token) * kNarrowWidth);
     for (int k = 0; k < kNarrowWidth / 64; k++) out[k] = to_float16(y[2 * k], y[2 * k + 1]);
 }
@@ -133,23 +131,23 @@ void block_tiles(void * context, int block, int thread) {
         const _Float16 * chunk_rows = rows + 64 * chunk;
         if (job->kind == TileKind::kKeys) {
             auto * tiles =
-                hvx::vectors(job->tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * kTileHalfwords);
+                hvx::vectors(job->tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
             for (int line = 0; line < 16; line++) {
-                const VectorPair<_Float16> lines = fp16_tile::lines_of_rows(
+                const VectorPair<_Float16> lines = fp16::lines_of_rows(
                     hvx::vectors(chunk_rows + static_cast<size_t>(2 * line) * rv::kMatchWidth)[0],
                     hvx::vectors(chunk_rows + static_cast<size_t>(2 * line + 1) * rv::kMatchWidth)[0]);
                 tiles[line] = lines.low();
-                tiles[kTileVectors + line] = lines.high();
+                tiles[fp16::kVectors + line] = lines.high();
             }
         } else if (job->kind == TileKind::kQueries) {
             auto * first =
-                hvx::vectors(job->tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * kTileHalfwords);
-            attention::transpose_row_block(chunk_rows, rv::kMatchWidth, first, first + kTileVectors);
+                hvx::vectors(job->tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
+            fp16::transpose_row_block(chunk_rows, rv::kMatchWidth, first, first + fp16::kVectors);
         } else {
             auto * first =
-                hvx::vectors(job->tiles + (static_cast<size_t>(2 * chunk) * job->blocks + block) * kTileHalfwords);
-            attention::transpose_row_block(chunk_rows, rv::kMatchWidth, first,
-                                           first + static_cast<size_t>(job->blocks) * kTileVectors);
+                hvx::vectors(job->tiles + (static_cast<size_t>(2 * chunk) * job->blocks + block) * fp16::kHalfwords);
+            fp16::transpose_row_block(chunk_rows, rv::kMatchWidth, first,
+                                      first + static_cast<size_t>(job->blocks) * fp16::kVectors);
         }
     }
 }
@@ -183,15 +181,15 @@ struct MatchKeyValues : schedule::Stream {
         const int first = pass * kPassBlocks;
         const int blocks = s.key_blocks - first < kPassBlocks ? s.key_blocks - first : kPassBlocks;
         if (part == 0) {
-            const auto bytes = static_cast<uint32_t>(static_cast<size_t>(blocks) * kMatchTiles * fp16_tile::kBytes);
-            return {0, s.keys + static_cast<size_t>(first) * kMatchTiles * kTileHalfwords, bytes, 1, bytes, bytes};
+            const auto bytes = static_cast<uint32_t>(static_cast<size_t>(blocks) * kMatchTiles * fp16::kBytes);
+            return {0, s.keys + static_cast<size_t>(first) * kMatchTiles * fp16::kHalfwords, bytes, 1, bytes, bytes};
         }
-        return {static_cast<size_t>(kPassBlocks) * kMatchTiles * fp16_tile::kBytes,
-                s.values + static_cast<size_t>(first) * kTileHalfwords,
-                static_cast<uint32_t>(static_cast<size_t>(blocks) * fp16_tile::kBytes),
+        return {static_cast<size_t>(kPassBlocks) * kMatchTiles * fp16::kBytes,
+                s.values + static_cast<size_t>(first) * fp16::kHalfwords,
+                static_cast<uint32_t>(static_cast<size_t>(blocks) * fp16::kBytes),
                 static_cast<uint32_t>(kMatchTiles),
-                static_cast<uint32_t>(static_cast<size_t>(kPassBlocks) * fp16_tile::kBytes),
-                static_cast<uint32_t>(static_cast<size_t>(s.key_blocks) * fp16_tile::kBytes)};
+                static_cast<uint32_t>(static_cast<size_t>(kPassBlocks) * fp16::kBytes),
+                static_cast<uint32_t>(static_cast<size_t>(s.key_blocks) * fp16::kBytes)};
     }
     static int segment(const MatchAttentionArguments & a, int) { return a.pass; }
 };
@@ -199,10 +197,10 @@ struct MatchKeyValues : schedule::Stream {
 struct MatchLayout {
     using Arguments = MatchAttentionArguments;
     static constexpr int kDTiles = kMatchTiles;
-    struct Queries : fp16_tile::Buffer<kMatchTiles + 1> {};
-    struct Scores : fp16_tile::Buffer<kPassBlocks> {};
-    struct Probabilities : fp16_tile::Buffer<kPassBlocks + 1> {};
-    struct Outputs : fp16_tile::Buffer<kMatchTiles> {};
+    struct Queries : fp16::Buffer<kMatchTiles + 1> {};
+    struct Scores : fp16::Buffer<kPassBlocks> {};
+    struct Probabilities : fp16::Buffer<kPassBlocks + 1> {};
+    struct Outputs : fp16::Buffer<kMatchTiles> {};
     using KeyValues = MatchKeyValues;
     static attention::KeyRange keys(const Arguments & a, int) {
         int keys = a.key_count - 32 * kPassBlocks * a.pass;
@@ -210,7 +208,7 @@ struct MatchLayout {
         return {(keys + 31) / 32, keys, 0, 0};
     }
     static size_t value_offset(const Arguments &) {
-        return static_cast<size_t>(kPassBlocks) * kMatchTiles * kTileVectors;
+        return static_cast<size_t>(kPassBlocks) * kMatchTiles * fp16::kVectors;
     }
     static int value_stride(const Arguments &) { return kPassBlocks; }
 };
@@ -224,9 +222,9 @@ struct MatchQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const MatchAttentionArguments & a, schedule::Unit unit, schedule::Out<MatchLayout::Queries> out) {
-        const auto * tiles = hvx::vectors(a.queries + static_cast<size_t>(unit.index) * kMatchTiles * kTileHalfwords);
-        for (int v = 0; v < kMatchTiles * kTileVectors; v++) out.data[v] = tiles[v];
-        attention::write_output_block(out.data + kMatchTiles * kTileVectors, Vector<float>::splat(a.score_scale));
+        const auto * tiles = hvx::vectors(a.queries + static_cast<size_t>(unit.index) * kMatchTiles * fp16::kHalfwords);
+        for (int v = 0; v < kMatchTiles * fp16::kVectors; v++) out.data[v] = tiles[v];
+        fp16::write_output_block(out.data + kMatchTiles * fp16::kVectors, Vector<float>::splat(a.score_scale));
     }
 };
 
@@ -265,8 +263,8 @@ struct MatchRows {
         if (a.passes > 1) attention::merge_weights(block_statistics(a, block), first_pass, weights);
         auto * rows = reinterpret_cast<_Float16 *>(scratch.data);
         for (int chunk = 0; chunk < rv::kMatchWidth / 64; chunk++) {
-            attention::untranspose_row_block(in.data + 2 * chunk * kTileVectors,
-                                             in.data + (2 * chunk + 1) * kTileVectors, rows, 64);
+            fp16::untranspose_row_block(in.data + 2 * chunk * fp16::kVectors,
+                                        in.data + (2 * chunk + 1) * fp16::kVectors, rows, 64);
             for (int r = 0; r < valid; r++) {
                 const Vector<_Float16> row = hvx::vectors(rows + 64 * r)[0];
                 const size_t at = static_cast<size_t>(32 * block + r) * rv::kMatchWidth + 64 * chunk;
@@ -315,8 +313,7 @@ runtime::Status match_embedding(runtime::Session & session, State * state, int p
     const int passes = (blocks + kPassBlocks - 1) / kPassBlocks;
     const MatchTiles tiles{state->key_tiles.get(), state->value_tiles.get(), blocks};
     schedule::Frame<MatchKeyValues> frame(
-        session,
-        schedule::Slots<MatchKeyValues>{2, static_cast<size_t>(2) * kPassBlocks * kMatchTiles * fp16_tile::kBytes});
+        session, schedule::Slots<MatchKeyValues>{2, static_cast<size_t>(2) * kPassBlocks * kMatchTiles * fp16::kBytes});
     if (const runtime::Status placed = frame.status(); !placed) return placed;
     frame.start<MatchKeyValues>(tiles, passes);
     MatchAttentionArguments a{};

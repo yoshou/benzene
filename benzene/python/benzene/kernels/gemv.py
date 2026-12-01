@@ -1,4 +1,4 @@
-"""The decode GEMVs (benzene/dsp/kernels/gemv): the Q4_0 weight stream. (The int8 GEMV reads the W8A8 GEMM's weight
+"""The decode GEMVs (benzene/dsp/kernels/gemv.h): the Q4_0 weight stream. (The int8 GEMV reads the W8A8 GEMM's weight
 stream, gemm_w8a8.py.)"""
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ def q4_codes(rec: dict) -> tuple[np.ndarray, np.ndarray]:
 
 
 def gemv_q4_stream(codes: np.ndarray, scales: np.ndarray) -> bytes:
-    """int8 [N, K] in [-8, 7] + fp16 [N, K/32] -> the Q4_0 GEMV stream (benzene dsp/kernels/gemv WeightFormat::kQ4_0):
+    """int8 [N, K] in [-8, 7] + fp16 [N, K/32] -> the Q4_0 GEMV stream (benzene dsp/primitives/gemv.h Format::kQ4):
     per 32-row group, per 32-k block 512 B of codes + 8 (byte (kk/8)*128 + r*4 + kk%4: low nibble kk%8 < 4, high
     nibble kk%8 >= 4), then K/64 vectors of block scales (fp16 lane 2r + (b&1) of vector b/2)."""
     n, k = codes.shape

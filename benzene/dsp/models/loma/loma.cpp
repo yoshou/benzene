@@ -12,16 +12,17 @@
 #include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/kernels/depthwise_int8.h"
-#include "dsp/models/shared/feature_slots.h"
-#include "dsp/models/shared/int8_maps.h"
-#include "dsp/models/shared/layer_weights.h"
-#include "dsp/models/shared/vision_transformer.h"
+#include "dsp/kernels/int8_maps.h"
+#include "dsp/models/feature_slots.h"
+#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/vector_math/bilinear.h"
 #include "dsp/vector_math/functions.h"
 #include "benzene/protocol.h"
 
@@ -36,12 +37,11 @@ namespace depthwise_part = protocol::loma::depthwise_part;
 namespace quantizer_part = protocol::loma::quantizer_part;
 namespace tail_part = protocol::loma::dinov2_tail_part;
 namespace convolution_int8 = kernels::convolution_int8;
+namespace int8_maps = kernels::int8_maps;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
 using int8_maps::allocate_with_slack;
-using int8_maps::bilinear_taps;
-using int8_maps::BilinearTap;
 using int8_maps::codes;
 using int8_maps::concatenate;
 using int8_maps::ConvolutionArguments;
@@ -49,6 +49,8 @@ using int8_maps::float_rows;
 using int8_maps::kSlack;
 using int8_maps::LayerOf;
 using int8_maps::max_pool;
+using vector_math::bilinear_taps;
+using vector_math::BilinearTap;
 using vision_transformer::kHidden;
 
 constexpr int kDimensions = loma::kDescriptorDimensions;

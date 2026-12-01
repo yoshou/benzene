@@ -19,7 +19,7 @@
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/vtcm_layout.h"
 
-// A tile kernel computes one unit (a row block, a tile) and declares the resources it needs: kEngine, and the
+// A primitive computes one unit (a row block, a tile) and declares the resources it needs: kEngine, and the
 // parameters of its run, which the schedule provides for each unit:
 //   const Arguments &   the call's arguments
 //   Unit                the unit
@@ -30,8 +30,8 @@
 //                       in the frame free its slots
 //   Held<R>             region R of the frame the run is in (VTCM kept from run to run), on either engine
 //   Local<S>            the thread's scratch S: in DDR (Scratch) or in VTCM (Staging)
-// The schedule decides the rest: the stages and the kernels fused into each, the thread a stage runs on, its split, the
-// depth of its ring to the next stage and the order in which the threads look for work. The VTCM layout and the DMA
+// The schedule decides the rest: the stages and the primitives fused into each, the thread a stage runs on, its split,
+// the depth of its ring to the next stage and the order in which the threads look for work. The VTCM layout and the DMA
 // order follow from it. A run takes any number of units; a frame keeps its regions at the top of VTCM for the runs in
 // it, below them.
 namespace benzene::schedule {
@@ -67,8 +67,8 @@ struct Transfer {
 
 // A Weights type also has source(arguments), one transfer of kBytes (bytes(arguments) when a call may use less), or
 // transfers(arguments) and transfer(arguments, i) (bytes(arguments): their extent, when less than kBytes); kBypass,
-// the transfers' L2 bypass (both sides by default: read-only weights); kProgressive, the kernels waiting for the
-// transfers themselves (Resident::wait) instead of the schedule for all of them before a kernel's unit.
+// the transfers' L2 bypass (both sides by default: read-only weights); kProgressive, the primitives waiting for the
+// transfers themselves (Resident::wait) instead of the schedule for all of them before a primitive's unit.
 template <size_t kMaximumBytes>
 struct Weights {
     static constexpr size_t kBytes = kMaximumBytes;
@@ -146,7 +146,7 @@ inline void push_transfer(runtime::DmaRing & ring, uint8_t * base, const Transfe
 }
 
 // Progressive weights on the way (the driver's): their transfers pushed as the ring has room, consecutive in it (the
-// last of a run's pushes until all are in); a kernel waits for each transfer before reading its bytes.
+// last of a run's pushes until all are in); a primitive waits for each transfer before reading its bytes.
 struct Progressive {
     runtime::DmaRing * ring;
     uint8_t * region;
@@ -227,7 +227,7 @@ struct Split {};
 template <int kDepth>
 struct Ring {};
 
-template <class... Kernels>
+template <class... Primitives>
 struct Fuse {};
 
 namespace detail {
@@ -323,24 +323,24 @@ template <class Option>
 constexpr bool kOption = kOnDriver<Option> || kOnWorkers<Option> || std::is_same_v<Option, Optional> ||
                          kSplit<Option> > 0 || kRing<Option> > 0;
 
-template <class Kernel>
-struct KernelsOf {
-    using Type = List<Kernel>;
+template <class Primitive>
+struct PrimitivesOf {
+    using Type = List<Primitive>;
 };
-template <class... Kernels>
-struct KernelsOf<Fuse<Kernels...>> {
-    using Type = List<Kernels...>;
+template <class... Primitives>
+struct PrimitivesOf<Fuse<Primitives...>> {
+    using Type = List<Primitives...>;
 };
 
-template <class Kernel, int kParts>
-constexpr bool kTakesParts = requires { &Kernel::template run<kParts>; };
+template <class Primitive, int kParts>
+constexpr bool kTakesParts = requires { &Primitive::template run<kParts>; };
 
-template <class Kernel, int kParts>
+template <class Primitive, int kParts>
 constexpr auto entry() {
-    if constexpr (kTakesParts<Kernel, kParts>) {
-        return &Kernel::template run<kParts>;
+    if constexpr (kTakesParts<Primitive, kParts>) {
+        return &Primitive::template run<kParts>;
     } else {
-        return &Kernel::run;
+        return &Primitive::run;
     }
 }
 
@@ -351,13 +351,13 @@ struct Signature<void (*)(Parameters...)> {
     using Type = List<std::remove_cvref_t<Parameters>...>;
 };
 
-template <class Kernel, int kParts>
-using Parameters = typename Signature<decltype(entry<Kernel, kParts>())>::Type;
+template <class Primitive, int kParts>
+using Parameters = typename Signature<decltype(entry<Primitive, kParts>())>::Type;
 
-template <class Kernels, int kParts>
+template <class Primitives, int kParts>
 struct StageParameters;
-template <class... Kernels, int kParts>
-struct StageParameters<List<Kernels...>, kParts> : Concat<Parameters<Kernels, kParts>...> {};
+template <class... Primitives, int kParts>
+struct StageParameters<List<Primitives...>, kParts> : Concat<Parameters<Primitives, kParts>...> {};
 
 template <class P>
 struct BufferOf {
@@ -600,7 +600,7 @@ constexpr bool kIsFrameType<Frame<Regions...>> = true;
 }  // namespace detail
 
 // Regions of VTCM at the top of a session's (each at a 2 KB boundary, the first at the top) for pipeline runs in the
-// frame, below them (Pipeline::run(frame, ...)): their kernels' Held<R> is the frame's region R, their Streamed<W> a
+// frame, below them (Pipeline::run(frame, ...)): their primitives' Held<R> is the frame's region R, their Streamed<W> a
 // slot of its stream W. Regions of no fixed size take their bytes from the constructor's Bytes<R> and Slots<W>. A frame
 // made from another (F::With<More...>) holds the other's regions and streams too and places its own below them. A
 // stream's segments come in during the runs in the frame, those of a later run's units during the runs before it: they
@@ -795,9 +795,9 @@ class Frame {
     StreamState * streams_[kStreams > 0 ? kStreams : 1];
 };
 
-template <class Kernel, class... Options>
+template <class Primitive, class... Options>
 struct Stage {
-    using Kernels = typename detail::KernelsOf<Kernel>::Type;
+    using Primitives = typename detail::PrimitivesOf<Primitive>::Type;
 
     static constexpr bool kOnDriver = (detail::kOnDriver<Options> || ...);
     static constexpr bool kOnWorkers = (detail::kOnWorkers<Options> || ...);
@@ -897,7 +897,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     using StageAt = typename At<kStage, List<Stages...>>::Type;
 
     template <class S>
-    using Used = typename StageParameters<typename S::Kernels, S::kParts>::Type;
+    using Used = typename StageParameters<typename S::Primitives, S::kParts>::Type;
 
     using Uses = List<Used<Stages>...>;
     using Buffers = Distinct<BufferOf, Used<Stages>...>;
@@ -973,17 +973,17 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     static constexpr size_t kScratchOffset = kScratchOffsets[index_of<S>(Scratches{})];
     static constexpr size_t kScratchBytes = kScratchOffsets[size(Scratches{})];
 
-    // The last weights (in DMA order) a kernel waits for before its unit: of those it reads, the last one not
+    // The last weights (in DMA order) a primitive waits for before its unit: of those it reads, the last one not
     // progressive (-1: none).
-    template <class Kernel, int kParts>
+    template <class Primitive, int kParts>
     static constexpr int kLastWaited = []<class... Ws>(List<Ws...>) {
         int last = -1;
         ((last = !kProgressive<Ws> && index_of<Ws>(Streams{}) > last ? index_of<Ws>(Streams{}) : last), ...);
         return last;
-    }(typename Collect<WeightsOf, Parameters<Kernel, kParts>>::Type{});
+    }(typename Collect<WeightsOf, Parameters<Primitive, kParts>>::Type{});
 
     // The regions' addresses come from a table: with them visible as one base plus offsets, the compiler schedules the
-    // kernels' loads and stores worse.
+    // primitives' loads and stores worse.
     struct Run {
         const Arguments * arguments;
         uint8_t * scratch;
@@ -1007,7 +1007,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         bool pushed;                                               // any weights not progressive
         uint32_t last;                                             // their last transfer's sequence number
         Progressive progressive;
-        // per stream of the frame, the slot (and segment) of the unit segment_in found in, for the unit's kernels
+        // per stream of the frame, the slot (and segment) of the unit segment_in found in, for the unit's primitives
         const uint8_t * slot_data[kMaximumFrameStreams];
         int slot_segment[kMaximumFrameStreams];
     };
@@ -1020,9 +1020,9 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         static_assert(rings_between_stages(kAll), "a ring between consecutive stages, none after the last");
         static_assert(optional_suffix(kAll), "the optional stages end the chain");
         static_assert(distinct_priorities(), "the stages on a thread have distinct priorities");
-        static_assert(engines_match(kAll), "HMX kernels on the driver, HVX kernels on the workers");
+        static_assert(engines_match(kAll), "HMX primitives on the driver, HVX primitives on the workers");
         static_assert(resources_match(kAll), "weights and streams on the driver, scratch on the workers");
-        static_assert(splits_taken(kAll), "the kernels of a split stage take its parts");
+        static_assert(splits_taken(kAll), "the primitives of a split stage take its parts");
         static_assert(buffers_between_stages(Buffers{}), "a buffer is written by a stage and read by the next");
         static_assert(size(SizedStagings{}) <= 1, "one staging of a size known at run time");
         static_assert([]<class... Ws>(List<Ws...>) { return ((kProgressive<Ws> ? 1 : 0) + ... + 0); }(Streams{}) <= 1,
@@ -1118,14 +1118,14 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return true;
     }
 
-    template <class S, class... Kernels>
-    static consteval bool engines_of(List<Kernels...>) {
-        return ((Kernels::kEngine == (S::kOnDriver ? Engine::kHmx : Engine::kHvx)) && ...);
+    template <class S, class... Primitives>
+    static consteval bool engines_of(List<Primitives...>) {
+        return ((Primitives::kEngine == (S::kOnDriver ? Engine::kHmx : Engine::kHvx)) && ...);
     }
 
     template <int... kStage>
     static consteval bool engines_match(std::integer_sequence<int, kStage...>) {
-        return (engines_of<StageAt<kStage>>(typename StageAt<kStage>::Kernels{}) && ...);
+        return (engines_of<StageAt<kStage>>(typename StageAt<kStage>::Primitives{}) && ...);
     }
 
     template <class S>
@@ -1143,14 +1143,14 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return (resources_of<StageAt<kStage>>() && ...);
     }
 
-    template <class S, class... Kernels>
-    static consteval bool split_taken(List<Kernels...>) {
-        return S::kParts == 1 || (kTakesParts<Kernels, S::kParts> && ...);
+    template <class S, class... Primitives>
+    static consteval bool split_taken(List<Primitives...>) {
+        return S::kParts == 1 || (kTakesParts<Primitives, S::kParts> && ...);
     }
 
     template <int... kStage>
     static consteval bool splits_taken(std::integer_sequence<int, kStage...>) {
-        return (split_taken<StageAt<kStage>>(typename StageAt<kStage>::Kernels{}) && ...);
+        return (split_taken<StageAt<kStage>>(typename StageAt<kStage>::Primitives{}) && ...);
     }
 
     template <class... Bs>
@@ -1305,15 +1305,15 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         }
     }
 
-    template <class F, int kStage, class Kernel, class... Ps>
+    template <class F, int kStage, class Primitive, class... Ps>
     [[gnu::always_inline]] static void call(const Run & run, DriverState * state, int unit, int part, int thread,
                                             List<Ps...>) {
         constexpr int kParts = StageAt<kStage>::kParts;
-        if constexpr (kTakesParts<Kernel, kParts>) {
-            [[clang::always_inline]] Kernel::template run<kParts>(
+        if constexpr (kTakesParts<Primitive, kParts>) {
+            [[clang::always_inline]] Primitive::template run<kParts>(
                 bind<F, kStage, Ps>(run, state, unit, part, thread)...);
         } else {
-            [[clang::always_inline]] Kernel::run(bind<F, kStage, Ps>(run, state, unit, part, thread)...);
+            [[clang::always_inline]] Primitive::run(bind<F, kStage, Ps>(run, state, unit, part, thread)...);
         }
     }
 
@@ -1351,7 +1351,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return W::transfer(*static_cast<const Arguments *>(arguments), index);
     }
 
-    // The progressive weights: the transfers the ring takes, the others as the kernels wait for them.
+    // The progressive weights: the transfers the ring takes, the others as the primitives wait for them.
     template <class W>
     [[gnu::always_inline]] static void start_progressive(const Run & run, DriverState & state) {
         if constexpr (kProgressive<W>) {
@@ -1440,7 +1440,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         (release<F, Ws>(run, state), ...);
     }
 
-    // The unit's segment of W is pushed and in: its slot, for the unit's kernels.
+    // The unit's segment of W is pushed and in: its slot, for the unit's primitives.
     template <class F, class W>
     [[gnu::always_inline]] static bool segment_in(const Run & run, DriverState & state, int unit) {
         const StreamState & s = stream_state<F, W>(run);
@@ -1461,15 +1461,17 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     template <int kStage>
     using StageStreamed = typename Collect<StreamedOf, Used<StageAt<kStage>>>::Type;
 
-    template <class Kernel>
+    template <class Primitive>
     [[gnu::always_inline]] static void wait_weights(const Run & run, const DriverState & state) {
-        if constexpr (kLastWaited<Kernel, 1> >= 0) run.driver_ring->wait_through(state.ends[kLastWaited<Kernel, 1>]);
+        if constexpr (kLastWaited<Primitive, 1> >= 0) {
+            run.driver_ring->wait_through(state.ends[kLastWaited<Primitive, 1>]);
+        }
     }
 
-    template <class F, int kStage, class... Kernels>
-    [[gnu::always_inline]] static void drive(const Run & run, DriverState & state, int unit, List<Kernels...>) {
-        ((wait_weights<Kernels>(run, state),
-          call<F, kStage, Kernels>(run, &state, unit, 0, runtime::kHvxThreads, Parameters<Kernels, 1>{})),
+    template <class F, int kStage, class... Primitives>
+    [[gnu::always_inline]] static void drive(const Run & run, DriverState & state, int unit, List<Primitives...>) {
+        ((wait_weights<Primitives>(run, state),
+          call<F, kStage, Primitives>(run, &state, unit, 0, runtime::kHvxThreads, Parameters<Primitives, 1>{})),
          ...);
     }
 
@@ -1482,7 +1484,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
             return false;
         }
 
-        drive<F, kStage>(run, state, unit, typename StageAt<kStage>::Kernels{});
+        drive<F, kStage>(run, state, unit, typename StageAt<kStage>::Primitives{});
         state.next[kStage] = unit + 1;
         counter<kStage>(*run.progress).store(unit + 1);
         if constexpr (size(StageStreamed<kStage>{}) > 0) release_all<F>(run, state, StageStreamed<kStage>{});
@@ -1531,10 +1533,10 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
 
     // ---- the workers
 
-    template <int kStage, class... Kernels>
-    [[gnu::always_inline]] static void work(const Run & run, int unit, int part, int thread, List<Kernels...>) {
+    template <int kStage, class... Primitives>
+    [[gnu::always_inline]] static void work(const Run & run, int unit, int part, int thread, List<Primitives...>) {
         constexpr int kParts = StageAt<kStage>::kParts;
-        (call<NoFrame, kStage, Kernels>(run, nullptr, unit, part, thread, Parameters<Kernels, kParts>{}), ...);
+        (call<NoFrame, kStage, Primitives>(run, nullptr, unit, part, thread, Parameters<Primitives, kParts>{}), ...);
     }
 
     // true when it tried (the thread then starts over from its first stage); `waiting` when parts are left to claim
@@ -1550,7 +1552,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         if (!ready<kStage>(run, unit)) return false;
 
         if (next.compare_exchange_strong(part, part + 1)) {
-            work<kStage>(run, unit, part - unit * kParts, thread, typename StageAt<kStage>::Kernels{});
+            work<kStage>(run, unit, part - unit * kParts, thread, typename StageAt<kStage>::Primitives{});
             const std::atomic_ref<int> parts = finished_parts<kStage>(run, unit);
             if constexpr (kParts == 1) {
                 parts.store(1);

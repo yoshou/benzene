@@ -1,4 +1,4 @@
-#include "dsp/models/shared/cell_heatmap.h"
+#include "dsp/models/modules/cell_heatmap.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -1,5 +1,5 @@
 """Convolutions as W8A8 GEMMs (fake-quant) for the VGGT DPT heads - the int8 alternative the accuracy evaluation
-measures (the device runs the DPT heads in fp16, benzene dsp/kernels/conv_fp16.h).
+measures (the device runs the DPT heads in fp16, benzene dsp/kernels/convolution_fp16.h).
 
 A convolution as a GEMM has output pixels as rows: a k x k convolution reads the k*k input pixels
 of the receptive field (K = k*k*Cin, tap-major on the device), a 1 x 1 convolution one pixel, a transposed convolution

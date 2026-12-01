@@ -7,9 +7,10 @@
 #include "dsp/hvx/lane_movement.h"
 #include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/shared/cell_heatmap.h"
-#include "dsp/models/shared/feature_slots.h"
-#include "dsp/models/shared/layer_weights.h"
+#include "dsp/models/feature_slots.h"
+#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/cell_heatmap.h"
+#include "dsp/primitives/convolution_int8.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
@@ -17,6 +18,7 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tiles/int8.h"
 #include "dsp/vector_math/functions.h"
 #include "benzene/protocol.h"
 
@@ -28,7 +30,8 @@ namespace stat = protocol::superpoint::stat;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
-namespace convolution_int8 = kernels::convolution_int8;
+namespace convolution_int8 = primitives::convolution_int8;
+namespace int8 = tiles::int8;
 
 constexpr int kCompactWidth = 64;
 
@@ -71,14 +74,14 @@ template <class L>
 runtime::Status codes(runtime::Session & session, const uint8_t * input, int height, int width, const uint8_t * weights,
                       uint8_t * first_map, uint8_t * second_map, int map_stride) {
     const ConvolutionArguments a{input, height, width, weights, {first_map, second_map}, map_stride, nullptr, 0, 0};
-    return convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
+    return kernels::convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
 }
 
 template <class L>
 runtime::Status float_rows(runtime::Session & session, const uint8_t * input, int height, int width,
                            const uint8_t * weights, float * rows, int columns) {
     const ConvolutionArguments a{input, height, width, weights, {}, 0, rows, columns, columns};
-    return convolution_int8::run_rows<L>(session, a);
+    return kernels::convolution_int8::run_rows<L>(session, a);
 }
 
 // The heads in one schedule: detector and descriptor A (3x3, 128 -> 512 channels) with detector B (1x1, A's 256
@@ -113,8 +116,8 @@ struct HeadB : convolution_int8::Shape<256, 1, 1, 96, false, 1> {
     static int row_columns(const Arguments &) { return 96; }
 };
 
-using HeadTiles = convolution_int8::Tiles<HeadA>;
-using DetectorTiles = convolution_int8::Tiles<HeadB>;
+using HeadTiles = convolution_int8::Flat<HeadA>;
+using DetectorTiles = convolution_int8::Flat<HeadB>;
 
 struct HeadWrite {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -122,7 +125,7 @@ struct HeadWrite {
 
     static void run(const HeadArguments & a, schedule::Unit unit, schedule::In<HeadTiles::Sums> sums,
                     schedule::Out<DetectorTiles::Activations> detector) {
-        constexpr int kSlices = 4 * convolution_int8::kTileVectors;
+        constexpr int kSlices = 4 * int8::kVectors;
         Codes::Constants constants[16];
         for (int cb = 0; cb < 16; cb++) Codes::prepare(a, cb, constants[cb]);
         uint8_t * const descriptors[8] = {a.descriptors,       a.descriptors + 32,  a.descriptors + 64,
@@ -135,9 +138,9 @@ struct HeadWrite {
 #pragma clang loop unroll(full)
             for (int cb = 0; cb < 8; cb++) {
                 Vector<float> rows[4];
-                convolution_int8::quad_sums(sums.data + cb * kSlices, quad, rows);
+                int8::quad_sums(sums.data + cb * kSlices, quad, rows);
                 Codes::codes(constants[cb], rows);
-                detector.data[cb * convolution_int8::kTileVectors + quad] = convolution_int8::line_of_rows(rows);
+                detector.data[cb * int8::kVectors + quad] = int8::line_of_rows(rows);
             }
 #pragma clang loop unroll(full)
             for (int g = 0; g < 8; g += 4) {
@@ -145,17 +148,16 @@ struct HeadWrite {
 #pragma clang loop unroll(full)
                 for (int i = 0; i < 4; i++) {
                     Vector<float> rows[4];
-                    convolution_int8::quad_sums(sums.data + (8 + g + i) * kSlices, quad, rows);
+                    int8::quad_sums(sums.data + (8 + g + i) * kSlices, quad, rows);
                     Codes::codes(constants[8 + g + i], rows);
-                    codes[i] = convolution_int8::codes_of_rows(rows);
+                    codes[i] = int8::codes_of_rows(rows);
                 }
                 convolution_int8::store_pixels<4, convolution_int8::StoreLayout::kWhole>(
                     codes, descriptors + g, 256, static_cast<size_t>(first + 4 * quad));
             }
         }
         for (int quad = quads; quad < 16; quad++) {
-            for (int cb = 0; cb < 8; cb++)
-                detector.data[cb * convolution_int8::kTileVectors + quad] = Vector<uint8_t>::zero();
+            for (int cb = 0; cb < 8; cb++) detector.data[cb * int8::kVectors + quad] = Vector<uint8_t>::zero();
         }
     }
 };

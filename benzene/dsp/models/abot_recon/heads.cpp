@@ -20,14 +20,14 @@
 
 #include "dsp/hvx/reductions.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/conv_fp16.h"
-#include "dsp/kernels/layer_norm.h"
+#include "dsp/kernels/convolution_fp16.h"
 #include "dsp/models/abot_recon/abot_recon.h"
 #include "dsp/models/abot_recon/state.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/vector_math/functions.h"
+#include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::abot_recon {
@@ -39,7 +39,7 @@ namespace refiner_part = protocol::abot_recon::refiner_part;
 namespace temporal_part = protocol::abot_recon::temporal_part;
 namespace head_part = protocol::abot_recon::head_part;
 namespace head_stat = protocol::abot_recon::head_stat;
-namespace conv = kernels::conv_fp16;
+namespace conv = kernels::convolution_fp16;
 using hvx::Vector;
 using protocol::abot_recon::kBlockReferences;
 using protocol::abot_recon::kHeadBlocks;
@@ -202,8 +202,8 @@ runtime::Status linear(runtime::Session & session, const float * weights, const 
 
 // LayerNorm (epsilon 1e-5) of x [n] (a multiple of 32) into y.
 void layer_norm(const float * x, const float * gamma, const float * beta, int n, float * y) {
-    kernels::layer_norm::normalize_row(hvx::vectors(x), hvx::vectors(y), hvx::vectors(gamma), hvx::vectors(beta), 1e-5f,
-                                       n / 32);
+    vector_math::layer_norm_row(hvx::vectors(x), hvx::vectors(y), hvx::vectors(gamma), hvx::vectors(beta), 1e-5f,
+                                n / 32);
 }
 
 // (a, b, b - a, b * a)

@@ -16,18 +16,28 @@ set(RUNTIME_SOURCES
     runtime/int8_scale_table.cpp
     runtime/session.cpp
     runtime/thread_pool.cpp)
+set(VECTOR_MATH_SOURCES
+    vector_math/bilinear.cpp)
+set(KERNEL_SOURCES
+    kernels/int8_maps.cpp)
 set(MODEL_SOURCES
     models/abot_recon/decoder.cpp
     models/abot_recon/heads.cpp
     models/aliked/aliked.cpp
     models/anysplat/anysplat.cpp
     models/cosmos3_edge/cosmos3_edge.cpp
+    models/feature_slots.cpp
     models/horizonstream/aggregator.cpp
     models/horizonstream/heads.cpp
     models/horizonstream/kda.cpp
     models/lightglue/layer_norm_gelu.cpp
     models/lightglue/lightglue.cpp
     models/loma/loma.cpp
+    models/modules/camera_head.cpp
+    models/modules/cell_heatmap.cpp
+    models/modules/dpt_head.cpp
+    models/modules/segment_attention.cpp
+    models/modules/vision_transformer.cpp
     models/romav2/features.cpp
     models/romav2/fine.cpp
     models/romav2/match.cpp
@@ -37,13 +47,6 @@ set(MODEL_SOURCES
     models/sam2/memory_attention.cpp
     models/sam2/memory_encoder.cpp
     models/sam2/state.cpp
-    models/shared/camera_head.cpp
-    models/shared/cell_heatmap.cpp
-    models/shared/dpt_head.cpp
-    models/shared/feature_slots.cpp
-    models/shared/int8_maps.cpp
-    models/shared/segment_attention.cpp
-    models/shared/vision_transformer.cpp
     models/superpoint/superpoint.cpp
     models/vggt/vggt.cpp
     models/xfeat/xfeat.cpp)
@@ -61,7 +64,7 @@ set(RPC_SOURCES
     rpc/vggt_calls.cpp)
 
 set(SKEL benzene_skel)
-add_library(${SKEL} SHARED ${RUNTIME_SOURCES} ${MODEL_SOURCES} ${RPC_SOURCES}
+add_library(${SKEL} SHARED ${RUNTIME_SOURCES} ${VECTOR_MATH_SOURCES} ${KERNEL_SOURCES} ${MODEL_SOURCES} ${RPC_SOURCES}
             ${CMAKE_CURRENT_BINARY_DIR}/benzene_skel.c)
 target_compile_definitions(${SKEL} PRIVATE NDEBUG=1)
 # the kernels use the IEEE sf / hf HVX instructions (v75 executes them; without the flag the backend cannot select them)

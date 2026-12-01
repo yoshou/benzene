@@ -11,9 +11,9 @@
 #include "dsp/runtime/status.h"
 
 // Maps of uint8 codes (NHWC, per channel x = s (q - z)) through the int8 convolutions of kernels/convolution_int8.h and
-// kernels/depthwise_int8.h, their 2 x 2 max pools and concatenations, and the bilinear taps of the fp32 steps between
-// them: the convolutional networks of the models (LoMa's DaD and DeDoDe, RoMa v2's fine features and refiners).
-namespace benzene::models::int8_maps {
+// kernels/depthwise_int8.h, and their 2 x 2 max pools and concatenations: the convolutional networks of the models
+// (LoMa's DaD and DeDoDe, RoMa v2's fine features and refiners).
+namespace benzene::kernels::int8_maps {
 
 using hvx::Vector;
 
@@ -25,18 +25,6 @@ template <class T>
 bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
     return runtime::allocate(buffer, (bytes + kSlack + sizeof(T) - 1) / sizeof(T));
 }
-
-// One output index of device_model.bilinear_taps: the input indices i0, i1 and their weights l0, l1.
-struct BilinearTap {
-    int i0;
-    int i1;
-    float l0;
-    float l1;
-};
-
-// The taps of `outputs` indices from `inputs` (align_corners False, one fp32 operation per statement as the models'
-// device_model.bilinear_taps).
-void bilinear_taps(int inputs, int outputs, BilinearTap * taps);
 
 // ---- the int8 convolutions (kernels/convolution_int8.h): 3 x 3 padded with the input's zero point, or 1 x 1, into
 // uint8 maps (`output_channels` apart, the stream's m and b) or fp32 rows (`row_columns` of each row, `row_stride`
@@ -118,4 +106,4 @@ runtime::Status concatenate(runtime::Session & session, const uint8_t * first, i
                             const uint8_t * second, int second_channels, int pixels, uint8_t * output,
                             int output_channels);
 
-}  // namespace benzene::models::int8_maps
+}  // namespace benzene::kernels::int8_maps

@@ -3,10 +3,10 @@
 
 #include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_int8.h"
+#include "dsp/kernels/int8_maps.h"
+#include "dsp/models/layer_weights.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
-#include "dsp/models/shared/int8_maps.h"
-#include "dsp/models/shared/layer_weights.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
@@ -21,6 +21,7 @@ namespace fine_stat = protocol::romav2::fine_stat;
 namespace convolution_part = protocol::romav2::convolution_part;
 namespace image_part = protocol::romav2::image_part;
 namespace convolution_int8 = kernels::convolution_int8;
+namespace int8_maps = kernels::int8_maps;
 using int8_maps::ConvolutionArguments;
 using int8_maps::kSlack;
 using int8_maps::LayerOf;

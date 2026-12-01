@@ -6,10 +6,8 @@
 #include "dsp/hmx/instructions.h"
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/fp16_tile.h"
-#include "dsp/runtime/session.h"
-#include "dsp/runtime/status.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tiles/fp16.h"
 
 // fp16 convolutions (kernels of odd sizes, padded by half their size) as HMX GEMMs. On strips, per unit kRows output
 // rows of a 32-pixel column segment: the unit's input rows become activation tiles once per kernel column (its 32
@@ -20,8 +18,9 @@
 // weights progressive: its first unit multiplies each column block as it arrives). The output tiles are written
 // back by the writer W: W::write(arguments, position, column, row, columns) of one output pixel's `columns` (64, or 32
 // for a last odd column block) columns from `column`, fp16.
-namespace benzene::kernels::conv_fp16 {
+namespace benzene::primitives::convolution_fp16 {
 
+namespace fp16 = tiles::fp16;
 using hvx::Vector;
 using hvx::VectorPair;
 
@@ -39,33 +38,34 @@ struct Pixels {
     int stride;
 };
 
-// kC input channels (a multiple of 64), a kernel of kTapRows x kTapColumns taps (odd), kStride, kN output columns (a
-// multiple of 32), kRows output rows (flat: blocks of 32 pixels) per unit, kReluInput: the input through ReLU.
-template <int kCValue, int kTapRowsValue, int kTapColumnsValue, int kStrideValue, int kNValue, int kRowsValue,
-          bool kReluInputValue = false, bool kFlatValue = false>
+// kChannels input channels (a multiple of 64), a kernel of kTapRows x kTapColumns taps (odd), kStride, kColumns output
+// columns (a multiple of 32), kRows output rows (flat: blocks of 32 pixels) per unit, kReluInput: the input through
+// ReLU.
+template <int kChannelsValue, int kTapRowsValue, int kTapColumnsValue, int kStrideValue, int kColumnsValue,
+          int kRowsValue, bool kReluInputValue = false, bool kFlatValue = false>
 struct Shape {
-    static constexpr int kC = kCValue;
+    static constexpr int kChannels = kChannelsValue;
     static constexpr int kTapRows = kTapRowsValue;
     static constexpr int kTapColumns = kTapColumnsValue;
     static constexpr int kTaps = kTapRows * kTapColumns;
     static constexpr int kStride = kStrideValue;
-    static constexpr int kN = kNValue;
+    static constexpr int kColumns = kColumnsValue;
     static constexpr int kRows = kRowsValue;
     static constexpr bool kReluInput = kReluInputValue;
     static constexpr bool kFlat = kFlatValue;
-    static constexpr int kCTiles = kC / 32;
+    static constexpr int kChannelTiles = kChannels / 32;
     static constexpr int kInputRows = (kRows - 1) * kStride + kTapRows;                 // of a strip
-    static constexpr int kTileSets = kFlat ? kRows * kTaps : kInputRows * kTapColumns;  // each kCTiles tiles
-    static constexpr size_t kColumnBlockBytes = static_cast<size_t>(kTaps * kCTiles + 1) * fp16_tile::kBytes;
-    static constexpr size_t kTileBytes = static_cast<size_t>(kTileSets) * kCTiles * fp16_tile::kBytes;
+    static constexpr int kTileSets = kFlat ? kRows * kTaps : kInputRows * kTapColumns;  // each kChannelTiles tiles
+    static constexpr size_t kColumnBlockBytes = static_cast<size_t>(kTaps * kChannelTiles + 1) * fp16::kBytes;
+    static constexpr size_t kActivationBytes = static_cast<size_t>(kTileSets) * kChannelTiles * fp16::kBytes;
     // the most column blocks per run: all of them, or an even number (the writers take them in pairs)
     static constexpr int kRunBlocks = [] {
-        const size_t room = kVtcmBudget - 3 * kTileBytes;
-        int blocks = static_cast<int>(room / (kColumnBlockBytes + 3 * kRows * fp16_tile::kBytes));
-        return blocks >= kN / 32 ? kN / 32 : blocks / 2 * 2;
+        const size_t room = kVtcmBudget - 3 * kActivationBytes;
+        int blocks = static_cast<int>(room / (kColumnBlockBytes + 3 * kRows * fp16::kBytes));
+        return blocks >= kColumns / 32 ? kColumns / 32 : blocks / 2 * 2;
     }();
-    static_assert(kC % 64 == 0 && kC <= kMaximumChannels && kN % 32 == 0 && kTapRows % 2 == 1 && kTapColumns % 2 == 1 &&
-                  kRunBlocks > 0);
+    static_assert(kChannels % 64 == 0 && kChannels <= kMaximumChannels && kColumns % 32 == 0 && kTapRows % 2 == 1 &&
+                  kTapColumns % 2 == 1 && kRunBlocks > 0);
 };
 
 // A run: every unit against column blocks [first_block, first_block + blocks); strip u is output rows (u / segments)
@@ -83,9 +83,9 @@ struct Run {
 };
 
 template <class S>
-struct Tiles : fp16_tile::Buffer<S::kTileSets * S::kCTiles> {};
+struct Activations : fp16::Buffer<S::kTileSets * S::kChannelTiles> {};
 template <class S>
-struct Outputs : fp16_tile::Buffer<S::kRows * S::kRunBlocks> {};
+struct Outputs : fp16::Buffer<S::kRows * S::kRunBlocks> {};
 
 // An output pixel: its index and its row and column in the output grid.
 struct Position {
@@ -173,9 +173,9 @@ struct BuildTiles {
                             static_cast<uint32_t>(r.input.columns) * pixel_bytes, static_cast<uint32_t>(end_y - y));
     }
 
-    // A tile set from 32 pixels kStride pixels apart from `first` (rows of kC channels).
+    // A tile set from 32 pixels kStride pixels apart from `first` (rows of kChannels channels).
     [[gnu::always_inline]] static void lines(const Vector<_Float16> * first, Vector<_Float16> * out) {
-        constexpr int kPixelVectors = S::kC / 64;
+        constexpr int kPixelVectors = S::kChannels / 64;
         for (int pair = 0; pair < kPixelVectors; pair++) {
 #pragma clang loop unroll(full)
             for (int line = 0; line < 16; line++) {
@@ -185,9 +185,9 @@ struct BuildTiles {
                     even = max(even, Vector<_Float16>::zero());
                     odd = max(odd, Vector<_Float16>::zero());
                 }
-                const VectorPair<_Float16> pairs = fp16_tile::lines_of_rows(even, odd);
-                out[(2 * pair) * fp16_tile::kVectors + line] = pairs.low();
-                out[(2 * pair + 1) * fp16_tile::kVectors + line] = pairs.high();
+                const VectorPair<_Float16> pairs = fp16::lines_of_rows(even, odd);
+                out[(2 * pair) * fp16::kVectors + line] = pairs.low();
+                out[(2 * pair + 1) * fp16::kVectors + line] = pairs.high();
             }
         }
     }
@@ -201,7 +201,7 @@ struct BuildTiles {
 
     template <int kParts>
     static void run(const Run<S, W> & r, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::Out<Tiles<S>> tiles) {
+                    schedule::Out<Activations<S>> tiles) {
         const Position origin = unit_origin(r, unit.index);
         const int first_set = S::kTileSets * part.index / kParts;
         const int end_set = S::kTileSets * (part.index + 1) / kParts;
@@ -223,18 +223,19 @@ struct BuildTiles {
             } else {  // input row set / kTapColumns, kernel column set % kTapColumns
                 const int y = origin.y * S::kStride - S::kTapRows / 2 + set / S::kTapColumns;
                 const int x = origin.x * S::kStride + set % S::kTapColumns - S::kTapColumns / 2;
-                Vector<_Float16> * out = tiles.data + static_cast<size_t>(set) * S::kCTiles * fp16_tile::kVectors;
+                Vector<_Float16> * out = tiles.data + static_cast<size_t>(set) * S::kChannelTiles * fp16::kVectors;
                 if (y >= 0 && y < r.input.rows && x >= 0 && x + 31 * S::kStride < r.input.columns &&
                     origin.x + 32 <= r.output_columns) {  // the 32 pixels inside: kStride pixels apart
-                    lines(hvx::vectors(r.input.data + (static_cast<size_t>(y) * r.input.columns + x) * S::kC), out);
+                    lines(hvx::vectors(r.input.data + (static_cast<size_t>(y) * r.input.columns + x) * S::kChannels),
+                          out);
                     continue;
                 }
                 for (int p = 0; p < 32; p++) {
                     sources[p] = source(r, origin.x + p < r.output_columns, y, x + p * S::kStride);
                 }
             }
-            Vector<_Float16> * out = tiles.data + static_cast<size_t>(set) * S::kCTiles * fp16_tile::kVectors;
-            for (int pair = 0; pair < S::kC / 64; pair++) {
+            Vector<_Float16> * out = tiles.data + static_cast<size_t>(set) * S::kChannelTiles * fp16::kVectors;
+            for (int pair = 0; pair < S::kChannels / 64; pair++) {
 #pragma clang loop unroll(full)
                 for (int line = 0; line < 16; line++) {
                     Vector<_Float16> even = sources[2 * line][pair];
@@ -243,9 +244,9 @@ struct BuildTiles {
                         even = max(even, Vector<_Float16>::zero());
                         odd = max(odd, Vector<_Float16>::zero());
                     }
-                    const VectorPair<_Float16> lines = fp16_tile::lines_of_rows(even, odd);
-                    out[(2 * pair) * fp16_tile::kVectors + line] = lines.low();
-                    out[(2 * pair + 1) * fp16_tile::kVectors + line] = lines.high();
+                    const VectorPair<_Float16> lines = fp16::lines_of_rows(even, odd);
+                    out[(2 * pair) * fp16::kVectors + line] = lines.low();
+                    out[(2 * pair + 1) * fp16::kVectors + line] = lines.high();
                 }
             }
         }
@@ -273,10 +274,10 @@ template <class S, class W>
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const Run<S, W> & r, schedule::Unit unit, schedule::In<Tiles<S>> tiles,
+    static void run(const Run<S, W> & r, schedule::Unit unit, schedule::In<Activations<S>> tiles,
                     schedule::Resident<RunWeights<S, W>> run_weights, schedule::Out<Outputs<S>> out) {
         hmx::clear_fp16_accumulator();
-        constexpr int kPerLoad = hmx::tiles_per_load(S::kCTiles);
+        constexpr int kPerLoad = hmx::tiles_per_load(S::kChannelTiles);
         const int blocks = r.blocks;
         const bool placing = unit.index == 0;
         int rows = S::kRows;  // those with output pixels
@@ -296,22 +297,22 @@ struct Multiply {
                     const int set =
                         S::kFlat ? row * S::kTaps + tap
                                  : (row * S::kStride + tap / S::kTapColumns) * S::kTapColumns + tap % S::kTapColumns;
-                    for (int first = 0; first < S::kCTiles; first += kPerLoad) {
-                        const int count = S::kCTiles - first < kPerLoad ? S::kCTiles - first : kPerLoad;
+                    for (int first = 0; first < S::kChannelTiles; first += kPerLoad) {
+                        const int count = S::kChannelTiles - first < kPerLoad ? S::kChannelTiles - first : kPerLoad;
                         hmx::multiply_fp16(
-                            tiles.data + (static_cast<size_t>(set) * S::kCTiles + first) * fp16_tile::kVectors,
-                            weights + (static_cast<size_t>(tap) * S::kCTiles + first) * fp16_tile::kBytes,
-                            static_cast<uint32_t>(count) * fp16_tile::kBytes - 1);
+                            tiles.data + (static_cast<size_t>(set) * S::kChannelTiles + first) * fp16::kVectors,
+                            weights + (static_cast<size_t>(tap) * S::kChannelTiles + first) * fp16::kBytes,
+                            static_cast<uint32_t>(count) * fp16::kBytes - 1);
                     }
                 }
-                hmx::load_output_block(weights + static_cast<size_t>(S::kTaps) * S::kCTiles * fp16_tile::kBytes);
-                hmx::store_fp16(out.data + (static_cast<size_t>(row) * S::kRunBlocks + column) * fp16_tile::kVectors);
+                hmx::load_output_block(weights + static_cast<size_t>(S::kTaps) * S::kChannelTiles * fp16::kBytes);
+                hmx::store_fp16(out.data + (static_cast<size_t>(row) * S::kRunBlocks + column) * fp16::kVectors);
             }
         }
     }
 };
 
-// The unit's output tiles to W, pixel by pixel (64 columns: two column blocks, or one and zeros when kN is 32).
+// The unit's output tiles to W, pixel by pixel (64 columns: two column blocks, or one and zeros when kColumns is 32).
 template <class S, class W>
 struct WriteTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -332,16 +333,16 @@ struct WriteTiles {
                     first.y < r.output_rows ? (r.output_columns - origin.x < 32 ? r.output_columns - origin.x : 32) : 0;
             }
             if (count <= 0) break;
-            const Vector<_Float16> * tiles = in.data + static_cast<size_t>(row) * S::kRunBlocks * fp16_tile::kVectors;
+            const Vector<_Float16> * tiles = in.data + static_cast<size_t>(row) * S::kRunBlocks * fp16::kVectors;
             for (int column = 0; column < r.blocks; column += 2) {
-                const Vector<_Float16> * a = tiles + static_cast<size_t>(column) * fp16_tile::kVectors;
-                const Vector<_Float16> * b = column + 1 < r.blocks ? a + fp16_tile::kVectors : nullptr;
+                const Vector<_Float16> * a = tiles + static_cast<size_t>(column) * fp16::kVectors;
+                const Vector<_Float16> * b = column + 1 < r.blocks ? a + fp16::kVectors : nullptr;
                 const int channel = 32 * (r.first_block + column);
                 const int columns = b != nullptr ? 64 : 32;
                 Position at = first;
                 for (int line = 0; 2 * line < count; line++) {
                     const VectorPair<_Float16> rows =
-                        fp16_tile::rows_of_lines(a[line], b != nullptr ? b[line] : Vector<_Float16>::zero());
+                        fp16::rows_of_lines(a[line], b != nullptr ? b[line] : Vector<_Float16>::zero());
                     W::write(r.out, at, channel, rows.low(), columns);
                     step(at, r.output_columns);
                     if (2 * line + 1 >= count) break;
@@ -352,30 +353,6 @@ struct WriteTiles {
         }
     }
 };
-
-template <class S, class W>
-using Schedule = schedule::Pipeline<
-    Run<S, W>,
-    schedule::Chain<schedule::Stage<BuildTiles<S, W>, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<3>>,
-                    schedule::Stage<Multiply<S, W>, schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<WriteTiles<S, W>, schedule::OnWorkers<1>>>>;
-
-// The convolution of `input` into the output grid (output_rows x output_columns pixels): per run of column blocks every
-// strip.
-template <class S, class W>
-runtime::Status run(runtime::Session & session, const Pixels & input, int output_rows, int output_columns,
-                    const uint8_t * stream, const typename W::Arguments & out) {
-    if (input.stride != S::kC) return std::unexpected(runtime::Error::kBadParameter);
-    const int segments = (output_columns + 31) / 32;
-    const int units = S::kFlat ? (output_rows * output_columns + 32 * S::kRows - 1) / (32 * S::kRows)
-                               : (output_rows + S::kRows - 1) / S::kRows * segments;
-    for (int first_block = 0; first_block < S::kN / 32; first_block += S::kRunBlocks) {
-        const int blocks = S::kN / 32 - first_block < S::kRunBlocks ? S::kN / 32 - first_block : S::kRunBlocks;
-        const Run<S, W> r{input, output_rows, output_columns, segments, stream, out, first_block, blocks};
-        if (const runtime::Status status = Schedule<S, W>::run(session, r, units); !status) return status;
-    }
-    return {};
-}
 
 // ---- writers
 
@@ -390,17 +367,17 @@ runtime::Status run(runtime::Session & session, const Pixels & input, int output
     if (end > 128) Q6_vmem_QRIV(Q6_Q_vsetq_R(end - 128), base + 1, rotated);
 }
 
-// fp16 rows of kN columns (+ relu(residual) with kReluResidual, else + residual; + second; then ReLU with kRelu), each
-// residual nullptr when absent; rows of kN not a multiple of 64 (128-byte aligned only at pixel 0) take unaligned and
-// masked stores.
-template <int kN, bool kReluResidual = false, bool kRelu = false>
+// fp16 rows of kColumns columns (+ relu(residual) with kReluResidual, else + residual; + second; then ReLU with kRelu),
+// each residual nullptr when absent; rows of kColumns not a multiple of 64 (128-byte aligned only at pixel 0) take
+// unaligned and masked stores.
+template <int kColumns, bool kReluResidual = false, bool kRelu = false>
 struct ToRows {
     struct Arguments {
         _Float16 * out;
         const _Float16 * residual;
         const _Float16 * second;
     };
-    static constexpr bool kAligned = kN % 64 == 0;
+    static constexpr bool kAligned = kColumns % 64 == 0;
 
     [[gnu::always_inline]] static Vector<_Float16> load(const _Float16 * at) {
         return kAligned ? hvx::load(at) : hvx::load_unaligned(at);
@@ -408,7 +385,7 @@ struct ToRows {
 
     [[gnu::always_inline]] static void write(const Arguments & a, const Position & position, int column,
                                              Vector<_Float16> row, int columns) {
-        const size_t at = static_cast<size_t>(position.pixel) * kN + column;
+        const size_t at = static_cast<size_t>(position.pixel) * kColumns + column;
         if (a.residual != nullptr) {
             const Vector<_Float16> residual = load(a.residual + at);
             row = row + (kReluResidual ? max(residual, Vector<_Float16>::zero()) : residual);
@@ -445,8 +422,8 @@ struct ToTransposed {
     }
 };
 
-// f32 rows of kN columns (a 32-column chunk one vector).
-template <int kN>
+// f32 rows of kColumns columns (a 32-column chunk one vector).
+template <int kColumns>
 struct ToF32Rows {
     struct Arguments {
         float * out;
@@ -455,13 +432,13 @@ struct ToF32Rows {
     [[gnu::always_inline]] static void write(const Arguments & a, const Position & position, int column,
                                              Vector<_Float16> row, int columns) {
         const VectorPair<float> values = to_float32(row);
-        float * out = a.out + static_cast<size_t>(position.pixel) * kN + column;
+        float * out = a.out + static_cast<size_t>(position.pixel) * kColumns + column;
         hvx::store(out, values.low());
         if (columns == 64) hvx::store(out + 32, values.high());
     }
 };
 
-// f32 rows of 32 columns through ReLU (kN = 32).
+// f32 rows of 32 columns through ReLU (kColumns = 32).
 struct ToF32Relu {
     struct Arguments {
         float * out;
@@ -473,4 +450,4 @@ struct ToF32Relu {
     }
 };
 
-}  // namespace benzene::kernels::conv_fp16
+}  // namespace benzene::primitives::convolution_fp16

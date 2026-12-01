@@ -15,7 +15,7 @@
 
 #include "dsp/models/abot_recon/abot_recon.h"
 #include "dsp/models/abot_recon/state.h"
-#include "dsp/models/shared/segment_attention.h"
+#include "dsp/models/modules/segment_attention.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"

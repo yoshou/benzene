@@ -12,7 +12,8 @@ config/             board connection settings (board.env)
 scripts/            the toolchain image and venv settings, the models' venv install, the download of the models'
                     external inputs into work/ and a GPU check
 benzene/            own HVX / HMX / DMA runtime on the Hexagon NPU, and the models it runs
-  include/ dsp/ host/           C++: the DSP library (runtime, kernels, models) and the host runner
+  include/ dsp/ host/           C++: the DSP library (runtime, schedule, tiles, primitives, kernels, models) and
+                                the host runner
   python/                       the models' venv packages, pinned (requirements*.txt)
   python/benzene/               Python: the kernels' weight streams, the model file, board access, quantization,
                                 and per model (models/<model>) its quantization recipes and their accuracy
@@ -45,9 +46,13 @@ work/               model data: datasets, checkpoints, evaluation outputs, expor
 
 ## benzene
 
-One DSP library (`benzene/dsp`: runtime, kernels, models) and the host runner (`benzene/host`), cross-compiled in the
-upstream Snapdragon toolchain image (`ghcr.io/snapdragon-toolchain/arm64-linux`, Hexagon SDK + LLVM) through the
-host's Docker.
+One DSP library (`benzene/dsp`: runtime, schedule, tiles, primitives, kernels, models) and the host runner
+(`benzene/host`), cross-compiled in the upstream Snapdragon toolchain image
+(`ghcr.io/snapdragon-toolchain/arm64-linux`, Hexagon SDK + LLVM) through the host's Docker. The DSP library's layers,
+each on the ones before it: `hvx`, `hmx` and `vector_math` (the instructions, functions of vectors), `runtime`,
+`schedule` (tile pipelines, their VTCM and DMA), `tiles` (the HMX operands' formats), `primitives` (what one unit of a
+pipeline computes, and the resources it needs), `kernels` (an operation: its pipelines' schedule and its entry),
+`models/modules` (the networks' components) and `models`.
 
 ```bash
 benzene/build.sh                  # -> build/benzene/pkg/{bin/benzene, lib/libbenzene_skel.so}
@@ -61,10 +66,10 @@ The models: `cosmos3_edge` (the reasoner of nvidia/Cosmos3-Edge), `vggt` (facebo
 refiners). The keypoint matchers share `benzene.models.lightglue` (the LightGlue checkout, matching, the evaluation
 pairs and metrics, the device input bundles, the model file's LightGlue tensors and the device checks) and on the DSP
 `dsp/models/lightglue`; RoMa v2 takes the evaluation pairs and metrics from it. AnySplat builds on the VGGT port
-(`benzene.models.vggt`; on the DSP `dsp/models/vggt` and `dsp/models/shared/dpt_head`), HorizonStream on its weight
-layouts and on VGGT's DSP parts in `dsp/models/shared` (the vision transformer blocks, the camera and DPT heads),
+(`benzene.models.vggt`; on the DSP `dsp/models/vggt` and `dsp/models/modules/dpt_head`), HorizonStream on its weight
+layouts and on VGGT's DSP parts in `dsp/models/modules` (the vision transformer blocks, the camera and DPT heads),
 ABot-Recon on the weight layouts and the vision transformer blocks, RoMa v2 on the vision transformer blocks, the DPT
-head and LoMa's int8 convolutions (`dsp/models/shared/int8_maps`). The host-side Python is the
+head and LoMa's int8 convolutions (`dsp/kernels/int8_maps`). The host-side Python is the
 package `benzene` in `benzene/python`: per model (`benzene.models.<model>`) the quantization recipes and their accuracy
 evaluation (`calibrate`, `evaluate`; `prepare_data` in `vggt`, `anysplat`, `horizonstream`, `abot_recon`, `sam2`,
 `cosmos3_edge` and, for the matchers, `lightglue`), the export to the device model file (`export_hexmodel`), device

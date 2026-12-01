@@ -1,4 +1,5 @@
 #include "dsp/models/lightglue/lightglue.h"
+#include "dsp/primitives/gemm_fp16.h"
 
 #include <atomic>
 #include <bit>
@@ -16,12 +17,10 @@
 #include "dsp/hvx/scalar_math.h"
 #include "dsp/hvx/transpose.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/attention.h"
-#include "dsp/kernels/fp16_tile.h"
-#include "dsp/kernels/rows.h"
+#include "dsp/models/feature_slots.h"
+#include "dsp/models/layer_weights.h"
 #include "dsp/models/lightglue/layer_norm_gelu.h"
-#include "dsp/models/shared/feature_slots.h"
-#include "dsp/models/shared/layer_weights.h"
+#include "dsp/primitives/attention.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/stage_timer.h"
@@ -29,6 +28,8 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tiles/fp16.h"
+#include "dsp/tiles/rows.h"
 #include "dsp/vector_math/functions.h"
 #include "benzene/protocol.h"
 
@@ -37,6 +38,8 @@ namespace {
 
 namespace part = protocol::lightglue::part;
 namespace stat = protocol::lightglue::stat;
+namespace fp16 = tiles::fp16;
+namespace gemm_fp16 = primitives::gemm_fp16;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
@@ -158,8 +161,8 @@ struct BlockPipelineArguments {
     _Float16 * attention_output;  // O rows [rows][Shape::kAttentionRowStride]
     _Float16 * token_rows;        // x rows [rows][Shape::kTokenRowStride]
     int rows;                     // a multiple of 32, at most kMaximumTokens
-    // fp16 GEMM weight streams (the fp16 weight stream, kernels/fp16_tile.h): out projection (K = the O row width, N =
-    // D), FFN1 (K 2D, N 2D), FFN2 (K 2D, N D), and the next block's projections (K = the x row width, N = 32
+    // fp16 GEMM weight streams (the fp16 weight stream, primitives/gemm_fp16.h): out projection (K = the O row width,
+    // N = D), FFN1 (K 2D, N 2D), FFN2 (K 2D, N D), and the next block's projections (K = the x row width, N = 32
     // projection_blocks) or nullptr
     const uint8_t * weights[4];
     const float * layer_norm;  // gamma [2D] | beta [2D]
@@ -217,8 +220,8 @@ constexpr int similarity_k_tiles() {
 }
 
 // Image 1's projected descriptors d1^T as the similarity GEMM's weight stream (the fp16 weight stream,
-// kernels/fp16_tile.h): per 32-key block similarity_k_tiles() tiles (dimension pairs x keys) + an output block (scale
-// 1, bias 0).
+// primitives/gemm_fp16.h): per 32-key block similarity_k_tiles() tiles (dimension pairs x keys) + an output block
+// (scale 1, bias 0).
 struct SimilarityWeightsJob {
     const _Float16 * second_image_descriptors;  // [n1p][Shape::kTokenRowStride]
     hvx::Vector<uint32_t> * stream;
@@ -756,10 +759,6 @@ runtime::Status run_precise_attention(runtime::Session & session, const PreciseA
                                  arguments.heads * (job.query_blocks[0] + job.query_blocks[1]), attend_block, &job);
 }
 
-// An fp16 tile, activation or output alike: 16 vectors, line i = 32 columns of rows 2i, 2i + 1 interleaved.
-constexpr size_t kTileBytes = 2048;
-constexpr size_t kTileVectors = kTileBytes / hvx::kVectorBytes;
-
 // The rows in VTCM (frames of a call): x, then Q | K | V; after the layers, the similarity's weight stream and rows.
 struct TokenRows : schedule::Region<_Float16> {};
 struct AttentionRows : schedule::Region<_Float16> {};
@@ -778,54 +777,45 @@ struct PipelineTiles {
 };
 
 // The block pipeline's resources, per row block of 32 token rows.
-template <int kTiles, int kZeroFrom = kTiles>
-using TileBuffer = schedule::Buffer<Vector<_Float16>, kTiles * kTileVectors, kZeroFrom * kTileVectors>;
 
 template <class Shape>
-struct AttentionTiles : TileBuffer<PipelineTiles<Shape>::kOutputInput> {};
+struct AttentionTiles : fp16::Buffer<PipelineTiles<Shape>::kOutputInput> {};
 
 template <class Shape>
-struct FfnInputTiles : TileBuffer<PipelineTiles<Shape>::kFfn> {};  // cat(x, m)
+struct FfnInputTiles : fp16::Buffer<PipelineTiles<Shape>::kFfn> {};  // cat(x, m)
 
 template <class Shape>
-struct Ffn1OutputTiles : TileBuffer<PipelineTiles<Shape>::kFfn> {};
+struct Ffn1OutputTiles : fp16::Buffer<PipelineTiles<Shape>::kFfn> {};
 
 template <class Shape>
-struct FfnHiddenTiles : TileBuffer<PipelineTiles<Shape>::kFfn> {};
+struct FfnHiddenTiles : fp16::Buffer<PipelineTiles<Shape>::kFfn> {};
 
 template <class Shape>
-struct Ffn2OutputTiles : TileBuffer<PipelineTiles<Shape>::kFfn2Output, Shape::kTiles> {};
+struct Ffn2OutputTiles : fp16::Buffer<PipelineTiles<Shape>::kFfn2Output, Shape::kTiles> {};
 
 template <class Shape>
-struct ProjectionInputTiles : TileBuffer<PipelineTiles<Shape>::kProjectionInput> {};
+struct ProjectionInputTiles : fp16::Buffer<PipelineTiles<Shape>::kProjectionInput> {};
 
 template <class Shape>
-struct ProjectionOutputTiles : TileBuffer<PipelineTiles<Shape>::kProjectionOutput> {};
-
-// The fp16 weight stream (kernels/fp16_tile.h): per column block, its k tiles and its output block.
-template <int kKTiles, int kColumnBlocks>
-struct PackedWeights : schedule::Weights<static_cast<size_t>(kColumnBlocks) * (kKTiles + 1) * kTileBytes> {
-    static constexpr int kK = kKTiles;
-    static constexpr size_t kColumnBlockBytes = static_cast<size_t>(kKTiles + 1) * kTileBytes;
-};
+struct ProjectionOutputTiles : fp16::Buffer<PipelineTiles<Shape>::kProjectionOutput> {};
 
 template <class Shape>
-struct OutProjectionWeights : PackedWeights<PipelineTiles<Shape>::kOutputInput, Shape::kTiles> {
+struct OutProjectionWeights : gemm_fp16::Weights<PipelineTiles<Shape>::kOutputInput, Shape::kTiles> {
     static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[0]; }
 };
 
 template <class Shape>
-struct Ffn1Weights : PackedWeights<PipelineTiles<Shape>::kFfn, PipelineTiles<Shape>::kFfn> {
+struct Ffn1Weights : gemm_fp16::Weights<PipelineTiles<Shape>::kFfn, PipelineTiles<Shape>::kFfn> {
     static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[1]; }
 };
 
 template <class Shape>
-struct Ffn2Weights : PackedWeights<PipelineTiles<Shape>::kFfn, Shape::kTiles> {
+struct Ffn2Weights : gemm_fp16::Weights<PipelineTiles<Shape>::kFfn, Shape::kTiles> {
     static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[2]; }
 };
 
 template <class Shape>
-struct ProjectionWeights : PackedWeights<PipelineTiles<Shape>::kProjectionInput, 3 * Shape::kTiles> {
+struct ProjectionWeights : gemm_fp16::Weights<PipelineTiles<Shape>::kProjectionInput, 3 * Shape::kTiles> {
     static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[3]; }
     static uint32_t bytes(const BlockPipelineArguments & arguments) {
         return static_cast<uint32_t>(arguments.projection_blocks * ProjectionWeights::kColumnBlockBytes);
@@ -845,8 +835,8 @@ inline Vector<_Float16> * row_block_start(_Float16 * rows, int row_stride, int r
 inline void multiply_tile(const Vector<_Float16> * activations, const uint8_t * weights, int k_tiles,
                           Vector<_Float16> * output) {
     hmx::clear_fp16_accumulator();
-    hmx::multiply_fp16(activations, weights, static_cast<uint32_t>(k_tiles) * kTileBytes - 1);
-    hmx::load_output_block(weights + static_cast<size_t>(k_tiles) * kTileBytes);
+    hmx::multiply_fp16(activations, weights, static_cast<uint32_t>(k_tiles) * fp16::kBytes - 1);
+    hmx::load_output_block(weights + static_cast<size_t>(k_tiles) * fp16::kBytes);
     hmx::store_fp16(output);
 }
 
@@ -887,8 +877,8 @@ struct MatmulTile {
     static void run(schedule::In<Input> inputs, schedule::Resident<Weights> weights, schedule::Out<Output> outputs) {
         const int column_blocks = static_cast<int>(weights.bytes / Weights::kColumnBlockBytes);
         for (int cb = 0; cb < column_blocks; cb++) {
-            multiply_tile(inputs.data, weights.data + cb * Weights::kColumnBlockBytes, Weights::kK,
-                          outputs.data + static_cast<size_t>(kFirstTile + cb) * kTileVectors);
+            multiply_tile(inputs.data, weights.data + cb * Weights::kColumnBlockBytes, Weights::kKTiles,
+                          outputs.data + static_cast<size_t>(kFirstTile + cb) * fp16::kVectors);
         }
     }
 };
@@ -1043,11 +1033,11 @@ struct ProjectionArguments {
 };
 
 template <int kColumns>
-struct ProjectionInput : TileBuffer<kColumns / 32> {};
+struct ProjectionInput : fp16::Buffer<kColumns / 32> {};
 template <int kColumns>
-struct ProjectionOutput : TileBuffer<kColumns / 32> {};
+struct ProjectionOutput : fp16::Buffer<kColumns / 32> {};
 template <int kInput, int kOutput>
-struct ProjectionStream : PackedWeights<kInput / 32, kOutput / 32> {
+struct ProjectionStream : gemm_fp16::Weights<kInput / 32, kOutput / 32> {
     static const uint8_t * source(const ProjectionArguments & a) { return a.weights; }
 };
 
@@ -1059,9 +1049,9 @@ struct GatherProjectionRows {
                     schedule::Out<ProjectionInput<kColumns>> tiles) {
         const _Float16 * rows = a.input + static_cast<size_t>(32 * unit.index) * a.input_stride;
         for (int line = 0; line < 16; line++) {
-            kernels::rows::pair_to_tiles<kColumns>(rows + static_cast<size_t>(2 * line) * a.input_stride,
-                                                   rows + static_cast<size_t>(2 * line + 1) * a.input_stride,
-                                                   tiles.data, line);
+            tiles::rows::pair_to_tiles<kColumns>(rows + static_cast<size_t>(2 * line) * a.input_stride,
+                                                 rows + static_cast<size_t>(2 * line + 1) * a.input_stride, tiles.data,
+                                                 line);
         }
     }
 };
@@ -1074,9 +1064,9 @@ struct WriteProjectionRows {
                     schedule::In<ProjectionOutput<kColumns>> tiles) {
         _Float16 * rows = a.output + static_cast<size_t>(32 * unit.index) * a.output_stride;
         for (int line = 0; line < 16; line++) {
-            kernels::rows::tiles_to_pair<kColumns>(tiles.data, line,
-                                                   rows + static_cast<size_t>(2 * line) * a.output_stride,
-                                                   rows + static_cast<size_t>(2 * line + 1) * a.output_stride);
+            tiles::rows::tiles_to_pair<kColumns>(tiles.data, line,
+                                                 rows + static_cast<size_t>(2 * line) * a.output_stride,
+                                                 rows + static_cast<size_t>(2 * line + 1) * a.output_stride);
         }
     }
 };
@@ -1100,7 +1090,7 @@ struct GatherTokenTiles {
                     schedule::Out<ProjectionInputTiles<Shape>> tiles) {
         const _Float16 * rows = arguments.token_rows + static_cast<size_t>(32 * unit.index) * Shape::kTokenRowStride;
         for (int line = 0; line < 16; line++) {
-            kernels::rows::pair_to_tiles<Shape::kTokenRowStride>(
+            tiles::rows::pair_to_tiles<Shape::kTokenRowStride>(
                 rows + static_cast<size_t>(2 * line) * Shape::kTokenRowStride,
                 rows + static_cast<size_t>(2 * line + 1) * Shape::kTokenRowStride, tiles.data, line);
         }
@@ -1117,7 +1107,7 @@ using FirstProjectionSchedule = schedule::Pipeline<
 // The similarity sim = d0 d1^T (fp32): the first image's projected descriptors times the stream of the second's.
 constexpr int kSimilarityColumnBlocks = kMaximumTokens / 32;
 
-struct SimilarityOutput : TileBuffer<kSimilarityColumnBlocks> {};
+struct SimilarityOutput : fp16::Buffer<kSimilarityColumnBlocks> {};
 
 template <class Shape>
 struct SimilarityTile {
@@ -1128,9 +1118,8 @@ struct SimilarityTile {
         constexpr int kKTiles = similarity_k_tiles<Shape>();
         hmx::clear_fp16_accumulator();
         for (int cb = 0; cb < a.columns / 32; cb++) {
-            kernels::fp16_tile::multiply(inputs.data,
-                                         a.similarity_weights + static_cast<size_t>(cb) * (kKTiles + 1) * kTileBytes,
-                                         kKTiles, outputs.data + static_cast<size_t>(cb) * kTileVectors);
+            fp16::multiply(inputs.data, a.similarity_weights + static_cast<size_t>(cb) * (kKTiles + 1) * fp16::kBytes,
+                           kKTiles, outputs.data + static_cast<size_t>(cb) * fp16::kVectors);
         }
     }
 };
@@ -1140,7 +1129,7 @@ struct WriteSimilarity {
 
     static void run(const ProjectionArguments & a, schedule::Unit unit, schedule::In<SimilarityOutput> outputs) {
         for (int cb = 0; cb < a.columns / 32; cb++) {
-            const Vector<_Float16> * tile = outputs.data + static_cast<size_t>(cb) * kTileVectors;
+            const Vector<_Float16> * tile = outputs.data + static_cast<size_t>(cb) * fp16::kVectors;
             for (int line = 0; line < 16; line++) {
                 const VectorPair<_Float16> rows = deinterleave(tile[line], tile[line]);
                 for (int p = 0; p < 2; p++) {
@@ -1183,8 +1172,8 @@ template <class Shape>
 void transposed_tiles(const _Float16 * rows, Vector<_Float16> * tiles, size_t stride) {
     constexpr int kDTiles = Shape::kHeadDimensions / 32;
     for (int t = 0; t < kDTiles; t += 2) {
-        kernels::attention::transpose_row_block(rows + 32 * t, Shape::kAttentionRowStride, tiles + t * stride,
-                                                t + 1 < kDTiles ? tiles + (t + 1) * stride : nullptr);
+        fp16::transpose_row_block(rows + 32 * t, Shape::kAttentionRowStride, tiles + t * stride,
+                                  t + 1 < kDTiles ? tiles + (t + 1) * stride : nullptr);
     }
 }
 
@@ -1206,13 +1195,13 @@ struct PackKeys {
                 hvx::vectors(first + static_cast<size_t>(2 * line) * Shape::kAttentionRowStride);
             const Vector<_Float16> * odd = even + Shape::kAttentionRowStride / 64;
             for (int v = 0; v < kDTiles / 2; v++) {
-                const VectorPair<_Float16> lines = kernels::fp16_tile::lines_of_rows(even[v], odd[v]);
-                tiles[(2 * v) * kTileVectors + line] = lines.low();
-                tiles[(2 * v + 1) * kTileVectors + line] = lines.high();
+                const VectorPair<_Float16> lines = fp16::lines_of_rows(even[v], odd[v]);
+                tiles[(2 * v) * fp16::kVectors + line] = lines.low();
+                tiles[(2 * v + 1) * fp16::kVectors + line] = lines.high();
             }
             if constexpr (kDTiles % 2 != 0) {
-                tiles[(kDTiles - 1) * kTileVectors + line] =
-                    kernels::fp16_tile::lines_of_rows(even[kDTiles / 2], odd[kDTiles / 2]).low();
+                tiles[(kDTiles - 1) * fp16::kVectors + line] =
+                    fp16::lines_of_rows(even[kDTiles / 2], odd[kDTiles / 2]).low();
             }
         }
     }
@@ -1224,10 +1213,10 @@ struct PackKeys {
         const size_t head_tiles = static_cast<size_t>(a.blocks) * kDTiles;
         for (int h = 0; h < a.heads; h++) {
             tiles_of(a.keys + first, a.head + h,
-                     keys.data + (h * head_tiles + static_cast<size_t>(unit.index) * kDTiles) * kTileVectors);
+                     keys.data + (h * head_tiles + static_cast<size_t>(unit.index) * kDTiles) * fp16::kVectors);
             transposed_tiles<Shape>(a.values + first + static_cast<size_t>(a.head + h) * Shape::kHeadStride,
-                                    values.data + (h * head_tiles + unit.index) * kTileVectors,
-                                    static_cast<size_t>(a.blocks) * kTileVectors);
+                                    values.data + (h * head_tiles + unit.index) * fp16::kVectors,
+                                    static_cast<size_t>(a.blocks) * fp16::kVectors);
         }
     }
 };
@@ -1241,11 +1230,11 @@ template <class Shape, int kKeys>
 struct AttentionLayout {
     using Arguments = AttentionArguments;
     static constexpr int kDTiles = Shape::kHeadDimensions / 32;
-    struct Queries : TileBuffer<kDTiles + 1> {};
-    struct Scores : TileBuffer<kKeys / 32> {};
-    struct Probabilities : TileBuffer<kKeys / 32 + 1> {};
-    struct Outputs : TileBuffer<kDTiles> {};
-    static kernels::attention::KeyRange keys(const Arguments & a, int unit) {
+    struct Queries : fp16::Buffer<kDTiles + 1> {};
+    struct Scores : fp16::Buffer<kKeys / 32> {};
+    struct Probabilities : fp16::Buffer<kKeys / 32 + 1> {};
+    struct Outputs : fp16::Buffer<kDTiles> {};
+    static primitives::attention::KeyRange keys(const Arguments & a, int unit) {
         const int h = unit / a.blocks;
         const int block = unit - h * a.blocks;
         const int image = 32 * block >= a.second_image_first_row ? 1 : 0;
@@ -1276,8 +1265,8 @@ struct HeadQueries {
 
     static void run(const AttentionArguments & a, schedule::Unit unit,
                     schedule::Out<typename Layout::Queries> queries) {
-        transposed_tiles<Shape>(a.queries + head_rows<Shape>(a, unit.index), queries.data, kTileVectors);
-        kernels::attention::write_score_block(queries.data + kDTiles * kTileVectors, Shape::kHeadDimensions);
+        transposed_tiles<Shape>(a.queries + head_rows<Shape>(a, unit.index), queries.data, fp16::kVectors);
+        primitives::attention::write_score_block(queries.data + kDTiles * fp16::kVectors, Shape::kHeadDimensions);
     }
 };
 
@@ -1289,9 +1278,9 @@ struct HeadOutputs {
     static void run(const AttentionArguments & a, schedule::Unit unit, schedule::In<typename Layout::Outputs> outputs) {
         _Float16 * rows = a.outputs + head_rows<Shape>(a, unit.index);
         for (int t = 0; t < kDTiles; t += 2) {
-            kernels::attention::untranspose_row_block(outputs.data + t * kTileVectors,
-                                                      t + 1 < kDTiles ? outputs.data + (t + 1) * kTileVectors : nullptr,
-                                                      rows + 32 * t, Shape::kAttentionRowStride);
+            fp16::untranspose_row_block(outputs.data + t * fp16::kVectors,
+                                        t + 1 < kDTiles ? outputs.data + (t + 1) * fp16::kVectors : nullptr,
+                                        rows + 32 * t, Shape::kAttentionRowStride);
         }
     }
 };
@@ -1302,15 +1291,15 @@ using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
     schedule::Chain<
         schedule::Stage<HeadQueries<Shape, AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<kernels::attention::HeldScores<AttentionLayout<Shape, kKeys>>, schedule::OnDriver<0>,
+        schedule::Stage<primitives::attention::HeldScores<AttentionLayout<Shape, kKeys>>, schedule::OnDriver<0>,
                         schedule::Ring<kKeys <= 1024   ? 6
                                        : kKeys <= 2048 ? 4
                                                        : 2>>,
-        schedule::Stage<kernels::attention::Softmax<AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<1>,
+        schedule::Stage<primitives::attention::Softmax<AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<1>,
                         schedule::Ring<kKeys <= 1024   ? 6
                                        : kKeys <= 2048 ? 4
                                                        : 2>>,
-        schedule::Stage<kernels::attention::HeldValues<AttentionLayout<Shape, kKeys>>, schedule::OnDriver<1>,
+        schedule::Stage<primitives::attention::HeldValues<AttentionLayout<Shape, kKeys>>, schedule::OnDriver<1>,
                         schedule::Ring<2>>,
         schedule::Stage<HeadOutputs<Shape, AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<2>>>>;
 
@@ -1321,7 +1310,7 @@ template <class Shape>
 runtime::Status attend(runtime::Session & session, AttentionArguments a) {
     constexpr int kDTiles = Shape::kHeadDimensions / 32;
     constexpr size_t kPipelineBytes = static_cast<size_t>(5) << 18;
-    const size_t head_bytes = 2 * static_cast<size_t>(a.blocks) * kDTiles * kTileBytes;
+    const size_t head_bytes = 2 * static_cast<size_t>(a.blocks) * kDTiles * fp16::kBytes;
     const size_t room = session.vtcm_bytes() > kPipelineBytes ? session.vtcm_bytes() - kPipelineBytes : 0;
     int group = static_cast<int>(room / head_bytes);
     group = group < 1 ? 1 : group < Shape::kHeads ? group : Shape::kHeads;

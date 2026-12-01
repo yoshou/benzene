@@ -16,10 +16,10 @@
 #include "dsp/hvx/scalar_math.h"
 #include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/shared/cell_heatmap.h"
-#include "dsp/models/shared/feature_slots.h"
-#include "dsp/models/shared/layer_weights.h"
-#include "dsp/models/shared/score_sort.h"
+#include "dsp/models/feature_slots.h"
+#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/cell_heatmap.h"
+#include "dsp/models/modules/score_sort.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
@@ -1025,7 +1025,7 @@ void collect_candidates(void * job_pointer, int thread) {
     workspace.candidate_counts[thread] = count;
 }
 
-// A band's candidates by descending score (models/shared/score_sort.h).
+// A band's candidates by descending score (models/modules/score_sort.h).
 void sort_band(void * job_pointer, int thread) {
     Workspace & workspace = *static_cast<Workspace *>(job_pointer);
     const int count = workspace.candidate_counts[thread];

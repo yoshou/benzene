@@ -5,14 +5,14 @@
 
 #include "dsp/hvx/lane_movement.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/fp16_tile.h"
+#include "dsp/tiles/fp16.h"
 
 // fp16 rows of kChannels values (a multiple of 32) to and from f32 vectors and the lines of fp16 tiles. Rows of a
 // multiple of 64 values are at 128-byte boundaries; the others at 64-byte boundaries, their last 32 values read as a
 // whole vector (64 bytes past a row must be readable).
-namespace benzene::kernels::rows {
+namespace benzene::tiles::rows {
 
-using fp16_tile::kVectors;
+using fp16::kVectors;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
@@ -91,14 +91,14 @@ template <int kChannels>
 #pragma clang loop unroll(full)
     for (int v = 0; v < kChannels / 64; v++) {
         const VectorPair<_Float16> lines =
-            fp16_tile::lines_of_rows(to_float16(even[2 * v], even[2 * v + 1]), to_float16(odd[2 * v], odd[2 * v + 1]));
+            fp16::lines_of_rows(to_float16(even[2 * v], even[2 * v + 1]), to_float16(odd[2 * v], odd[2 * v + 1]));
         tiles[(2 * v) * kVectors + line] = lines.low();
         tiles[(2 * v + 1) * kVectors + line] = lines.high();
     }
     if constexpr (kChannels % 64 != 0) {
         constexpr int kLast = kChannels / 32 - 1;
-        tiles[kLast * kVectors + line] = fp16_tile::lines_of_rows(to_float16(even[kLast], Vector<float>::zero()),
-                                                                  to_float16(odd[kLast], Vector<float>::zero()))
+        tiles[kLast * kVectors + line] = fp16::lines_of_rows(to_float16(even[kLast], Vector<float>::zero()),
+                                                             to_float16(odd[kLast], Vector<float>::zero()))
                                              .low();
     }
 }
@@ -110,14 +110,13 @@ template <int kChannels>
 #pragma clang loop unroll(full)
     for (int v = 0; v < kChannels / 64; v++) {
         const VectorPair<_Float16> lines =
-            fp16_tile::lines_of_rows(load_vector<kChannels>(even, v), load_vector<kChannels>(odd, v));
+            fp16::lines_of_rows(load_vector<kChannels>(even, v), load_vector<kChannels>(odd, v));
         tiles[(2 * v) * kVectors + line] = lines.low();
         tiles[(2 * v + 1) * kVectors + line] = lines.high();
     }
     if constexpr (kChannels % 64 != 0) {
         tiles[(kChannels / 32 - 1) * kVectors + line] =
-            fp16_tile::lines_of_rows(hvx::load_unaligned(even + kChannels - 32),
-                                     hvx::load_unaligned(odd + kChannels - 32))
+            fp16::lines_of_rows(hvx::load_unaligned(even + kChannels - 32), hvx::load_unaligned(odd + kChannels - 32))
                 .low();
     }
 }
@@ -130,7 +129,7 @@ template <int kChannels>
 #pragma clang loop unroll(full)
     for (int v = 0; v < kChannels / 64; v++) {
         const VectorPair<_Float16> rows =
-            fp16_tile::rows_of_lines(tiles[(2 * v) * kVectors + line], tiles[(2 * v + 1) * kVectors + line]);
+            fp16::rows_of_lines(tiles[(2 * v) * kVectors + line], tiles[(2 * v + 1) * kVectors + line]);
         const VectorPair<float> first = to_float32(rows.low());
         const VectorPair<float> second = to_float32(rows.high());
         even[2 * v] = first.low();
@@ -141,7 +140,7 @@ template <int kChannels>
     if constexpr (kChannels % 64 != 0) {
         constexpr int kLast = kChannels / 32 - 1;
         const VectorPair<_Float16> rows =
-            fp16_tile::rows_of_lines(tiles[kLast * kVectors + line], tiles[kLast * kVectors + line]);
+            fp16::rows_of_lines(tiles[kLast * kVectors + line], tiles[kLast * kVectors + line]);
         even[kLast] = to_float32(rows.low()).low();
         odd[kLast] = to_float32(rows.high()).low();
     }
@@ -154,14 +153,14 @@ template <int kChannels>
 #pragma clang loop unroll(full)
     for (int v = 0; v < kChannels / 64; v++) {
         const VectorPair<_Float16> rows =
-            fp16_tile::rows_of_lines(tiles[(2 * v) * kVectors + line], tiles[(2 * v + 1) * kVectors + line]);
+            fp16::rows_of_lines(tiles[(2 * v) * kVectors + line], tiles[(2 * v + 1) * kVectors + line]);
         store_vector<kChannels>(even, v, rows.low());
         store_vector<kChannels>(odd, v, rows.high());
     }
     if constexpr (kChannels % 64 != 0) {
         constexpr int kLast = kChannels / 32 - 1;
         const VectorPair<_Float16> rows =
-            fp16_tile::rows_of_lines(tiles[kLast * kVectors + line], tiles[kLast * kVectors + line]);
+            fp16::rows_of_lines(tiles[kLast * kVectors + line], tiles[kLast * kVectors + line]);
         store_half(even + kChannels - 32, rows.low());
         store_half(odd + kChannels - 32, rows.high());
     }
@@ -173,8 +172,8 @@ template <int kChannels>
     const Vector<_Float16> * block = tiles + static_cast<size_t>(row / 32) * tile_count * kVectors;
     const int line = (row % 32) / 2;
     const VectorPair<_Float16> pair =
-        fp16_tile::rows_of_lines(block[tile * kVectors + line], block[(tile + 1) * kVectors + line]);
+        fp16::rows_of_lines(block[tile * kVectors + line], block[(tile + 1) * kVectors + line]);
     return row % 2 != 0 ? pair.high() : pair.low();
 }
 
-}  // namespace benzene::kernels::rows
+}  // namespace benzene::tiles::rows

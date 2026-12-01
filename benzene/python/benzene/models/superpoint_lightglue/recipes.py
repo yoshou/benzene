@@ -1,7 +1,7 @@
 """Quantization recipes for SuperPoint + LightGlue. A recipe name is "<sp>+<lg>" (SP_RECIPES, LG_RECIPES); "fp32" and
 "fp16" alone mean the same for both networks.
 
-SuperPoint convolutions as the device runs them in int8 (benzene dsp/kernels/convolution_int8): weights int8 per output channel
+SuperPoint convolutions as the device runs them in int8 (benzene dsp/kernels/convolution_int8.h): weights int8 per output channel
 (RTN or GPTQ), activations uint8 with zero point 0 (every convolution input is a ReLU / max-pool output, conv1a's the
 image gray / 255, which uint8 holds exactly) and a static scale from the calibration statistics:
   a="t"   one scale per tensor
@@ -142,7 +142,7 @@ class FakeQuantizedConvolution(torch.nn.Module):
 
 def integer_convolution(codes: torch.Tensor, weights: torch.Tensor, stride, padding, multipliers: torch.Tensor,
                         biases: torch.Tensor, u8: bool) -> torch.Tensor:
-    """benzene's int8 convolution (dsp/kernels/convolution_int8) on uint8 codes and int8 weights, both fp64: the exact
+    """benzene's int8 convolution (dsp/kernels/convolution_int8.h) on uint8 codes and int8 weights, both fp64: the exact
     sums (|acc| < 2^53), rounded so that a GPU convolution algorithm with fp64 rounding errors (FFT / Winograd style)
     cannot change them, converted to fp32; then the uint8 codes trunc(clamp(acc * m + b, 0, 255.5)) (two fp32
     roundings, as HVX) or the heads' acc * scale + bias."""

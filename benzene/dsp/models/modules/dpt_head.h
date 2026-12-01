@@ -2,8 +2,8 @@
 
 #include <cstdint>
 
-#include "dsp/kernels/conv_fp16.h"
-#include "dsp/models/shared/layer_weights.h"
+#include "dsp/kernels/convolution_fp16.h"
+#include "dsp/models/layer_weights.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
@@ -14,8 +14,8 @@ namespace benzene::models::dpt_head {
 // The DPT head of VGGT's architecture (protocol::dpt_head) on a transformer's kKeptOutputs kept outputs (fp16 rows of
 // 2048, frame | global block outputs, or of 1024), for the heads built on it (VGGT's depth and point heads, AnySplat's
 // Gaussian head, RoMa v2's warp head): the trunk from the kept outputs to output_conv1, the upsampling of its features
-// to the image with the UV position embedding (or without, to another grid), its convolutions on kernels/conv_fp16.h.
-// The heads' own parts are the callers'.
+// to the image with the UV position embedding (or without, to another grid), its convolutions on
+// kernels/convolution_fp16.h. The heads' own parts are the callers'.
 
 constexpr int kKeptOutputs = 4;
 constexpr int kFeatures = 256;      // the fusion's channels

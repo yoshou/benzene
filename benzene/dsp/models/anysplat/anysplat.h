@@ -23,7 +23,7 @@ struct GaussianHeadArguments {
 };
 
 // The Gaussian head of one frame on the kept outputs of the last vggt::run_transformer: the DPT trunk
-// (dsp/models/shared/dpt_head.h), the image merger (per pixel a strip of the 7 values around it in its row of each
+// (dsp/models/modules/dpt_head.h), the image merger (per pixel a strip of the 7 values around it in its row of each
 // channel, then a GEMM with a tap per window row, ReLU) plus the trunk's features upsampled to the image with the UV
 // position embedding, output_conv2.0 (3x3, ReLU) and the output convolution: the raw values of every pixel's Gaussian.
 // A frame per call (vggt::run_dpt_head runs every frame): a call takes one frame's image and fills one frame's output,

@@ -162,7 +162,7 @@ enum : int {
 }  // namespace cosmos3_edge
 
 // The transformer blocks of DINOv2 ViT-L (VGGT's aggregator and DINOv2 encoder, LoMa's DINOv2) as
-// dsp/models/shared/vision_transformer runs them.
+// dsp/models/modules/vision_transformer runs them.
 namespace vision_transformer {
 
 namespace block_part {
@@ -195,7 +195,7 @@ enum class BlockKind : int32_t { kDinov2 = 0, kFrame = 1, kGlobal = 2 };
 }  // namespace vision_transformer
 
 // The DPT head of VGGT's architecture on the transformer's kept outputs (VGGT's depth and point heads, AnySplat's
-// Gaussian head) as dsp/models/shared/dpt_head runs it.
+// Gaussian head) as dsp/models/modules/dpt_head runs it.
 namespace dpt_head {
 
 // The convolutions in run order, one model-file tensor each.
@@ -267,7 +267,7 @@ constexpr int kPredictionReferences =
 
 }  // namespace dpt_head
 
-// The camera head of VGGT's architecture (VGGT's, HorizonStream's) as dsp/models/shared/camera_head runs it: trunk
+// The camera head of VGGT's architecture (VGGT's, HorizonStream's) as dsp/models/modules/camera_head runs it: trunk
 // blocks of vision_transformer::block_part with 2048 / 8192 dimensions, then its own blob.
 namespace camera_head {
 
@@ -1425,7 +1425,7 @@ constexpr int kRefinerRadius[3] = {3, 1, 0};           // the local correlation'
 constexpr int kRefinerDisplacements[3] = {79, 23, 8};  // the displacement embedding's outputs
 constexpr int kHeadColumns = 32;  // the head's rows: the warp's displacement (2), the confidence's deltas (4), zeros
 
-// An int8 convolution's blob: the kernels/convolution_int8 weight stream with its output constants (python/benzene/
+// An int8 convolution's blob: the kernels/convolution_int8.h weight stream with its output constants (python/benzene/
 // kernels/convolution_int8.py), K tap-major over the input's channels.
 namespace convolution_part {
 enum : int { kWeights = 0, kCount };

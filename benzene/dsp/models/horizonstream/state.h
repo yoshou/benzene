@@ -3,8 +3,8 @@
 #include <atomic>
 #include <cstdint>
 
-#include "dsp/models/shared/layer_weights.h"
-#include "dsp/models/shared/vision_transformer.h"
+#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"

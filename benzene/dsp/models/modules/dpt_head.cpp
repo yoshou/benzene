@@ -1,4 +1,4 @@
-#include "dsp/models/shared/dpt_head.h"
+#include "dsp/models/modules/dpt_head.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -6,10 +6,10 @@
 
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/layer_norm.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/vector_math/functions.h"
+#include "dsp/vector_math/layer_norm.h"
 
 namespace benzene::models::dpt_head {
 namespace {
@@ -18,7 +18,7 @@ namespace convolution = protocol::dpt_head::convolution;
 namespace convolution_part = protocol::dpt_head::convolution_part;
 namespace dpt_stat = protocol::dpt_head::stat;
 namespace prediction_part = protocol::dpt_head::prediction_part;
-namespace conv = kernels::conv_fp16;
+namespace conv = kernels::convolution_fp16;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
@@ -39,15 +39,14 @@ struct NormJob {
     int first_row;
 };
 
-// LayerNorm (kernels/layer_norm.h) of a row of kWidth fp16 values, in f32.
+// LayerNorm (vector_math/layer_norm.h) of a row of kWidth fp16 values, in f32.
 template <int kWidth>
 void normalize_token(void * context, int row, int) {
     const auto * job = static_cast<const NormJob *>(context);
     const auto * x = hvx::vectors(job->source + static_cast<size_t>(job->first_row + row) * kWidth);
     hvx::prefetch_to_l2(x + kWidth / 64, kWidth * 2, kWidth * 2, 1);
-    kernels::layer_norm::normalize_f16_row<kWidth / 32>(
-        x, hvx::vectors(job->destination + static_cast<size_t>(row) * kWidth), hvx::vectors(job->gamma),
-        hvx::vectors(job->beta), 1e-5f);
+    vector_math::layer_norm_f16_row<kWidth / 32>(x, hvx::vectors(job->destination + static_cast<size_t>(row) * kWidth),
+                                                 hvx::vectors(job->gamma), hvx::vectors(job->beta), 1e-5f);
 }
 
 struct ResampleJob {
@@ -154,12 +153,12 @@ runtime::Status resample(runtime::Session & session, const _Float16 * source, in
     return runtime::parallel_for(session, runtime::kHvxThreads, output_rows, resample_row, &job);
 }
 
-// Convolution `which` of the head with shape S and writer W on `input` (pixels of S::kC channels).
+// Convolution `which` of the head with shape S and writer W on `input` (pixels of S::kChannels channels).
 template <class S, class W>
 runtime::Status convolve(runtime::Session & session, const HeadWeights & head, int which, const _Float16 * input,
                          int rows, int columns, int output_rows, int output_columns,
                          const typename W::Arguments & out) {
-    return conv::run<S, W>(session, {input, rows, columns, S::kC}, output_rows, output_columns,
+    return conv::run<S, W>(session, {input, rows, columns, S::kChannels}, output_rows, output_columns,
                            convolution_weights(head, which), out);
 }
 

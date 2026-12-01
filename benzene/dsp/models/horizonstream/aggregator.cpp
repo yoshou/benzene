@@ -23,15 +23,16 @@
 #include <new>
 
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/layer_norm.h"
 #include "dsp/models/horizonstream/horizonstream.h"
 #include "dsp/models/horizonstream/state.h"
-#include "dsp/models/shared/segment_attention.h"
+#include "dsp/models/modules/segment_attention.h"
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/tiles/fp16.h"
+#include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::horizonstream {
@@ -42,6 +43,7 @@ namespace block_stat = protocol::block_stat;
 namespace frames_stat = protocol::horizonstream::frames_stat;
 namespace tail_part = protocol::horizonstream::tail_part;
 namespace vt_part = protocol::vision_transformer::block_part;
+namespace fp16 = tiles::fp16;
 using hvx::Vector;
 using protocol::horizonstream::kBlockReferences;
 using protocol::horizonstream::kKdaReferences;
@@ -54,7 +56,6 @@ constexpr int kMaximumSegments = kMaximumFrames * (1 + kWindow);
 constexpr int kMaximumRanges = kMaximumSegments * (kKvCacheFrames + 3);
 constexpr int kGatePartTokens = 128;  // a gate's tokens in parts of at most this many, summed in parallel
 constexpr int kVectors = kHidden / 32;
-constexpr size_t kTileHalfwords = 1024;
 
 // The head's 3D RoPE lanes on the DSP: per half (lanes 0..31, 32..63) and lane pair (i, i + 16) its axis (0 time, 1
 // row, 2 column, -1 none) and frequency index j: 1 / 100^(2 j / kRotated[axis]). The checkout rotates the halves
@@ -265,7 +266,7 @@ void plan_gate_parts(Workspace * w, bool shared) {
     }
 }
 
-// A part's sum of norm1(x) over its tokens (LayerNorm as kernels/layer_norm.h).
+// A part's sum of norm1(x) over its tokens (LayerNorm as vector_math/layer_norm.h).
 void sum_gate_part(void * context, int part, int thread) {
     const auto * job = static_cast<const GateJob *>(context);
     Workspace * w = job->workspace;
@@ -280,8 +281,8 @@ void sum_gate_part(void * context, int part, int thread) {
     Vector<float> sum[kVectors];
     for (int c = 0; c < kVectors; c++) sum[c] = Vector<float>::zero();
     for (int token = first; token < end; token++) {
-        kernels::layer_norm::normalize_row<kVectors>(
-            hvx::vectors(w->blocks.x.get() + static_cast<size_t>(token) * kHidden), normalized, gamma, beta, 1e-5f);
+        vector_math::layer_norm_row<kVectors>(hvx::vectors(w->blocks.x.get() + static_cast<size_t>(token) * kHidden),
+                                              normalized, gamma, beta, 1e-5f);
         for (int c = 0; c < kVectors; c++) sum[c] = sum[c] + normalized[c];
     }
     auto * out = hvx::vectors(w->gate_sums.get() + static_cast<size_t>(part) * kHidden);
@@ -334,7 +335,7 @@ void copy_value_rows(void * context, int item, int) {
         const float gate = w->gates[h];  // the shared gate
         for (int dt = 0; dt < 2; dt++) {
             const _Float16 * values =
-                w->blocks.value_tiles.get() + ((static_cast<size_t>(h) * 2 + dt) * stride + tile) * kTileHalfwords;
+                w->blocks.value_tiles.get() + ((static_cast<size_t>(h) * 2 + dt) * stride + tile) * fp16::kHalfwords;
             for (int key = 0; key < kPoseTokens; key++) {
                 _Float16 * out = w->blocks.attention_output.get() + static_cast<size_t>(first_row + key) * kHidden +
                                  h * 64 + dt * 32;

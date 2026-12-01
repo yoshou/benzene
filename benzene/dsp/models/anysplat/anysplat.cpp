@@ -5,9 +5,9 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/kernels/conv_fp16.h"
-#include "dsp/models/shared/dpt_head.h"
-#include "dsp/models/shared/layer_weights.h"
+#include "dsp/kernels/convolution_fp16.h"
+#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/dpt_head.h"
 #include "dsp/models/vggt/vggt.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
@@ -19,7 +19,7 @@
 namespace benzene::models::anysplat {
 namespace {
 
-namespace conv = kernels::conv_fp16;
+namespace conv = kernels::convolution_fp16;
 namespace convolution = protocol::dpt_head::convolution;
 namespace dpt_stat = protocol::dpt_head::stat;
 namespace gaussian_stat = protocol::anysplat::gaussian_stat;

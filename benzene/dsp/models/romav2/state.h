@@ -3,7 +3,7 @@
 #include <atomic>
 #include <cstdint>
 
-#include "dsp/models/shared/vision_transformer.h"
+#include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/status.h"
 #include "benzene/protocol.h"

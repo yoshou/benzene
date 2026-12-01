@@ -1,34 +1,30 @@
-#include "dsp/models/shared/segment_attention.h"
+#include "dsp/models/modules/segment_attention.h"
 
 #include <cstddef>
 #include <cstdint>
 
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/attention.h"
-#include "dsp/kernels/fp16_tile.h"
+#include "dsp/primitives/attention.h"
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tiles/fp16.h"
 
 namespace benzene::models::segment_attention {
 namespace {
 
-namespace attention = kernels::attention;
-namespace fp16_tile = kernels::fp16_tile;
+namespace attention = primitives::attention;
+namespace fp16 = tiles::fp16;
 using hvx::Vector;
 using hvx::VectorPair;
 using vision_transformer::kHeadDimensions;
 using vision_transformer::kHeads;
 using vision_transformer::kHidden;
-using Words = attention::Words;
+using Words = fp16::Words;
 
 constexpr int kHeadTiles = kHeadDimensions / 32;
-constexpr size_t kTileHalfwords = 1024;
 constexpr int kMostPasses = 16;
-
-template <size_t kVectors>
-using HalfTiles = schedule::Buffer<Vector<_Float16>, kVectors>;
 
 // The calls' units (Session::state), pass by pass: pass p's units pass_first[p] .. pass_first[p + 1] - 1, each a query
 // block of a segment with more than p passes; per segment its passes.
@@ -82,8 +78,8 @@ struct GroupKeyValues : schedule::Stream {
         const int head = g * s.group + h;
         const size_t part_bytes = s.block_bytes + s.cache_bytes;
         const size_t keys = static_cast<size_t>(h) * 2 * part_bytes;
-        const size_t own = static_cast<size_t>(head) * s.blocks * kHeadTiles * kTileHalfwords;
-        const size_t cached = static_cast<size_t>(head) * s.cache->blocks * kHeadTiles * fp16_tile::kBytes;
+        const size_t own = static_cast<size_t>(head) * s.blocks * kHeadTiles * fp16::kHalfwords;
+        const size_t cached = static_cast<size_t>(head) * s.cache->blocks * kHeadTiles * fp16::kBytes;
         const auto bytes = [](size_t n) { return static_cast<uint32_t>(n); };
         switch (index % parts) {
             case 0:
@@ -98,10 +94,10 @@ struct GroupKeyValues : schedule::Stream {
             default:
                 return {keys + part_bytes + s.block_bytes,
                         s.cache->values + cached,
-                        bytes(static_cast<size_t>(s.cache_blocks) * fp16_tile::kBytes),
+                        bytes(static_cast<size_t>(s.cache_blocks) * fp16::kBytes),
                         kHeadTiles,
-                        bytes(static_cast<size_t>(s.cache_blocks) * fp16_tile::kBytes),
-                        bytes(static_cast<size_t>(s.cache->blocks) * fp16_tile::kBytes)};
+                        bytes(static_cast<size_t>(s.cache_blocks) * fp16::kBytes),
+                        bytes(static_cast<size_t>(s.cache->blocks) * fp16::kBytes)};
         }
     }
     static int segment(const Arguments & a, int) { return a.group_index; }
@@ -122,8 +118,8 @@ inline float * pass_statistics(const Arguments & a, int block) {
            static_cast<size_t>(block) * 4 * 32;
 }
 
-struct Queries : HalfTiles<static_cast<size_t>(kHeadTiles + 1) * 16> {};
-struct Outputs : HalfTiles<static_cast<size_t>(kHeadTiles) * 16> {};
+struct Queries : fp16::Buffer<kHeadTiles + 1> {};
+struct Outputs : fp16::Buffer<kHeadTiles> {};
 
 // Passes of kPassBlocks key blocks.
 template <int kPassBlocks>
@@ -131,8 +127,8 @@ struct Layout {
     using Arguments = segment_attention::Arguments;
     static constexpr int kDTiles = kHeadTiles;
     using Queries = segment_attention::Queries;
-    struct Scores : HalfTiles<static_cast<size_t>(kPassBlocks) * 16> {};
-    struct Probabilities : HalfTiles<static_cast<size_t>(kPassBlocks + 1) * 16> {};
+    struct Scores : fp16::Buffer<kPassBlocks> {};
+    struct Probabilities : fp16::Buffer<kPassBlocks + 1> {};
     using Outputs = segment_attention::Outputs;
 
     using KeyValues = GroupKeyValues;
@@ -192,7 +188,7 @@ struct LoadQueries {
                                 32 * kHeadDimensions * 4, 1);
         }
         const Vector<_Float16> * tiles =
-            hvx::vectors(a.w->query_tiles.get() + head_block * kHeadTiles * kTileHalfwords);
+            hvx::vectors(a.w->query_tiles.get() + head_block * kHeadTiles * fp16::kHalfwords);
         for (int v = 0; v < kHeadTiles * 16; v++) out.data[v] = tiles[v];
         attention::write_score_block(out.data + kHeadTiles * 16, kHeadDimensions);
     }
@@ -211,7 +207,7 @@ struct WriteRows {
         const int passes = a.units->passes[segment];
         const int end = s.first[segment] + s.rows[segment];
         Words rows[32];
-        attention::untranspose_rows(in.data, in.data + 16, rows);
+        fp16::untranspose_rows(in.data, in.data + 16, rows);
         alignas(128) float weights[2][32];
         if (passes > 1) attention::merge_weights(pass_statistics(a, block), a.pass == 0, weights);
         for (int r = 0; r < 32 && 32 * block + r < end; r++) {
@@ -293,8 +289,8 @@ template <int kPassBlocks, int kScoreRing>
 runtime::Status run_heads(runtime::Session & session, Arguments a, const Units & units, int passes, int group,
                           int resident, const Cache & cache, int cache_blocks) {
     const int blocks = a.blocks[0];
-    const size_t block_bytes = static_cast<size_t>(blocks) * kHeadTiles * fp16_tile::kBytes;
-    const size_t cache_bytes = static_cast<size_t>(cache_blocks) * kHeadTiles * fp16_tile::kBytes;
+    const size_t block_bytes = static_cast<size_t>(blocks) * kHeadTiles * fp16::kBytes;
+    const size_t cache_bytes = static_cast<size_t>(cache_blocks) * kHeadTiles * fp16::kBytes;
     const GroupTiles tiles{a.w, &cache, group, blocks, cache_blocks, block_bytes, cache_bytes};
     schedule::Frame<GroupKeyValues> frame(
         session,
@@ -356,7 +352,7 @@ runtime::Status attend(runtime::Session & session, vision_transformer::Workspace
 
     constexpr int kChoices[6][2] = {{128, 6}, {128, 5}, {176, 6}, {176, 5}, {192, 5}, {224, 5}};  // pass blocks, ring
     const int blocks = layout_rows / 32;
-    const size_t head_bytes = static_cast<size_t>(2) * (blocks + cache_blocks) * kHeadTiles * fp16_tile::kBytes;
+    const size_t head_bytes = static_cast<size_t>(2) * (blocks + cache_blocks) * kHeadTiles * fp16::kBytes;
     const int pushes = cache_blocks > 0 ? 4 : 2;
     int chosen = -1;
     int group = 0;

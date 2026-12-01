@@ -3,15 +3,15 @@
 
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/layer_norm.h"
+#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/vision_transformer.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
-#include "dsp/models/shared/layer_weights.h"
-#include "dsp/models/shared/vision_transformer.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::romav2 {
@@ -41,8 +41,8 @@ void keep_patch(void * context, int patch, int) {
     const auto * x = hvx::vectors(job->x + static_cast<size_t>(rv::kSpecialTokens + patch) * kHidden);
     hvx::prefetch_to_l2(x + kHidden / 32, kHidden * 4, kHidden * 4, 1);
     Vector<float> normalized[kHidden / 32];
-    kernels::layer_norm::normalize_row<kHidden / 32>(x, normalized, hvx::vectors(job->gamma), hvx::vectors(job->beta),
-                                                     kEpsilon);
+    vector_math::layer_norm_row<kHidden / 32>(x, normalized, hvx::vectors(job->gamma), hvx::vectors(job->beta),
+                                              kEpsilon);
     auto * out = hvx::vectors(job->features + static_cast<size_t>(patch) * rv::kFeatureWidth + job->column);
     for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(normalized[2 * k], normalized[2 * k + 1]);
 }

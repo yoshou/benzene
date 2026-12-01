@@ -7,23 +7,22 @@
 //   o        the gated delta rule (kernels/gated_delta_rule.h), its state the stream's
 //   output   o_proj(RMSNorm(o; 1e-5) * o_norm.weight * sigmoid(g_proj(x))) per head
 // The tokens go in chunks of a frame's tokens; the projections q / k / v are one W8A8 GEMM on norm1's fp16 output
-// (times its inverse smoothing vector), f_proj / g_proj / b_proj fp16 GEMMs (kernels/conv_fp16.h 1 x 1) on the same
-// rows.
+// (times its inverse smoothing vector), f_proj / g_proj / b_proj fp16 GEMMs (kernels/convolution_fp16.h 1 x 1) on the
+// same rows.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/conv_fp16.h"
+#include "dsp/kernels/convolution_fp16.h"
 #include "dsp/kernels/gated_delta_rule.h"
-#include "dsp/kernels/layer_norm.h"
-#include "dsp/kernels/w8a8.h"
 #include "dsp/models/horizonstream/state.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/vector_math/functions.h"
+#include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::horizonstream {
@@ -31,7 +30,7 @@ namespace {
 
 namespace kda_part = protocol::horizonstream::kda_part;
 namespace frames_stat = protocol::horizonstream::frames_stat;
-namespace conv = kernels::conv_fp16;
+namespace conv = kernels::convolution_fp16;
 using hvx::Vector;
 using vector_math::exponential;
 using vector_math::sigmoid;
@@ -134,7 +133,7 @@ void output_token(void * context, int t, int) {
     auto * out = hvx::vectors(b.output.get() + static_cast<size_t>(t) * kHidden);
     for (int h = 0; h < kHeads; h++) {
         Vector<float> y[2];
-        kernels::layer_norm::rms_normalize_row<2>(o + 2 * h, y, gamma, 1e-5f);
+        vector_math::rms_norm_row<2>(o + 2 * h, y, gamma, 1e-5f);
         out[h] = to_float16(y[0] * sigmoid(gate[2 * h]), y[1] * sigmoid(gate[2 * h + 1]));
     }
 }
@@ -159,8 +158,8 @@ struct NormJob {
     _Float16 * out;
 };
 
-// LayerNorm (two passes, as kernels/layer_norm.h) of a quad of the chunk's rows into fp16 (a short last quad repeats
-// its last row).
+// LayerNorm (two passes, as vector_math/layer_norm.h) of a quad of the chunk's rows into fp16 (a short last quad
+// repeats its last row).
 void normalize_quad(void * context, int quad, int) {
     const auto * job = static_cast<const NormJob *>(context);
     const Vector<float> * inputs[4];
@@ -170,10 +169,11 @@ void normalize_quad(void * context, int quad, int) {
         inputs[r] = hvx::vectors(job->x + static_cast<size_t>(row) * kHidden);
         outputs[r] = hvx::vectors(job->out + static_cast<size_t>(row) * kHidden);
     }
-    kernels::w8a8::normalize_quad<kHidden>(inputs, hvx::vectors(job->gamma), hvx::vectors(job->beta), 1e-5f, outputs);
+    vector_math::layer_norm_quad<kHidden / 32>(inputs, hvx::vectors(job->gamma), hvx::vectors(job->beta), 1e-5f,
+                                               outputs);
 }
 
-// An fp16 GEMM (kernels/conv_fp16.h, 1 x 1) of `rows` rows of kK into f32 rows of kN.
+// An fp16 GEMM (kernels/convolution_fp16.h, 1 x 1) of `rows` rows of kK into f32 rows of kN.
 template <int kK, int kN>
 runtime::Status gemm_f16(runtime::Session & session, const _Float16 * input, int rows, const uint8_t * weights,
                          float * out) {

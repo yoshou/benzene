@@ -3,7 +3,7 @@
 #include <cstdint>
 
 #include "dsp/hvx/vector.h"
-#include "dsp/models/shared/layer_weights.h"
+#include "dsp/models/layer_weights.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/int8_scale_table.h"
 #include "dsp/runtime/session.h"
@@ -22,7 +22,7 @@ constexpr int kNarrowWidth = 768;  // the other width a Workspace may have: 12 h
 constexpr int kMaximumFrames = 64;
 constexpr int kMlpChunkTokens = 16384;  // run_mlp's most tokens per fc1 / fc2 pass
 
-// A W8A8 GEMM's weights: the stream (kernels/w8a8.h) and its column scales.
+// A W8A8 GEMM's weights: the stream (tiles/int8.h) and its column scales.
 struct GemmWeights {
     const uint8_t * stream;
     const float * column_scales;
@@ -44,7 +44,7 @@ struct Workspace {
     int token_capacity;
     int row_capacity;
     runtime::HeapArray<float> x;  // the residual stream [tokens][width], frame-major
-    // normalize(): per 64-row block its 32 activation tiles (kernels/w8a8.h), and the rows' scales
+    // normalize(): per 64-row block its 32 activation tiles (tiles/int8.h), and the rows' scales
     runtime::HeapArray<uint8_t> input_tiles;
     runtime::HeapArray<float> input_row_scales;
     // the attention's fp16 tiles: Q^T [head][32-row block][2], K [head][block][2], V^T [head][2][block]
@@ -169,7 +169,7 @@ runtime::Status run_mlp(runtime::Session & session, Workspace * w, const MlpWeig
 
 // Fills w->x (width kHidden): per frame the special tokens (special_tokens [w->special_tokens][1024], position
 // included), then the patch tokens: patches [frames * patch_rows * patch_columns][patch_inputs] (fp16, patch_inputs
-// 640, 768 or 256) through the fp16 weight stream `embedding` (kernels/fp16_tile.h), plus positions [patch_rows *
+// 640, 768 or 256) through the fp16 weight stream `embedding` (primitives/gemm_fp16.h), plus positions [patch_rows *
 // patch_columns][1024] (nullptr: none).
 runtime::Status embed(runtime::Session & session, Workspace * w, const uint8_t * embedding, const _Float16 * patches,
                       int patch_inputs, const float * positions, const float * special_tokens);

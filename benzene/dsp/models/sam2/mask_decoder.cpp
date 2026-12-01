@@ -5,36 +5,37 @@
 
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/reductions.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/hvx/transpose.h"
-#include "dsp/kernels/attention.h"
-#include "dsp/kernels/fp16_tile.h"
-#include "dsp/kernels/layer_norm.h"
-#include "dsp/kernels/rows.h"
+#include "dsp/hvx/vector.h"
+#include "dsp/models/layer_weights.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
-#include "dsp/models/shared/layer_weights.h"
+#include "dsp/primitives/attention.h"
+#include "dsp/primitives/gemm_fp16.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tiles/fp16.h"
+#include "dsp/tiles/rows.h"
 #include "dsp/vector_math/functions.h"
+#include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::sam2 {
 namespace {
 
-namespace attention = kernels::attention;
+namespace attention = primitives::attention;
 namespace decoder_part = protocol::sam2::mask_decoder_part;
-namespace fp16_tile = kernels::fp16_tile;
+namespace fp16 = tiles::fp16;
+namespace gemm_fp16 = primitives::gemm_fp16;
 namespace head_part = protocol::sam2::mask_head_part;
-namespace layer_norm = kernels::layer_norm;
-namespace rows = kernels::rows;
+namespace rows = tiles::rows;
 namespace layer_part = protocol::sam2::decoder_layer_part;
 namespace stat = protocol::sam2::mask_decoder_stat;
-using fp16_tile::kVectors;
+using fp16::kVectors;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
@@ -204,10 +205,10 @@ int make_tokens(const LayerWeights & decoder, const float * points, const int32_
 
 // ---- the mask prompt (fp32): SAM2Base.mask_downsample and the prompt encoder's mask_downscaling
 
-// LayerNorm2d (kernels/layer_norm.h) then GELU (vector_math::gelu_erf) of 32 pixels' channel vectors.
+// LayerNorm2d (vector_math/layer_norm.h) then GELU (vector_math::gelu_erf) of 32 pixels' channel vectors.
 template <int kChannels>
 void normalize_and_activate(Vector<float> (&x)[kChannels], const float * norm) {
-    kernels::layer_norm::normalize_lanes(x, norm, norm + kChannels, kNorm2dEpsilon);
+    vector_math::layer_norm_lanes(x, norm, norm + kChannels, kNorm2dEpsilon);
     for (int c = 0; c < kChannels; c++) x[c] = vector_math::gelu_erf(x[c]);
 }
 
@@ -439,16 +440,16 @@ struct ImageArguments {
     _Float16 * queries;             // per head and query block: its Q^T tile and the scores' output block
 };
 
-struct ImageInputA : fp16_tile::Buffer<kHidden / 32> {};
-struct ImageInputB : fp16_tile::Buffer<kHidden / 32> {};
+struct ImageInputA : fp16::Buffer<kHidden / 32> {};
+struct ImageInputB : fp16::Buffer<kHidden / 32> {};
 template <int kTiles>
-struct KeyQueryOutput : fp16_tile::Buffer<kTiles> {};
-struct ValueOutput : fp16_tile::Buffer<kInternal / 32> {};
+struct KeyQueryOutput : fp16::Buffer<kTiles> {};
+struct ValueOutput : fp16::Buffer<kInternal / 32> {};
 template <int kTiles>
-struct KeyQueryWeights : fp16_tile::Weights<kHidden / 32, kTiles> {
+struct KeyQueryWeights : gemm_fp16::Weights<kHidden / 32, kTiles> {
     static const uint8_t * source(const ImageArguments & a) { return a.key_weights; }
 };
-struct ValueWeights : fp16_tile::Weights<kHidden / 32, kInternal / 32> {
+struct ValueWeights : gemm_fp16::Weights<kHidden / 32, kInternal / 32> {
     static const uint8_t * source(const ImageArguments & a) { return a.value_weights; }
 };
 
@@ -497,13 +498,13 @@ struct ArrangeImage {
                 head_columns(kq.data + pair * kVectors, which,
                              keys.data + (static_cast<size_t>(head) * kKeyBlocks + block) * kVectors);
             }
-            fp16_tile::transpose_tile(v.data + pair * kVectors, transposed);
+            fp16::transpose_tile(v.data + pair * kVectors, transposed);
             for (int which = 0; which < 2; which++) {
                 const int head = 2 * pair + which;
                 head_rows(transposed, which, values.data + (static_cast<size_t>(head) * kKeyBlocks + block) * kVectors);
             }
             if constexpr (kQueries) {
-                fp16_tile::transpose_tile(kq.data + (kInternal / 32 + pair) * kVectors, transposed);
+                fp16::transpose_tile(kq.data + (kInternal / 32 + pair) * kVectors, transposed);
                 for (int which = 0; which < 2; which++) {
                     const int head = 2 * pair + which;
                     Vector<_Float16> * queries =
@@ -522,9 +523,9 @@ using ImageSchedule = schedule::Pipeline<
     schedule::Chain<
         schedule::Stage<GatherImage, schedule::OnWorkers<0>, schedule::Ring<3>>,
         schedule::Stage<
-            schedule::Fuse<fp16_tile::Matmul<ImageInputA, KeyQueryWeights<ArrangeImage<kQueries>::kKeyQueryTiles>,
+            schedule::Fuse<gemm_fp16::Matmul<ImageInputA, KeyQueryWeights<ArrangeImage<kQueries>::kKeyQueryTiles>,
                                              KeyQueryOutput<ArrangeImage<kQueries>::kKeyQueryTiles>>,
-                           fp16_tile::Matmul<ImageInputB, ValueWeights, ValueOutput>>,
+                           gemm_fp16::Matmul<ImageInputB, ValueWeights, ValueOutput>>,
             schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<ArrangeImage<kQueries>, schedule::OnWorkers<1>>>>;
 
@@ -553,10 +554,10 @@ inline void token_rows(const _Float16 * values, int count, int head, Words (&row
 
 template <int kDimensions, int kWidth>
 struct TokenBuffers {
-    struct Queries : fp16_tile::Buffer<2> {};
-    struct Scores : fp16_tile::Buffer<kKeyBlocks> {};
-    struct Probabilities : fp16_tile::Buffer<kKeyBlocks + 1> {};
-    struct Outputs : fp16_tile::Buffer<1> {};
+    struct Queries : fp16::Buffer<2> {};
+    struct Scores : fp16::Buffer<kKeyBlocks> {};
+    struct Probabilities : fp16::Buffer<kKeyBlocks + 1> {};
+    struct Outputs : fp16::Buffer<1> {};
 };
 
 // The keys and values in the frame's regions Keys and Values.
@@ -581,7 +582,7 @@ struct TokenQueries {
                     schedule::Out<typename TokenBuffers<kDimensions, kWidth>::Queries> queries) {
         Words rows[32];
         token_rows<kDimensions, kWidth>(a.queries, a.count, unit.index, rows);
-        attention::transpose_rows(rows, queries.data, nullptr);
+        fp16::transpose_rows(rows, queries.data, nullptr);
         attention::write_score_block(queries.data + kVectors, kDimensions);
     }
 };
@@ -593,7 +594,7 @@ struct TokenOutputs {
     static void run(const TokenArguments & a, schedule::Unit unit,
                     schedule::In<typename TokenBuffers<kDimensions, kWidth>::Outputs> outputs) {
         Words rows[32];
-        attention::untranspose_rows(outputs.data, nullptr, rows);
+        fp16::untranspose_rows(outputs.data, nullptr, rows);
         for (int r = 0; r < a.count; r++) {
             const auto address =
                 reinterpret_cast<uintptr_t>(a.outputs + static_cast<size_t>(r) * kWidth + kDimensions * unit.index);
@@ -631,13 +632,13 @@ struct ImageToTokenArguments {
     const float * beta;
 };
 
-struct HeadQueries : fp16_tile::Buffer<kHeads * 2> {};
-struct HeadScores : fp16_tile::Buffer<kHeads> {};
-struct HeadProbabilities : fp16_tile::Buffer<kHeads * 2> {};
-struct HeadOutputs : fp16_tile::Buffer<kHeads> {};
-struct ImageOutputInput : fp16_tile::Buffer<kInternal / 32> {};
-struct ImageOutputTiles : fp16_tile::Buffer<kHidden / 32> {};
-struct ImageOutputWeights : fp16_tile::Weights<kInternal / 32, kHidden / 32> {
+struct HeadQueries : fp16::Buffer<kHeads * 2> {};
+struct HeadScores : fp16::Buffer<kHeads> {};
+struct HeadProbabilities : fp16::Buffer<kHeads * 2> {};
+struct HeadOutputs : fp16::Buffer<kHeads> {};
+struct ImageOutputInput : fp16::Buffer<kInternal / 32> {};
+struct ImageOutputTiles : fp16::Buffer<kHidden / 32> {};
+struct ImageOutputWeights : gemm_fp16::Weights<kInternal / 32, kHidden / 32> {
     static const uint8_t * source(const ImageToTokenArguments & a) { return a.output_weights; }
 };
 
@@ -701,7 +702,7 @@ struct HeadOutputsToTiles {
                 joined[line] = outputs.data[(2 * pair) * kVectors + line];
                 joined[8 + line] = outputs.data[(2 * pair + 1) * kVectors + line];
             }
-            fp16_tile::transpose_tile(joined, tiles.data + pair * kVectors);
+            fp16::transpose_tile(joined, tiles.data + pair * kVectors);
         }
     }
 };
@@ -720,7 +721,7 @@ struct AccumulateNorm4 {
                 const Vector<float> * keys = hvx::vectors(a.keys32 + (row + p) * kHidden);
                 for (int i = 0; i < kHidden / 32; i++) x[p][i] = x[p][i] + keys[i];
             }
-            layer_norm::normalize<2, kHidden / 32>(x, gamma, beta, kNormEpsilon);
+            vector_math::layer_norm<2, kHidden / 32>(x, gamma, beta, kNormEpsilon);
             for (int p = 0; p < 2; p++) {
                 Vector<float> * keys = hvx::vectors(a.keys32 + (row + p) * kHidden);
                 const Vector<float> * positions = hvx::vectors(a.positions + (row + p) * kHidden);
@@ -740,7 +741,7 @@ using ImageToTokenSchedule = schedule::Pipeline<
                     schedule::Stage<HeadSoftmax, schedule::OnWorkers<1>, schedule::Ring<3>>,
                     schedule::Stage<HeadValues, schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<HeadOutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<3>>,
-                    schedule::Stage<fp16_tile::Matmul<ImageOutputInput, ImageOutputWeights, ImageOutputTiles>,
+                    schedule::Stage<gemm_fp16::Matmul<ImageOutputInput, ImageOutputWeights, ImageOutputTiles>,
                                     schedule::OnDriver<2>, schedule::Ring<3>>,
                     schedule::Stage<AccumulateNorm4, schedule::OnWorkers<3>>>>;
 
@@ -757,11 +758,11 @@ struct UpscalingArguments {
 };
 
 template <int kChannels, int kRowBlocks>
-struct UpscalingInput : fp16_tile::Buffer<kRowBlocks * kChannels / 32> {};
+struct UpscalingInput : fp16::Buffer<kRowBlocks * kChannels / 32> {};
 template <int kChannels, int kRowBlocks>
-struct UpscalingOutput : fp16_tile::Buffer<kRowBlocks * kChannels / 32> {};
+struct UpscalingOutput : fp16::Buffer<kRowBlocks * kChannels / 32> {};
 template <int kInputChannels, int kOutputChannels, int kRowBlocks>
-struct UpscalingWeights : fp16_tile::Weights<kInputChannels / 32, 4 * kOutputChannels / 32> {
+struct UpscalingWeights : gemm_fp16::Weights<kInputChannels / 32, 4 * kOutputChannels / 32> {
     static const uint8_t * source(const UpscalingArguments & a) { return a.weights; }
 };
 
@@ -806,7 +807,7 @@ struct WriteUpscaled {
                     Vector<float> x[8];
                     size_t pixels[4];
                     for (int half = 0; half < 2; half++) {
-                        const VectorPair<_Float16> pair = fp16_tile::rows_of_lines(
+                        const VectorPair<_Float16> pair = fp16::rows_of_lines(
                             block_tiles[(2 * half) * kVectors + line], block_tiles[(2 * half + 1) * kVectors + line]);
                         for (int p = 0; p < 2; p++) {
                             const int k = 2 * half + p;
@@ -844,7 +845,7 @@ struct WriteUpscaled {
                                     pair[0][i] = x[k][i];
                                     pair[1][i] = x[k + 1][i];
                                 }
-                                layer_norm::normalize<2, kTiles>(pair, gamma, beta, kNorm2dEpsilon);
+                                vector_math::layer_norm<2, kTiles>(pair, gamma, beta, kNorm2dEpsilon);
                                 for (int i = 0; i < kTiles; i++) {
                                     x[k][i] = pair[0][i];
                                     x[k + 1][i] = pair[1][i];
@@ -865,7 +866,7 @@ using UpscalingSchedule = schedule::Pipeline<
     UpscalingArguments,
     schedule::Chain<
         schedule::Stage<GatherUpscaling<kInputChannels, kRowBlocks>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<fp16_tile::Matmul<UpscalingInput<kInputChannels, kRowBlocks>,
+        schedule::Stage<gemm_fp16::Matmul<UpscalingInput<kInputChannels, kRowBlocks>,
                                           UpscalingWeights<kInputChannels, kOutputChannels, kRowBlocks>,
                                           UpscalingOutput<4 * kOutputChannels, kRowBlocks>, kRowBlocks>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
@@ -905,7 +906,7 @@ void normalize_tokens(DecoderRun & run, const float * gamma, const float * beta)
         Vector<float> x[1][kHidden / 32];
         Vector<float> * row = hvx::vectors(t.queries + r * kHidden);
         for (int i = 0; i < kHidden / 32; i++) x[0][i] = row[i];
-        layer_norm::normalize<1, kHidden / 32>(x, hvx::vectors(gamma), hvx::vectors(beta), kNormEpsilon);
+        vector_math::layer_norm<1, kHidden / 32>(x, hvx::vectors(gamma), hvx::vectors(beta), kNormEpsilon);
         for (int i = 0; i < kHidden / 32; i++) row[i] = x[0][i];
     }
 }
@@ -918,18 +919,18 @@ void token_keys(const DecoderRun & run, const _Float16 * keys, const _Float16 * 
         Vector<_Float16> * key = run.frame.get<TokenKeys>() + head * kVectors;
         token_rows<kDimensions, kWidth>(keys, count, head, rows);
         for (int line = 0; line < 16; line++) {
-            key[line] = fp16_tile::lines_of_rows(hvx::reinterpret<_Float16>(rows[2 * line]),
-                                                 hvx::reinterpret<_Float16>(rows[2 * line + 1]))
+            key[line] = fp16::lines_of_rows(hvx::reinterpret<_Float16>(rows[2 * line]),
+                                            hvx::reinterpret<_Float16>(rows[2 * line + 1]))
                             .low();
         }
         token_rows<kDimensions, kWidth>(values, count, head, rows);
         Vector<_Float16> tile[16];
         for (int line = 0; line < 16; line++) {
-            tile[line] = fp16_tile::lines_of_rows(hvx::reinterpret<_Float16>(rows[2 * line]),
-                                                  hvx::reinterpret<_Float16>(rows[2 * line + 1]))
+            tile[line] = fp16::lines_of_rows(hvx::reinterpret<_Float16>(rows[2 * line]),
+                                             hvx::reinterpret<_Float16>(rows[2 * line + 1]))
                              .low();
         }
-        fp16_tile::transpose_tile(tile, run.frame.get<TokenValues>() + head * kVectors);
+        fp16::transpose_tile(tile, run.frame.get<TokenValues>() + head * kVectors);
     }
 }
 

@@ -2,13 +2,13 @@
 
 #include <cstdint>
 
-#include "dsp/models/shared/vision_transformer.h"
+#include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
 
 // Attention over a vision_transformer::Workspace's tiles (the attention layout's Q^T / K / V^T) and a KV cache in the
 // same layouts: query segments (tile-aligned layout rows) against key ranges, each range from the block's tiles or the
-// cache, tile-aligned; kernels/attention.h on the runs of the ranges, in passes of a bounded number of key blocks
+// cache, tile-aligned; primitives/attention.h on the runs of the ranges, in passes of a bounded number of key blocks
 // merged in f32 (w->attention_state). The output rows (fp16, the layout's) into
 // w->attention_output, times a factor per segment and head and an elementwise gate per row and column, if given.
 namespace benzene::models::segment_attention {

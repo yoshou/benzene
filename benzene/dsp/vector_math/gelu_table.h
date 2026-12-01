@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "dsp/hvx/vector.h"
@@ -13,6 +14,7 @@ namespace benzene::vector_math {
 // offset bits(x) << 1 (the shift drops the sign).
 constexpr int kGeluTableEntries = 32768;
 constexpr int kGeluTableVectors = kGeluTableEntries / 64;
+constexpr size_t kGeluTableBytes = static_cast<size_t>(kGeluTableEntries) * sizeof(_Float16);
 
 enum class GeluForm : uint8_t { kErf, kTanh };
 
@@ -40,6 +42,30 @@ inline runtime::HeapArray<Vector<_Float16>> build_gelu_table(GeluForm form) {
         table[vector] = to_float16(low, high);
     }
     return table;
+}
+
+// The table of `form` into VTCM at `destination`, from a copy built once per session in `kept`.
+inline bool place_gelu_table(runtime::HeapArray<Vector<_Float16>> & kept, void * destination,
+                             GeluForm form = GeluForm::kErf) {
+    if (!kept) kept = build_gelu_table(form);
+    if (!kept) return false;
+    auto * table = static_cast<Vector<_Float16> *>(destination);
+    for (int v = 0; v < kGeluTableVectors; v++) table[v] = kept[v];
+    return true;
+}
+
+// T(|x|) of the 64 values x into `destination` (VTCM), asynchronously: GELU(x) = what it holds + max(x, 0).
+[[gnu::always_inline]] inline void gather_gelu_table(const _Float16 * table, Vector<_Float16> x,
+                                                     Vector<_Float16> * destination) {
+    gather_halfwords(destination, reinterpret_cast<uint32_t>(table), static_cast<int32_t>(kGeluTableBytes - 1),
+                     reinterpret<int16_t>(x) << 1);
+}
+
+// GELU of the 64 values x into `destination` (VTCM).
+[[gnu::always_inline]] inline void gelu_from_table(const _Float16 * table, Vector<_Float16> x,
+                                                   Vector<_Float16> * destination) {
+    gather_gelu_table(table, x, destination);
+    *destination = *destination + max(x, Vector<_Float16>::zero());
 }
 
 }  // namespace benzene::vector_math

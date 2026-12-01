@@ -7,14 +7,15 @@
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/vector.h"
 #include "dsp/kernels/depthwise_int8.h"
+#include "dsp/kernels/int8_maps.h"
+#include "dsp/models/layer_weights.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
-#include "dsp/models/shared/int8_maps.h"
-#include "dsp/models/shared/layer_weights.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/vector_math/bilinear.h"
 #include "dsp/vector_math/functions.h"
 #include "benzene/protocol.h"
 
@@ -26,11 +27,12 @@ namespace refine_stat = protocol::romav2::refine_stat;
 namespace convolution_part = protocol::romav2::convolution_part;
 namespace depthwise_part = protocol::romav2::depthwise_part;
 namespace refiner_part = protocol::romav2::refiner_part;
+namespace int8_maps = kernels::int8_maps;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
-using int8_maps::BilinearTap;
 using int8_maps::LayerOf;
+using vector_math::BilinearTap;
 
 constexpr int kScales[rv::kRefinerScales] = {4, 2, 1};
 constexpr int kStateValues = 8;  // per pixel: the warp (x, y), the confidence (4), two zeros
@@ -104,10 +106,10 @@ runtime::Status allocate_refine(RefineMemory * m, int pixels, int height, int wi
     return {};
 }
 
-// ---- the warp and confidence to a scale (states [pixels][kStateValues]): bilinear, align_corners False (int8_maps::
-// bilinear_taps), columns first: t = f32(f32(l0 x0) + f32(l1 x1)), then rows the same on t. At twice the columns
-// the interior pixels go by vectors of four: output pixels 4 j .. 4 j + 3 take the inputs 2 j - 1, 2 j, 2 j, 2 j + 1
-// with l0 = 1/4, 3/4, 1/4, 3/4 and 2 j, 2 j + 1, 2 j + 1, 2 j + 2 with l1 = 3/4, 1/4, 3/4, 1/4.
+// ---- the warp and confidence to a scale (states [pixels][kStateValues]): bilinear, align_corners False
+// (vector_math::bilinear_taps), columns first: t = f32(f32(l0 x0) + f32(l1 x1)), then rows the same on t. At twice the
+// columns the interior pixels go by vectors of four: output pixels 4 j .. 4 j + 3 take the inputs 2 j - 1, 2 j, 2 j,
+// 2 j + 1 with l0 = 1/4, 3/4, 1/4, 3/4 and 2 j, 2 j + 1, 2 j + 1, 2 j + 2 with l1 = 3/4, 1/4, 3/4, 1/4.
 
 struct ResampleJob {
     const float * input;
@@ -191,8 +193,8 @@ void resample_row(void * context, int y, int) {
 
 runtime::Status resample_states(runtime::Session & session, RefineMemory * m, const float * input, int input_height,
                                 int input_width, float * output, int height, int width) {
-    int8_maps::bilinear_taps(input_width, width, m->taps.get());
-    int8_maps::bilinear_taps(input_height, height, m->taps.get() + width);
+    vector_math::bilinear_taps(input_width, width, m->taps.get());
+    vector_math::bilinear_taps(input_height, height, m->taps.get() + width);
     ResampleJob job{input,
                     input_width,
                     output,

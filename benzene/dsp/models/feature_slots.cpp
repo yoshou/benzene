@@ -1,4 +1,4 @@
-#include "dsp/models/shared/feature_slots.h"
+#include "dsp/models/feature_slots.h"
 
 #include "benzene/protocol.h"
 

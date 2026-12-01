@@ -6,8 +6,8 @@
 
 #include "dsp/models/horizonstream/horizonstream.h"
 #include "dsp/models/horizonstream/state.h"
-#include "dsp/models/shared/camera_head.h"
-#include "dsp/models/shared/dpt_head.h"
+#include "dsp/models/modules/camera_head.h"
+#include "dsp/models/modules/dpt_head.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "benzene/protocol.h"
