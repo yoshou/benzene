@@ -146,7 +146,6 @@ struct WindowArguments {
     const uint8_t * shortcut;  // pooling blocks: the shortcut projection, pooled into shortcut_rows
     _Float16 * shortcut_rows;  // [output tokens][kOutputChannels]
     _Float16 * chunks;         // split pipelines: per window and head its input chunk
-    int first_chunk;           // split pipelines: of this run's unit 0
     _Float16 * attended;       // O rows [output tokens][heads][kHeadStride]
 };
 
@@ -376,7 +375,7 @@ struct LoadChunk {
 
     static void run(const WindowArguments & a, schedule::Unit unit, schedule::Out<InputChunks<B, 1>> chunk) {
         const Vector<_Float16> * source =
-            hvx::vectors(a.chunks) + static_cast<size_t>(a.first_chunk + unit.index) * B::kInputChunk * kVectors;
+            hvx::vectors(a.chunks) + static_cast<size_t>(unit.index) * B::kInputChunk * kVectors;
         for (int i = 0; i < B::kInputChunk * kVectors; i++) chunk.data[i] = source[i];
     }
 };
@@ -470,7 +469,7 @@ struct WriteAttended {
 
     static void run(const WindowArguments & a, schedule::Unit unit, schedule::In<OutputChunks<B, kChunks>> outputs) {
         for (int chunk = 0; chunk < kChunks; chunk++) {
-            const int index = kSplit ? a.first_chunk + unit.index : unit.index * kChunks + chunk;
+            const int index = kSplit ? unit.index : unit.index * kChunks + chunk;
             const int window = index / B::kHeads;
             const int head = index % B::kHeads;
             for (int block = 0; block < B::kQueryBlocks; block++) {
@@ -686,8 +685,7 @@ struct MlpArguments {
     const uint8_t * projection;
     const uint8_t * fc1;
     const uint8_t * fc2;
-    const _Float16 * gelu_table;  // VTCM
-    _Float16 * hidden;            // the split MLP's GELU rows [tokens][4 kOutputChannels]
+    _Float16 * hidden;  // the split MLP's GELU rows [tokens][4 kOutputChannels]
 };
 
 template <class B, int kRowBlocks>
@@ -782,10 +780,10 @@ template <class B, int kRowBlocks>
 struct Activate {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const MlpArguments & a, schedule::In<HiddenTiles<B, kRowBlocks>> hidden,
-                    schedule::Out<ActivatedTiles<B, kRowBlocks>> activated) {
+    static void run(schedule::In<HiddenTiles<B, kRowBlocks>> hidden,
+                    schedule::Out<ActivatedTiles<B, kRowBlocks>> activated, schedule::Held<gelu::Table> table) {
         for (size_t i = 0; i < HiddenTiles<B, kRowBlocks>::kCount; i++) {
-            gelu::apply(a.gelu_table, hidden.data[i], activated.data + i);
+            gelu::apply(table.data, hidden.data[i], activated.data + i);
         }
     }
 };
@@ -1104,11 +1102,11 @@ void make_strips(void * context, int y, int) {
     }
 }
 
+// The encoder's runs in a frame of the GELU table.
 struct EncoderRun {
-    runtime::Session session;  // the VTCM below the GELU table
+    schedule::Frame<gelu::Table> & frame;
     Workspace & w;
     const float * positions;  // [256 * 256][96]
-    const _Float16 * gelu_table;
     int32_t * statistics;
 };
 
@@ -1139,22 +1137,21 @@ WindowArguments window_arguments(EncoderRun & run, const LayerWeights & weights,
     return a;
 }
 
+// The work of a unit: of the fused window blocks B::kWindows / kFusedUnits windows, of the MLPs
+// B::kOutputTokens / 32 / kMlpUnits row blocks (at least one).
+constexpr int kFusedUnits = 128;
+constexpr int kMlpUnits = 128;
+
 template <class B, Input kInput>
 runtime::Status run_attention(EncoderRun & run, const LayerWeights & weights, int index) {
     const WindowArguments a = window_arguments<B, kInput>(run, weights, index);
     if constexpr (B::kWindows >= 1024) {
-        constexpr int kWindowsPerUnit = B::kWindows / schedule::kMaximumUnits;
-        return FusedWindowSchedule<B, kInput, kWindowsPerUnit>::run(run.session, a, schedule::kMaximumUnits);
+        constexpr int kWindowsPerUnit = B::kWindows / kFusedUnits;
+        return FusedWindowSchedule<B, kInput, kWindowsPerUnit>::run(run.frame, a, kFusedUnits);
     } else {
-        runtime::Status status = WindowQkvSchedule<B, kInput>::run(run.session, a, B::kWindows);
-        constexpr int kUnits = B::kWindows * B::kHeads;
-        for (int first = 0; status && first < kUnits; first += schedule::kMaximumUnits) {
-            WindowArguments part = a;
-            part.first_chunk = first;
-            const int units = kUnits - first < schedule::kMaximumUnits ? kUnits - first : schedule::kMaximumUnits;
-            status = WindowAttentionSchedule<B>::run(run.session, part, units);
-        }
-        return status;
+        const runtime::Status status = WindowQkvSchedule<B, kInput>::run(run.frame, a, B::kWindows);
+        if (!status) return status;
+        return WindowAttentionSchedule<B>::run(run.frame, a, B::kWindows * B::kHeads);
     }
 }
 
@@ -1170,11 +1167,11 @@ runtime::Status run_global_attention(EncoderRun & run, const LayerWeights & weig
     a.keys = w.keys.get();
     a.values = w.values.get();
     a.attended = w.attended.get();
-    runtime::Status status = GlobalQkvSchedule<B>::run(run.session, a, B::kKeyBlocks);
+    runtime::Status status = GlobalQkvSchedule<B>::run(run.frame, a, B::kKeyBlocks);
     runtime::flush_data_cache();  // the K / V^T streams' DMA bypasses the caches
     for (int head = 0; status && head < B::kHeads; head++) {
         a.head = head;
-        status = GlobalAttentionSchedule<B>::run(run.session, a, B::kKeyBlocks);
+        status = GlobalAttentionSchedule<B>::run(run.frame, a, B::kKeyBlocks);
     }
     return status;
 }
@@ -1190,16 +1187,14 @@ runtime::Status run_mlp(EncoderRun & run, const LayerWeights & weights, int inde
     a.projection = weights.part<uint8_t>(block_part::kOutput);
     a.fc1 = weights.part<uint8_t>(block_part::kFc1);
     a.fc2 = weights.part<uint8_t>(block_part::kFc2);
-    a.gelu_table = run.gelu_table;
     a.hidden = run.w.hidden.get();
     if constexpr (B::kOutputChannels == 768) {
-        const runtime::Status status = MlpUpSchedule<B>::run(run.session, a, B::kOutputTokens / 32);
+        const runtime::Status status = MlpUpSchedule<B>::run(run.frame, a, B::kOutputTokens / 32);
         if (!status) return status;
-        return MlpDownSchedule<B>::run(run.session, a, B::kOutputTokens / 32);
+        return MlpDownSchedule<B>::run(run.frame, a, B::kOutputTokens / 32);
     } else {
-        constexpr int kRowBlocks =
-            B::kOutputTokens / 32 / schedule::kMaximumUnits > 0 ? B::kOutputTokens / 32 / schedule::kMaximumUnits : 1;
-        return MlpSchedule<B, kRowBlocks, kResidual32>::run(run.session, a, B::kOutputTokens / 32 / kRowBlocks);
+        constexpr int kRowBlocks = B::kOutputTokens / 32 / kMlpUnits > 0 ? B::kOutputTokens / 32 / kMlpUnits : 1;
+        return MlpSchedule<B, kRowBlocks, kResidual32>::run(run.frame, a, B::kOutputTokens / 32 / kRowBlocks);
     }
 }
 
@@ -1243,18 +1238,18 @@ runtime::Status run_neck(EncoderRun & run, const LayerWeights & encoder, FrameFe
     a.input = w.stages[0].get();
     a.weights = stream(encoder_part::kFeatS0);
     a.output = features.feat_s0.get();
-    runtime::Status status = RowsSchedule<96, kFeatS0Channels, 16>::run(run.session, a, kPatchTokens / 512);
+    runtime::Status status = RowsSchedule<96, kFeatS0Channels, 16>::run(run.frame, a, kPatchTokens / 512);
     if (status) {
         a.input = w.stages[1].get();
         a.weights = stream(encoder_part::kFeatS1);
         a.output = features.feat_s1.get();
-        status = RowsSchedule<192, kFeatS1Channels, 4>::run(run.session, a, 128 * 128 / 128);
+        status = RowsSchedule<192, kFeatS1Channels, 4>::run(run.frame, a, 128 * 128 / 128);
     }
     if (status) {
         a.input = w.stages[3].get();
         a.weights = stream(encoder_part::kLateral3);
         a.output = w.lateral3.get();
-        status = RowsSchedule<768, kHidden, 1>::run(run.session, a, 32 * 32 / 32);
+        status = RowsSchedule<768, kHidden, 1>::run(run.frame, a, 32 * 32 / 32);
     }
     if (status) {
         a.input = w.stages[2].get();
@@ -1262,7 +1257,7 @@ runtime::Status run_neck(EncoderRun & run, const LayerWeights & encoder, FrameFe
         a.output = features.embedding_f16.get();
         a.output32 = features.embedding.get();
         a.lateral = w.lateral3.get();
-        status = RowsSchedule<384, kHidden, 1, GatherRows<384, 1>, WriteTopDown>::run(run.session, a, kTokens / 32);
+        status = RowsSchedule<384, kHidden, 1, GatherRows<384, 1>, WriteTopDown>::run(run.frame, a, kTokens / 32);
     }
     return status;
 }
@@ -1307,14 +1302,15 @@ runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoder
     features->valid = false;
     runtime::Status status = prepare_workspace(w);
     if (status) status = allocate_features(features);
-    uint8_t * table = session.vtcm() + session.vtcm_bytes() - gelu::kTableBytes;
-    if (status && !gelu::place_table(w->gelu_table, table)) status = std::unexpected(runtime::Error::kNoMemory);
+    schedule::Frame<gelu::Table> frame(session);
+    if (status) status = frame.status();
+    if (status && !gelu::place_table(w->gelu_table, frame.get<gelu::Table>())) {
+        status = std::unexpected(runtime::Error::kNoMemory);
+    }
     timer.lap(encoder_stat::kWorkspaceMicroseconds);
     if (!status) return status;
 
-    EncoderRun run{session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - gelu::kTableBytes)), *w,
-                   encoder->part<float>(encoder_part::kPositions), reinterpret_cast<const _Float16 *>(table),
-                   arguments.statistics};
+    EncoderRun run{frame, *w, encoder->part<float>(encoder_part::kPositions), arguments.statistics};
 
     runtime::invalidate_host_input(arguments.image, static_cast<size_t>(kImageSize) * kImageSize * 3);
     StripJob strip_job{arguments.image, encoder->part<_Float16>(encoder_part::kPixelValues), w->strips.get()};
@@ -1324,7 +1320,7 @@ runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoder
         stem.input = w->strips.get();
         stem.weights = encoder->part<uint8_t>(encoder_part::kPatchEmbedding);
         stem.output = w->patches.get();
-        status = RowsSchedule<kHieraPatchKernel * kHieraPatchStrip, 96, 16, GatherStrips<16>>::run(run.session, stem,
+        status = RowsSchedule<kHieraPatchKernel * kHieraPatchStrip, 96, 16, GatherStrips<16>>::run(run.frame, stem,
                                                                                                    kPatchTokens / 512);
     }
     if (!status) return status;

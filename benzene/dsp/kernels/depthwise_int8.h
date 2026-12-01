@@ -29,7 +29,7 @@ using hvx::VectorPair;
 constexpr int kTaps = 25;
 constexpr int kMaximumRowBytes = 72 << 10;  // (width + 8) * channels
 
-// A layer's parts (python/benzene/models/loma/export_hexmodel.py depthwise_tensor).
+// A layer's parts.
 struct Layer {
     const int8_t * weights;  // [kTaps][C]
     const int32_t * initial;
@@ -57,14 +57,19 @@ struct Arguments {
     const uint8_t * input;
     int height;
     int width;
-    int input_stride;  // bytes from one input pixel to the next (kC for kC < 128)
-    const Prepared<kC> * prepared;
-    uint8_t * output;  // [height][width][kC]
-    fetch::Lanes * lanes;
-    uint8_t * pool;  // VTCM: the lanes' slots (BandMemory in the three of a lane)
-    size_t slot_bytes;
+    int input_stride;   // bytes from one input pixel to the next (kC for kC < 128)
+    uint8_t * output;   // [height][width][kC]
+    size_t slot_bytes;  // of a lane's three slots (BandMemory in them)
     int bands;
-    int first_unit;
+};
+
+// The layer's prepared weights in VTCM (a frame's region), and a band's VTCM (the thread's lane slots).
+template <int kC>
+struct PreparedRegion : schedule::Region<Prepared<kC>, 1> {};
+
+template <int kC>
+struct BandSlots : schedule::Staging<uint8_t> {
+    static size_t count(const Arguments<kC> & a) { return 3 * a.slot_bytes; }
 };
 
 template <int kC>
@@ -149,9 +154,8 @@ struct Band {
     }
 
     // The group of rows first_row .. + 3 from the staging (a row outside the map: the padding codes).
-    static void build(const Arguments<kC> & a, const uint8_t * staging, size_t row_bytes, int first_row,
-                      Vector<uint8_t> * group) {
-        const Prepared<kC> & p = *a.prepared;
+    static void build(const Arguments<kC> & a, const Prepared<kC> & p, const uint8_t * staging, size_t row_bytes,
+                      int first_row, Vector<uint8_t> * group) {
         const int width = a.width;
         const uint8_t * rows[4];
         size_t steps[4];
@@ -256,9 +260,8 @@ struct Band {
     }
 
     // Output row y (phase j) from groups A and B.
-    static void convolve_row(const Arguments<kC> & a, const Vector<uint8_t> * group_a, const Vector<uint8_t> * group_b,
-                             int y, int j, Vector<uint8_t> * scratch) {
-        const Prepared<kC> & p = *a.prepared;
+    static void convolve_row(const Arguments<kC> & a, const Prepared<kC> & p, const Vector<uint8_t> * group_a,
+                             const Vector<uint8_t> * group_b, int y, int j, Vector<uint8_t> * scratch) {
         const int width = a.width;
         const int spans = (width + 3) / 4;
         uint8_t * out = a.output + static_cast<size_t>(y) * width * kC;
@@ -301,14 +304,16 @@ struct Band {
         if constexpr (kChunks<kC> > 1) write_pixels(scratch, spans, width, out);
     }
 
-    static void run(const Arguments<kC> & a, schedule::Unit unit) {
+    static void run(const Arguments<kC> & a, schedule::Unit unit, schedule::Held<PreparedRegion<kC>> prepared,
+                    schedule::Local<fetch::Ring> lane_ring, schedule::Local<BandSlots<kC>> slots) {
         const int blocks = (a.height + 3) / 4;
-        const int band = a.first_unit + unit.index;
+        const int band = unit.index;
         const int first = blocks * band / a.bands;
         const int end = blocks * (band + 1) / a.bands;
         if (first >= end) return;
+        const Prepared<kC> & p = *prepared.data;
         const BandMemory m = band_memory<kC>(a.width);
-        fetch::Lane lane(*a.lanes, a.pool, a.slot_bytes, runtime::DmaBypass::kDestination);
+        fetch::Lane lane(*lane_ring.data, slots.data, a.slot_bytes, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
         uint8_t * memory = lane.slot(0);
         Vector<uint8_t> * groups[2] = {hvx::vectors(memory), hvx::vectors(memory + m.group_bytes)};
@@ -316,18 +321,18 @@ struct Band {
         Vector<uint8_t> * scratch = hvx::vectors(memory + 2 * m.group_bytes + 8 * m.row_bytes);
 
         for (int i = stage(a, ring, stagings[0], m.row_bytes, 4 * first - 2); i > 0; i--) ring.pop();
-        build(a, stagings[0], m.row_bytes, 4 * first - 2, groups[0]);
+        build(a, p, stagings[0], m.row_bytes, 4 * first - 2, groups[0]);
         int queued = stage(a, ring, stagings[1], m.row_bytes, 4 * first + 2);
         int next = 1;
         for (int block = first; block < end; block++) {
             const int y0 = 4 * block;
             const int b = (block - first + 1) % 2;
             for (; queued > 0; queued--) ring.pop();
-            build(a, stagings[next], m.row_bytes, y0 + 2, groups[b]);
+            build(a, p, stagings[next], m.row_bytes, y0 + 2, groups[b]);
             next = 1 - next;
             if (block + 1 < end) queued = stage(a, ring, stagings[next], m.row_bytes, y0 + 6);
             for (int j = 0; j < 4 && y0 + j < a.height; j++)
-                convolve_row(a, groups[1 - b], groups[b], y0 + j, j, scratch);
+                convolve_row(a, p, groups[1 - b], groups[b], y0 + j, j, scratch);
         }
     }
 
@@ -370,8 +375,7 @@ template <int kC>
 using Schedule = schedule::Pipeline<Arguments<kC>, schedule::Chain<schedule::Stage<Band<kC>, schedule::OnWorkers<0>>>>;
 
 // The layer on the map (input_stride bytes per pixel, the first kC channels) into output [height][width][kC]: its
-// weights prepared into `prepared` (the caller's) and copied into VTCM, then a band per lane, the lanes' VTCM at the
-// top of the session's, the copy below them.
+// weights prepared into `prepared` (the caller's) and copied into a frame's region, then a band per lane.
 template <int kC>
 runtime::Status run(runtime::Session & session, const Layer & layer, const uint8_t * input, int height, int width,
                     int input_stride, uint8_t * output, Prepared<kC> * prepared) {
@@ -379,22 +383,18 @@ runtime::Status run(runtime::Session & session, const Layer & layer, const uint8
     if ((kC < 128 && input_stride != kC) || static_cast<size_t>(width + 8) * kC > kMaximumRowBytes) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
-    fetch::Lanes * lanes = session.state<fetch::Lanes>();
     const size_t slot_bytes = (band_memory<kC>(width).bytes() + 3 * 128 - 1) / (3 * 128) * 128;
     constexpr size_t kPreparedBytes = (sizeof(Prepared<kC>) + 127) / 128 * 128;
-    const size_t reserved = fetch::pool_bytes(slot_bytes) + kPreparedBytes;
-    if (lanes == nullptr || reserved > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
+    schedule::Frame<PreparedRegion<kC>> frame(session);
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
     prepare<kC>(layer, prepared);
-    uint8_t * pool = session.vtcm() + session.vtcm_bytes() - fetch::pool_bytes(slot_bytes);
-    auto * resident = reinterpret_cast<Prepared<kC> *>(pool - kPreparedBytes);
     const auto * from = reinterpret_cast<const Vector<uint8_t> *>(prepared);
-    auto * to = reinterpret_cast<Vector<uint8_t> *>(resident);
+    auto * to = reinterpret_cast<Vector<uint8_t> *>(frame.template get<PreparedRegion<kC>>());
     for (size_t v = 0; v < kPreparedBytes / 128; v++) to[v] = from[v];
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - reserved));
     const int blocks = (height + 3) / 4;
     const int bands = blocks < fetch::kLanes ? blocks : fetch::kLanes;
-    const Arguments<kC> a{input, height, width, input_stride, resident, output, lanes, pool, slot_bytes, bands, 0};
-    return Schedule<kC>::run(below, a, bands);
+    const Arguments<kC> a{input, height, width, input_stride, output, slot_bytes, bands};
+    return Schedule<kC>::run(frame, a, bands);
 }
 
 }  // namespace benzene::kernels::depthwise_int8

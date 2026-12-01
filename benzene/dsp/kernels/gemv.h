@@ -83,10 +83,13 @@ struct Arguments {
     Row row;
     Codes * codes;
     int blocks_per_unit;
-    fetch::Lanes * lanes;
-    uint8_t * pool;  // VTCM: the lanes' slots
-    size_t slot_bytes;
+    size_t slot_bytes;  // of the lanes' slots
     Output out;
+};
+
+// A unit's lane slots (the thread's, VTCM).
+struct ColumnSlots : schedule::Staging<uint8_t> {
+    static size_t count(const Arguments & a) { return kSlots * a.slot_bytes; }
 };
 
 [[gnu::always_inline]] inline void write(const Output & out, int block, Vector<float> v) {
@@ -171,10 +174,11 @@ inline void await_codes(const Arguments & a, bool first) {
 struct Columns {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const Arguments & a, schedule::Unit unit) {
+    static void run(const Arguments & a, schedule::Unit unit, schedule::Local<fetch::Ring> ring,
+                    schedule::Local<ColumnSlots> slots) {
         const int first = unit.index * a.blocks_per_unit;
         const int end = first + a.blocks_per_unit < a.n / 32 ? first + a.blocks_per_unit : a.n / 32;
-        fetch::Lane lane(*a.lanes, a.pool, a.slot_bytes, runtime::DmaBypass::kBoth, kSlots);
+        fetch::Lane lane(*ring.data, slots.data, a.slot_bytes, runtime::DmaBypass::kBoth, kSlots);
         if (a.format == Format::kInt8) {
             int8_unit(a, unit.index == 0, first, end, lane);
         } else {
@@ -312,37 +316,19 @@ struct Columns {
 
 using Schedule = schedule::Pipeline<Arguments, schedule::Chain<schedule::Stage<Columns, schedule::OnWorkers<0>>>>;
 
-// y = the linear layer of x (the format's stream; column_scales for int8): the lanes' slots at the top of the session's
-// VTCM, then a unit per lane.
+// y = the linear layer of x (the format's stream; column_scales for int8): a unit per lane.
 inline runtime::Status run(runtime::Session & session, const runtime::Int8Scale * scales, Format format, int k, int n,
                            const uint8_t * weights, const float * column_scales, const Row & x, const Output & y) {
     if (k % 128 != 0 || n % 32 != 0 || k > kMostK) return std::unexpected(runtime::Error::kBadParameter);
     const size_t slot_bytes =
         format == Format::kInt8 || block_bytes(format, k) <= kPieceBytes ? kPieceBytes : block_bytes(format, k);
-    const size_t pool_bytes = fetch::pool_bytes(slot_bytes, kSlots);
-    fetch::Lanes * lanes = session.state<fetch::Lanes>();
     Codes * codes = session.state<Codes>();
-    if (lanes == nullptr || codes == nullptr || pool_bytes > session.vtcm_bytes()) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
+    if (codes == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     codes->ready.store(0, std::memory_order_relaxed);
     const int blocks = n / 32;
     const int per_unit = (blocks + fetch::kLanes - 1) / fetch::kLanes;
-    const Arguments a{format,
-                      k,
-                      n,
-                      weights,
-                      column_scales,
-                      scales,
-                      x,
-                      codes,
-                      per_unit,
-                      lanes,
-                      session.vtcm() + session.vtcm_bytes() - pool_bytes,
-                      slot_bytes,
-                      y};
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - pool_bytes));
-    return Schedule::run(below, a, (blocks + per_unit - 1) / per_unit);
+    const Arguments a{format, k, n, weights, column_scales, scales, x, codes, per_unit, slot_bytes, y};
+    return Schedule::run(session, a, (blocks + per_unit - 1) / per_unit);
 }
 
 }  // namespace benzene::kernels::gemv

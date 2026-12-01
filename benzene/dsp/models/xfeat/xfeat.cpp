@@ -1139,9 +1139,6 @@ struct ConvolutionArguments {
     float * rows;
     const float * multipliers;
     const float * biases;
-    int first_unit;
-    kernels::fetch::Lanes * lanes;  // set by the kernel (1x1 inputs by DMA)
-    uint8_t * pool;
 };
 
 template <int kChannels, int kTaps, int kStride, int kColumns, int kRowBlocks>
@@ -1151,7 +1148,6 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, kStride, kColumns, fals
     static int height(const Arguments & a) { return a.height; }
     static int width(const Arguments & a) { return a.width; }
     static Vector<uint8_t> padding(const Arguments & a, int) { return Vector<uint8_t>::splat(a.zero_point); }
-    static int first_unit(const Arguments & a) { return a.first_unit; }
     static const uint8_t * stream(const Arguments & a) { return a.weights; }
     static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
     static int map_stride(const Arguments &) { return kColumns; }
@@ -1167,16 +1163,15 @@ using Pointwise = Layer<64, 1, 1, 64, 1>;
 template <class L>
 runtime::Status codes(runtime::Session & session, const LayerWeights & model, int tensor, const uint8_t * input,
                       int height, int width, int zero_point, uint8_t * output) {
-    const ConvolutionArguments a{input,   height,  width, model.part<uint8_t>(tensor), zero_point, output, nullptr,
-                                 nullptr, nullptr, 0};
+    const ConvolutionArguments a{input,   height,  width,  model.part<uint8_t>(tensor), zero_point, output,
+                                 nullptr, nullptr, nullptr};
     return convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
 }
 
 template <class L>
 runtime::Status float_rows(runtime::Session & session, const LayerWeights & model, int tensor, const uint8_t * input,
                            int height, int width, float * rows) {
-    const ConvolutionArguments a{input,   height,  width, model.part<uint8_t>(tensor), 0, nullptr, rows,
-                                 nullptr, nullptr, 0};
+    const ConvolutionArguments a{input, height, width, model.part<uint8_t>(tensor), 0, nullptr, rows, nullptr, nullptr};
     return convolution_int8::run_rows<L>(session, a);
 }
 
@@ -1381,8 +1376,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                      maps[kHeadScratch],
                                      nullptr,
                                      workspace.keypoint_multipliers.get(),
-                                     workspace.keypoint_biases.get(),
-                                     0};
+                                     workspace.keypoint_biases.get()};
         status = convolution_int8::run_codes<Pointwise, convolution_int8::OverriddenCodes<Pointwise>>(session, a);
     }
     if (status)

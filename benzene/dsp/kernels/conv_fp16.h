@@ -6,7 +6,6 @@
 #include "dsp/hmx/instructions.h"
 #include "dsp/hvx/prefetch.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/fetch.h"
 #include "dsp/kernels/fp16_tile.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
@@ -17,8 +16,8 @@
 // pixels of the segment, shifted by the column's offset, zero outside the input), and each output row takes, per tap,
 // the tiles of its input row and kernel column. Flat (kFlat), per unit kRows blocks of 32 consecutive output pixels,
 // each with its own tiles per tap. Each tap's tiles go against the tap's weight tiles (the weight stream,
-// python/benzene/kernels/gemm_fp16.py, K tap-major), in VTCM in runs of column blocks: the driver's own DMA places a
-// run's during its first unit, which multiplies each column block as it arrives. The output tiles are written
+// python/benzene/kernels/gemm_fp16.py, K tap-major), resident in runs of column blocks (a pipeline run each, the
+// weights progressive: its first unit multiplies each column block as it arrives). The output tiles are written
 // back by the writer W: W::write(arguments, position, column, row, columns) of one output pixel's `columns` (64, or 32
 // for a last odd column block) columns from `column`, fp16.
 namespace benzene::kernels::conv_fp16 {
@@ -69,8 +68,8 @@ struct Shape {
                   kRunBlocks > 0);
 };
 
-// A run: units [first_unit, first_unit + units) against column blocks [first_block, first_block + blocks); strip u is
-// output rows (u / segments) kRows on of column segment u % segments.
+// A run: every unit against column blocks [first_block, first_block + blocks); strip u is output rows (u / segments)
+// kRows on of column segment u % segments.
 template <class S, class W>
 struct Run {
     Pixels input;
@@ -81,9 +80,6 @@ struct Run {
     typename W::Arguments out;
     int first_block;
     int blocks;
-    int first_unit;
-    uint8_t * weights;          // the run's column blocks (VTCM)
-    runtime::DmaRing * driver;  // places them (Multiply)
 };
 
 template <class S>
@@ -101,14 +97,13 @@ struct Position {
 // The unit's first output pixel.
 template <class S, class W>
 [[gnu::always_inline]] inline Position unit_origin(const Run<S, W> & r, int unit) {
-    const int index = r.first_unit + unit;
     if constexpr (S::kFlat) {
-        const int pixel = index * S::kRows * 32;
+        const int pixel = unit * S::kRows * 32;
         const int y = pixel / r.output_columns;
         return {pixel, y, pixel - y * r.output_columns};
     }
-    const int y = index / r.segments * S::kRows;
-    const int x = index % r.segments * 32;
+    const int y = unit / r.segments * S::kRows;
+    const int x = unit % r.segments * 32;
     return {y * r.output_columns + x, y, x};
 }
 
@@ -257,35 +252,36 @@ struct BuildTiles {
     }
 };
 
+// The run's column blocks of the weight stream: a transfer per block.
+template <class S, class W>
+struct RunWeights : schedule::Weights<static_cast<size_t>(S::kRunBlocks) * S::kColumnBlockBytes> {
+    static constexpr bool kProgressive = true;
+    static int transfers(const Run<S, W> & r) { return r.blocks; }
+    static schedule::Transfer transfer(const Run<S, W> & r, int block) {
+        constexpr uint32_t kBytes = static_cast<uint32_t>(S::kColumnBlockBytes);
+        return {static_cast<size_t>(block) * kBytes,
+                r.stream + (static_cast<size_t>(r.first_block) + block) * kBytes,
+                kBytes,
+                1,
+                kBytes,
+                kBytes};
+    }
+};
+
 // HMX: per output row of the unit and column block of the run, every tap's tile set times the tap's weight tiles.
 template <class S, class W>
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static constexpr int kAhead = runtime::DmaRing::kCapacity - 2;
-
     static void run(const Run<S, W> & r, schedule::Unit unit, schedule::In<Tiles<S>> tiles,
-                    schedule::Out<Outputs<S>> out) {
+                    schedule::Resident<RunWeights<S, W>> run_weights, schedule::Out<Outputs<S>> out) {
         hmx::clear_fp16_accumulator();
         constexpr int kPerLoad = hmx::tiles_per_load(S::kCTiles);
         const int blocks = r.blocks;
-        const bool placing = r.first_unit + unit.index == 0;
-        int pushed = 0;
-        const auto push_to = [&](int end) {
-            for (end = end < blocks ? end : blocks; pushed < end; pushed++) {
-                r.driver->push_contiguous(
-                    r.weights + static_cast<size_t>(pushed) * S::kColumnBlockBytes,
-                    r.stream + (static_cast<size_t>(r.first_block) + pushed) * S::kColumnBlockBytes,
-                    static_cast<uint32_t>(S::kColumnBlockBytes));
-            }
-        };
-        if (placing) {
-            r.driver->initialize_with_scalar_stores(runtime::DmaBypass::kBoth);
-            push_to(kAhead);
-        }
+        const bool placing = unit.index == 0;
         int rows = S::kRows;  // those with output pixels
         if constexpr (S::kFlat) {
-            const int first = (r.first_unit + unit.index) * 32 * S::kRows;
+            const int first = unit.index * 32 * S::kRows;
             const int left = (r.output_rows * r.output_columns - first + 31) / 32;
             rows = left < rows ? left : rows;
         } else {
@@ -294,11 +290,8 @@ struct Multiply {
         }
         for (int row = 0; row < rows; row++) {
             for (int column = 0; column < blocks; column++) {
-                if (placing && row == 0) {
-                    r.driver->pop();
-                    push_to(column + 1 + kAhead);
-                }
-                const uint8_t * weights = r.weights + column * S::kColumnBlockBytes;
+                if (placing && row == 0) run_weights.wait(column);
+                const uint8_t * weights = run_weights.data + column * S::kColumnBlockBytes;
                 for (int tap = 0; tap < S::kTaps; tap++) {
                     const int set =
                         S::kFlat ? row * S::kTaps + tap
@@ -367,8 +360,8 @@ using Schedule = schedule::Pipeline<
                     schedule::Stage<Multiply<S, W>, schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<WriteTiles<S, W>, schedule::OnWorkers<1>>>>;
 
-// The convolution of `input` into the output grid (output_rows x output_columns pixels): per run of column blocks the
-// strips in runs of at most kMaximumUnits.
+// The convolution of `input` into the output grid (output_rows x output_columns pixels): per run of column blocks every
+// strip.
 template <class S, class W>
 runtime::Status run(runtime::Session & session, const Pixels & input, int output_rows, int output_columns,
                     const uint8_t * stream, const typename W::Arguments & out) {
@@ -376,24 +369,10 @@ runtime::Status run(runtime::Session & session, const Pixels & input, int output
     const int segments = (output_columns + 31) / 32;
     const int units = S::kFlat ? (output_rows * output_columns + 32 * S::kRows - 1) / (32 * S::kRows)
                                : (output_rows + S::kRows - 1) / S::kRows * segments;
-    const int chunks = (units + schedule::kMaximumUnits - 1) / schedule::kMaximumUnits;
-    const int per_chunk = chunks > 0 ? (units + chunks - 1) / chunks : 0;
-    constexpr size_t kWeightBytes = static_cast<size_t>(S::kRunBlocks) * S::kColumnBlockBytes;
-    runtime::DmaRing * driver = fetch::driver_ring(session);
-    if (driver == nullptr || kWeightBytes > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    uint8_t * weights = session.vtcm() + session.vtcm_bytes() - kWeightBytes;
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - kWeightBytes));
     for (int first_block = 0; first_block < S::kN / 32; first_block += S::kRunBlocks) {
         const int blocks = S::kN / 32 - first_block < S::kRunBlocks ? S::kN / 32 - first_block : S::kRunBlocks;
-        for (int first = 0; first < units; first += per_chunk) {
-            const Run<S, W> r{input,       output_rows, output_columns, segments, stream, out,
-                              first_block, blocks,      first,          weights,  driver};
-            if (const runtime::Status status =
-                    Schedule<S, W>::run(below, r, units - first < per_chunk ? units - first : per_chunk);
-                !status) {
-                return status;
-            }
-        }
+        const Run<S, W> r{input, output_rows, output_columns, segments, stream, out, first_block, blocks};
+        if (const runtime::Status status = Schedule<S, W>::run(session, r, units); !status) return status;
     }
     return {};
 }

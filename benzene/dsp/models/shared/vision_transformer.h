@@ -4,7 +4,6 @@
 
 #include "dsp/hvx/vector.h"
 #include "dsp/models/shared/layer_weights.h"
-#include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/int8_scale_table.h"
 #include "dsp/runtime/session.h"
@@ -67,10 +66,6 @@ struct Workspace {
     int frame_first_tokens[kMaximumFrames];  // the frame segments of the frame layout
     int frame_token_counts[kMaximumFrames];
 };
-
-// The session's DMA ring of the calling thread (one per issuing thread; initialized once, so that a push links to its
-// last descriptor), or nullptr when out of memory.
-runtime::DmaRing * caller_ring(runtime::Session & session);
 
 // Buffers for `tokens` tokens and `rows` layout rows (rows >= both layouts' rows, a multiple of 32).
 runtime::Status allocate_workspace(Workspace * w, int tokens, int rows);

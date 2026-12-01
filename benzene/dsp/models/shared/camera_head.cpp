@@ -43,8 +43,8 @@ constexpr int kTrunkBlockReferences = protocol::blob_references(block_part::kCou
 constexpr int kBranchHidden = 1024;
 constexpr int kMaximumBlocks = kMaximumTokens / 32;  // the query / key blocks of a group
 constexpr size_t kTileHalfwords = 1024;
-constexpr size_t kAttentionStreamBytes = size_t{1} << 21;  // a run's resident K (V^T) tiles
-constexpr size_t kGatherVectors = 8;                       // per thread, VTCM
+constexpr size_t kGatherVectors = 8;  // per thread, VTCM
+struct GatherVectors : schedule::Region<Vector<_Float16>, kGatherVectors * runtime::kHvxThreads> {};
 
 template <size_t kVectors>
 using HalfTiles = schedule::Buffer<Vector<_Float16>, kVectors>;
@@ -241,20 +241,31 @@ runtime::Status prepare(runtime::Session & session, const Workspace * w, runtime
     return runtime::parallel_for(session, runtime::kHvxThreads, (w->tokens + 3) / 4, quad, const_cast<TileJob *>(&job));
 }
 
-// ---- attention within the groups: per head and group the K / V^T tiles (resident), per unit its queries' Q^T, the
-// scores, softmax and values (kernels/attention.h), the output rows (fp16)
+// ---- attention within the groups: per head its groups' K / V^T tiles (a segment of the frame's stream), per unit its
+// queries' Q^T, the scores, softmax and values (kernels/attention.h), the output rows (fp16)
 
 struct AttentionArguments {
     const Workspace * w;
     const float * qkv;  // [tokens][3 kHidden]
-    int first_head;     // of the run
-    int heads;
-    int first_unit;
 };
 
-inline size_t head_group(const AttentionArguments & a, int head, int group) {
-    return static_cast<size_t>(head - a.first_head) * a.w->groups + group;
-}
+// Per head its groups' K tiles [group][key block][2], then their V^T tiles [group][2][key block] (by DMA from DDR,
+// the caches flushed).
+struct HeadKeyValues : schedule::Stream {
+    using Source = Workspace;
+    static int transfers(const Source &, int) { return 2; }
+    static schedule::Transfer transfer(const Source & w, int head, int part) {
+        const size_t halfwords = static_cast<size_t>(w.groups) * w.key_blocks * kHeadTiles * kTileHalfwords;
+        const uint32_t bytes = static_cast<uint32_t>(halfwords * sizeof(_Float16));
+        return {static_cast<size_t>(part) * bytes,
+                (part == 0 ? w.key_tiles.get() : w.value_tiles.get()) + head * halfwords,
+                bytes,
+                1,
+                bytes,
+                bytes};
+    }
+    static int segment(const AttentionArguments & a, int unit) { return a.w->units[unit].head; }
+};
 
 struct AttentionLayout {
     using Arguments = AttentionArguments;
@@ -263,29 +274,13 @@ struct AttentionLayout {
     struct Scores : HalfTiles<static_cast<size_t>(kMaximumBlocks) * 16> {};
     struct Probabilities : HalfTiles<static_cast<size_t>(kMaximumBlocks + 1) * 16> {};
     struct Outputs : HalfTiles<static_cast<size_t>(kHeadTiles) * 16> {};
-    static uint32_t stream_bytes(const Arguments & a) {
-        return static_cast<uint32_t>(static_cast<size_t>(a.heads) * a.w->groups * a.w->key_blocks * kHeadTiles *
-                                     fp16_tile::kBytes);
+    using KeyValues = HeadKeyValues;
+    static size_t value_offset(const Arguments & a) {
+        return static_cast<size_t>(a.w->groups) * a.w->key_blocks * kHeadTiles * 16;
     }
-    struct KeyTiles : schedule::Weights<kAttentionStreamBytes> {
-        static const uint8_t * source(const Arguments & a) {
-            return reinterpret_cast<const uint8_t *>(a.w->key_tiles.get() + static_cast<size_t>(a.first_head) *
-                                                                                a.w->groups * a.w->key_blocks *
-                                                                                kHeadTiles * kTileHalfwords);
-        }
-        static uint32_t bytes(const Arguments & a) { return stream_bytes(a); }
-    };
-    struct ValueTiles : schedule::Weights<kAttentionStreamBytes> {
-        static const uint8_t * source(const Arguments & a) {
-            return reinterpret_cast<const uint8_t *>(a.w->value_tiles.get() + static_cast<size_t>(a.first_head) *
-                                                                                  a.w->groups * a.w->key_blocks *
-                                                                                  kHeadTiles * kTileHalfwords);
-        }
-        static uint32_t bytes(const Arguments & a) { return stream_bytes(a); }
-    };
     static attention::KeyRange keys(const Arguments & a, int unit) {
-        const AttentionUnit & u = a.w->units[a.first_unit + unit];
-        const size_t tiles = head_group(a, u.head, u.group) * a.w->key_blocks * kHeadTiles;
+        const AttentionUnit & u = a.w->units[unit];
+        const size_t tiles = static_cast<size_t>(u.group) * a.w->key_blocks * kHeadTiles;
         return {(u.keys + 31) / 32, u.keys, tiles, tiles};
     }
     static int value_stride(const Arguments & a) { return a.w->key_blocks; }
@@ -296,7 +291,7 @@ struct LoadQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const AttentionArguments & a, schedule::Unit unit, schedule::Out<AttentionLayout::Queries> out) {
-        const AttentionUnit & u = a.w->units[a.first_unit + unit.index];
+        const AttentionUnit & u = a.w->units[unit.index];
         for (int half = 0; half < 2; half++) {
             Words rows[32];
             for (int r = 0; r < 32; r++) {
@@ -319,7 +314,7 @@ struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const AttentionArguments & a, schedule::Unit unit, schedule::In<AttentionLayout::Outputs> in) {
-        const AttentionUnit & u = a.w->units[a.first_unit + unit.index];
+        const AttentionUnit & u = a.w->units[unit.index];
         for (int half = 0; half < 2; half++) {
             Words rows[32];
             attention::untranspose_rows(in.data + 2 * half * 16, in.data + (2 * half + 1) * 16, rows);
@@ -336,9 +331,9 @@ using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
     schedule::Chain<
         schedule::Stage<LoadQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::ResidentScores<AttentionLayout>, schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::StreamedScores<AttentionLayout>, schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<attention::Softmax<AttentionLayout>, schedule::OnWorkers<1>, schedule::Ring<3>>,
-        schedule::Stage<attention::ResidentValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<attention::StreamedValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<WriteRows, schedule::OnWorkers<2>>>>;
 
 struct KeyValueJob {
@@ -423,21 +418,14 @@ runtime::Status attend(runtime::Session & session, Workspace * w, const float * 
     runtime::Status status =
         runtime::parallel_for(session, runtime::kHvxThreads, kHeads * w->groups, key_value_tiles, &job);
     if (!status) return status;
-    runtime::flush_data_cache();  // the resident tiles come by DMA from DDR
+    runtime::flush_data_cache();  // the K / V^T tiles come by DMA from DDR
 
     const size_t head_bytes = static_cast<size_t>(w->groups) * w->key_blocks * kHeadTiles * fp16_tile::kBytes;
-    int heads = static_cast<int>(kAttentionStreamBytes / head_bytes);
-    const int units_per_head = (w->first_window_mask ? 2 : w->key_blocks) * w->groups;
-    if (heads * units_per_head > schedule::kMaximumUnits) heads = schedule::kMaximumUnits / units_per_head;
-    if (heads < 1) return std::unexpected(runtime::Error::kBadParameter);
-    heads = heads < kHeads ? heads : kHeads;
-    for (int first = 0; first < kHeads; first += heads) {
-        const int count = kHeads - first < heads ? kHeads - first : heads;
-        const AttentionArguments a{w, qkv, first, count, 0};
-        status = AttentionSchedule::run(session, a, attention_units(w, first, count));
-        if (!status) return status;
-    }
-    return {};
+    schedule::Frame<HeadKeyValues> frame(session, schedule::Slots<HeadKeyValues>{2, 2 * head_bytes});
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
+    frame.start<HeadKeyValues>(*w, kHeads);
+    const AttentionArguments a{w, qkv};
+    return AttentionSchedule::run(frame, a, attention_units(w, 0, kHeads));
 }
 
 // ---- the head
@@ -602,15 +590,16 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
     w.first_window_mask = a.first_window_mask;
     w.int8_scales = runtime::int8_scales(session);
 
-    // the GELU table and the threads' gather vectors at the top of VTCM, the pipelines below
-    constexpr size_t kReserved = gelu::kTableBytes + kGatherVectors * runtime::kHvxThreads * hvx::kVectorBytes;
+    // the GELU table and the threads' gather vectors in a frame, the pipelines below
+    schedule::Frame<gelu::Table, GatherVectors> frame(session);
     GeluState * gelu_state = session.state<GeluState>();
-    if (gelu_state == nullptr || session.vtcm_bytes() < kReserved) return std::unexpected(runtime::Error::kNoMemory);
-    uint8_t * reserved = session.vtcm() + session.vtcm_bytes() - kReserved;
-    if (!gelu::place_table(gelu_state->table, reserved)) return std::unexpected(runtime::Error::kNoMemory);
-    w.gelu_table = reinterpret_cast<const _Float16 *>(reserved);
-    w.gather_vectors = reinterpret_cast<Vector<_Float16> *>(reserved + gelu::kTableBytes);
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - kReserved));
+    if (gelu_state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
+    if (!gelu::place_table(gelu_state->table, frame.get<gelu::Table>())) {
+        return std::unexpected(runtime::Error::kNoMemory);
+    }
+    w.gelu_table = frame.get<gelu::Table>();
+    w.gather_vectors = frame.get<GatherVectors>();
 
     const auto rows = static_cast<size_t>(count);
     const size_t head_group_halfwords =
@@ -630,7 +619,7 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
         return std::unexpected(runtime::Error::kNoMemory);
     }
 
-    const runtime::Status ran = run_head(below, blocks, *head, w, a.tokens, a.pose);
+    const runtime::Status ran = run_head(frame.session(), blocks, *head, w, a.tokens, a.pose);
     if (!ran) return ran;
     timer.lap(camera_stat::kMicroseconds);
     return {};

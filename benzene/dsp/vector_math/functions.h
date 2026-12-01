@@ -223,8 +223,7 @@ BENZENE_VECTOR_FUNCTION void sum_to_all_lanes_batch(Vector<Lane> * values) {
     }
 }
 
-// 1 / sqrt(x) for normal x > 0 in every lane to about f32 precision: bit-trick seed 0x5f3759df and 3 Newton steps
-// (python/benzene/models/aliked_lightglue/device_model.py inverse_norm follows it).
+// 1 / sqrt(x) for normal x > 0 in every lane to about f32 precision: bit-trick seed 0x5f3759df and 3 Newton steps.
 BENZENE_VECTOR_FUNCTION Vector<float> precise_reciprocal_square_root(Vector<float> x) {
     Vector<float> y = reinterpret<float>(Vector<uint32_t>::splat(0x5f3759dfu) - (reinterpret<uint32_t>(x) >> 1));
     const Vector<float> half_x = x * 0.5f;
@@ -256,8 +255,8 @@ BENZENE_VECTOR_FUNCTION void precise_reciprocal_square_root_batch(Vector<float> 
     }
 }
 
-// The constants of a SELU requantization (python/benzene/models/aliked_lightglue/device_model.py selu_codes), per lane
-// (output channel) of a layer with pre-activation v = a S + B and output codes x = s (q - z):
+// The constants of a SELU requantization, per lane (output channel) of a layer with pre-activation v = a S + B and
+// output codes x = s (q - z):
 //   positive_scale   = S lambda / s
 //   positive_offset  = B lambda / s + z + 0.5
 //   exponent_scale   = S log2 e

@@ -56,6 +56,9 @@ class alignas(64) DmaRing {
 
     uint32_t depth() const { return pushed_ - popped_; }
 
+    // The sequence number of the next push (each push takes the next one).
+    uint32_t pushed() const { return pushed_; }
+
     // The caller keeps depth() < kCapacity.
     void push(void * destination, const void * source, uint32_t row_bytes, uint32_t rows, uint32_t destination_stride,
               uint32_t source_stride) {
@@ -105,12 +108,25 @@ class alignas(64) DmaRing {
         while (popped_ != pushed_) pop();
     }
 
-    // drain() by a stall of the thread until its DMA is idle: no polling beside the other threads.
-    void wait_idle() {
-        uint32_t state;
-        asm volatile("%0 = dmwait" : "=r"(state)::"memory");
-        (void)state;
-        popped_ = pushed_;
+    // Waits for the descriptors up to the one of sequence number `sequence` (pushed); those before it complete first.
+    void wait_through(uint32_t sequence) {
+        while (static_cast<int32_t>(popped_ - sequence) <= 0) pop();
+    }
+
+    // The same without waiting: false while the descriptor of `sequence` is in flight (those done are popped).
+    bool try_wait_through(uint32_t sequence) {
+        while (static_cast<int32_t>(popped_ - sequence) <= 0) {
+            if (!static_cast<volatile DmaDescriptor *>(&descriptors_[popped_ & (kCapacity - 1)])->done) {
+                // A stalled transfer (on a TLB miss, for one) resumes only when the issuing thread executes a DMA
+                // instruction: poll as pop() does, as done bits alone can wait forever.
+                uint32_t state;
+                asm volatile("%0 = dmpoll" : "=r"(state)::"memory");
+                (void)state;
+                return false;
+            }
+            popped_++;
+        }
+        return true;
     }
 
   private:

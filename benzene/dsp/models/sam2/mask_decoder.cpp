@@ -421,21 +421,22 @@ void make_mask(void * context, int item, int) {
 // ---- the image tokens' pipelines
 
 // The token-to-image attention's keys and values (8 heads of 16 dimensions, a tile of 32 with zeros) per head and key
-// block, then the image-to-token attention's: in VTCM above the pipelines.
+// block, then the image-to-token attention's (per head the tokens' one key block): regions of the decoder's frame.
 constexpr int kHeadDimensions = kInternal / kHeads;
 constexpr int kKeyBlocks = kTokens / 32;
 constexpr size_t kImageKeyTiles = static_cast<size_t>(kHeads) * kKeyBlocks;
-constexpr size_t kRegionTiles = 2 * kImageKeyTiles + 2 * kHeads;
-constexpr size_t kRegionBytes = kRegionTiles * fp16_tile::kBytes;
+struct ImageKeys : schedule::Region<Vector<_Float16>, kImageKeyTiles * kVectors> {};
+struct ImageValues : schedule::Region<Vector<_Float16>, kImageKeyTiles * kVectors> {};
+struct TokenKeys : schedule::Region<Vector<_Float16>, kHeads * kVectors> {};
+struct TokenValues : schedule::Region<Vector<_Float16>, kHeads * kVectors> {};
+using DecoderFrame = schedule::Frame<ImageKeys, ImageValues, TokenKeys, TokenValues>;
 
 struct ImageArguments {
     const _Float16 * keys_pe16;  // [kTokens][256]
     const _Float16 * keys16;
     const uint8_t * key_weights;    // keys_pe16 -> the token-to-image keys | (layers) the image-to-token queries
     const uint8_t * value_weights;  // keys16 -> the token-to-image values
-    Vector<_Float16> * key_tiles;   // VTCM: per head [key block]
-    Vector<_Float16> * value_tiles;
-    _Float16 * queries;  // per head and query block: its Q^T tile and the scores' output block
+    _Float16 * queries;             // per head and query block: its Q^T tile and the scores' output block
 };
 
 struct ImageInputA : fp16_tile::Buffer<kHidden / 32> {};
@@ -487,20 +488,19 @@ struct ArrangeImage {
     static constexpr int kKeyQueryTiles = kQueries ? 2 * kInternal / 32 : kInternal / 32;
 
     static void run(const ImageArguments & a, schedule::Unit unit, schedule::In<KeyQueryOutput<kKeyQueryTiles>> kq,
-                    schedule::In<ValueOutput> v) {
+                    schedule::In<ValueOutput> v, schedule::Held<ImageKeys> keys, schedule::Held<ImageValues> values) {
         const int block = unit.index;
         Vector<_Float16> transposed[16];
         for (int pair = 0; pair < kHeads / 2; pair++) {
             for (int which = 0; which < 2; which++) {
                 const int head = 2 * pair + which;
                 head_columns(kq.data + pair * kVectors, which,
-                             a.key_tiles + (static_cast<size_t>(head) * kKeyBlocks + block) * kVectors);
+                             keys.data + (static_cast<size_t>(head) * kKeyBlocks + block) * kVectors);
             }
             fp16_tile::transpose_tile(v.data + pair * kVectors, transposed);
             for (int which = 0; which < 2; which++) {
                 const int head = 2 * pair + which;
-                head_rows(transposed, which,
-                          a.value_tiles + (static_cast<size_t>(head) * kKeyBlocks + block) * kVectors);
+                head_rows(transposed, which, values.data + (static_cast<size_t>(head) * kKeyBlocks + block) * kVectors);
             }
             if constexpr (kQueries) {
                 fp16_tile::transpose_tile(kq.data + (kInternal / 32 + pair) * kVectors, transposed);
@@ -535,9 +535,7 @@ struct TokenArguments {
     _Float16 * outputs;
     int count;
     int keys;
-    const Vector<_Float16> * key_tiles;  // per head: its key blocks
-    const Vector<_Float16> * value_tiles;
-    int key_blocks;
+    int key_blocks;  // per head, in the regions of the keys and values (TokenLayout)
 };
 
 // Of the tokens' rows (`width` apart), the kDimensions values of `head` as 32 rows of words (zero past them).
@@ -554,19 +552,24 @@ inline void token_rows(const _Float16 * values, int count, int head, Words (&row
 }
 
 template <int kDimensions, int kWidth>
-struct TokenLayout {
-    using Arguments = TokenArguments;
-    static constexpr int kDTiles = 1;
+struct TokenBuffers {
     struct Queries : fp16_tile::Buffer<2> {};
     struct Scores : fp16_tile::Buffer<kKeyBlocks> {};
     struct Probabilities : fp16_tile::Buffer<kKeyBlocks + 1> {};
     struct Outputs : fp16_tile::Buffer<1> {};
+};
+
+// The keys and values in the frame's regions Keys and Values.
+template <int kDimensions, int kWidth, class Keys, class Values>
+struct TokenLayout : TokenBuffers<kDimensions, kWidth> {
+    using Arguments = TokenArguments;
+    static constexpr int kDTiles = 1;
     static attention::KeyRange keys(const Arguments & a, int unit) {
         const size_t first = static_cast<size_t>(unit) * a.key_blocks;
         return {(a.keys + 31) / 32, a.keys, first, first};
     }
-    static const Vector<_Float16> * key_tiles(const Arguments & a) { return a.key_tiles; }
-    static const Vector<_Float16> * value_tiles(const Arguments & a) { return a.value_tiles; }
+    using KeyTiles = Keys;
+    using ValueTiles = Values;
     static int value_stride(const Arguments & a) { return a.key_blocks; }
 };
 
@@ -575,7 +578,7 @@ struct TokenQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const TokenArguments & a, schedule::Unit unit,
-                    schedule::Out<typename TokenLayout<kDimensions, kWidth>::Queries> queries) {
+                    schedule::Out<typename TokenBuffers<kDimensions, kWidth>::Queries> queries) {
         Words rows[32];
         token_rows<kDimensions, kWidth>(a.queries, a.count, unit.index, rows);
         attention::transpose_rows(rows, queries.data, nullptr);
@@ -588,7 +591,7 @@ struct TokenOutputs {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const TokenArguments & a, schedule::Unit unit,
-                    schedule::In<typename TokenLayout<kDimensions, kWidth>::Outputs> outputs) {
+                    schedule::In<typename TokenBuffers<kDimensions, kWidth>::Outputs> outputs) {
         Words rows[32];
         attention::untranspose_rows(outputs.data, nullptr, rows);
         for (int r = 0; r < a.count; r++) {
@@ -602,24 +605,22 @@ struct TokenOutputs {
     }
 };
 
-template <int kDimensions, int kWidth>
+template <int kDimensions, int kWidth, class Keys, class Values>
 using TokenSchedule = schedule::Pipeline<
     TokenArguments,
     schedule::Chain<schedule::Stage<TokenQueries<kDimensions, kWidth>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::RegionScores<TokenLayout<kDimensions, kWidth>>, schedule::OnDriver<0>,
-                                    schedule::Ring<3>>,
-                    schedule::Stage<attention::Softmax<TokenLayout<kDimensions, kWidth>>, schedule::OnWorkers<1>,
-                                    schedule::Ring<3>>,
-                    schedule::Stage<attention::RegionValues<TokenLayout<kDimensions, kWidth>>, schedule::OnDriver<1>,
-                                    schedule::Ring<3>>,
+                    schedule::Stage<attention::HeldScores<TokenLayout<kDimensions, kWidth, Keys, Values>>,
+                                    schedule::OnDriver<0>, schedule::Ring<3>>,
+                    schedule::Stage<attention::Softmax<TokenLayout<kDimensions, kWidth, Keys, Values>>,
+                                    schedule::OnWorkers<1>, schedule::Ring<3>>,
+                    schedule::Stage<attention::HeldValues<TokenLayout<kDimensions, kWidth, Keys, Values>>,
+                                    schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<TokenOutputs<kDimensions, kWidth>, schedule::OnWorkers<2>>>>;
 
 // ---- the image-to-token attention (all heads per query block) with the output projection, the residual and norm4
 
 struct ImageToTokenArguments {
-    const _Float16 * queries;            // per head and query block: its Q^T tile and the scores' output block
-    const Vector<_Float16> * key_tiles;  // per head: the tokens' one key block
-    const Vector<_Float16> * value_tiles;
+    const _Float16 * queries;  // per head and query block: its Q^T tile and the scores' output block
     int keys;
     const uint8_t * output_weights;
     float * keys32;  // the image tokens fp32 [kTokens][256]: += the projection, then norm4 in place
@@ -655,11 +656,11 @@ struct CopyHeadQueries {
 struct HeadScoresOf {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const ImageToTokenArguments & a, schedule::In<HeadQueries> queries,
+    static void run(schedule::In<HeadQueries> queries, schedule::Held<TokenKeys> keys,
                     schedule::Out<HeadScores> scores) {
         hmx::clear_fp16_accumulator();
         for (int head = 0; head < kHeads; head++) {
-            attention::scores(a.key_tiles + head * kVectors, queries.data + head * 2 * kVectors, 1, 1,
+            attention::scores(keys.data + head * kVectors, queries.data + head * 2 * kVectors, 1, 1,
                               scores.data + head * kVectors);
         }
     }
@@ -679,11 +680,11 @@ struct HeadSoftmax {
 struct HeadValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const ImageToTokenArguments & a, schedule::In<HeadProbabilities> probabilities,
+    static void run(schedule::In<HeadProbabilities> probabilities, schedule::Held<TokenValues> values,
                     schedule::Out<HeadOutputs> outputs) {
         hmx::clear_fp16_accumulator();
         for (int head = 0; head < kHeads; head++) {
-            attention::values(a.value_tiles + head * kVectors, kVectors, probabilities.data + head * 2 * kVectors, 1, 1,
+            attention::values(values.data + head * kVectors, kVectors, probabilities.data + head * 2 * kVectors, 1, 1,
                               outputs.data + head * kVectors);
         }
     }
@@ -887,18 +888,14 @@ struct Tokens {
     alignas(128) _Float16 o16[32 * kHidden];
 };
 
+// The decoder's pipelines in its frame (the attentions' keys and values); its row products on the session.
 struct DecoderRun {
-    runtime::Session pipelines;  // the VTCM below the key region
+    DecoderFrame & frame;
     runtime::Session & session;
     Workspace & w;
     Tokens & t;
     const float * positions;  // the dense position encoding
-    Vector<_Float16> * region;
     int32_t * statistics;
-    Vector<_Float16> * image_keys() const { return region; }
-    Vector<_Float16> * image_values() const { return region + kImageKeyTiles * kVectors; }
-    Vector<_Float16> * token_keys() const { return region + 2 * kImageKeyTiles * kVectors; }
-    Vector<_Float16> * token_values() const { return token_keys() + kHeads * kVectors; }
 };
 
 // The output tokens' LayerNorm in place (a few rows: on this thread).
@@ -918,7 +915,7 @@ template <int kDimensions, int kWidth>
 void token_keys(const DecoderRun & run, const _Float16 * keys, const _Float16 * values, int count) {
     Words rows[32];
     for (int head = 0; head < kHeads; head++) {
-        Vector<_Float16> * key = run.token_keys() + head * kVectors;
+        Vector<_Float16> * key = run.frame.get<TokenKeys>() + head * kVectors;
         token_rows<kDimensions, kWidth>(keys, count, head, rows);
         for (int line = 0; line < 16; line++) {
             key[line] = fp16_tile::lines_of_rows(hvx::reinterpret<_Float16>(rows[2 * line]),
@@ -932,7 +929,7 @@ void token_keys(const DecoderRun & run, const _Float16 * keys, const _Float16 * 
                                                   hvx::reinterpret<_Float16>(rows[2 * line + 1]))
                              .low();
         }
-        fp16_tile::transpose_tile(tile, run.token_values() + head * kVectors);
+        fp16_tile::transpose_tile(tile, run.frame.get<TokenValues>() + head * kVectors);
     }
 }
 
@@ -943,18 +940,17 @@ runtime::Status token_to_image(DecoderRun & run, const float * query, const floa
     runtime::Status status = multiply(run.session, linear(t.sum, kHidden, query, kInternal, t.q), t.count);
     if (!status) return status;
     to_f16_rows(t.q, t.q16, t.count * kInternal);
-    const TokenArguments a{t.q16, t.o16, t.count, kTokens, run.image_keys(), run.image_values(), kKeyBlocks};
-    status = TokenSchedule<kHeadDimensions, kInternal>::run(run.pipelines, a, kHeads);
+    const TokenArguments a{t.q16, t.o16, t.count, kTokens, kKeyBlocks};
+    status = TokenSchedule<kHeadDimensions, kInternal, ImageKeys, ImageValues>::run(run.frame, a, kHeads);
     if (!status) return status;
     to_f32_rows(t.o16, t.attended, t.count * kInternal);
     return multiply(run.session, linear(t.attended, kInternal, output, kHidden, t.queries, true), t.count);
 }
 
 runtime::Status run_image_projections(DecoderRun & run, const uint8_t * keys, const uint8_t * values, bool queries) {
-    const ImageArguments a{run.w.keys_pe16.get(), run.w.keys16.get(),       keys, values, run.image_keys(),
-                           run.image_values(),    run.w.image_queries.get()};
-    return queries ? ImageSchedule<true>::run(run.pipelines, a, kKeyBlocks)
-                   : ImageSchedule<false>::run(run.pipelines, a, kKeyBlocks);
+    const ImageArguments a{run.w.keys_pe16.get(), run.w.keys16.get(), keys, values, run.w.image_queries.get()};
+    return queries ? ImageSchedule<true>::run(run.frame, a, kKeyBlocks)
+                   : ImageSchedule<false>::run(run.frame, a, kKeyBlocks);
 }
 
 runtime::Status run_layer(DecoderRun & run, const LayerWeights & layer, bool first) {
@@ -983,8 +979,8 @@ runtime::Status run_layer(DecoderRun & run, const LayerWeights & layer, bool fir
     to_f16_rows(t.v, t.v16, t.count * kHidden);
     token_keys<kHidden / kHeads, kHidden>(run, t.k16, t.v16, t.count);
     timer.lap(stat::kTokenMicroseconds);
-    const TokenArguments self{t.q16, t.o16, t.count, t.count, run.token_keys(), run.token_values(), 1};
-    status = TokenSchedule<kHidden / kHeads, kHidden>::run(run.pipelines, self, kHeads);
+    const TokenArguments self{t.q16, t.o16, t.count, t.count, 1};
+    status = TokenSchedule<kHidden / kHeads, kHidden, TokenKeys, TokenValues>::run(run.frame, self, kHeads);
     if (!status) return status;
     timer.lap(stat::kAttentionMicroseconds);
     to_f32_rows(t.o16, t.attended, t.count * kHidden);
@@ -1026,8 +1022,6 @@ runtime::Status run_layer(DecoderRun & run, const LayerWeights & layer, bool fir
     token_keys<kHeadDimensions, kInternal>(run, t.k16, t.v16, t.count);
     timer.lap(stat::kTokenMicroseconds);
     const ImageToTokenArguments image{w.image_queries.get(),
-                                      run.token_keys(),
-                                      run.token_values(),
                                       t.count,
                                       layer.part<uint8_t>(layer_part::kImageOutput),
                                       w.keys.get(),
@@ -1036,7 +1030,7 @@ runtime::Status run_layer(DecoderRun & run, const LayerWeights & layer, bool fir
                                       run.positions,
                                       matrix(layer_part::kNorm4Gamma),
                                       matrix(layer_part::kNorm4Beta)};
-    status = ImageToTokenSchedule::run(run.pipelines, image, kKeyBlocks);
+    status = ImageToTokenSchedule::run(run.frame, image, kKeyBlocks);
     timer.lap(stat::kAttentionMicroseconds);
     return status;
 }
@@ -1137,13 +1131,9 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
     if (!status) return status;
     timer.lap(stat::kPromptMicroseconds);
 
-    DecoderRun run{session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - kRegionBytes)),
-                   session,
-                   *w,
-                   *t,
-                   positions,
-                   reinterpret_cast<Vector<_Float16> *>(session.vtcm() + session.vtcm_bytes() - kRegionBytes),
-                   a.statistics};
+    DecoderFrame frame(session);
+    if (status = frame.status(); !status) return status;
+    DecoderRun run{frame, session, *w, *t, positions, a.statistics};
     for (int l = 0; l < kDecoderLayers; l++) {
         status = run_layer(run, layers[l], l == 0);
         if (!status) return status;

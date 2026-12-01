@@ -234,7 +234,6 @@ struct EncoderArguments {
     const float * beta;
     const _Float16 * depthwise16;  // prepare_depthwise's
     const float * depthwise_parameters;
-    const _Float16 * gelu_table;
     _Float16 * output;        // b; a; the next block's a; the bank slot
     float * x;                // the fuser's residual stream
     const float * no_object;  // the output: no_obj_embed_spatial, or nullptr
@@ -472,10 +471,10 @@ void prepare_depthwise(const float * depthwise, const float * gamma, const float
 struct FuserGelu {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EncoderArguments & a, schedule::In<FuserHiddenTiles> hidden,
-                    schedule::Out<FuserActivatedTiles> activated) {
+    static void run(schedule::In<FuserHiddenTiles> hidden, schedule::Out<FuserActivatedTiles> activated,
+                    schedule::Held<gelu::Table> table) {
         for (size_t i = 0; i < FuserHiddenTiles::kCount; i++)
-            gelu::apply(a.gelu_table, hidden.data[i], activated.data + i);
+            gelu::apply(table.data, hidden.data[i], activated.data + i);
     }
 };
 
@@ -570,10 +569,6 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     if (!encoder) return std::unexpected(encoder.error());
     runtime::Status status = allocate_workspace(w);
     if (!status) return status;
-    uint8_t * table = session.vtcm() + session.vtcm_bytes() - gelu::kTableBytes;
-    if (!gelu::place_table(w->gelu_table, table)) return std::unexpected(runtime::Error::kNoMemory);
-    runtime::Session gelu_session =
-        session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - gelu::kTableBytes));
 
     runtime::StageTimer timer(a.statistics);
     UpsampleJob upsample{decoded->low_res.get(), w->rows.get(), w->mask.get()};
@@ -614,18 +609,24 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     e.x = w->x.get();
     status = ProjectionSchedule::run(session, e, kTokens / 32);
     _Float16 * block_rows[2] = {w->a.get(), w->b.get()};
-    for (int block = 0; status && block < 2; block++) {
-        const int first_part = block == 0 ? encoder_part::kFuser1Depthwise : encoder_part::kFuser2Depthwise;
-        e.input = block_rows[block];
-        e.output = block_rows[block ^ 1];
-        prepare_depthwise(part(first_part), part(first_part + 1), part(first_part + 2), w->depthwise16.get(),
-                          w->depthwise_parameters.get());
-        e.depthwise16 = reinterpret_cast<const _Float16 *>(w->depthwise16.get());
-        e.depthwise_parameters = reinterpret_cast<const float *>(w->depthwise_parameters.get());
-        e.weights = encoder->part<uint8_t>(first_part + 3);
-        e.weights2 = encoder->part<uint8_t>(first_part + 4);
-        e.gelu_table = reinterpret_cast<const _Float16 *>(table);
-        status = FuserSchedule::run(gelu_session, e, kTokens / 32);
+    if (status) {  // the fuser's blocks in a frame of the GELU table
+        schedule::Frame<gelu::Table> fuser(session);
+        status = fuser.status();
+        if (status && !gelu::place_table(w->gelu_table, fuser.get<gelu::Table>())) {
+            status = std::unexpected(runtime::Error::kNoMemory);
+        }
+        for (int block = 0; status && block < 2; block++) {
+            const int first_part = block == 0 ? encoder_part::kFuser1Depthwise : encoder_part::kFuser2Depthwise;
+            e.input = block_rows[block];
+            e.output = block_rows[block ^ 1];
+            prepare_depthwise(part(first_part), part(first_part + 1), part(first_part + 2), w->depthwise16.get(),
+                              w->depthwise_parameters.get());
+            e.depthwise16 = reinterpret_cast<const _Float16 *>(w->depthwise16.get());
+            e.depthwise_parameters = reinterpret_cast<const float *>(w->depthwise_parameters.get());
+            e.weights = encoder->part<uint8_t>(first_part + 3);
+            e.weights2 = encoder->part<uint8_t>(first_part + 4);
+            status = FuserSchedule::run(fuser, e, kTokens / 32);
+        }
     }
     if (!status) return status;
     timer.lap(stat::kFuserMicroseconds);

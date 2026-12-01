@@ -55,10 +55,12 @@ constexpr int kMaximumMemoryTokens = kMaximumMemories * kTokens + kMaximumPointe
 constexpr int kRowsPerItem = 16;
 constexpr int kLayerReferences = protocol::blob_references(layer_part::kCount);
 constexpr int kSineDimensions = kHidden / 2;  // get_1d_sine_pe: sin | cos of 128 frequencies
-// K and V^T tiles of the keys of an attention call or pass, at the top of VTCM: K [key block][d tile], then V^T
+// K and V^T tiles of the keys of an attention call or pass, in a layer's frame: K [key block][d tile], V^T
 // [d tile][key block].
 constexpr size_t kKeyTiles = static_cast<size_t>(kBlocks) * kHiddenTiles;
-constexpr size_t kRegionBytes = 2 * kKeyTiles * fp16_tile::kBytes;
+struct KeyTileRegion : schedule::Region<Vector<_Float16>, kKeyTiles * kVectors> {};
+struct ValueTileRegion : schedule::Region<Vector<_Float16>, kKeyTiles * kVectors> {};
+using LayerFrame = schedule::Frame<KeyTileRegion, ValueTileRegion>;
 
 struct Workspace {
     runtime::HeapArray<float> x;              // the residual stream [kTokens][kHidden]
@@ -172,12 +174,10 @@ struct LayerArguments {
     const float * positions;
     const float * gamma;  // the pipeline's norm
     const float * beta;
-    const uint8_t * weights;       // its projection: q | k | v, q, the output, fc1 or the memory keys'
-    const uint8_t * weights2;      // the memory values', fc2
-    const float * rotations;       // [kTokens][4][2][32]: per position and group of 32 dimension pairs cos, then sin
-    _Float16 * queries;            // Q^T per query block
-    Vector<_Float16> * key_tiles;  // the VTCM region
-    Vector<_Float16> * value_tiles;
+    const uint8_t * weights;   // its projection: q | k | v, q, the output, fc1 or the memory keys'
+    const uint8_t * weights2;  // the memory values', fc2
+    const float * rotations;   // [kTokens][4][2][32]: per position and group of 32 dimension pairs cos, then sin
+    _Float16 * queries;        // Q^T per query block
     // a cross-attention pass: memory tokens [first_key, first_key + keys), the first `spatial` of all rotated
     const _Float16 * key_inputs;
     const _Float16 * bank;
@@ -307,11 +307,12 @@ inline void write_keys(const Vector<_Float16> * k, const Vector<_Float16> * v, c
 struct SelfArrange {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<QkvTiles> qkv) {
+    static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<QkvTiles> qkv,
+                    schedule::Held<KeyTileRegion> keys, schedule::Held<ValueTileRegion> values) {
         write_queries(qkv.data, a.rotations, unit.index,
                       hvx::vectors(a.queries) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors);
         write_keys(qkv.data + kHiddenTiles * kVectors, qkv.data + 2 * kHiddenTiles * kVectors, a.rotations,
-                   32 * unit.index, true, unit.index, a.key_tiles, a.value_tiles);
+                   32 * unit.index, true, unit.index, keys.data, values.data);
     }
 };
 
@@ -354,8 +355,8 @@ struct AttentionLayout {
     struct Probabilities : fp16_tile::Buffer<kBlocks + 1> {};
     struct Outputs : fp16_tile::Buffer<kHiddenTiles> {};
     static attention::KeyRange keys(const Arguments & a, int) { return {(a.keys + 31) / 32, a.keys, 0, 0}; }
-    static const Vector<_Float16> * key_tiles(const Arguments & a) { return a.key_tiles; }
-    static const Vector<_Float16> * value_tiles(const Arguments & a) { return a.value_tiles; }
+    using KeyTiles = KeyTileRegion;
+    using ValueTiles = ValueTileRegion;
     static int value_stride(const Arguments &) { return kBlocks; }
 };
 
@@ -405,9 +406,9 @@ struct AccumulateProjection {
 using SelfAttentionSchedule = schedule::Pipeline<
     LayerArguments,
     schedule::Chain<schedule::Stage<CopyQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::RegionScores<AttentionLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<attention::HeldScores<AttentionLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
                     schedule::Stage<attention::Softmax<AttentionLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
-                    schedule::Stage<attention::RegionValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
+                    schedule::Stage<attention::HeldValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
                     schedule::Stage<OutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<2>>,
                     schedule::Stage<fp16_tile::Matmul<ProjectionInput, SquareWeights, ProjectionOutput>,
                                     schedule::OnDriver<2>, schedule::Ring<2>>,
@@ -444,10 +445,11 @@ struct MemoryArrange {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<MemoryKeyTiles> keys,
-                    schedule::In<MemoryValueTiles> values) {
+                    schedule::In<MemoryValueTiles> values, schedule::Held<KeyTileRegion> key_tiles,
+                    schedule::Held<ValueTileRegion> value_tiles) {
         const int first = a.first_key + 32 * unit.index;  // the spatial memories start at multiples of kTokens
-        write_keys(keys.data, values.data, a.rotations, first % kTokens, first < a.spatial, unit.index, a.key_tiles,
-                   a.value_tiles);
+        write_keys(keys.data, values.data, a.rotations, first % kTokens, first < a.spatial, unit.index, key_tiles.data,
+                   value_tiles.data);
     }
 };
 
@@ -494,9 +496,9 @@ struct MergePass {
 using PassSchedule = schedule::Pipeline<
     LayerArguments,
     schedule::Chain<schedule::Stage<CopyQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::RegionScores<AttentionLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<attention::HeldScores<AttentionLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
                     schedule::Stage<PassSoftmax, schedule::OnWorkers<1>, schedule::Ring<2>>,
-                    schedule::Stage<attention::RegionValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
+                    schedule::Stage<attention::HeldValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
                     schedule::Stage<MergePass, schedule::OnWorkers<2>>>>;
 
 // The running O rows as the cross output projection's activation tiles.
@@ -573,7 +575,6 @@ using MlpSchedule =
                                        schedule::Stage<AccumulateMlp<kLast>, schedule::OnWorkers<2>>>>;
 
 struct LayerRun {
-    runtime::Session region_session;  // the VTCM below the K / V region
     runtime::Session & session;
     Workspace & w;
     const LayerWeights & own;
@@ -593,9 +594,6 @@ LayerArguments layer_arguments(LayerRun & run) {
     a.positions = run.own.part<float>(attention_part::kEmbeddingPosition);
     a.rotations = run.own.part<float>(attention_part::kRotations);
     a.queries = w.queries.get();
-    uint8_t * region = run.session.vtcm() + run.session.vtcm_bytes() - kRegionBytes;
-    a.key_tiles = reinterpret_cast<Vector<_Float16> *>(region);
-    a.value_tiles = a.key_tiles + kKeyTiles * kVectors;
     a.key_inputs = w.key_inputs.get();
     a.bank = run.bank;
     a.value_rows = w.value_rows.get();
@@ -608,27 +606,28 @@ LayerArguments layer_arguments(LayerRun & run) {
     return a;
 }
 
-runtime::Status run_layer(LayerRun & run, const LayerWeights & layer, bool first, bool last) {
-    runtime::StageTimer timer(run.statistics);
-    LayerArguments a = layer_arguments(run);
-
+// A layer's attentions, in a frame of their K / V^T tiles (the MLP after them takes all of VTCM).
+runtime::Status attend_layer(LayerRun & run, const LayerWeights & layer, bool first, LayerArguments & a,
+                             runtime::StageTimer & timer) {
+    LayerFrame frame(run.session);
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
     a.gamma = layer.part<float>(layer_part::kNorm1Gamma);
     a.beta = layer.part<float>(layer_part::kNorm1Beta);
     a.weights = layer.part<uint8_t>(layer_part::kSelfQkv);
-    runtime::Status status = first ? FirstSelfQkvSchedule::run(run.region_session, a, kBlocks)
-                                   : SelfQkvSchedule::run(run.region_session, a, kBlocks);
+    runtime::Status status =
+        first ? FirstSelfQkvSchedule::run(frame, a, kBlocks) : SelfQkvSchedule::run(frame, a, kBlocks);
     if (!status) return status;
     timer.lap(stat::kSelfProjectionsMicroseconds);
     a.keys = kTokens;
     a.weights = layer.part<uint8_t>(layer_part::kSelfOutput);
-    status = SelfAttentionSchedule::run(run.region_session, a, kBlocks);
+    status = SelfAttentionSchedule::run(frame, a, kBlocks);
     if (!status) return status;
     timer.lap(stat::kSelfAttentionMicroseconds);
 
     a.gamma = layer.part<float>(layer_part::kNorm2Gamma);
     a.beta = layer.part<float>(layer_part::kNorm2Beta);
     a.weights = layer.part<uint8_t>(layer_part::kCrossQuery);
-    status = CrossQuerySchedule::run(run.region_session, a, kBlocks);
+    status = CrossQuerySchedule::run(frame, a, kBlocks);
     if (!status) return status;
     timer.lap(stat::kCrossProjectionsMicroseconds);
     for (int first_key = 0; first_key < run.memory_tokens; first_key += kPassKeys) {
@@ -637,17 +636,25 @@ runtime::Status run_layer(LayerRun & run, const LayerWeights & layer, bool first
         a.first_pass = first_key == 0;
         a.weights = layer.part<uint8_t>(layer_part::kCrossKey);
         a.weights2 = layer.part<uint8_t>(layer_part::kCrossValue);
-        status = MemoryKvSchedule::run(run.region_session, a, (a.keys + 31) / 32);
+        status = MemoryKvSchedule::run(frame, a, (a.keys + 31) / 32);
         if (!status) return status;
         timer.lap(stat::kCrossProjectionsMicroseconds);
-        status = PassSchedule::run(run.region_session, a, kBlocks);
+        status = PassSchedule::run(frame, a, kBlocks);
         if (!status) return status;
         timer.lap(stat::kCrossAttentionMicroseconds);
     }
     a.weights = layer.part<uint8_t>(layer_part::kCrossOutput);
-    status = CrossProjectionSchedule::run(run.region_session, a, kBlocks);
+    status = CrossProjectionSchedule::run(frame, a, kBlocks);
     if (!status) return status;
     timer.lap(stat::kOutputsMicroseconds);
+    return {};
+}
+
+runtime::Status run_layer(LayerRun & run, const LayerWeights & layer, bool first, bool last) {
+    runtime::StageTimer timer(run.statistics);
+    LayerArguments a = layer_arguments(run);
+    runtime::Status status = attend_layer(run, layer, first, a, timer);
+    if (!status) return status;
 
     a.gamma = layer.part<float>(layer_part::kNorm3Gamma);
     a.beta = layer.part<float>(layer_part::kNorm3Beta);
@@ -759,16 +766,9 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
         a.statistics[stat::kMemoryTokens] = memory_tokens;
         inputs_timer.lap(stat::kMemoryInputsMicroseconds);
 
-        LayerRun run{session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - kRegionBytes)),
-                     session,
-                     *w,
-                     *own,
-                     features,
-                     bank->features.get(),
-                     conditioned->embedding.get(),
-                     memory_tokens,
-                     a.memories,
-                     a.statistics};
+        LayerRun run{
+            session,       *w,         *own,        features, bank->features.get(), conditioned->embedding.get(),
+            memory_tokens, a.memories, a.statistics};
         for (int l = 0; l < kMemoryLayers; l++) {
             status = run_layer(run, layers[l], l == 0, l == kMemoryLayers - 1);
             if (!status) return status;

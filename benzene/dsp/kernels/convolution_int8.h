@@ -29,8 +29,7 @@
 // The layer L gives: Arguments; kChannels (1: the 9 taps as one k tile, else a multiple of 32), kTaps (9 or 1),
 // kStride (1, or 2 without pooling), kColumns (a multiple of 32), kPool, kRowBlocks, kStripRows (0: tiles only);
 // stream(a) (the weight stream), input(a), height(a), width(a) (the input map), padding(a, g) (the padding pixel's
-// codes as a vector of channels 128 g .., or the zero point everywhere), first_unit(a). Arguments with the members
-// lanes and pool (fetch.h, set by the kernel) take a 1x1 layer's input pixels into VTCM by DMA.
+// codes as a vector of channels 128 g .., or the zero point everywhere).
 namespace benzene::kernels::convolution_int8 {
 
 using hvx::Mask;
@@ -64,16 +63,15 @@ struct Shape {
                   (kTaps == 9 && kStride == 1 && kPairChannels<kChannels> && kStripRows % (kPool ? 2 : 1) == 0));
 };
 
-// 1x1 layers whose input comes into VTCM by DMA, a row block's pixels per lane slot: 256 channels or more (smaller row
-// blocks go faster through L2, their transfers' fixed costs exceeding its misses).
+// 1x1 layers whose input comes into VTCM by DMA (StagedIm2col), a row block's pixels per slot of the thread's lane:
+// 256 channels or more (smaller row blocks go faster through L2, their transfers' fixed costs exceeding its misses).
 template <class L>
-inline constexpr bool kStaged = L::kTaps == 1 && L::kStride == 1 && !L::kPool && L::kChannels >= 256 &&
-                                kPairChannels<L::kChannels> && requires(typename L::Arguments a) {
-                                    a.lanes;
-                                    a.pool;
-                                };
+inline constexpr bool kStaged =
+    L::kTaps == 1 && L::kStride == 1 && !L::kPool && L::kChannels >= 256 && kPairChannels<L::kChannels>;
 template <class L>
 inline constexpr size_t kStageBytes = static_cast<size_t>(64) * L::kChannels;
+template <class L>
+struct StageSlots : fetch::Slots<kStageBytes<L>> {};
 
 template <class L>
 [[gnu::always_inline]] inline int output_height(const typename L::Arguments & a) {
@@ -84,7 +82,7 @@ template <class L>
     return L::width(a) / L::kStride / (L::kPool ? 2 : 1);
 }
 
-// Tiles: unit u's tiles are the row blocks (first_unit + u) kRowBlocks + rb.
+// Tiles: unit u's tiles are the row blocks u kRowBlocks + rb.
 template <class L>
 struct Tiles {
     static constexpr bool kStrips = false;
@@ -102,13 +100,12 @@ struct Tiles {
     // The tiles of unit `unit` that hold output pixels.
     static int output_tiles(const typename L::Arguments & a, int unit) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
-        const int tiles =
-            (pixels - (L::first_unit(a) + unit) * L::kRowBlocks * L::kTilePixels + L::kTilePixels - 1) / L::kTilePixels;
+        const int tiles = (pixels - unit * L::kRowBlocks * L::kTilePixels + L::kTilePixels - 1) / L::kTilePixels;
         return tiles < kOutputTiles ? tiles : kOutputTiles;
     }
 };
 
-// Strips: unit u (counted from first_unit) is grid rows [y, y + kStripRows) of column segment c, u = g segments + c,
+// Strips: unit u is grid rows [y, y + kStripRows) of column segment c, u = g segments + c,
 // y = g kStripRows; segment c starts at column 64 c (the last one at width - 64, overlapping its neighbour).
 template <class L>
 struct Strips {
@@ -133,9 +130,8 @@ struct Strips {
     }
     static void origin(const typename L::Arguments & a, int unit, int & y, int & x) {
         const int count = segments(a);
-        const int u = L::first_unit(a) + unit;
-        y = u / count * kOutputTiles;
-        x = u % count * 64;
+        y = unit / count * kOutputTiles;
+        x = unit % count * 64;
         if (x > L::width(a) - 64) x = L::width(a) - 64;
     }
     static int output_tiles(const typename L::Arguments & a, int unit) {
@@ -482,7 +478,7 @@ struct Im2col {
 
     // The input box of a strip unit (the one the thread likely takes next) into L2.
     static void prefetch_strip(const typename L::Arguments & a, int unit) {
-        if (L::first_unit(a) + unit >= G::units(a)) return;
+        if (unit >= G::units(a)) return;
         int y;
         int x;
         G::origin(a, unit, y, x);
@@ -503,15 +499,9 @@ struct Im2col {
     }
 
     static void row_blocks(const typename L::Arguments & a, int unit, Vector<uint8_t> * activations) {
-        if constexpr (kStaged<L>) {
-            if (a.pool != nullptr) {
-                staged_row_blocks(a, unit, activations);
-                return;
-            }
-        }
         prefetch(a, unit + runtime::kHvxThreads);
         for (int rb = 0; rb < L::kRowBlocks; rb++) {
-            const int block = (L::first_unit(a) + unit) * L::kRowBlocks + rb;
+            const int block = unit * L::kRowBlocks + rb;
             Vector<uint8_t> * tiles = activations + static_cast<size_t>(rb) * L::kKTiles * kTileVectors;
             if constexpr (L::kChannels == 1) {
                 if (!single_channel_row<L>(a, block, tiles)) single_channel_pixels(a, block, tiles);
@@ -553,14 +543,15 @@ struct Im2col {
         return reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0 && row_bytes % 128 == 0 && quads;
     }
 
-    // 1x1 from VTCM: the unit's row blocks (those with pixels) streamed in by a lane's DMA, kSlots - 1 ahead of the
-    // one transformed.
-    static void staged_row_blocks(const typename L::Arguments & a, int unit, Vector<uint8_t> * activations) {
+    // 1x1 from VTCM: the unit's row blocks (those with pixels) streamed in by the thread's lane (its ring and slots),
+    // kSlots - 1 ahead of the one transformed.
+    static void staged_row_blocks(const typename L::Arguments & a, int unit, Vector<uint8_t> * activations,
+                                  runtime::DmaRing & lane_ring, uint8_t * slots) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
-        const int first_block = (L::first_unit(a) + unit) * L::kRowBlocks;
+        const int first_block = unit * L::kRowBlocks;
         int blocks = (pixels + 63) / 64 - first_block;
         blocks = blocks < L::kRowBlocks ? blocks : L::kRowBlocks;
-        fetch::Lane lane(*a.lanes, a.pool, kStageBytes<L>, runtime::DmaBypass::kDestination);
+        fetch::Lane lane(lane_ring, slots, kStageBytes<L>, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
         const auto push = [&](int rb) {
             const int first = (first_block + rb) * 64;
@@ -747,7 +738,7 @@ struct Im2col {
     static void prefetch(const typename L::Arguments & a, int unit) {
         const int output_columns = output_width<L>(a);
         const int pixels = output_height<L>(a) * output_columns;
-        const int first = (L::first_unit(a) + unit) * L::kRowBlocks * L::kTilePixels;
+        const int first = unit * L::kRowBlocks * L::kTilePixels;
         if (first >= pixels) return;
         const int last =
             (first + L::kRowBlocks * L::kTilePixels < pixels ? first + L::kRowBlocks * L::kTilePixels : pixels) - 1;
@@ -947,6 +938,16 @@ struct Im2col {
                 store_lines(v, tiles, tap, g, quad);
             }
         }
+    }
+};
+
+// The im2col of a staged 1x1 layer's row blocks, their pixels by the thread's lane.
+template <class L, class G>
+struct StagedIm2col : Im2col<L, G> {
+    static void run(const typename L::Arguments & a, schedule::Unit unit,
+                    schedule::Out<typename G::Activations> activations, schedule::Local<fetch::Ring> ring,
+                    schedule::Local<StageSlots<L>> slots) {
+        Im2col<L, G>::staged_row_blocks(a, unit.index, activations.data, *ring.data, slots.data);
     }
 };
 
@@ -1273,7 +1274,7 @@ struct WriteCodes {
         } else {
             constexpr int kTileSteps = L::kPool ? 4 : 16;
             const int pixels = output_height<L>(a) * output_width<L>(a);
-            const int first = (L::first_unit(a) + unit) * L::kRowBlocks * L::kTilePixels;
+            const int first = unit * L::kRowBlocks * L::kTilePixels;
             int count = (pixels - first + 3) / 4;
             count = count > L::kRowBlocks * kTileSteps ? L::kRowBlocks * kTileSteps : count;
             const int left = pixels - first - 4 * (count - 1);
@@ -1392,7 +1393,7 @@ struct WriteRows {
             kept[cb] = count >= 32 ? Mask::uniform(true) : Mask::first_bytes(count > 0 ? 4 * count : 0);
         }
         const int blocks = (columns + 31) / 32 < kColumnBlocks ? (columns + 31) / 32 : kColumnBlocks;
-        const int first = (L::first_unit(a) + unit.index) * L::kRowBlocks * 64;
+        const int first = unit.index * L::kRowBlocks * 64;
         int steps = (pixels - first + 3) / 4;
         steps = steps > L::kRowBlocks * 16 ? L::kRowBlocks * 16 : steps;
         // the last step's pixels: fewer than 4 at the end of the output, whose rows end the buffer
@@ -1458,37 +1459,24 @@ struct WriteRows {
     }
 };
 
-template <class L, class G, class Write>
-using Schedule =
-    schedule::Pipeline<typename L::Arguments,
-                       schedule::Chain<schedule::Stage<Im2col<L, G>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<Multiply<L, G>, schedule::OnDriver<0>, schedule::Ring<3>>,
-                                       schedule::Stage<Write, schedule::OnWorkers<1>>>>;
+template <class L, class G, class Write, bool kStagedInput = false>
+using Schedule = schedule::Pipeline<
+    typename L::Arguments,
+    schedule::Chain<schedule::Stage<std::conditional_t<kStagedInput, StagedIm2col<L, G>, Im2col<L, G>>,
+                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<Multiply<L, G>, schedule::OnDriver<0>, schedule::Ring<3>>,
+                    schedule::Stage<Write, schedule::OnWorkers<1>>>>;
 
-// The layer over its whole output in runs of at most kMaximumUnits units (L::first_unit(a): a.first_unit); a staged
-// layer's lanes at the top of VTCM, the pipeline below them.
+// The layer over its whole output in one run; a staged layer's input by the lanes when their slots take at most a
+// quarter of VTCM.
 template <class L, class G, class Write>
-runtime::Status run_units(runtime::Session & session, typename L::Arguments a) {
-    const auto run = [&](runtime::Session & s) {
-        const int units = G::units(a);
-        for (int first = 0; first < units; first += schedule::kMaximumUnits) {
-            a.first_unit = first;
-            const int count = units - first < schedule::kMaximumUnits ? units - first : schedule::kMaximumUnits;
-            if (const runtime::Status status = Schedule<L, G, Write>::run(s, a, count); !status) return status;
-        }
-        return runtime::Status{};
-    };
+runtime::Status run_units(runtime::Session & session, const typename L::Arguments & a) {
     if constexpr (kStaged<L>) {
-        fetch::Lanes * lanes = session.state<fetch::Lanes>();
-        constexpr size_t kPoolBytes = fetch::pool_bytes(kStageBytes<L>);
-        if (lanes != nullptr && kPoolBytes <= session.vtcm_bytes() / 4) {
-            a.lanes = lanes;
-            a.pool = session.vtcm() + session.vtcm_bytes() - kPoolBytes;
-            runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - kPoolBytes));
-            return run(below);
+        if (fetch::pool_bytes(kStageBytes<L>) <= session.vtcm_bytes() / 4) {
+            return Schedule<L, G, Write, true>::run(session, a, G::units(a));
         }
     }
-    return run(session);
+    return Schedule<L, G, Write>::run(session, a, G::units(a));
 }
 
 // Codes requantized by R into the layer's maps, in strips where the layer and the map allow.

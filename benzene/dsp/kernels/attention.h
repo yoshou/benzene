@@ -328,29 +328,61 @@ struct ResidentScores {
     }
 };
 
-// The same with the run's K and V^T tiles in VTCM already (L::key_tiles(arguments), L::value_tiles(arguments)).
+// The same with the K and V^T tiles in regions of the frame the run is in (L::KeyTiles, L::ValueTiles: regions of
+// Vector<_Float16>), which an earlier run in it wrote.
 template <class L>
-struct RegionScores {
+struct HeldScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
-                    schedule::Out<typename L::Scores> out) {
+                    schedule::Held<typename L::KeyTiles> keys, schedule::Out<typename L::Scores> out) {
         const KeyRange range = L::keys(a, unit.index);
         hmx::clear_fp16_accumulator();
-        scores(L::key_tiles(a) + range.key_tile * kVectors, queries.data, L::kDTiles, range.blocks, out.data);
+        scores(keys.data + range.key_tile * kVectors, queries.data, L::kDTiles, range.blocks, out.data);
     }
 };
 
 template <class L>
-struct RegionValues {
+struct HeldValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
     static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::In<typename L::Probabilities> probabilities, schedule::Out<typename L::Outputs> out) {
+                    schedule::In<typename L::Probabilities> probabilities,
+                    schedule::Held<typename L::ValueTiles> value_tiles, schedule::Out<typename L::Outputs> out) {
         const KeyRange range = L::keys(a, unit.index);
         hmx::clear_fp16_accumulator();
-        values(L::value_tiles(a) + range.value_tile * kVectors, static_cast<size_t>(L::value_stride(a)) * kVectors,
+        values(value_tiles.data + range.value_tile * kVectors, static_cast<size_t>(L::value_stride(a)) * kVectors,
                probabilities.data, L::kDTiles, range.blocks, out.data);
+    }
+};
+
+// The same with the unit's K and V^T tiles in its segment of a frame's stream (L::KeyValues): the K tiles from the
+// slot's start, the V^T tiles L::value_offset(arguments) vectors on.
+template <class L>
+struct StreamedScores {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+
+    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
+                    schedule::Streamed<typename L::KeyValues> tiles, schedule::Out<typename L::Scores> out) {
+        const KeyRange range = L::keys(a, unit.index);
+        hmx::clear_fp16_accumulator();
+        scores(reinterpret_cast<const Vector<_Float16> *>(tiles.data) + range.key_tile * kVectors, queries.data,
+               L::kDTiles, range.blocks, out.data);
+    }
+};
+
+template <class L>
+struct StreamedValues {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+
+    static void run(const typename L::Arguments & a, schedule::Unit unit,
+                    schedule::In<typename L::Probabilities> probabilities,
+                    schedule::Streamed<typename L::KeyValues> tiles, schedule::Out<typename L::Outputs> out) {
+        const KeyRange range = L::keys(a, unit.index);
+        hmx::clear_fp16_accumulator();
+        values(
+            reinterpret_cast<const Vector<_Float16> *>(tiles.data) + L::value_offset(a) + range.value_tile * kVectors,
+            static_cast<size_t>(L::value_stride(a)) * kVectors, probabilities.data, L::kDTiles, range.blocks, out.data);
     }
 };
 
@@ -364,11 +396,12 @@ struct Softmax {
     }
 };
 
-// ---- units whose keys come in runs, each in its own region: per run its K tiles (per key block kDTiles tiles), its
-// V^T tiles (per d tile its key blocks, `stride` tiles from one d tile's to the next) and its valid keys. The layout L
-// gives, besides the Queries / Scores / Probabilities / Outputs buffers and kDTiles: runs(arguments, unit) -> KeyRuns,
-// which the driver calls (scalar code only); statistics(arguments, unit): where the softmax puts the unit's offsets and
-// sums (2 vectors), or nullptr.
+// ---- units whose keys come in runs within the unit's segment of a frame's stream (L::KeyValues): per run its K tiles
+// (per key block kDTiles tiles), its V^T tiles (per d tile its key blocks, `stride` tiles from one d tile's to the
+// next) and its valid keys. The layout L gives, besides the Queries / Scores / Probabilities / Outputs buffers and
+// kDTiles: runs(arguments, unit, slot) -> KeyRuns within the segment's slot (nullptr: the runs' lengths only), which
+// the driver calls (scalar code only); statistics(arguments, unit): where the softmax puts the unit's offsets and sums
+// (2 vectors), or nullptr.
 
 struct KeyRun {
     const Vector<_Float16> * keys;    // the run's first key block
@@ -393,8 +426,8 @@ struct RunScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
-                    schedule::Out<typename L::Scores> out) {
-        const KeyRuns runs = L::runs(a, unit.index);
+                    schedule::Streamed<typename L::KeyValues> slot, schedule::Out<typename L::Scores> out) {
+        const KeyRuns runs = L::runs(a, unit.index, slot.data);
         hmx::clear_fp16_accumulator();
         int first = 0;
         for (int r = 0; r < runs.count; r++) {
@@ -411,7 +444,7 @@ struct RunSoftmax {
 
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Scores> in,
                     schedule::Out<typename L::Probabilities> out) {
-        const KeyRuns runs = L::runs(a, unit.index);
+        const KeyRuns runs = L::runs(a, unit.index, nullptr);
         ScoreRun scored[kMaximumRuns];
         int blocks = 0;
         for (int r = 0; r < runs.count; r++) {
@@ -434,8 +467,9 @@ struct RunValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
     static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::In<typename L::Probabilities> probabilities, schedule::Out<typename L::Outputs> out) {
-        const KeyRuns runs = L::runs(a, unit.index);
+                    schedule::In<typename L::Probabilities> probabilities,
+                    schedule::Streamed<typename L::KeyValues> slot, schedule::Out<typename L::Outputs> out) {
+        const KeyRuns runs = L::runs(a, unit.index, slot.data);
         hmx::clear_fp16_accumulator();
         int blocks = 0;
 #pragma clang loop vectorize(disable)  // the driver executes no HVX

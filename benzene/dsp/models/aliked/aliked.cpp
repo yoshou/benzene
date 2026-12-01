@@ -1961,9 +1961,6 @@ struct ConvolutionArguments {
     float * rows;
     int row_stride;
     int row_columns;
-    int first_unit;
-    kernels::fetch::Lanes * lanes;  // set by the kernel (1x1 inputs by DMA)
-    uint8_t * pool;
 };
 
 template <int kChannels, int kTaps, int kColumns, int kRowBlocks, int kStripRows = 0>
@@ -1978,7 +1975,6 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRo
             memcpy(bytes, a.padding + 128 * g, kChannels - 128 * g < 128 ? kChannels - 128 * g : 128);
         return hvx::load<uint8_t>(bytes);
     }
-    static int first_unit(const Arguments & a) { return a.first_unit; }
     static const uint8_t * stream(const Arguments & a) { return a.weights; }
     static const float * selu(const Arguments & a) { return a.selu; }
     static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
@@ -2004,7 +2000,6 @@ runtime::Status selu_codes(runtime::Session & session, const uint8_t * input, in
                                  output_channels,
                                  nullptr,
                                  0,
-                                 0,
                                  0};
     return convolution_int8::run_codes<L, convolution_int8::SeluCodes<L>>(session, a);
 }
@@ -2014,8 +2009,8 @@ template <class L>
 runtime::Status float_rows(runtime::Session & session, const uint8_t * input, int height, int width,
                            const uint8_t * weights, const uint8_t * padding, float * rows, int row_stride,
                            int row_columns) {
-    const ConvolutionArguments a{input,   height, width, weights,    padding,     nullptr,
-                                 nullptr, 0,      rows,  row_stride, row_columns, 0};
+    const ConvolutionArguments a{input,   height, width, weights,    padding,    nullptr,
+                                 nullptr, 0,      rows,  row_stride, row_columns};
     return convolution_int8::run_rows<L>(session, a);
 }
 

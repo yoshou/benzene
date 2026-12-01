@@ -41,21 +41,70 @@ struct Units {
     int pass_first[kMostPasses + 1];
 };
 
-// Unit u of a run (first_unit + u = g) is the pass's entry g % head_units (the units' entry pass_unit + g % head_units)
-// of head `head` + g / head_units: the pass's units of a group of heads.
+// Unit u of a run is the pass's entry u % head_units (the units' entry pass_unit + u % head_units) of head `head` +
+// u / head_units: the pass's units of a group of heads.
 struct Arguments {
     const vision_transformer::Workspace * w;
     const Segments * segments;
     const Units * units;
     int layout_rows;
-    const Vector<_Float16> * keys[kHeads][2];    // per head and source: K tiles [block][2] (VTCM)
-    const Vector<_Float16> * values[kHeads][2];  // V^T tiles [2][block]
-    int blocks[2];                               // per source its blocks (the V^T tiles' stride)
+    int blocks[2];       // per source its blocks (the V^T tiles' stride)
+    size_t block_bytes;  // a head's K (V^T) tiles of the workspace (source 0)
+    size_t part_bytes;   // those and the cache's (source 1)
+    int group;           // heads per segment of the stream
+    int group_index;     // head / group: the segment of the run's units
     int head;
     int head_units;
     int pass;
     int pass_unit;
-    int first_unit;
+};
+
+// Per group of heads (a segment of the call's stream) per head its K tiles, then its V^T tiles, each the workspace's
+// (QKV wrote them: through L2) and then the cache's first cache_blocks blocks when a range reads them (V^T's then
+// cache_blocks apart).
+struct GroupTiles {
+    const vision_transformer::Workspace * w;
+    const Cache * cache;
+    int group;
+    int blocks;
+    int cache_blocks;
+    size_t block_bytes;
+    size_t cache_bytes;
+};
+
+struct GroupKeyValues : schedule::Stream {
+    using Source = GroupTiles;
+    static constexpr runtime::DmaBypass kBypass = runtime::DmaBypass::kDestination;
+    static int transfers(const Source & s, int) { return s.group * (s.cache_blocks > 0 ? 4 : 2); }
+    static schedule::Transfer transfer(const Source & s, int g, int index) {
+        const int parts = s.cache_blocks > 0 ? 4 : 2;
+        const int h = index / parts;
+        const int head = g * s.group + h;
+        const size_t part_bytes = s.block_bytes + s.cache_bytes;
+        const size_t keys = static_cast<size_t>(h) * 2 * part_bytes;
+        const size_t own = static_cast<size_t>(head) * s.blocks * kHeadTiles * kTileHalfwords;
+        const size_t cached = static_cast<size_t>(head) * s.cache->blocks * kHeadTiles * fp16_tile::kBytes;
+        const auto bytes = [](size_t n) { return static_cast<uint32_t>(n); };
+        switch (index % parts) {
+            case 0:
+                return {keys, s.w->key_tiles.get() + own, bytes(s.block_bytes),
+                        1,    bytes(s.block_bytes),       bytes(s.block_bytes)};
+            case 1:
+                return {keys + part_bytes,    s.w->value_tiles.get() + own, bytes(s.block_bytes), 1,
+                        bytes(s.block_bytes), bytes(s.block_bytes)};
+            case 2:
+                return {keys + s.block_bytes, s.cache->keys + cached, bytes(s.cache_bytes), 1,
+                        bytes(s.cache_bytes), bytes(s.cache_bytes)};
+            default:
+                return {keys + part_bytes + s.block_bytes,
+                        s.cache->values + cached,
+                        bytes(static_cast<size_t>(s.cache_blocks) * fp16_tile::kBytes),
+                        kHeadTiles,
+                        bytes(static_cast<size_t>(s.cache_blocks) * fp16_tile::kBytes),
+                        bytes(static_cast<size_t>(s.cache->blocks) * fp16_tile::kBytes)};
+        }
+    }
+    static int segment(const Arguments & a, int) { return a.group_index; }
 };
 
 struct UnitOf {
@@ -64,8 +113,7 @@ struct UnitOf {
 };
 
 inline UnitOf unit_of(const Arguments & a, int unit) {
-    const int g = a.first_unit + unit;
-    return {a.head + g / a.head_units, a.pass_unit + g % a.head_units};
+    return {a.head + unit / a.head_units, a.pass_unit + unit % a.head_units};
 }
 
 // Query block `block`'s statistics (attention::merge_weights), after the running outputs [layout rows][64].
@@ -87,10 +135,17 @@ struct Layout {
     struct Probabilities : HalfTiles<static_cast<size_t>(kPassBlocks + 1) * 16> {};
     using Outputs = segment_attention::Outputs;
 
-    // The parts of the unit's segment's ranges (their key blocks in order) within the pass's kPassBlocks.
-    static attention::KeyRuns runs(const Arguments & a, int unit) {
+    using KeyValues = GroupKeyValues;
+
+    // The parts of the unit's segment's ranges (their key blocks in order) within the pass's kPassBlocks, in the
+    // group's slot.
+    static attention::KeyRuns runs(const Arguments & a, int unit, const uint8_t * slot) {
         const Segments & s = *a.segments;
         const UnitOf u = unit_of(a, unit);
+        const uintptr_t keys =
+            reinterpret_cast<uintptr_t>(slot) + static_cast<size_t>(u.head - a.head) * 2 * a.part_bytes;
+        const uintptr_t sources[2][2] = {{keys, keys + a.block_bytes},
+                                         {keys + a.part_bytes, keys + a.part_bytes + a.block_bytes}};
         const int segment = a.units->segments[u.index];
         const int window = a.pass * kPassBlocks;
         attention::KeyRuns k;
@@ -106,8 +161,10 @@ struct Layout {
             if (begin < end) {
                 const int block = range.first / 32 + begin - first;
                 const int keys = end == first + blocks ? range.keys - 32 * (begin - first) : 32 * (end - begin);
-                k.runs[k.count++] = {a.keys[u.head][range.source] + static_cast<size_t>(block) * kHeadTiles * 16,
-                                     a.values[u.head][range.source] + static_cast<size_t>(block) * 16,
+                k.runs[k.count++] = {reinterpret_cast<const Vector<_Float16> *>(sources[0][range.source]) +
+                                         static_cast<size_t>(block) * kHeadTiles * 16,
+                                     reinterpret_cast<const Vector<_Float16> *>(sources[1][range.source]) +
+                                         static_cast<size_t>(block) * 16,
                                      a.blocks[range.source],
                                      end - begin,
                                      keys,
@@ -230,78 +287,37 @@ bool plan_units(Units * units, const Segments & s, int count, int passes, int pa
     return true;
 }
 
-// The heads of a call in groups of `group` heads: per head its K tiles and its V^T tiles, each with the cache's first
-// cache_blocks blocks when a range reads them (V^T's then cache_blocks apart), by DMA into the top of VTCM, `resident`
-// groups at once (two: the next group's arrive while one runs); then per group its heads' units pass by pass, in runs
-// of at most kMaximumUnits.
+// The heads of a call in groups of `group` heads (a segment each of the frame's stream), `resident` groups in VTCM at
+// once (two: the next group's tiles arrive while one runs); per group its heads' units pass by pass, a run each.
 template <int kPassBlocks, int kScoreRing>
 runtime::Status run_heads(runtime::Session & session, Arguments a, const Units & units, int passes, int group,
                           int resident, const Cache & cache, int cache_blocks) {
-    const vision_transformer::Workspace * w = a.w;
     const int blocks = a.blocks[0];
     const size_t block_bytes = static_cast<size_t>(blocks) * kHeadTiles * fp16_tile::kBytes;
     const size_t cache_bytes = static_cast<size_t>(cache_blocks) * kHeadTiles * fp16_tile::kBytes;
-    const size_t part_bytes = block_bytes + cache_bytes;
-    const size_t region = static_cast<size_t>(resident) * group * 2 * part_bytes;
-    uint8_t * top = session.vtcm() + session.vtcm_bytes() - region;
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - region));
-    runtime::DmaRing & ring = *vision_transformer::caller_ring(session);
-    const int pushes = cache_blocks > 0 ? 4 : 2;  // per head
-    const int groups = kHeads / group;
-
-    // head h's K tiles, then its V^T tiles, in the buffer of its group
-    const auto keys_at = [&](int head) {
-        return top + ((static_cast<size_t>(head / group) % resident) * group + head % group) * 2 * part_bytes;
-    };
-    const auto fetch = [&](int g) {
-        for (int head = g * group; head < (g + 1) * group; head++) {
-            uint8_t * k = keys_at(head);
-            uint8_t * v = k + part_bytes;
-            const size_t own = static_cast<size_t>(head) * blocks * kHeadTiles * kTileHalfwords;
-            ring.push_contiguous(k, w->key_tiles.get() + own, static_cast<uint32_t>(block_bytes));
-            ring.push_contiguous(v, w->value_tiles.get() + own, static_cast<uint32_t>(block_bytes));
-            if (cache_blocks > 0) {
-                const size_t cached = static_cast<size_t>(head) * cache.blocks * kHeadTiles * fp16_tile::kBytes;
-                ring.push_contiguous(k + block_bytes, cache.keys + cached, static_cast<uint32_t>(cache_bytes));
-                ring.push(v + block_bytes, cache.values + cached, cache_blocks * fp16_tile::kBytes, kHeadTiles,
-                          cache_blocks * fp16_tile::kBytes, cache.blocks * fp16_tile::kBytes);
-            }
-        }
-    };
+    const GroupTiles tiles{a.w, &cache, group, blocks, cache_blocks, block_bytes, cache_bytes};
+    schedule::Frame<GroupKeyValues> frame(
+        session,
+        schedule::Slots<GroupKeyValues>{resident, static_cast<size_t>(group) * 2 * (block_bytes + cache_bytes)});
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
+    frame.start<GroupKeyValues>(tiles, kHeads / group);
 
     a.blocks[1] = cache_blocks;
-    for (int g = 0; g < resident; g++) fetch(g);
-    for (int g = 0; g < groups; g++) {
-        if (resident == 1 && g > 0) fetch(g);
-        for (int i = 0; i < group * pushes; i++) ring.pop();
-        for (int head = g * group; head < (g + 1) * group; head++) {
-            const uint8_t * k = keys_at(head);
-            a.keys[head][0] = reinterpret_cast<const Vector<_Float16> *>(k);
-            a.keys[head][1] = reinterpret_cast<const Vector<_Float16> *>(k + block_bytes);
-            a.values[head][0] = reinterpret_cast<const Vector<_Float16> *>(k + part_bytes);
-            a.values[head][1] = reinterpret_cast<const Vector<_Float16> *>(k + part_bytes + block_bytes);
-        }
+    a.block_bytes = block_bytes;
+    a.part_bytes = block_bytes + cache_bytes;
+    a.group = group;
+    for (int g = 0; g < kHeads / group; g++) {
         a.head = g * group;
+        a.group_index = g;
         for (int pass = 0; pass < passes; pass++) {
             const int pass_units = units.pass_first[pass + 1] - units.pass_first[pass];
             if (pass_units == 0) continue;
             a.pass = pass;
             a.pass_unit = units.pass_first[pass];
             a.head_units = pass_units;
-            const int count = group * pass_units;
-            const int runs = (count + schedule::kMaximumUnits - 1) / schedule::kMaximumUnits;
-            const int per_run = (count + runs - 1) / runs;
-            for (int first = 0; first < count; first += per_run) {
-                a.first_unit = first;
-                const runtime::Status status =
-                    Schedule<kPassBlocks, kScoreRing>::run(below, a, count - first < per_run ? count - first : per_run);
-                if (!status) {
-                    ring.drain();
-                    return status;
-                }
-            }
+            const runtime::Status status = Schedule<kPassBlocks, kScoreRing>::run(frame, a, group * pass_units);
+            if (!status) return status;
         }
-        if (resident == 2 && g + 2 < groups) fetch(g + 2);
     }
     return {};
 }
@@ -315,9 +331,7 @@ runtime::Status run_heads(runtime::Session & session, Arguments a, const Units &
 runtime::Status attend(runtime::Session & session, vision_transformer::Workspace * w, int layout_rows,
                        const Segments & s, const Cache & cache) {
     Units * units = session.state<Units>();
-    if (units == nullptr || vision_transformer::caller_ring(session) == nullptr) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
+    if (units == nullptr) return std::unexpected(runtime::Error::kNoMemory);
 
     int most_keys = 0;
     int cache_blocks = 0;  // the cache's blocks the ranges read: its first ones
@@ -358,8 +372,7 @@ runtime::Status attend(runtime::Session & session, vision_transformer::Workspace
                     r * g * pushes >= static_cast<int>(runtime::DmaRing::kCapacity)) {
                     continue;
                 }
-                const int64_t runs = static_cast<int64_t>(kHeads / g) * choice_passes *
-                                     ((g * query_blocks + schedule::kMaximumUnits - 1) / schedule::kMaximumUnits);
+                const int64_t runs = static_cast<int64_t>(kHeads / g) * choice_passes;
                 const int64_t exposed = static_cast<int64_t>(r == 1 ? kHeads : g) * head_bytes;
                 const int64_t cost = static_cast<int64_t>(choice_passes) * kHeads * query_blocks * 1500 + runs * 20000 +
                                      exposed / 32;  // ns

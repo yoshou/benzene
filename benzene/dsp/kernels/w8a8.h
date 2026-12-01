@@ -9,9 +9,7 @@
 #include "dsp/hvx/reductions.h"
 #include "dsp/hvx/scalar_math.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/kernels/fetch.h"
 #include "dsp/kernels/gelu.h"
-#include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/int8_scale_table.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
@@ -62,7 +60,7 @@ template <int kK>
     }
 }
 
-// The same from the deep layout of the stream (place_deep): a column block's 1 KB rows (its weight tiles, then its
+// The same from the deep layout of the stream (deep_transfer): a column block's 1 KB rows (its weight tiles, then its
 // output blocks) 2 KB apart, column blocks 2i and 2i + 1 at the even and the odd KB of a region of two blocks.
 template <int kK>
 [[gnu::always_inline]] inline void multiply_deep(const Vector<uint8_t> * tiles, const uint8_t * deep, int first_block,
@@ -86,31 +84,17 @@ template <int kK>
     }
 }
 
-// Column blocks [first, first + blocks) of a stream (DDR, read-only) into the deep layout at `deep` (VTCM) by DMA, one
-// 2D transfer per block (L2 bypassed), not waited for (blocks < the ring's capacity, the ring empty).
+// Column block `block` of a stream (DDR, read-only) to its place in the deep layout: one 2D transfer of its 1 KB rows,
+// 2 KB apart, blocks 2i and 2i + 1 at the even and the odd KB of their pair's region.
 template <int kK>
-inline void push_deep(runtime::DmaRing & ring, const uint8_t * stream, int first, int blocks, uint8_t * deep) {
-    constexpr uint32_t kRows = kK / 32 + 1;
-    ring.set_bypass(runtime::DmaBypass::kBoth);
-    for (int block = 0; block < blocks; block++) {
-        ring.push(deep + static_cast<size_t>(block / 2) * 2 * column_block_bytes<kK>() +
-                      static_cast<size_t>(block % 2) * kWeightTileBytes,
-                  stream + static_cast<size_t>(first + block) * column_block_bytes<kK>(), kWeightTileBytes, kRows,
-                  2 * kWeightTileBytes, kWeightTileBytes);
-    }
-    ring.set_bypass(runtime::DmaBypass::kDestination);
-}
-
-// The same for column blocks [0, blocks), waited for.
-template <int kK>
-inline void place_deep(runtime::DmaRing & ring, const uint8_t * stream, int blocks, uint8_t * deep) {
-    constexpr int kStep = runtime::DmaRing::kCapacity - 2;  // even: the blocks' pairs stay together
-    ring.drain();
-    for (int first = 0; first < blocks; first += kStep) {
-        push_deep<kK>(ring, stream, first, blocks - first < kStep ? blocks - first : kStep,
-                      deep + static_cast<size_t>(first) * column_block_bytes<kK>());
-        ring.drain();
-    }
+inline schedule::Transfer deep_transfer(const uint8_t * stream, int block) {
+    return {static_cast<size_t>(block / 2) * 2 * column_block_bytes<kK>() +
+                static_cast<size_t>(block % 2) * kWeightTileBytes,
+            stream + static_cast<size_t>(block) * column_block_bytes<kK>(),
+            static_cast<uint32_t>(kWeightTileBytes),
+            kK / 32 + 1,
+            static_cast<uint32_t>(2 * kWeightTileBytes),
+            static_cast<uint32_t>(kWeightTileBytes)};
 }
 
 // The values of rows 4 quad .. 4 quad + 3 of a column block (its slices): sum * row scale * column scale + bias.
@@ -448,8 +432,7 @@ using GroupSchedule =
 // The layer in runs of kRunBlocks column blocks (its activation tiles in DDR, coherent: the DMA bypasses L2).
 template <class L>
 runtime::Status run_groups(runtime::Session & session, const typename L::Arguments & a) {
-    static_assert(L::kN % (32 * L::kGroup) == 0 && kRunBlocks<L> > 0 &&
-                  kRunBlocks<L> / L::kGroup <= schedule::kMaximumUnits);
+    static_assert(L::kN % (32 * L::kGroup) == 0 && kRunBlocks<L> > 0);
     for (int first = 0; first < L::kN / 32; first += kRunBlocks<L>) {
         const GroupRun<L> r{&a, first, L::kN / 32 - first < kRunBlocks<L> ? L::kN / 32 - first : kRunBlocks<L>};
         if (const runtime::Status status = GroupSchedule<L>::run(session, r, r.blocks / L::kGroup); !status) {
@@ -459,71 +442,98 @@ runtime::Status run_groups(runtime::Session & session, const typename L::Argumen
     return {};
 }
 
-// ---- streamed GEMMs: the activation tiles of a chunk of row blocks resident in VTCM, the weights (deep layout)
-// through VTCM in runs of column blocks with room for two runs. The driver streams the runs itself (its own ring,
-// scalar code): at a run's first unit it waits for the run's blocks and starts the next run's, which arrive while the
-// run multiplies; a chunk's units, run by run, go in as few pipeline runs as kMaximumUnits allows. A run's units: per
-// row block of the chunk its groups of kGroup column blocks, multiplied on HMX, then written by the layout's writer.
-// The layout L gives:
-//   Arguments; kK; kN (a multiple of 32 kGroup); kGroup; kRunBlocks (column blocks per run, a multiple of kGroup, at
-//   most 62); kChunkBlocks (the most row blocks per chunk); stream(a); Write: the writer, a split HVX kernel of
-//   (const StreamRun<L> &, Unit, Part, In<StreamSums<L>>). run_streamed's layouts also give row_blocks(a) and the
-//   activation tiles (per row block kK / 32): with kTilesInMemory tiles(a), in DDR (coherent through L2), else
-//   load(session, a, first row block, row blocks, tiles) puts a chunk's into VTCM, a status.
+// ---- streamed GEMMs: per chunk of row blocks its activation tiles in a frame's region (ChunkTiles), the weights (deep
+// layout) through the frame's stream of runs of column blocks (RunStream: two slots, the next run's blocks arriving
+// while one multiplies; a run's segment per chunk and run, or one segment, placed once, when a run covers the
+// columns). A chunk's units, run by run, go in one pipeline run; a run's units: per row block of the chunk its groups
+// of kGroup column blocks, multiplied on HMX, then written by the layout's writer. The layout L gives:
+//   Arguments; kK; kN (a multiple of 32 kGroup); kGroup; kRunBlocks (column blocks per run, a multiple of kGroup);
+//   kChunkBlocks (the most row blocks per chunk); stream(a); Write: the writer, a split HVX kernel of
+//   (const StreamRun<L> &, Unit, Part, In<StreamSums<L>>, ...). run_streamed's layouts also give row_blocks(a) and
+//   load(frame, a, first row block, row blocks), a run in the frame writing a chunk's tiles into ChunkTiles (per row
+//   block kK / 32 tiles), a status.
 
-// A streamed GEMM's VTCM at the top of the session's: the chunk's tiles, then the runs' slots.
 template <class L>
-struct StreamRegions {
-    static constexpr int kBlocks = L::kN / 32;
-    static constexpr int kRuns = (kBlocks + L::kRunBlocks - 1) / L::kRunBlocks;
-    static constexpr size_t kSlotBytes = static_cast<size_t>(L::kRunBlocks + 1) / 2 * 2 * column_block_bytes<L::kK>();
-    static constexpr size_t kChunkBytes = static_cast<size_t>(L::kChunkBlocks) * (L::kK / 32) * kTileBytes;
-    static constexpr int kSlots = kRuns > 1 ? 2 : 1;
-    static constexpr size_t kTopBytes = kChunkBytes + kSlots * kSlotBytes;
-    static int run_blocks(int run) {
-        return kBlocks - run * L::kRunBlocks < L::kRunBlocks ? kBlocks - run * L::kRunBlocks : L::kRunBlocks;
-    }
-    static uint8_t * top(const runtime::Session & session) { return session.vtcm() + session.vtcm_bytes() - kTopBytes; }
-    static uint8_t * slot(const runtime::Session & session, int sequence) {
-        return top(session) + kChunkBytes + static_cast<size_t>(sequence % kSlots) * kSlotBytes;
-    }
-};
+constexpr int kStreamBlocks = L::kN / 32;
+template <class L>
+constexpr int kStreamRuns = (kStreamBlocks<L> + L::kRunBlocks - 1) / L::kRunBlocks;
 
+template <class L>
+inline int run_blocks(int run) {
+    return kStreamBlocks<L> - run * L::kRunBlocks < L::kRunBlocks ? kStreamBlocks<L> - run * L::kRunBlocks
+                                                                  : L::kRunBlocks;
+}
+
+template <class L>
+struct ChunkTiles
+    : schedule::Region<Vector<uint8_t>, static_cast<size_t>(L::kChunkBlocks) * (L::kK / 32) * kTileVectors> {};
+
+// A chunk of a streamed GEMM: row blocks [first_row_block, + row_blocks), its runs' segments from first_segment.
 template <class L>
 struct StreamRun {
     const typename L::Arguments * layer;
-    const Vector<uint8_t> * tiles;  // the chunk's activation tiles (VTCM)
-    uint8_t * slots;                // the runs' slots (VTCM, StreamRegions)
-    runtime::DmaRing * ring;        // the driver's
-    int first_row_block;            // the chunk's
+    int first_row_block;
     int row_blocks;
-    int first_sequence;  // the chunk's first run: its slot is that of sequence % kSlots
-    bool fresh;          // the ring initialized at this pipeline run's first unit
-    bool fetch_first;    // the chunk's first run fetched at its first unit (else in its slot or on the way)
-    bool fetch_next;     // the next chunk's first run fetched with the chunk's last
-    int first_unit;
+    int first_segment;
 };
+
+template <class L>
+struct RunStream : schedule::Stream {
+    using Source = typename L::Arguments;
+    static constexpr int kSlots = kStreamRuns<L> > 1 ? 2 : 1;
+    static constexpr size_t kSlotBytes = static_cast<size_t>(L::kRunBlocks + 1) / 2 * 2 * column_block_bytes<L::kK>();
+    static int transfers(const Source &, int segment) { return run_blocks<L>(segment % kStreamRuns<L>); }
+    static schedule::Transfer transfer(const Source & a, int segment, int block) {
+        const int run = segment % kStreamRuns<L>;
+        return deep_transfer<L::kK>(
+            L::stream(a) + static_cast<size_t>(run) * L::kRunBlocks * column_block_bytes<L::kK>(), block);
+    }
+    static int segment(const StreamRun<L> & r, int unit);
+};
+
+// The frame of a streamed GEMM, in a session or below another frame's regions.
+template <class Parent, class L>
+struct StreamFrameOf {
+    using Type = typename Parent::template With<ChunkTiles<L>, RunStream<L>>;
+};
+template <class L>
+struct StreamFrameOf<runtime::Session, L> {
+    using Type = schedule::Frame<ChunkTiles<L>, RunStream<L>>;
+};
+
+template <class Parent, class L>
+using StreamFrame = typename StreamFrameOf<Parent, L>::Type;
+
+// The segments of a layer of `row_blocks` row blocks: per chunk its runs', or one.
+template <class L>
+inline int stream_segments(int row_blocks) {
+    const int chunks = (row_blocks + L::kChunkBlocks - 1) / L::kChunkBlocks;
+    return kStreamRuns<L> > 1 ? chunks * kStreamRuns<L> : 1;
+}
 
 template <class L>
 struct StreamSums : schedule::Buffer<Vector<uint8_t>, static_cast<size_t>(L::kGroup) * kSliceVectors> {};
 
 // A unit of a chunk (units run by run, per run row block by row block): its run, its row block (of the layer), its
-// group's first column block, whether it is its run's first.
+// group's first column block.
 struct StreamUnit {
     int run;
     int row_block;
     int column_block;
-    bool first_of_run;
 };
 
 template <class L>
 inline StreamUnit stream_unit(const StreamRun<L> & r, int unit) {
-    const int index = r.first_unit + unit;
     const int per_run = r.row_blocks * (L::kRunBlocks / L::kGroup);
-    const int run = index / per_run;
-    const int local = index - run * per_run;
-    const int groups = StreamRegions<L>::run_blocks(run) / L::kGroup;
-    return {run, r.first_row_block + local / groups, run * L::kRunBlocks + local % groups * L::kGroup, local == 0};
+    const int run = unit / per_run;
+    const int local = unit - run * per_run;
+    const int groups = run_blocks<L>(run) / L::kGroup;
+    return {run, r.first_row_block + local / groups, run * L::kRunBlocks + local % groups * L::kGroup};
+}
+
+template <class L>
+int RunStream<L>::segment(const StreamRun<L> & r, int unit) {
+    return kStreamRuns<L> > 1 ? r.first_segment + stream_unit(r, unit).run : 0;
 }
 
 template <class L>
@@ -539,28 +549,13 @@ template <class L>
 struct StreamMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const StreamRun<L> & r, schedule::Unit unit, schedule::Out<StreamSums<L>> sums) {
-        using R = StreamRegions<L>;
-        runtime::DmaRing & ring = *r.ring;
-        if (unit.index == 0 && r.fresh) ring.initialize_with_scalar_stores(runtime::DmaBypass::kDestination);
+    static void run(const StreamRun<L> & r, schedule::Unit unit, schedule::Held<ChunkTiles<L>> tiles,
+                    schedule::Streamed<RunStream<L>> blocks, schedule::Out<StreamSums<L>> sums) {
         const StreamUnit u = stream_unit(r, unit.index);
-        const int sequence = r.first_sequence + u.run;
-        const auto slot = [&](int s) { return r.slots + static_cast<size_t>(s % R::kSlots) * R::kSlotBytes; };
-        if (u.first_of_run) {
-            if (u.run == 0 && r.fetch_first)
-                push_deep<L::kK>(ring, L::stream(*r.layer), 0, R::run_blocks(0), slot(sequence));
-            ring.drain();
-            if (u.run + 1 < R::kRuns) {
-                push_deep<L::kK>(ring, L::stream(*r.layer), (u.run + 1) * L::kRunBlocks, R::run_blocks(u.run + 1),
-                                 slot(sequence + 1));
-            } else if (r.fetch_next) {
-                push_deep<L::kK>(ring, L::stream(*r.layer), 0, R::run_blocks(0), slot(sequence + 1));
-            }
-        }
         hmx::clear_integer_accumulator();
         multiply_deep<L::kK>(
-            r.tiles + static_cast<size_t>(u.row_block - r.first_row_block) * (L::kK / 32) * kTileVectors,
-            slot(sequence), u.column_block - u.run * L::kRunBlocks, L::kGroup, sums.data);
+            tiles.data + static_cast<size_t>(u.row_block - r.first_row_block) * (L::kK / 32) * kTileVectors,
+            blocks.data, u.column_block - u.run * L::kRunBlocks, L::kGroup, sums.data);
     }
 };
 
@@ -570,90 +565,27 @@ using StreamSchedule =
                        schedule::Chain<schedule::Stage<StreamMultiply<L>, schedule::OnDriver<0>, schedule::Ring<3>>,
                                        schedule::Stage<typename L::Write, schedule::OnWorkers<0>, schedule::Split<4>>>>;
 
-// A chunk's units (r.row_blocks of every run) in pieces of at most kMaximumUnits; the ring initialized at the first
-// piece when `fresh`.
-template <class L>
-runtime::Status run_chunk(runtime::Session & below, StreamRun<L> & r, bool fresh) {
-    const int units = r.row_blocks * (StreamRegions<L>::kBlocks / L::kGroup);
-    const int pieces = (units + schedule::kMaximumUnits - 1) / schedule::kMaximumUnits;
-    const int per_piece = (units + pieces - 1) / pieces;
-    for (int first = 0; first < units; first += per_piece) {
-        r.first_unit = first;
-        r.fresh = fresh && first == 0;
-        if (const runtime::Status status =
-                StreamSchedule<L>::run(below, r, units - first < per_piece ? units - first : per_piece);
-            !status) {
-            return status;
-        }
-        r.fetch_first = false;
-    }
-    return {};
+// Chunk `chunk` (row blocks [first_row_block, + row_blocks), its tiles in the frame) through every run.
+template <class L, class F>
+runtime::Status run_chunk(F & frame, const typename L::Arguments & a, int chunk, int first_row_block, int row_blocks) {
+    static_assert(kStreamBlocks<L> % L::kGroup == 0 && L::kRunBlocks % L::kGroup == 0);
+    const StreamRun<L> r{&a, first_row_block, row_blocks, chunk * kStreamRuns<L>};
+    return StreamSchedule<L>::run(frame, r, row_blocks * (kStreamBlocks<L> / L::kGroup));
 }
 
-// The layer chunk by chunk (each loaded, then every run of column blocks); with one run its blocks are placed once.
-template <class L>
-runtime::Status run_streamed(runtime::Session & session, runtime::DmaRing & ring, const typename L::Arguments & a) {
-    using R = StreamRegions<L>;
-    static_assert(R::kBlocks % L::kGroup == 0 && L::kRunBlocks % L::kGroup == 0 && L::kRunBlocks < 63);
-    runtime::DmaRing * driver = fetch::driver_ring(session);
-    if (driver == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    if (R::kTopBytes > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    uint8_t * top = R::top(session);
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - R::kTopBytes));
+// The layer chunk by chunk, each chunk's tiles loaded (L::load), then every run of column blocks.
+template <class L, class Parent>
+runtime::Status run_streamed(Parent & parent, const typename L::Arguments & a) {
+    StreamFrame<Parent, L> frame(parent);
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
     const int row_blocks = L::row_blocks(a);
-    const int chunks = (row_blocks + L::kChunkBlocks - 1) / L::kChunkBlocks;
-    StreamRun<L> r{
-        &a, reinterpret_cast<const Vector<uint8_t> *>(top), top + R::kChunkBytes, driver, 0, 0, 0, false, true, false,
-        0};
-    for (int chunk = 0; chunk < chunks; chunk++) {
-        r.first_row_block = chunk * L::kChunkBlocks;
-        r.row_blocks =
-            row_blocks - r.first_row_block < L::kChunkBlocks ? row_blocks - r.first_row_block : L::kChunkBlocks;
-        if constexpr (L::kTilesInMemory) {
-            ring.drain();
-            ring.push_contiguous(top, L::tiles(a) + static_cast<size_t>(r.first_row_block) * (L::kK / 32) * kTileBytes,
-                                 static_cast<uint32_t>(static_cast<size_t>(r.row_blocks) * (L::kK / 32) * kTileBytes));
-            ring.drain();
-        } else {
-            if (const runtime::Status status = L::load(below, a, r.first_row_block, r.row_blocks, top); !status) {
-                return status;
-            }
-        }
-        r.first_sequence = R::kRuns > 1 ? chunk * R::kRuns : 0;
-        r.fetch_first = chunk == 0;
-        r.fetch_next = R::kRuns > 1 && chunk + 1 < chunks;
-        if (const runtime::Status status = run_chunk(below, r, chunk == 0); !status) return status;
+    frame.template start<RunStream<L>>(a, stream_segments<L>(row_blocks));
+    for (int chunk = 0, first = 0; first < row_blocks; chunk++, first += L::kChunkBlocks) {
+        const int blocks = row_blocks - first < L::kChunkBlocks ? row_blocks - first : L::kChunkBlocks;
+        if (const runtime::Status status = L::load(frame, a, first, blocks); !status) return status;
+        if (const runtime::Status status = run_chunk<L>(frame, a, chunk, first, blocks); !status) return status;
     }
     return {};
-}
-
-// One chunk in VTCM (StreamRegions): the activation tiles of row blocks [first_row_block, + row_blocks) in the chunk
-// region, the first run's column blocks in slot 0 or on the way by the driver's ring (waited for at the first unit);
-// then every run of column blocks.
-template <class L>
-runtime::Status run_resident(runtime::Session & session, const typename L::Arguments & a, int first_row_block,
-                             int row_blocks) {
-    using R = StreamRegions<L>;
-    static_assert(R::kBlocks % L::kGroup == 0 && L::kRunBlocks % L::kGroup == 0 && L::kRunBlocks < 63);
-    runtime::DmaRing * driver = fetch::driver_ring(session);
-    if (driver == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    if (R::kTopBytes > session.vtcm_bytes() || row_blocks > L::kChunkBlocks) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - R::kTopBytes));
-    uint8_t * top = R::top(session);
-    StreamRun<L> r{&a,
-                   reinterpret_cast<const Vector<uint8_t> *>(top),
-                   top + R::kChunkBytes,
-                   driver,
-                   first_row_block,
-                   row_blocks,
-                   0,
-                   false,
-                   false,
-                   false,
-                   0};
-    return run_chunk(below, r, false);
 }
 
 }  // namespace benzene::kernels::w8a8

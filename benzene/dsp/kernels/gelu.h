@@ -5,6 +5,7 @@
 
 #include "dsp/hvx/vector.h"
 #include "dsp/runtime/heap.h"
+#include "dsp/schedule/pipeline.h"
 #include "dsp/vector_math/gelu_table.h"
 
 // GELU (erf or tanh form) of fp16 values: GELU(x) = T(|x|) + max(x, 0), T the 64 KB table of GELU(-m) for every fp16
@@ -14,6 +15,9 @@ namespace benzene::kernels::gelu {
 using hvx::Vector;
 
 constexpr size_t kTableBytes = static_cast<size_t>(vector_math::kGeluTableEntries) * sizeof(_Float16);
+
+// The table in VTCM as a frame's region (schedule::Frame), filled by place_table.
+struct Table : schedule::Region<_Float16, vector_math::kGeluTableEntries> {};
 
 // The table of `form` into VTCM at `destination`, from a copy built once per session in `kept`.
 inline bool place_table(runtime::HeapArray<Vector<_Float16>> & kept, void * destination,

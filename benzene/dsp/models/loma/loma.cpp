@@ -664,9 +664,6 @@ struct ConvolutionArguments {
     float * rows;
     int row_stride;
     int row_columns;
-    int first_unit;
-    kernels::fetch::Lanes * lanes;  // set by the kernel (1x1 inputs by DMA)
-    uint8_t * pool;
 };
 
 template <int kChannels, int kTaps, int kColumns, int kRowBlocks>
@@ -678,7 +675,6 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRo
     static Vector<uint8_t> padding(const Arguments & a, int) {
         return Vector<uint8_t>::splat(static_cast<uint8_t>(a.zero_point));
     }
-    static int first_unit(const Arguments & a) { return a.first_unit; }
     static const uint8_t * stream(const Arguments & a) { return a.weights; }
     static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
     static int map_stride(const Arguments & a) { return a.output_channels; }
@@ -699,14 +695,14 @@ using LayerOf = Layer<kChannels, kTaps, kColumns, kBlocksOf<kChannels, kTaps>>;
 template <class L>
 runtime::Status codes(runtime::Session & session, const uint8_t * weights, const uint8_t * input, int height, int width,
                       int zero_point, uint8_t * output, int output_channels) {
-    const ConvolutionArguments a{input, height, width, weights, zero_point, output, output_channels, nullptr, 0, 0, 0};
+    const ConvolutionArguments a{input, height, width, weights, zero_point, output, output_channels, nullptr, 0, 0};
     return convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
 }
 
 template <class L>
 runtime::Status float_rows(runtime::Session & session, const uint8_t * weights, const uint8_t * input, int height,
                            int width, float * rows, int row_stride, int row_columns) {
-    const ConvolutionArguments a{input, height, width, weights, 0, nullptr, 0, rows, row_stride, row_columns, 0};
+    const ConvolutionArguments a{input, height, width, weights, 0, nullptr, 0, rows, row_stride, row_columns};
     return convolution_int8::run_rows<L>(session, a);
 }
 
@@ -812,8 +808,7 @@ runtime::Status run_refiner(runtime::Session & session, const RefinerArguments &
                                      0,
                                      arguments.delta_rows,
                                      kLogit ? 8 : kDeltas,
-                                     kLogit ? 8 : kDeltas,
-                                     0};
+                                     kLogit ? 8 : kDeltas};
         status = convolution_int8::run_rows<LayerOf<kBoth, 1, kDeltas>>(session, a);
         if (!status) return status;
     }

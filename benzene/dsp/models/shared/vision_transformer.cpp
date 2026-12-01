@@ -53,54 +53,40 @@ inline int row_units(int rows) {
     return (rows + 63) / 64;
 }
 
-// HMX: the unit's 64 rows times every column block of the weights in the deep layout (L::deep(a), VTCM), which the
-// driver places there by its own DMA during the layer's first unit (a.driver): that unit multiplies each pair of
-// column blocks as it arrives, the transfers kAhead blocks ahead (the workers' first stage runs meanwhile).
+// A GEMM's weight stream (L::stream(a)) in the deep layout (w8a8::multiply_deep): resident, a transfer per column
+// block, progressive.
+template <class L, int kK, int kColumns>
+struct DeepWeights
+    : schedule::Weights<static_cast<size_t>(kColumns / 32 + 1) / 2 * 2 * w8a8::column_block_bytes<kK>()> {
+    static constexpr bool kProgressive = true;
+    static int transfers(const typename L::Arguments &) { return kColumns / 32; }
+    static schedule::Transfer transfer(const typename L::Arguments & a, int block) {
+        return w8a8::deep_transfer<kK>(L::stream(a), block);
+    }
+};
+
+// HMX: the unit's 64 rows times every column block of the weights in the deep layout. The layer's first unit
+// multiplies each pair of column blocks as it arrives (the workers' first stage runs meanwhile).
 template <class L, int kK, int kColumns>
 struct GemmMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     static constexpr int kBlocks = kColumns / 32;
-    static constexpr int kAhead = runtime::DmaRing::kCapacity - 2;  // even: the deep layout's pairs stay together
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Tiles> tiles,
-                    schedule::Out<typename L::Sums> sums) {
+    static void run(const typename L::Arguments &, schedule::Unit unit, schedule::In<typename L::Tiles> tiles,
+                    schedule::Resident<DeepWeights<L, kK, kColumns>> weights, schedule::Out<typename L::Sums> sums) {
         hmx::clear_integer_accumulator();
-        if (L::first_unit(a) + unit.index != 0) {
-            w8a8::multiply_deep<kK>(tiles.data, L::deep(a), 0, kBlocks, sums.data);
+        if (unit.index != 0) {
+            w8a8::multiply_deep<kK>(tiles.data, weights.data, 0, kBlocks, sums.data);
             return;
         }
-        runtime::DmaRing & ring = *a.driver;
-        ring.initialize_with_scalar_stores(runtime::DmaBypass::kDestination);
-        int pushed = 0;
-        const auto push_to = [&](int end) {
-            end = end < kBlocks ? end : kBlocks;
-            if (end <= pushed) return;
-            w8a8::push_deep<kK>(ring, L::stream(a), pushed, end - pushed,
-                                a.deep + static_cast<size_t>(pushed) * w8a8::column_block_bytes<kK>());
-            pushed = end;
-        };
-        push_to(kAhead);
         for (int block = 0; block < kBlocks; block += 2) {
             const int count = kBlocks - block < 2 ? kBlocks - block : 2;
-            for (int i = 0; i < count; i++) ring.pop();
-            push_to(block + 2 + kAhead);
-            w8a8::multiply_deep<kK>(tiles.data, a.deep, block, count,
+            weights.wait(block + count - 1);
+            w8a8::multiply_deep<kK>(tiles.data, weights.data, block, count,
                                     sums.data + static_cast<size_t>(block) * w8a8::kSliceVectors);
         }
     }
 };
-
-// The top of the session's VTCM (`bytes` of it) for a GEMM's weights in the deep layout, and the driver's ring that
-// places them (GemmMultiply).
-template <int kK, int kColumns>
-runtime::Status place_weights(runtime::Session & session, uint8_t ** deep, uint32_t * bytes,
-                              runtime::DmaRing ** driver) {
-    *bytes = static_cast<uint32_t>(static_cast<size_t>(kColumns / 32 + 1) / 2 * 2 * w8a8::column_block_bytes<kK>());
-    *driver = kernels::fetch::driver_ring(session);
-    if (*driver == nullptr || *bytes > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    *deep = session.vtcm() + session.vtcm_bytes() - *bytes;
-    return {};
-}
 
 // ---- LayerNorm into activation tiles: per quad of GEMM rows (L::token(a, row): the row's token of x, -1: padding,
 // valid rows first in a quad) the normalized fp16 rows, quantized; the rows' scales into L::row_scales(a).
@@ -111,26 +97,24 @@ inline int next_quad_row(int unit, int quad, int first_quad, int end_quad) {
     return quad + 1 < end_quad ? 64 * unit + 4 * (quad + 1) : 64 * (unit + 1) + 4 * first_quad;
 }
 
-// Layouts whose arguments carry lanes and a pool (fetch.h, the quads' rows by DMA into a lane's slots).
-template <class L>
-inline constexpr bool kStagedRows = requires(typename L::Arguments a) {
-    a.lanes;
-    a.pool;
-};
+// A quad's rows of x in a slot of the thread's lane (fetch.h).
 template <class L>
 inline constexpr size_t kQuadBytes = static_cast<size_t>(4) * L::kHidden * 4;
+template <class L>
+struct QuadSlots : kernels::fetch::Slots<kQuadBytes<L>> {};
 
-// The part's quads normalized from VTCM: each quad's rows by its lane's DMA (through L2: HVX stores wrote them),
-// kSlots - 1 quads ahead of the one normalized.
+// The part's quads normalized from VTCM: each quad's rows by the thread's lane (its ring and slots; through L2: HVX
+// stores wrote them), kSlots - 1 quads ahead of the one normalized.
 template <class L>
 inline void staged_norm_tiles(const typename L::Arguments & a, int unit, int first_quad, int end_quad,
-                              Vector<uint8_t> * tiles, Vector<_Float16> * scratch) {
+                              Vector<uint8_t> * tiles, Vector<_Float16> * scratch, runtime::DmaRing & lane_ring,
+                              uint8_t * slots) {
     const Vector<float> * gamma = hvx::vectors(L::gamma(a));
     const Vector<float> * beta = hvx::vectors(L::beta(a));
     const float * x = L::x(a);
     const runtime::Int8Scale * scales = L::int8_scales(a);
     float * row_scales = L::row_scales(a);
-    kernels::fetch::Lane lane(*a.lanes, a.pool, kQuadBytes<L>, runtime::DmaBypass::kDestination);
+    kernels::fetch::Lane lane(lane_ring, slots, kQuadBytes<L>, runtime::DmaBypass::kDestination);
     runtime::DmaRing & ring = lane.ring();
     int rows_of[kernels::fetch::kSlots];  // per slot its quad's valid rows (pushed)
     const auto push = [&](int quad) {
@@ -172,12 +156,6 @@ inline void staged_norm_tiles(const typename L::Arguments & a, int unit, int fir
 template <class L>
 inline void norm_tiles(const typename L::Arguments & a, int unit, int first_quad, int end_quad, Vector<uint8_t> * tiles,
                        Vector<_Float16> * scratch) {
-    if constexpr (kStagedRows<L>) {
-        if (a.pool != nullptr) {
-            staged_norm_tiles<L>(a, unit, first_quad, end_quad, tiles, scratch);
-            return;
-        }
-    }
     const Vector<float> * gamma = hvx::vectors(L::gamma(a));
     const Vector<float> * beta = hvx::vectors(L::beta(a));
     const float * x = L::x(a);
@@ -206,16 +184,17 @@ inline void norm_tiles(const typename L::Arguments & a, int unit, int first_quad
     }
 }
 
-// Split by quads.
+// Split by quads; the quads' rows by the thread's lane.
 template <class L>
 struct NormTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::Out<typename L::Tiles> tiles, schedule::Local<QuadScratch> scratch) {
-        norm_tiles<L>(a, L::first_unit(a) + unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts,
-                      tiles.data, scratch.data);
+                    schedule::Out<typename L::Tiles> tiles, schedule::Local<QuadScratch> scratch,
+                    schedule::Local<kernels::fetch::Ring> ring, schedule::Local<QuadSlots<L>> slots) {
+        staged_norm_tiles<L>(a, unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts, tiles.data,
+                             scratch.data, *ring.data, slots.data);
     }
 };
 
@@ -256,7 +235,6 @@ inline void accumulate(const typename L::Arguments & a, int unit, int first_quad
 // in the aggregator's blocks)
 
 struct QkvArguments {
-    uint8_t * deep;  // the weights in the deep layout (VTCM)
     const float * x;
     const int * rows;  // GEMM (layout) row -> token, -1: padding
     int layout_rows;
@@ -275,10 +253,6 @@ struct QkvArguments {
     _Float16 * values;
     float * gates;  // the fourth group's sigmoids [kHeads][layout rows][64] (kGroups 4)
     int blocks;     // layout rows / 32
-    int first_unit;
-    runtime::DmaRing * driver;      // places the weights (GemmMultiply)
-    kernels::fetch::Lanes * lanes;  // the norm rows by DMA (staged_norm_tiles)
-    uint8_t * pool;
 };
 
 // kGroups groups of kHidden columns: q, k, v (and the attention output's gates).
@@ -287,11 +261,9 @@ struct QkvLayout {
     using Arguments = QkvArguments;
     static constexpr int kGroups = kGroupsValue;
     static constexpr int kHidden = vision_transformer::kHidden;
-    static const uint8_t * deep(const Arguments & a) { return a.deep; }
     struct Tiles : ByteTiles<static_cast<size_t>(kHidden / 32) * w8a8::kTileVectors> {};
     struct Sums : ByteTiles<static_cast<size_t>(kGroups * kHidden / 32) * w8a8::kSliceVectors> {};
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static int first_unit(const Arguments & a) { return a.first_unit; }
     static const float * gamma(const Arguments & a) { return a.gamma; }
     static const float * beta(const Arguments & a) { return a.beta; }
     static float epsilon(const Arguments & a) { return a.epsilon; }
@@ -374,7 +346,7 @@ struct QkvTiles {
     template <int kParts>
     static void run(const QkvArguments & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<typename QkvLayout<kGroups>::Sums> sums) {
-        const int unit_index = a.first_unit + unit.index;
+        const int unit_index = unit.index;
         for (int half = 0; half < 2; half++) {
             const int block = 2 * unit_index + half;
             if (block >= a.blocks) break;
@@ -484,10 +456,8 @@ using QkvSchedule =
 
 struct AttentionArguments {
     const _Float16 * queries;  // Q^T of every head
-    const Vector<_Float16> * key_region;
-    const Vector<_Float16> * value_region;
-    _Float16 * outputs;  // [layout rows][1024]
-    float * state;       // [layout rows][64] running outputs, then [layout rows][4] statistics
+    _Float16 * outputs;        // [layout rows][1024]
+    float * state;             // [layout rows][64] running outputs, then [layout rows][4] statistics
     int head;
     int blocks;
     int segment_blocks;
@@ -495,7 +465,30 @@ struct AttentionArguments {
     int pass_first;  // the pass's first key block within the segment
     bool single;     // one pass covers every segment
     bool first_pass;
-    int first_unit;
+};
+
+// Per head its K tiles, then its V^T tiles (QKV wrote them: through L2), from the workspace into the attention's
+// frame: a segment per head.
+struct HeadTiles {
+    const _Float16 * keys;
+    const _Float16 * values;
+    size_t halfwords;  // a head's K (V^T) tiles
+};
+
+struct HeadKeyValues : schedule::Stream {
+    using Source = HeadTiles;
+    static constexpr runtime::DmaBypass kBypass = runtime::DmaBypass::kDestination;
+    static int transfers(const Source &, int) { return 2; }
+    static schedule::Transfer transfer(const Source & s, int head, int part) {
+        const uint32_t bytes = static_cast<uint32_t>(s.halfwords * sizeof(_Float16));
+        return {static_cast<size_t>(part) * bytes,
+                (part == 0 ? s.keys : s.values) + head * s.halfwords,
+                bytes,
+                1,
+                bytes,
+                bytes};
+    }
+    static int segment(const AttentionArguments & a, int) { return a.head; }
 };
 
 template <int kPassBlocksValue>
@@ -508,14 +501,13 @@ struct AttentionLayout {
     struct Probabilities : HalfTiles<static_cast<size_t>(kPass + 1) * 16> {};
     struct Outputs : HalfTiles<static_cast<size_t>(kHeadTiles) * 16> {};
     static attention::KeyRange keys(const Arguments & a, int unit) {
-        const int block = a.first_unit + unit;
-        const int first = block / a.segment_blocks * a.segment_blocks + a.pass_first;
+        const int first = unit / a.segment_blocks * a.segment_blocks + a.pass_first;
         int keys = a.segment_tokens - 32 * a.pass_first;
         keys = keys < 32 * kPass ? keys : 32 * kPass;
         return {(keys + 31) / 32, keys, static_cast<size_t>(first) * kHeadTiles, static_cast<size_t>(first)};
     }
-    static const Vector<_Float16> * key_tiles(const Arguments & a) { return a.key_region; }
-    static const Vector<_Float16> * value_tiles(const Arguments & a) { return a.value_region; }
+    using KeyValues = HeadKeyValues;
+    static size_t value_offset(const Arguments & a) { return static_cast<size_t>(a.blocks) * kHeadTiles * 16; }
     static int value_stride(const Arguments & a) { return a.blocks; }
 };
 
@@ -528,7 +520,7 @@ struct LoadQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const AttentionArguments & a, schedule::Unit unit, schedule::Out<typename Layout::Queries> out) {
-        const size_t head_block = static_cast<size_t>(a.head) * a.blocks + a.first_unit + unit.index;
+        const size_t head_block = static_cast<size_t>(a.head) * a.blocks + unit.index;
         const Vector<_Float16> * tiles = hvx::vectors(a.queries + head_block * kHeadTiles * kTileHalfwords);
         for (int v = 0; v < kHeadTiles * 16; v++) out.data[v] = tiles[v];
         attention::write_score_block(out.data + kHeadTiles * 16, kHeadDimensions);
@@ -548,7 +540,7 @@ struct PassSoftmax {
         }
         Vector<float> statistics[2];
         attention::softmax(in.data, out.data, range.keys, statistics);
-        float * s = pass_statistics(a, a.first_unit + unit.index);
+        float * s = pass_statistics(a, unit.index);
         hvx::store(s, statistics[0]);
         hvx::store(s + 32, statistics[1]);
     }
@@ -561,7 +553,7 @@ struct WriteHeadRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const AttentionArguments & a, schedule::Unit unit, schedule::In<typename Layout::Outputs> in) {
-        const int block = a.first_unit + unit.index;
+        const int block = unit.index;
         Words rows[32];
         attention::untranspose_rows(in.data, in.data + 16, rows);
         _Float16 * out =
@@ -590,40 +582,27 @@ using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
     schedule::Chain<
         schedule::Stage<LoadQueries<AttentionLayout<kPass>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::RegionScores<AttentionLayout<kPass>>, schedule::OnDriver<0>, schedule::Ring<kRing>>,
+        schedule::Stage<attention::StreamedScores<AttentionLayout<kPass>>, schedule::OnDriver<0>,
+                        schedule::Ring<kRing>>,
         schedule::Stage<PassSoftmax<AttentionLayout<kPass>>, schedule::OnWorkers<1>, schedule::Ring<kRing>>,
-        schedule::Stage<attention::RegionValues<AttentionLayout<kPass>>, schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<attention::StreamedValues<AttentionLayout<kPass>>, schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<WriteHeadRows<AttentionLayout<kPass>>, schedule::OnWorkers<2>>>>;
 
 constexpr int kLongPassBlocks = 272;  // 8704 keys in one pass
 
-// Every head: its K / V^T tiles in a region at the top of the session's VTCM, brought in by DMA (through L2, where the
-// QKV pass left them); its query blocks in runs of at most kMaximumUnits units per pass. Passes of kPassBlocks key
-// blocks keep a second region, where the next head's tiles arrive while the current one runs; the long pass gives
-// that space to its rings (every worker in a softmax) and waits for each head's tiles.
+// Every head: its K / V^T tiles in a slot of the frame's stream (a segment per head); its query blocks in one run per
+// pass. Passes of kPassBlocks key blocks keep two slots, the next head's tiles arriving while the current one runs; the
+// long pass gives that space to its rings (every worker in a softmax) and waits for each head's tiles.
 runtime::Status attend(runtime::Session & session, Workspace * w, int layout_rows, int segment_blocks,
                        int segment_tokens) {
     const int blocks = layout_rows / 32;
     const size_t head_tiles = static_cast<size_t>(blocks) * kHeadTiles;
-    const size_t half = head_tiles * fp16_tile::kBytes;
-    const size_t region = 2 * half;
     const bool long_pass = segment_blocks > kPassBlocks && segment_blocks <= kLongPassBlocks;
-    const int regions = long_pass ? 1 : 2;
-    if (regions * region > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    auto * top = reinterpret_cast<Vector<_Float16> *>(session.vtcm() + session.vtcm_bytes() - regions * region);
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - regions * region));
-    runtime::DmaRing * caller = caller_ring(session);
-    if (caller == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    runtime::DmaRing & ring = *caller;
-    const auto keys_of = [&](int head) { return top + static_cast<size_t>(head % regions) * 2 * head_tiles * 16; };
-    const auto fetch = [&](int head) {
-        Vector<_Float16> * keys = keys_of(head);
-        ring.push_contiguous(keys, w->key_tiles.get() + static_cast<size_t>(head) * head_tiles * kTileHalfwords,
-                             static_cast<uint32_t>(half));
-        ring.push_contiguous(keys + head_tiles * 16,
-                             w->value_tiles.get() + static_cast<size_t>(head) * head_tiles * kTileHalfwords,
-                             static_cast<uint32_t>(half));
-    };
+    const HeadTiles tiles{w->key_tiles.get(), w->value_tiles.get(), head_tiles * kTileHalfwords};
+    schedule::Frame<HeadKeyValues> frame(
+        session, schedule::Slots<HeadKeyValues>{long_pass ? 1 : 2, 2 * head_tiles * fp16_tile::kBytes});
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
+    frame.start<HeadKeyValues>(tiles, kHeads);
 
     AttentionArguments a{};
     a.queries = w->query_tiles.get();
@@ -634,30 +613,14 @@ runtime::Status attend(runtime::Session & session, Workspace * w, int layout_row
     a.segment_tokens = segment_tokens;
     a.single = segment_blocks <= (long_pass ? kLongPassBlocks : kPassBlocks);
     const int pass_blocks = long_pass ? kLongPassBlocks : kPassBlocks;
-    const int runs = (blocks + schedule::kMaximumUnits - 1) / schedule::kMaximumUnits;
-    const int per_run = (blocks + runs - 1) / runs;
-    if (regions == 2) fetch(0);
     for (int head = 0; head < kHeads; head++) {
-        if (regions == 1) fetch(head);
-        ring.pop();
-        ring.pop();
-        if (regions == 2 && head + 1 < kHeads) fetch(head + 1);
         a.head = head;
-        a.key_region = keys_of(head);
-        a.value_region = a.key_region + head_tiles * 16;
         for (int pass = 0; pass < segment_blocks; pass += pass_blocks) {
             a.pass_first = pass;
             a.first_pass = pass == 0;
-            for (int first = 0; first < blocks; first += per_run) {
-                a.first_unit = first;
-                const int count = blocks - first < per_run ? blocks - first : per_run;
-                const runtime::Status status = long_pass ? AttentionSchedule<kLongPassBlocks, 5>::run(below, a, count)
-                                                         : AttentionSchedule<kPassBlocks, 6>::run(below, a, count);
-                if (!status) {
-                    ring.drain();
-                    return status;
-                }
-            }
+            const runtime::Status status = long_pass ? AttentionSchedule<kLongPassBlocks, 5>::run(frame, a, blocks)
+                                                     : AttentionSchedule<kPassBlocks, 6>::run(frame, a, blocks);
+            if (!status) return status;
         }
     }
     return {};
@@ -666,7 +629,6 @@ runtime::Status attend(runtime::Session & session, Workspace * w, int layout_row
 // ---- the output projection: the attention's fp16 rows times the inverse smoothing, quantized; the GEMM; x += v + b
 
 struct ProjectionArguments {
-    uint8_t * deep;           // the weights in the deep layout (VTCM)
     const _Float16 * rows;    // [layout rows][1024]
     const int * layout_rows;  // token -> layout row; nullptr: the token
     int tokens;
@@ -677,8 +639,6 @@ struct ProjectionArguments {
     const float * column_scales;
     const float * bias;
     float * x;
-    int first_unit;
-    runtime::DmaRing * driver;  // places the weights (GemmMultiply)
 };
 
 template <int kK>
@@ -692,11 +652,9 @@ struct ProjectionLayout {
     static constexpr int kColumns = kColumnsValue;
     static constexpr int kStride = kColumnsValue;
     static constexpr bool kAccumulate = kAccumulateValue;
-    static const uint8_t * deep(const Arguments & a) { return a.deep; }
     using Tiles = ProjectionTiles<kK>;
     struct Sums : ByteTiles<static_cast<size_t>(kColumns / 32) * w8a8::kSliceVectors> {};
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static int first_unit(const Arguments & a) { return a.first_unit; }
     static float * row_scales(const Arguments & a) { return a.row_scales; }
     static const float * column_scales(const Arguments & a) { return a.column_scales; }
     static const float * bias(const Arguments & a) { return a.bias; }
@@ -716,7 +674,7 @@ struct ScaledTiles {
         for (int v = 0; v < kK / 64; v++) {
             scale[v] = to_float16(hvx::load(a.inverse_scale + 64 * v), hvx::load(a.inverse_scale + 64 * v + 32));
         }
-        const int unit_index = a.first_unit + unit.index;
+        const int unit_index = unit.index;
         const int first_quad = 16 * part.index / kParts;
         const int end_quad = 16 * (part.index + 1) / kParts;
         for (int quad = first_quad; quad < end_quad; quad++) {
@@ -754,8 +712,7 @@ struct Accumulate {
     template <int kParts>
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<typename L::Sums> sums) {
-        accumulate<L, kColumns>(a, L::first_unit(a) + unit.index, 16 * part.index / kParts,
-                                16 * (part.index + 1) / kParts, sums.data);
+        accumulate<L, kColumns>(a, unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts, sums.data);
     }
 };
 
@@ -772,7 +729,6 @@ using ProjectionSchedule = schedule::Pipeline<
 // (DDR), per 64-row block its kM / 32 tiles, with the rows' scales; then fc2 on those tiles into x
 
 struct Fc1Arguments {
-    uint8_t * deep;  // the weights in the deep layout (VTCM)
     const float * x;
     int first_token;  // of the chunk
     int tokens;       // in the chunk
@@ -784,25 +740,21 @@ struct Fc1Arguments {
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
-    const _Float16 * gelu_table;         // VTCM
-    const Vector<_Float16> * smoothing;  // VTCM: per column block fc2's 32 inverse scales, each twice
-    uint8_t * hidden_tiles;              // per 64-row block 128 activation tiles
-    float * hidden_scales;               // [chunk tokens]
-    int first_unit;
-    runtime::DmaRing * driver;      // places the weights (GemmMultiply)
-    kernels::fetch::Lanes * lanes;  // the norm rows by DMA (staged_norm_tiles)
-    uint8_t * pool;
+    uint8_t * hidden_tiles;  // per 64-row block 128 activation tiles
+    float * hidden_scales;   // [chunk tokens]
 };
+
+// Per column block fc2's 32 inverse scales, each twice (fp16): with the GELU table, the MLP's frame.
+template <int kM>
+struct Smoothing : schedule::Region<Vector<_Float16>, kM / 32> {};
 
 template <int kH, int kM>
 struct Fc1Layout {
     using Arguments = Fc1Arguments;
     static constexpr int kHidden = kH;
-    static const uint8_t * deep(const Arguments & a) { return a.deep; }
     struct Tiles : ByteTiles<static_cast<size_t>(kH / 32) * w8a8::kTileVectors> {};
     struct Sums : ByteTiles<static_cast<size_t>(kM / 32) * w8a8::kSliceVectors> {};
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static int first_unit(const Arguments & a) { return a.first_unit; }
     static const float * gamma(const Arguments & a) { return a.gamma; }
     static const float * beta(const Arguments & a) { return a.beta; }
     static float epsilon(const Arguments & a) { return a.epsilon; }
@@ -825,16 +777,17 @@ struct Fc1Hidden {
 
     template <int kParts>
     static void run(const Fc1Arguments & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<typename L::Sums> in) {
+                    schedule::In<typename L::Sums> in, schedule::Held<gelu::Table> gelu_table,
+                    schedule::Held<Smoothing<kM>> fc2_smoothing) {
         static_assert(16 % kParts == 0);
         constexpr int kQuads = 16 / kParts;
-        const int unit_index = a.first_unit + unit.index;
+        const int unit_index = unit.index;
         const int first_quad = kQuads * part.index;
         auto * sums = const_cast<Vector<uint8_t> *>(in.data);
-        const _Float16 * table = a.gelu_table;
+        const _Float16 * table = gelu_table.data;
         const float * column_scales = a.column_scales;
         const float * biases = a.bias;
-        const Vector<_Float16> * smoothing = a.smoothing;
+        const Vector<_Float16> * smoothing = fc2_smoothing.data;
 
         for (int quad = first_quad; quad < first_quad + kQuads; quad++) {
             alignas(128) float row_scales[4];
@@ -919,7 +872,6 @@ using Fc1Schedule = schedule::Pipeline<
                     schedule::Stage<Fc1Hidden<Fc1Layout<kH, kM>, kM>, schedule::OnWorkers<1>, schedule::Split<4>>>>;
 
 struct Fc2Arguments {
-    uint8_t * deep;  // the weights in the deep layout (VTCM)
     const uint8_t * hidden_tiles;
     float * hidden_scales;
     int first_token;
@@ -928,8 +880,6 @@ struct Fc2Arguments {
     const float * column_scales;
     const float * bias;
     float * x;
-    int first_unit;
-    runtime::DmaRing * driver;  // places the weights (GemmMultiply)
 };
 
 template <int kH, int kM>
@@ -937,11 +887,9 @@ struct Fc2Layout {
     using Arguments = Fc2Arguments;
     static constexpr int kStride = kH;
     static constexpr bool kAccumulate = true;
-    static const uint8_t * deep(const Arguments & a) { return a.deep; }
     struct Tiles : ByteTiles<static_cast<size_t>(kM / 32) * w8a8::kTileVectors> {};
     struct Sums : ByteTiles<static_cast<size_t>(kH / 32) * w8a8::kSliceVectors> {};
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static int first_unit(const Arguments & a) { return a.first_unit; }
     static float * row_scales(const Arguments & a) { return a.hidden_scales; }
     static const float * column_scales(const Arguments & a) { return a.column_scales; }
     static const float * bias(const Arguments & a) { return a.bias; }
@@ -954,8 +902,7 @@ struct LoadHiddenTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const Fc2Arguments & a, schedule::Unit unit, schedule::Out<typename L::Tiles> tiles) {
-        const auto * source =
-            hvx::vectors(a.hidden_tiles + static_cast<size_t>(a.first_unit + unit.index) * L::Tiles::kCount * 128);
+        const auto * source = hvx::vectors(a.hidden_tiles + static_cast<size_t>(unit.index) * L::Tiles::kCount * 128);
         for (size_t v = 0; v < L::Tiles::kCount; v++) tiles.data[v] = source[v];
     }
 };
@@ -980,13 +927,11 @@ struct NormArguments {
     const runtime::Int8Scale * int8_scales;
     float * row_scales;
     uint8_t * tiles;
-    int first_unit;
 };
 
 struct NormLayout {
     using Arguments = NormArguments;
     static constexpr int kHidden = vision_transformer::kHidden;
-    static int first_unit(const Arguments & a) { return a.first_unit; }
     static const float * gamma(const Arguments & a) { return a.gamma; }
     static const float * beta(const Arguments & a) { return a.beta; }
     static float epsilon(const Arguments & a) { return a.epsilon; }
@@ -1004,7 +949,7 @@ struct NormToMemory {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const NormArguments & a, schedule::Unit unit, schedule::Local<QuadScratch> scratch) {
-        const int unit_index = a.first_unit + unit.index;
+        const int unit_index = unit.index;
         norm_tiles<NormLayout>(
             a, unit_index, 0, 16,
             hvx::vectors(a.tiles + static_cast<size_t>(unit_index) * (kHidden / 32) * w8a8::kTileBytes), scratch.data);
@@ -1024,7 +969,6 @@ struct EmbeddingArguments {
     int special_tokens;
     const uint8_t * stream;
     float * x;
-    int first_unit;
 };
 
 // Patches of kInputs fp16 values.
@@ -1045,7 +989,7 @@ struct GatherPatches {
 
     static void run(const EmbeddingArguments & a, schedule::Unit unit,
                     schedule::Out<typename EmbeddingLayout<kInputs>::Input> tiles) {
-        const int first = 32 * (a.first_unit + unit.index);
+        const int first = 32 * unit.index;
         for (int line = 0; line < 16; line++) {
             const int even = first + 2 * line;
             const Vector<_Float16> * a_row =
@@ -1067,7 +1011,7 @@ struct WritePatchRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const EmbeddingArguments & a, schedule::Unit unit, schedule::In<EmbeddingOutput> tiles) {
-        const int first = 32 * (a.first_unit + unit.index);
+        const int first = 32 * unit.index;
         for (int line = 0; line < 16; line++) {
             for (int p = 0; p < 2; p++) {
                 const int patch = first + 2 * line + p;
@@ -1095,21 +1039,6 @@ using EmbeddingSchedule = schedule::Pipeline<
                                                       typename EmbeddingLayout<kInputs>::Stream, EmbeddingOutput>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<WritePatchRows, schedule::OnWorkers<1>>>>;
-
-// A pipeline over `units` units in as few runs as kMaximumUnits allows, of equal size (a.first_unit).
-template <class Schedule, class Arguments>
-runtime::Status run_units(runtime::Session & session, Arguments a, int units) {
-    const int runs = (units + schedule::kMaximumUnits - 1) / schedule::kMaximumUnits;
-    const int per_run = runs > 0 ? (units + runs - 1) / runs : 0;
-    for (int first = 0; first < units; first += per_run) {
-        a.first_unit = first;
-        if (const runtime::Status status = Schedule::run(session, a, units - first < per_run ? units - first : per_run);
-            !status) {
-            return status;
-        }
-    }
-    return {};
-}
 
 struct PatchNormJob {
     Workspace * workspace;
@@ -1168,28 +1097,8 @@ runtime::Status normalize(runtime::Session & session, Workspace * w, const float
                           epsilon,
                           runtime::int8_scales(session),
                           w->input_row_scales.get(),
-                          w->input_tiles.get(),
-                          0};
-    return run_units<NormSchedule>(session, a, row_units(layout_rows));
-}
-
-namespace {
-
-struct CallerRing {
-    runtime::HeapObject<runtime::DmaRing> ring;
-};
-
-}  // namespace
-
-runtime::DmaRing * caller_ring(runtime::Session & session) {
-    CallerRing * state = session.state<CallerRing>();
-    if (state == nullptr) return nullptr;
-    if (!state->ring) {
-        state->ring = runtime::allocate_object<runtime::DmaRing>(64);
-        if (!state->ring) return nullptr;
-        state->ring->initialize(runtime::DmaBypass::kDestination);
-    }
-    return state->ring.get();
+                          w->input_tiles.get()};
+    return NormSchedule::run(session, a, row_units(layout_rows));
 }
 
 runtime::Status allocate_workspace(Workspace * w, int tokens, int rows) {
@@ -1289,23 +1198,6 @@ runtime::Status set_geometry(Workspace * w, int frames, int tokens_per_frame, in
     return {};
 }
 
-template <int kGroups>
-runtime::Status qkv_groups(runtime::Session & session, const QkvArguments & a, int layout_rows) {
-    uint32_t bytes = 0;
-    QkvArguments placed_arguments = a;
-    const runtime::Status placed =
-        place_weights<kHidden, kGroups * kHidden>(session, &placed_arguments.deep, &bytes, &placed_arguments.driver);
-    if (!placed) return placed;
-    const size_t pool_bytes = kernels::fetch::pool_bytes(kQuadBytes<QkvLayout<kGroups>>);
-    placed_arguments.lanes = session.state<kernels::fetch::Lanes>();
-    if (placed_arguments.lanes == nullptr || bytes + pool_bytes > session.vtcm_bytes()) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-    placed_arguments.pool = placed_arguments.deep - pool_bytes;
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - bytes - pool_bytes));
-    return run_units<QkvSchedule<kGroups>>(below, placed_arguments, row_units(layout_rows));
-}
-
 runtime::Status qkv(runtime::Session & session, const LayerWeights & layer, Workspace * w, const int * rows,
                     int layout_rows, const float * qk_norm, const Rope & rope, float epsilon, float * gates) {
     QkvArguments a{};
@@ -1327,32 +1219,29 @@ runtime::Status qkv(runtime::Session & session, const LayerWeights & layer, Work
     a.values = w->value_tiles.get();
     a.gates = gates;
     a.blocks = layout_rows / 32;
-    return gates != nullptr ? qkv_groups<4>(session, a, layout_rows) : qkv_groups<3>(session, a, layout_rows);
+    return gates != nullptr ? QkvSchedule<4>::run(session, a, row_units(layout_rows))
+                            : QkvSchedule<3>::run(session, a, row_units(layout_rows));
 }
 
 template <int kK, int kColumns, bool kAccumulate>
-runtime::Status project_rows(runtime::Session & session, ProjectionArguments a) {
-    uint32_t bytes = 0;
-    const runtime::Status placed = place_weights<kK, kColumns>(session, &a.deep, &bytes, &a.driver);
-    if (!placed) return placed;
-    runtime::Session below = session.with_vtcm_bytes(session.vtcm_bytes() - bytes);
-    return run_units<ProjectionSchedule<kK, kColumns, kAccumulate>>(below, a, row_units(a.tokens));
+runtime::Status project_rows(runtime::Session & session, const ProjectionArguments & a) {
+    return ProjectionSchedule<kK, kColumns, kAccumulate>::run(session, a, row_units(a.tokens));
 }
 
 runtime::Status project(runtime::Session & session, const LayerWeights & layer, Workspace * w, const int * token_rows) {
     return project_rows<kHidden, kHidden, true>(
         session,
-        {nullptr, w->attention_output.get(), token_rows, w->tokens, layer.part<float>(block_part::kOutputInverseScale),
+        {w->attention_output.get(), token_rows, w->tokens, layer.part<float>(block_part::kOutputInverseScale),
          runtime::int8_scales(session), w->row_scales.get(), layer.part<uint8_t>(block_part::kOutputWeights),
-         layer.part<float>(block_part::kOutputScales), layer.part<float>(block_part::kOutputBias), w->x.get(), 0});
+         layer.part<float>(block_part::kOutputScales), layer.part<float>(block_part::kOutputBias), w->x.get()});
 }
 
 template <int kK, int kColumns, bool kAccumulate>
 runtime::Status linear(runtime::Session & session, float * row_scales, const _Float16 * rows, int tokens,
                        const float * inverse_scale, const GemmWeights & weights, const float * bias, float * out) {
     return project_rows<kK, kColumns, kAccumulate>(
-        session, {nullptr, rows, nullptr, tokens, inverse_scale, runtime::int8_scales(session), row_scales,
-                  weights.stream, weights.column_scales, bias, out, 0});
+        session, {rows, nullptr, tokens, inverse_scale, runtime::int8_scales(session), row_scales, weights.stream,
+                  weights.column_scales, bias, out});
 }
 
 template runtime::Status linear<kHidden, kHidden, true>(runtime::Session &, float *, const _Float16 *, int,
@@ -1425,66 +1314,30 @@ runtime::Status mlp(runtime::Session & session, const MlpBuffers & b, const MlpW
                     vector_math::GeluForm form, int32_t * statistics) {
     runtime::StageTimer timer(statistics);
     const runtime::Int8Scale * int8_scales = runtime::int8_scales(session);
-    // rounded up to a tile: the weights below it stay tile-aligned (HMX)
-    constexpr size_t kSmoothingBytes = (static_cast<size_t>(kM / 32) * hvx::kVectorBytes + 2047) / 2048 * 2048;
-    auto * table = reinterpret_cast<_Float16 *>(session.vtcm() + session.vtcm_bytes() - gelu::kTableBytes);
-    if (!gelu::place_table(*b.gelu_table, table, form)) return std::unexpected(runtime::Error::kNoMemory);
-    auto * smoothing = reinterpret_cast<Vector<_Float16> *>(reinterpret_cast<uint8_t *>(table) - kSmoothingBytes);
+    schedule::Frame<gelu::Table, Smoothing<kM>> frame(session);
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
+    if (!gelu::place_table(*b.gelu_table, frame.template get<gelu::Table>(), form)) {
+        return std::unexpected(runtime::Error::kNoMemory);
+    }
+    Vector<_Float16> * smoothing = frame.template get<Smoothing<kM>>();
     for (int block = 0; block < kM / 32; block++) {
         const Vector<float> scale = hvx::load(mlp.fc2_inverse_scale + 32 * block);
         smoothing[block] = to_float16_interleaved(scale, scale);
     }
-    runtime::Session below =
-        session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - gelu::kTableBytes - kSmoothingBytes));
     const int chunks = (b.tokens + kMlpChunkTokens - 1) / kMlpChunkTokens;
     const int chunk = (b.tokens + 64 * chunks - 1) / (64 * chunks) * 64;
     for (int first = 0; first < b.tokens; first += chunk) {
         const int tokens = b.tokens - first < chunk ? b.tokens - first : chunk;
-        uint8_t * fc1_weights = nullptr;
-        uint32_t fc1_bytes = 0;
-        runtime::DmaRing * driver = nullptr;
-        runtime::Status status = place_weights<kH, kM>(below, &fc1_weights, &fc1_bytes, &driver);
-        if (!status) return status;
-        const size_t pool_bytes = kernels::fetch::pool_bytes(kQuadBytes<Fc1Layout<kH, kM>>);
-        kernels::fetch::Lanes * lanes = session.state<kernels::fetch::Lanes>();
-        if (lanes == nullptr || fc1_bytes + pool_bytes > below.vtcm_bytes()) {
-            return std::unexpected(runtime::Error::kNoMemory);
-        }
-        runtime::Session fc1_session =
-            below.with_vtcm_bytes(static_cast<uint32_t>(below.vtcm_bytes() - fc1_bytes - pool_bytes));
-        const Fc1Arguments fc1{fc1_weights,
-                               b.x,
-                               first,
-                               tokens,
-                               mlp.norm_gamma,
-                               mlp.norm_beta,
-                               epsilon,
-                               int8_scales,
-                               b.row_scales,
-                               mlp.fc1.stream,
-                               mlp.fc1.column_scales,
-                               mlp.fc1_bias,
-                               table,
-                               smoothing,
-                               b.hidden_tiles,
-                               b.hidden_scales,
-                               0,
-                               driver,
-                               lanes,
-                               fc1_weights - pool_bytes};
-        status = run_units<Fc1Schedule<kH, kM>>(fc1_session, fc1, row_units(tokens));
+        const Fc1Arguments fc1{b.x,          first,          tokens,         mlp.norm_gamma, mlp.norm_beta,
+                               epsilon,      int8_scales,    b.row_scales,   mlp.fc1.stream, mlp.fc1.column_scales,
+                               mlp.fc1_bias, b.hidden_tiles, b.hidden_scales};
+        runtime::Status status = Fc1Schedule<kH, kM>::run(frame, fc1, row_units(tokens));
         if (!status) return status;
         if (statistics != nullptr) timer.lap(block_stat::kFc1Microseconds);
 
-        uint8_t * fc2_weights = nullptr;
-        uint32_t fc2_bytes = 0;
-        status = place_weights<kM, kH>(below, &fc2_weights, &fc2_bytes, &driver);
-        if (!status) return status;
-        runtime::Session fc2_session = below.with_vtcm_bytes(below.vtcm_bytes() - fc2_bytes);
-        const Fc2Arguments fc2{fc2_weights,    b.hidden_tiles,        b.hidden_scales, first, tokens,
-                               mlp.fc2.stream, mlp.fc2.column_scales, mlp.fc2_bias,    b.x,   0,
-                               driver};
-        status = run_units<Fc2Schedule<kH, kM>>(fc2_session, fc2, row_units(tokens));
+        const Fc2Arguments fc2{b.hidden_tiles, b.hidden_scales,       first,        tokens,
+                               mlp.fc2.stream, mlp.fc2.column_scales, mlp.fc2_bias, b.x};
+        status = Fc2Schedule<kH, kM>::run(frame, fc2, row_units(tokens));
         if (!status) return status;
         if (statistics != nullptr) timer.lap(block_stat::kFc2Microseconds);
     }
@@ -1508,20 +1361,15 @@ runtime::Status embed(runtime::Session & session, Workspace * w, const uint8_t *
                       const _Float16 * patches, int patch_inputs, const float * positions,
                       const float * special_tokens) {
     const int patch_count = w->patch_rows * w->patch_columns;
-    const EmbeddingArguments embedding{patches,
-                                       patch_count,
-                                       w->frames * patch_count,
-                                       w->tokens_per_frame,
-                                       w->special_tokens,
-                                       embedding_weights,
-                                       w->x.get(),
-                                       0};
+    const EmbeddingArguments embedding{
+        patches,           patch_count, w->frames * patch_count, w->tokens_per_frame, w->special_tokens,
+        embedding_weights, w->x.get()};
     const int units = (embedding.count + 31) / 32;
     runtime::Status status;
     if (patch_inputs == 640) {
-        status = run_units<EmbeddingSchedule<640>>(session, embedding, units);
+        status = EmbeddingSchedule<640>::run(session, embedding, units);
     } else if (patch_inputs == 256) {
-        status = run_units<EmbeddingSchedule<256>>(session, embedding, units);
+        status = EmbeddingSchedule<256>::run(session, embedding, units);
     } else {
         return std::unexpected(runtime::Error::kBadParameter);
     }

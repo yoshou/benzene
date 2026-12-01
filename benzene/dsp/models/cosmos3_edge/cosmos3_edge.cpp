@@ -92,12 +92,10 @@ template <size_t kVectors>
 using HalfTiles = schedule::Buffer<Vector<_Float16>, kVectors>;
 
 // ---- norms into W8A8 activation tiles (per 64-row block kK / 32 tiles) and their rows' scales: per unit a row block,
-// its rows of x streamed into VTCM by its lane (kernels/fetch.h; x was written by HVX stores: through L2) quad by quad
-// (layout row r: row rows[r] of x, or r itself without a map; -1 and rows past `count` padding: code 128, scale 0, the
-// valid rows of a quad first), normalized into fp16, then quantized (kernels/w8a8.h quantize_quad). The next GEMM's
-// first run of column blocks (FirstRun) can come in meanwhile by the driver's ring (kernels/fetch.h), issued at the
-// first unit and waited for at the last by a stall (DmaRing::wait_idle): the transfer holds while the driver sleeps,
-// and polling would slow the workers.
+// its rows of x streamed into VTCM by the thread's lane (kernels/fetch.h; x was written by HVX stores: through L2) quad
+// by quad (layout row r: row rows[r] of x, or r itself without a map; -1 and rows past `count` padding: code 128, scale
+// 0, the valid rows of a quad first), normalized into fp16, then quantized (kernels/w8a8.h quantize_quad) into a
+// streamed GEMM's chunk tiles; the GEMM's next run of column blocks comes in meanwhile (its frame's stream).
 
 struct RmsNorm {
     const float * gamma;
@@ -118,12 +116,6 @@ struct LayerNorm {
     }
 };
 
-struct FirstRun {
-    const uint8_t * stream;  // nullptr: none
-    int blocks;
-    uint8_t * slot;
-};
-
 template <int kK, class Norm>
 struct NormArguments {
     const float * x;
@@ -131,51 +123,30 @@ struct NormArguments {
     int count;
     Norm norm;
     const runtime::Int8Scale * scales;
-    uint8_t * tiles;  // of row blocks first_block ..
-    int first_block;
+    int first_block;  // the chunk's
     float * row_scales;
-    fetch::Lanes * lanes;
-    uint8_t * pool;  // VTCM: the lanes' slots, a quad's rows each
-    FirstRun first_run;
-    runtime::DmaRing * driver;
-    int units;
-    int first_unit;
 };
 
-struct NormToken : schedule::Buffer<Vector<uint8_t>, 1> {};
-
-template <int kK, class Norm>
-struct FetchFirstRun {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;  // the driver: no HVX
-
-    static void run(const NormArguments<kK, Norm> & a, schedule::Unit unit, schedule::Out<NormToken>) {
-        if (a.first_run.stream == nullptr) return;
-        const int index = a.first_unit + unit.index;
-        if (index == 0) {
-            a.driver->initialize_with_scalar_stores(runtime::DmaBypass::kDestination);
-            w8a8::push_deep<kK>(*a.driver, a.first_run.stream, 0, a.first_run.blocks, a.first_run.slot);
-        }
-        if (index == a.units - 1) a.driver->wait_idle();
-    }
-};
-
-template <int kK, class Norm>
+// Into the frame's region Tiles (a chunk's tiles).
+template <int kK, class Norm, class Tiles>
 struct NormTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr size_t kQuadBytes = static_cast<size_t>(4) * kK * sizeof(float);
     static constexpr size_t kSlotBytes = kQuadBytes + kQuadBytes / 2;  // the quad's rows, then their fp16 values
+
+    struct QuadSlots : fetch::Slots<kSlotBytes> {};
 
     static int row_of(const NormArguments<kK, Norm> & a, int r) {
         if (r >= a.count) return -1;
         return a.rows != nullptr ? a.rows[r] : r;
     }
 
-    static void run(const NormArguments<kK, Norm> & a, schedule::Unit unit, schedule::In<NormToken>) {
-        fetch::Lane lane(*a.lanes, a.pool, kSlotBytes, runtime::DmaBypass::kDestination);
+    static void run(const NormArguments<kK, Norm> & a, schedule::Unit unit, schedule::Held<Tiles> chunk_tiles,
+                    schedule::Local<fetch::Ring> lane_ring, schedule::Local<QuadSlots> slots) {
+        fetch::Lane lane(*lane_ring.data, slots.data, kSlotBytes, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
-        int block = a.first_unit + unit.index;
-        Vector<uint8_t> * tiles = hvx::vectors(a.tiles + static_cast<size_t>(block) * (kK / 32) * w8a8::kTileBytes);
-        block += a.first_block;
+        Vector<uint8_t> * tiles = chunk_tiles.data + static_cast<size_t>(unit.index) * (kK / 32) * w8a8::kTileVectors;
+        const int block = a.first_block + unit.index;
         int pushed[16];
         const auto push = [&](int quad) {
             pushed[quad] = 0;
@@ -210,67 +181,30 @@ struct NormTiles {
     }
 };
 
-template <int kK, class Norm>
-using NormSchedule = schedule::Pipeline<
-    NormArguments<kK, Norm>,
-    schedule::Chain<schedule::Stage<FetchFirstRun<kK, Norm>, schedule::OnDriver<0>, schedule::Ring<16>>,
-                    schedule::Stage<NormTiles<kK, Norm>, schedule::OnWorkers<0>>>>;
+template <int kK, class Norm, class Tiles>
+using NormSchedule =
+    schedule::Pipeline<NormArguments<kK, Norm>,
+                       schedule::Chain<schedule::Stage<NormTiles<kK, Norm, Tiles>, schedule::OnWorkers<0>>>>;
 
-// The pipeline over `units` units in as few runs as kMaximumUnits allows (a.first_unit).
-template <class Schedule, class Arguments>
-runtime::Status run_units(runtime::Session & session, Arguments a, int units) {
-    const int runs = (units + schedule::kMaximumUnits - 1) / schedule::kMaximumUnits;
-    const int per_run = runs > 0 ? (units + runs - 1) / runs : 0;
-    for (int first = 0; first < units; first += per_run) {
-        a.first_unit = first;
-        if (const runtime::Status status = Schedule::run(session, a, units - first < per_run ? units - first : per_run);
-            !status) {
-            return status;
-        }
-    }
-    return {};
-}
-
-// Row blocks [first_block, + row_blocks) into `tiles` (from the first's); the lanes' slots below the top `reserved`
-// bytes of the session's VTCM (a streamed GEMM's regions), the pipeline below them.
-template <int kK, class Norm>
-runtime::Status normalize(runtime::Session & session, const float * x, const int * rows, int count, int first_block,
-                          int row_blocks, const Norm & norm, uint8_t * tiles, float * row_scales,
-                          FirstRun first_run = {}, size_t reserved = 0) {
-    const size_t pool_bytes = fetch::pool_bytes(NormTiles<kK, Norm>::kSlotBytes);
-    fetch::Lanes * lanes = session.state<fetch::Lanes>();
-    if (lanes == nullptr || reserved + pool_bytes > session.vtcm_bytes()) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-    uint8_t * pool = session.vtcm() + session.vtcm_bytes() - reserved - pool_bytes;
-    runtime::Session below =
-        session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - reserved - pool_bytes));
-    runtime::DmaRing * driver = fetch::driver_ring(session);
-    if (driver == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const NormArguments<kK, Norm> a{x,         rows,        count,      norm,  runtime::int8_scales(session),
-                                    tiles,     first_block, row_scales, lanes, pool,
-                                    first_run, driver,      row_blocks, 0};
-    return run_units<NormSchedule<kK, Norm>>(below, a, row_blocks);
-}
-
-// A streamed GEMM L on normalized rows (layout rows: those of normalize) chunk by chunk, each chunk's tiles normalized
-// into the GEMM's chunk region in VTCM while its first run of column blocks comes in (w8a8::StreamRegions,
-// run_resident); the norms' and the GEMM's times lapped into norm_stat and gemm_stat.
-template <class L, class Norm>
-runtime::Status normalize_and_multiply(runtime::Session & session, const float * x, const int * rows, int count,
-                                       int layout_rows, const Norm & norm, float * row_scales,
-                                       const typename L::Arguments & gemm, runtime::StageTimer & timer, int norm_stat,
-                                       int gemm_stat) {
-    using R = w8a8::StreamRegions<L>;
+// A streamed GEMM L on normalized rows (layout rows: those of NormTiles) chunk by chunk in its frame (in `parent`, a
+// session or a frame), each chunk's tiles normalized into the frame's chunk tiles while the chunk's first run of
+// column blocks comes in; the norms' and the GEMM's times lapped into norm_stat and gemm_stat.
+template <class L, class Norm, class Parent>
+runtime::Status normalize_and_multiply(Parent & parent, const float * x, const int * rows, int count, int layout_rows,
+                                       const Norm & norm, float * row_scales, const typename L::Arguments & gemm,
+                                       runtime::StageTimer & timer, int norm_stat, int gemm_stat) {
+    w8a8::StreamFrame<Parent, L> frame(parent);
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
     const int row_blocks = (layout_rows + 63) / 64;
-    for (int first = 0; first < row_blocks; first += L::kChunkBlocks) {
+    frame.template start<w8a8::RunStream<L>>(gemm, w8a8::stream_segments<L>(row_blocks));
+    for (int chunk = 0, first = 0; first < row_blocks; chunk++, first += L::kChunkBlocks) {
         const int blocks = row_blocks - first < L::kChunkBlocks ? row_blocks - first : L::kChunkBlocks;
-        runtime::Status status =
-            normalize<L::kK>(session, x, rows, count, first, blocks, norm, R::top(session), row_scales,
-                             FirstRun{L::stream(gemm), R::run_blocks(0), R::slot(session, 0)}, R::kTopBytes);
+        const NormArguments<L::kK, Norm> a{x,     rows,      count, norm, runtime::int8_scales(frame.session()),
+                                           first, row_scales};
+        runtime::Status status = NormSchedule<L::kK, Norm, w8a8::ChunkTiles<L>>::run(frame, a, blocks);
         if (!status) return status;
         timer.lap(norm_stat);
-        status = w8a8::run_resident<L>(session, gemm, first, blocks);
+        status = w8a8::run_chunk<L>(frame, gemm, chunk, first, blocks);
         if (!status) return status;
         timer.lap(gemm_stat);
     }
@@ -298,7 +232,7 @@ constexpr int kHandoverPieceBlocks = 8;
 constexpr size_t kHandoverPieceBytes = static_cast<size_t>(kHandoverPieceBlocks) * 32 * 64 * sizeof(_Float16);
 
 void handover_tiles(const Handover & h, const runtime::Int8Scale * scales, int rows, int row_block, int first, int end,
-                    uint8_t * tiles, float * row_scales, fetch::Lanes & lanes, uint8_t * pool) {
+                    uint8_t * tiles, float * row_scales, runtime::DmaRing & lane_ring, uint8_t * slots) {
     Vector<int16_t> maximum = Vector<int16_t>::zero();
     for (int g = 0; g < h.groups; g++) {
         maximum = max(maximum, hvx::load(reinterpret_cast<const int16_t *>(h.maxima) + static_cast<size_t>(g) * h.rows +
@@ -314,7 +248,7 @@ void handover_tiles(const Handover & h, const runtime::Int8Scale * scales, int r
         if (row_scales != nullptr) row_scales[64 * row_block + r] = scale.scale;
     }
 
-    fetch::Lane lane(lanes, pool, kHandoverPieceBytes, runtime::DmaBypass::kDestination);
+    fetch::Lane lane(lane_ring, slots, kHandoverPieceBytes, runtime::DmaBypass::kDestination);
     runtime::DmaRing & ring = lane.ring();
     const _Float16 * values = h.values + (static_cast<size_t>(row_block) * h.blocks + first) * 32 * 64;
     const int pieces = (end - first + kHandoverPieceBlocks - 1) / kHandoverPieceBlocks;
@@ -345,44 +279,46 @@ void handover_tiles(const Handover & h, const runtime::Int8Scale * scales, int r
     }
 }
 
-struct HandoverJob {
+struct HandoverArguments {
     const Handover * handover;
     const runtime::Int8Scale * scales;
     int first_row_block;
     int rows;            // valid rows of the handover
-    uint8_t * tiles;     // the first row block's
     float * row_scales;  // of the handover's rows
-    fetch::Lanes * lanes;
-    uint8_t * pool;  // VTCM: the lanes' slots
 };
 
-void quantize_handover(void * context, int item, int) {
-    const auto * job = static_cast<const HandoverJob *>(context);
-    const Handover & h = *job->handover;
-    const int block = item / kHandoverRanges;
-    const int range = item % kHandoverRanges;
-    handover_tiles(h, job->scales, job->rows, job->first_row_block + block, range * h.blocks / kHandoverRanges,
-                   (range + 1) * h.blocks / kHandoverRanges,
-                   job->tiles + static_cast<size_t>(block) * h.blocks * w8a8::kTileBytes,
-                   range == 0 ? job->row_scales : nullptr, *job->lanes, job->pool);
-}
+struct HandoverSlots : fetch::Slots<kHandoverPieceBytes> {};
 
-// Row blocks [first_row_block, + row_blocks) of the handover (rows valid below `rows`) into tiles (VTCM), their rows'
-// scales into row_scales (of the handover's rows); the lanes' slots at the top of the session's VTCM.
-runtime::Status load_handover(runtime::Session & session, const Handover & h, int rows, int first_row_block,
-                              int row_blocks, uint8_t * tiles, float * row_scales) {
-    fetch::Lanes * lanes = session.state<fetch::Lanes>();
-    const size_t pool_bytes = fetch::pool_bytes(kHandoverPieceBytes);
-    if (lanes == nullptr || pool_bytes > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    HandoverJob job{&h,
-                    runtime::int8_scales(session),
-                    first_row_block,
-                    rows,
-                    tiles,
-                    row_scales,
-                    lanes,
-                    session.vtcm() + session.vtcm_bytes() - pool_bytes};
-    return runtime::parallel_for(session, runtime::kHvxThreads, row_blocks * kHandoverRanges, quantize_handover, &job);
+// Per unit a row block's range of column blocks, into the frame's region Tiles (a chunk's tiles).
+template <class Tiles>
+struct HandoverTiles {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const HandoverArguments & a, schedule::Unit unit, schedule::Held<Tiles> chunk_tiles,
+                    schedule::Local<fetch::Ring> lane_ring, schedule::Local<HandoverSlots> slots) {
+        const Handover & h = *a.handover;
+        const int block = unit.index / kHandoverRanges;
+        const int range = unit.index % kHandoverRanges;
+        handover_tiles(
+            h, a.scales, a.rows, a.first_row_block + block, range * h.blocks / kHandoverRanges,
+            (range + 1) * h.blocks / kHandoverRanges,
+            reinterpret_cast<uint8_t *>(chunk_tiles.data) + static_cast<size_t>(block) * h.blocks * w8a8::kTileBytes,
+            range == 0 ? a.row_scales : nullptr, *lane_ring.data, slots.data);
+    }
+};
+
+template <class Tiles>
+using HandoverSchedule =
+    schedule::Pipeline<HandoverArguments,
+                       schedule::Chain<schedule::Stage<HandoverTiles<Tiles>, schedule::OnWorkers<0>>>>;
+
+// Row blocks [first_row_block, + row_blocks) of the handover (rows valid below `rows`) into the frame's chunk tiles of
+// the streamed GEMM L, their rows' scales into row_scales (of the handover's rows).
+template <class L, class F>
+runtime::Status load_handover(F & frame, const Handover & h, int rows, int first_row_block, int row_blocks,
+                              float * row_scales) {
+    const HandoverArguments a{&h, runtime::int8_scales(frame.session()), first_row_block, rows, row_scales};
+    return HandoverSchedule<w8a8::ChunkTiles<L>>::run(frame, a, row_blocks * kHandoverRanges);
 }
 
 // ---- writers of the streamed GEMMs
@@ -436,9 +372,10 @@ template <class L, Activation kActivation>
 struct WriteHidden {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
+    // GELU: by `table` (VTCM).
     template <int kParts>
-    static void run(const w8a8::StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<w8a8::StreamSums<L>> in) {
+    static void write(const w8a8::StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
+                      schedule::In<w8a8::StreamSums<L>> in, const _Float16 * table) {
         const typename L::Arguments & a = *r.layer;
         const Handover & h = a.handover;
         const int block = w8a8::stream_row_block(r, unit.index);
@@ -461,13 +398,12 @@ struct WriteHidden {
 #pragma clang loop unroll(full)
                 for (int first = 0; first < kFull; first += 4) {
                     w8a8::gelu_lines<4>(sums + static_cast<size_t>(first) * w8a8::kSliceVectors, quad, row_scales,
-                                        a.column_scales + column + 32 * first, a.bias + column + 32 * first,
-                                        a.gelu_table);
+                                        a.column_scales + column + 32 * first, a.bias + column + 32 * first, table);
                 }
                 if constexpr (kFull < L::kGroup) {
                     w8a8::gelu_lines<L::kGroup - kFull>(sums + static_cast<size_t>(kFull) * w8a8::kSliceVectors, quad,
                                                         row_scales, a.column_scales + column + 32 * kFull,
-                                                        a.bias + column + 32 * kFull, a.gelu_table);
+                                                        a.bias + column + 32 * kFull, table);
                 }
 #pragma clang loop unroll(full)
                 for (int b = 0; b < L::kGroup; b++) {
@@ -515,8 +451,7 @@ struct WriteHidden {
 
 // Arguments of the row-writing and hidden-writing streamed GEMMs.
 struct GemmArguments {
-    const uint8_t * tiles;   // DDR (kTilesInMemory layouts)
-    const Handover * input;  // the handover read into each chunk (else)
+    const Handover * input;  // the handover read into each chunk (run_streamed)
     float * row_scales;      // the rows' activation scales [row blocks * 64]
     int rows;
     const uint8_t * stream;
@@ -526,11 +461,10 @@ struct GemmArguments {
     int stride;
     Handover handover;        // WriteHidden
     const float * smoothing;  // the next GEMM's inverse smoothing (WriteHidden)
-    const _Float16 * gelu_table;
 };
 
-// A streamed GEMM layout of kKValue x kNValue: tiles from DDR (kInMemory) or a handover, a writer W.
-template <int kKValue, int kNValue, int kGroupValue, int kRunBlocksValue, int kChunkBlocksValue, bool kInMemory,
+// A streamed GEMM layout of kKValue x kNValue (its chunks' tiles normalized, or a handover's), a writer W.
+template <int kKValue, int kNValue, int kGroupValue, int kRunBlocksValue, int kChunkBlocksValue,
           template <class> class Writer>
 struct Gemm {
     using Arguments = GemmArguments;
@@ -539,13 +473,11 @@ struct Gemm {
     static constexpr int kGroup = kGroupValue;
     static constexpr int kRunBlocks = kRunBlocksValue;
     static constexpr int kChunkBlocks = kChunkBlocksValue;
-    static constexpr bool kTilesInMemory = kInMemory;
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
     static int row_blocks(const Arguments & a) { return (a.rows + 63) / 64; }
-    static const uint8_t * tiles(const Arguments & a) { return a.tiles; }
-    static runtime::Status load(runtime::Session & session, const Arguments & a, int first_row_block, int row_blocks,
-                                uint8_t * tiles) {
-        return load_handover(session, *a.input, a.rows, first_row_block, row_blocks, tiles, a.row_scales);
+    template <class F>
+    static runtime::Status load(F & frame, const Arguments & a, int first_row_block, int row_blocks) {
+        return load_handover<Gemm>(frame, *a.input, a.rows, first_row_block, row_blocks, a.row_scales);
     }
     using Write = Writer<Gemm>;
 };
@@ -555,15 +487,27 @@ using Accumulate = WriteRows<L, true>;
 template <class L>
 using Assign = WriteRows<L, false>;
 template <class L>
-using ReluSquared = WriteHidden<L, Activation::kReluSquared>;
+struct ReluSquared : WriteHidden<L, Activation::kReluSquared> {
+    template <int kParts>
+    static void run(const w8a8::StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::In<w8a8::StreamSums<L>> in) {
+        WriteHidden<L, Activation::kReluSquared>::write(r, unit, part, in, nullptr);
+    }
+};
+
+// The GELU table: a region of the frame the GEMM's is made from (kernels/gelu.h).
 template <class L>
-using Gelu = WriteHidden<L, Activation::kGelu>;
+struct Gelu : WriteHidden<L, Activation::kGelu> {
+    template <int kParts>
+    static void run(const w8a8::StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::In<w8a8::StreamSums<L>> in, schedule::Held<gelu::Table> table) {
+        WriteHidden<L, Activation::kGelu>::write(r, unit, part, in, table.data);
+    }
+};
 
 template <class L>
 runtime::Status streamed(runtime::Session & session, const GemmArguments & a) {
-    runtime::DmaRing * ring = vision_transformer::caller_ring(session);
-    if (ring == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    return w8a8::run_streamed<L>(session, *ring, a);
+    return w8a8::run_streamed<L>(session, a);
 }
 
 // ---- the language model's prefill
@@ -693,13 +637,41 @@ void WriteQkv::run(const w8a8::StreamRun<QkvLayout> & r, schedule::Unit unit, sc
 // a query head and block against key blocks 0 .. block (the last masked causally).
 struct CausalArguments {
     const _Float16 * queries;
-    const Vector<_Float16> * keys;    // [block][4] (VTCM)
-    const Vector<_Float16> * values;  // [4][block] (VTCM)
     int blocks;
     int tokens;
     int kv_head;
     _Float16 * outputs;  // [tokens][2048]
-    int first_unit;
+};
+
+// Per head its K tiles [block][4], then its V^T tiles [4][block] (QKV's writer wrote them: through L2): a segment each
+// of an attention's frame (causal per KV head, the vision's per head).
+struct HeadTiles {
+    const _Float16 * keys;
+    const _Float16 * values;
+    size_t halfwords;  // a head's K (V^T) tiles
+};
+
+// The tile `tiles` tiles from a slot's start (no slot, the softmax's runs: lengths only, the address unused).
+inline const Vector<_Float16> * tiles_at(const uint8_t * slot, size_t tiles) {
+    return reinterpret_cast<const Vector<_Float16> *>(reinterpret_cast<uintptr_t>(slot) + tiles * fp16_tile::kBytes);
+}
+
+// A: the attention's Arguments, kHead its member of the units' head (KV head).
+template <class A, int A::* kHead>
+struct HeadKeyValues : schedule::Stream {
+    using Source = HeadTiles;
+    static constexpr runtime::DmaBypass kBypass = runtime::DmaBypass::kDestination;
+    static int transfers(const Source &, int) { return 2; }
+    static schedule::Transfer transfer(const Source & s, int head, int part) {
+        const uint32_t bytes = static_cast<uint32_t>(s.halfwords * sizeof(_Float16));
+        return {static_cast<size_t>(part) * bytes,
+                (part == 0 ? s.keys : s.values) + head * s.halfwords,
+                bytes,
+                1,
+                bytes,
+                bytes};
+    }
+    static int segment(const A & a, int) { return a.*kHead; }
 };
 
 struct CausalLayout {
@@ -709,12 +681,14 @@ struct CausalLayout {
     struct Scores : HalfTiles<static_cast<size_t>(kMostKeyBlocks) * 16> {};
     struct Probabilities : HalfTiles<static_cast<size_t>(kMostKeyBlocks + 1) * 16> {};
     struct Outputs : HalfTiles<static_cast<size_t>(kHeadTiles) * 16> {};
-    static attention::KeyRuns runs(const Arguments & a, int unit) {
-        const int block = (a.first_unit + unit) % a.blocks;
+    using KeyValues = HeadKeyValues<CausalArguments, &CausalArguments::kv_head>;
+    static attention::KeyRuns runs(const Arguments & a, int unit, const uint8_t * slot) {
+        const int block = unit % a.blocks;
+        const size_t value_tiles = static_cast<size_t>(a.blocks) * kHeadTiles;
         attention::KeyRuns k;
         k.count = 1;
         k.scale = 1.0f;
-        k.runs[0] = {a.keys, a.values, a.blocks, block + 1, 32 * (block + 1), true};
+        k.runs[0] = {tiles_at(slot, 0), tiles_at(slot, value_tiles), a.blocks, block + 1, 32 * (block + 1), true};
         return k;
     }
     static float * statistics(const Arguments &, int) { return nullptr; }
@@ -724,7 +698,7 @@ struct LoadCausalQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const CausalArguments & a, schedule::Unit unit, schedule::Out<CausalLayout::Queries> out) {
-        const int index = a.first_unit + unit.index;
+        const int index = unit.index;
         const int head = 2 * a.kv_head + index / a.blocks;
         const Vector<_Float16> * tiles = hvx::vectors(
             a.queries + (static_cast<size_t>(head) * a.blocks + index % a.blocks) * kHeadTiles * kTileHalfwords);
@@ -737,7 +711,7 @@ struct WriteCausalRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const CausalArguments & a, schedule::Unit unit, schedule::In<CausalLayout::Outputs> in) {
-        const int index = a.first_unit + unit.index;
+        const int index = unit.index;
         const int head = 2 * a.kv_head + index / a.blocks;
         const int first = 32 * (index % a.blocks);
         for (int half = 0; half < 2; half++) {
@@ -759,41 +733,22 @@ using CausalSchedule = schedule::Pipeline<
                     schedule::Stage<attention::RunValues<CausalLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<WriteCausalRows, schedule::OnWorkers<2>>>>;
 
-// Per KV head its tiles by DMA into one of two regions at the top of VTCM (the next head's arriving while the current
-// one runs), then its two query heads' blocks.
+// Per KV head its tiles in a slot of the frame's stream (two: the next head's arriving while the current one runs),
+// then its two query heads' blocks.
 runtime::Status causal_attention(runtime::Session & session, const _Float16 * queries, const _Float16 * keys,
                                  const _Float16 * values, int tokens, _Float16 * outputs) {
     const int blocks = (tokens + 31) / 32;
     if (blocks > kMostKeyBlocks) return std::unexpected(runtime::Error::kBadParameter);
-    runtime::DmaRing * caller = vision_transformer::caller_ring(session);
-    if (caller == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    runtime::DmaRing & ring = *caller;
-    const size_t half = static_cast<size_t>(blocks) * kHeadTiles * fp16_tile::kBytes;
-    const size_t region = 2 * half;
-    if (2 * region > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    uint8_t * top = session.vtcm() + session.vtcm_bytes() - 2 * region;
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - 2 * region));
-    const auto fetch = [&](int kv_head) {
-        uint8_t * at = top + static_cast<size_t>(kv_head % 2) * region;
-        ring.push_contiguous(at, keys + static_cast<size_t>(kv_head) * blocks * kHeadTiles * kTileHalfwords,
-                             static_cast<uint32_t>(half));
-        ring.push_contiguous(at + half, values + static_cast<size_t>(kv_head) * kHeadTiles * blocks * kTileHalfwords,
-                             static_cast<uint32_t>(half));
-    };
-    CausalArguments a{queries, nullptr, nullptr, blocks, tokens, 0, outputs, 0};
-    fetch(0);
+    const size_t halfwords = static_cast<size_t>(blocks) * kHeadTiles * kTileHalfwords;
+    const HeadTiles tiles{keys, values, halfwords};
+    schedule::Frame<CausalLayout::KeyValues> frame(
+        session, schedule::Slots<CausalLayout::KeyValues>{2, 2 * halfwords * sizeof(_Float16)});
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
+    frame.start<CausalLayout::KeyValues>(tiles, kKvHeads);
+    CausalArguments a{queries, blocks, tokens, 0, outputs};
     for (int kv_head = 0; kv_head < kKvHeads; kv_head++) {
-        ring.pop();
-        ring.pop();
-        if (kv_head + 1 < kKvHeads) fetch(kv_head + 1);
-        const uint8_t * at = top + static_cast<size_t>(kv_head % 2) * region;
-        a.keys = reinterpret_cast<const Vector<_Float16> *>(at);
-        a.values = reinterpret_cast<const Vector<_Float16> *>(at + half);
         a.kv_head = kv_head;
-        if (const runtime::Status status = run_units<CausalSchedule>(below, a, 2 * blocks); !status) {
-            ring.drain();
-            return status;
-        }
+        if (const runtime::Status status = CausalSchedule::run(frame, a, 2 * blocks); !status) return status;
     }
     return {};
 }
@@ -851,8 +806,8 @@ runtime::Status allocate_decoder(DecoderWorkspace * w, int tokens) {
     return {};
 }
 
-using LlmFc1 = Gemm<kLlmHidden, kLlmMlpHidden, 32, 32, 24, true, ReluSquared>;
-using LlmFc2 = Gemm<kLlmMlpHidden, kLlmHidden, 2, 6, 6, false, Accumulate>;
+using LlmFc1 = Gemm<kLlmHidden, kLlmMlpHidden, 32, 32, 24, ReluSquared>;
+using LlmFc2 = Gemm<kLlmMlpHidden, kLlmHidden, 2, 6, 6, Accumulate>;
 static_assert(kMlpChunkRows == 64 * LlmFc1::kChunkBlocks && kMlpChunkRows % (64 * LlmFc2::kChunkBlocks) == 0);
 
 // The KV cache: per layer a decode step's K^T and V tiles [kv head][capacity][4].
@@ -1015,9 +970,9 @@ struct DecodeAttentionArguments {
     int chunks;             // per KV head
     const float * queries;  // [16][128], rotated
     float * partials;       // [kv head][chunk][2][kPartialFloats]
-    fetch::Lanes * lanes;
-    uint8_t * pool;  // VTCM: the lanes' slots
 };
+
+struct DecodeSlots : fetch::Slots<kDecodePieceBytes> {};
 
 struct DecodeScores : schedule::Scratch<Vector<_Float16>, 2 * 16> {};  // per query head 1024 keys
 
@@ -1053,8 +1008,9 @@ struct DecodeItems {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kBlockVectors = kHeadTiles * 16;
 
-    static void run(const DecodeAttentionArguments & a, schedule::Unit unit, schedule::Local<DecodeScores> scratch) {
-        fetch::Lane lane(*a.lanes, a.pool, kDecodePieceBytes, runtime::DmaBypass::kBoth);
+    static void run(const DecodeAttentionArguments & a, schedule::Unit unit, schedule::Local<DecodeScores> scratch,
+                    schedule::Local<fetch::Ring> lane_ring, schedule::Local<DecodeSlots> slots) {
+        fetch::Lane lane(*lane_ring.data, slots.data, kDecodePieceBytes, runtime::DmaBypass::kBoth);
         runtime::DmaRing & ring = lane.ring();
         const int newest = (a.keys_count - 1) / 32;
         DecodePieces fetched{&a, unit.index};
@@ -1218,15 +1174,10 @@ void merge_chunks(const DecodeAttentionArguments & a, _Float16 * outputs) {
     }
 }
 
-runtime::Status decode_attention(runtime::Session & session, DecodeAttentionArguments a, _Float16 * outputs) {
-    const size_t pool_bytes = fetch::pool_bytes(kDecodePieceBytes);
-    a.lanes = session.state<fetch::Lanes>();
-    if (a.lanes == nullptr || pool_bytes > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    a.pool = session.vtcm() + session.vtcm_bytes() - pool_bytes;
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - pool_bytes));
+runtime::Status decode_attention(runtime::Session & session, const DecodeAttentionArguments & a, _Float16 * outputs) {
     const int items = kKvHeads * a.chunks;
     if (const runtime::Status status =
-            DecodeAttentionSchedule::run(below, a, items < fetch::kLanes ? items : fetch::kLanes);
+            DecodeAttentionSchedule::run(session, a, items < fetch::kLanes ? items : fetch::kLanes);
         !status) {
         return status;
     }
@@ -1311,9 +1262,7 @@ runtime::Status decode(runtime::Session & session, LanguageModelState & state, c
                                                  position + 1,
                                                  (position + kDecodeChunkBlocks * 32) / (kDecodeChunkBlocks * 32),
                                                  qkv,
-                                                 w->partials.get(),
-                                                 nullptr,
-                                                 nullptr};
+                                                 w->partials.get()};
         status = decode_attention(session, attention, attention_rows);
         if (!status) return status;
         timer.lap(decode_stat::kAttentionMicroseconds);
@@ -1562,16 +1511,13 @@ void WriteVisionQkv::run(const w8a8::StreamRun<VisionQkvLayout> & r, schedule::U
     }
 }
 
-// The vision attention of one head: its K / V^T tiles in VTCM, per unit a query block of an image against the
-// image's key blocks.
+// The vision attention of one head: its K / V^T tiles in a slot of the frame's stream, per unit a query block of an
+// image against the image's key blocks.
 struct VisionAttentionArguments {
     const VisionWorkspace * w;
-    const int16_t * unit_images;      // per unit its image
-    const int16_t * unit_blocks;      // its query block
-    const Vector<_Float16> * keys;    // VTCM [block][3]
-    const Vector<_Float16> * values;  // VTCM [3][block]
+    const int16_t * unit_images;  // per unit its image
+    const int16_t * unit_blocks;  // its query block
     int head;
-    int first_unit;
 };
 
 struct VisionLayout {
@@ -1581,15 +1527,17 @@ struct VisionLayout {
     struct Scores : HalfTiles<static_cast<size_t>(kVisionKeyBlocks) * 16> {};
     struct Probabilities : HalfTiles<static_cast<size_t>(kVisionKeyBlocks + 1) * 16> {};
     struct Outputs : HalfTiles<static_cast<size_t>(kVisionHeadTiles) * 16> {};
-    static attention::KeyRuns runs(const Arguments & a, int unit) {
-        const int image = a.unit_images[a.first_unit + unit];
+    using KeyValues = HeadKeyValues<VisionAttentionArguments, &VisionAttentionArguments::head>;
+    static attention::KeyRuns runs(const Arguments & a, int unit, const uint8_t * slot) {
+        const int image = a.unit_images[unit];
         const int first = a.w->image_first_rows[image] / 32;
         const int keys = a.w->image_patches[image];
+        const size_t value_tiles = static_cast<size_t>(a.w->layout_rows / 32) * kVisionHeadTiles;
         attention::KeyRuns k;
         k.count = 1;
         k.scale = 1.0f;
-        k.runs[0] = {a.keys + static_cast<size_t>(first) * kVisionHeadTiles * 16,
-                     a.values + static_cast<size_t>(first) * 16,
+        k.runs[0] = {tiles_at(slot, static_cast<size_t>(first) * kVisionHeadTiles),
+                     tiles_at(slot, value_tiles + first),
                      a.w->layout_rows / 32,
                      (keys + 31) / 32,
                      keys,
@@ -1603,7 +1551,7 @@ struct LoadVisionQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const VisionAttentionArguments & a, schedule::Unit unit, schedule::Out<VisionLayout::Queries> out) {
-        const int block = a.unit_blocks[a.first_unit + unit.index];
+        const int block = a.unit_blocks[unit.index];
         const Vector<_Float16> * tiles =
             hvx::vectors(a.w->queries + (static_cast<size_t>(a.head) * (a.w->layout_rows / 32) + block) *
                                             kVisionHeadTiles * kTileHalfwords);
@@ -1619,7 +1567,7 @@ struct WriteVisionRows {
 
     static void run(const VisionAttentionArguments & a, schedule::Unit unit, schedule::In<VisionLayout::Outputs> in) {
         const VisionWorkspace & w = *a.w;
-        const int block = a.unit_blocks[a.first_unit + unit.index];
+        const int block = a.unit_blocks[unit.index];
         Words low[32];
         Words high[32];
         attention::untranspose_rows(in.data, in.data + 16, low);
@@ -1653,8 +1601,7 @@ struct VisionUnits {
 
 runtime::Status vision_attention(runtime::Session & session, VisionWorkspace * w) {
     VisionUnits * units = session.state<VisionUnits>();
-    runtime::DmaRing * caller = vision_transformer::caller_ring(session);
-    if (units == nullptr || caller == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    if (units == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     int count = 0;
     for (int image = 0; image < w->images; image++) {
         for (int row = w->image_first_rows[image]; row < w->image_first_rows[image + 1]; row += 32) {
@@ -1662,44 +1609,18 @@ runtime::Status vision_attention(runtime::Session & session, VisionWorkspace * w
             units->blocks[count++] = static_cast<int16_t>(row / 32);
         }
     }
-    runtime::DmaRing & ring = *caller;
-    const int blocks = w->layout_rows / 32;
-    const size_t half = static_cast<size_t>(blocks) * kVisionHeadTiles * fp16_tile::kBytes;
-    const size_t region = 2 * half;
-    if (2 * region > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    uint8_t * top = session.vtcm() + session.vtcm_bytes() - 2 * region;
-    runtime::Session below = session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - 2 * region));
-    const auto fetch = [&](int head) {
-        uint8_t * at = top + static_cast<size_t>(head % 2) * region;
-        ring.push_contiguous(at, w->keys + static_cast<size_t>(head) * blocks * kVisionHeadTiles * kTileHalfwords,
-                             static_cast<uint32_t>(half));
-        ring.push_contiguous(at + half,
-                             w->values + static_cast<size_t>(head) * kVisionHeadTiles * blocks * kTileHalfwords,
-                             static_cast<uint32_t>(half));
-    };
-    VisionAttentionArguments a{w, units->images, units->blocks, nullptr, nullptr, 0, 0};
-    fetch(0);
+    const size_t halfwords = static_cast<size_t>(w->layout_rows / 32) * kVisionHeadTiles * kTileHalfwords;
+    const HeadTiles tiles{w->keys, w->values, halfwords};
+    schedule::Frame<VisionLayout::KeyValues> frame(
+        session, schedule::Slots<VisionLayout::KeyValues>{2, 2 * halfwords * sizeof(_Float16)});
+    if (const runtime::Status placed = frame.status(); !placed) return placed;
+    frame.start<VisionLayout::KeyValues>(tiles, kVisionHeads);
+    VisionAttentionArguments a{w, units->images, units->blocks, 0};
     for (int head = 0; head < kVisionHeads; head++) {
-        ring.pop();
-        ring.pop();
-        if (head + 1 < kVisionHeads) fetch(head + 1);
-        const uint8_t * at = top + static_cast<size_t>(head % 2) * region;
-        a.keys = reinterpret_cast<const Vector<_Float16> *>(at);
-        a.values = reinterpret_cast<const Vector<_Float16> *>(at + half);
         a.head = head;
-        if (const runtime::Status status = run_units<VisionAttentionSchedule>(below, a, count); !status) {
-            ring.drain();
-            return status;
-        }
+        if (const runtime::Status status = VisionAttentionSchedule::run(frame, a, count); !status) return status;
     }
     return {};
-}
-
-// The GELU table of `form` at the top of the session's VTCM (built once into `kept`), nullptr when out of memory.
-_Float16 * place_gelu_table(runtime::Session & session, runtime::HeapArray<Vector<_Float16>> & kept,
-                            vector_math::GeluForm form) {
-    auto * table = reinterpret_cast<_Float16 *>(session.vtcm() + session.vtcm_bytes() - gelu::kTableBytes);
-    return gelu::place_table(kept, table, form) ? table : nullptr;
 }
 
 // A layer's norm1, QKV and attention for the group (of the batch's x from its first patch on), the attention's rows
@@ -1781,8 +1702,8 @@ struct TailNorm {
     }
 };
 
-using TailFc1 = Gemm<kTokenWidth, kProjectorHidden, 8, 8, 8, true, Gelu>;
-using TailFc2 = Gemm<kProjectorHidden, kOutputWidth, 2, 4, 5, false, Assign>;
+using TailFc1 = Gemm<kTokenWidth, kProjectorHidden, 8, 8, 8, Gelu>;
+using TailFc2 = Gemm<kProjectorHidden, kOutputWidth, 2, 4, 5, Assign>;
 
 runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights & layer, VisionWorkspace * w,
                                 const float * x, int patches, float * y, int32_t * statistics) {
@@ -1791,11 +1712,12 @@ runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights &
     const int tokens = patches / 4;
     const Handover handover{w->projector, w->projector_maxima, kProjectorHidden / 32,
                             kProjectorHidden / (32 * TailFc1::kGroup), kGroupPatches / 4};
-    {
-        _Float16 * table = place_gelu_table(session, w->gelu_erf, vector_math::GeluForm::kErf);
-        if (table == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-        runtime::Session below =
-            session.with_vtcm_bytes(static_cast<uint32_t>(session.vtcm_bytes() - gelu::kTableBytes));
+    {  // fc1 in a frame of the GELU table (built once into w->gelu_erf)
+        schedule::Frame<gelu::Table> table(session);
+        if (const runtime::Status placed = table.status(); !placed) return placed;
+        if (!gelu::place_table(w->gelu_erf, table.get<gelu::Table>(), vector_math::GeluForm::kErf)) {
+            return std::unexpected(runtime::Error::kNoMemory);
+        }
         GemmArguments fc1{};
         fc1.row_scales = w->row_scales.get();
         fc1.rows = tokens;
@@ -1804,12 +1726,11 @@ runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights &
         fc1.bias = layer.part<float>(tail_part::kFc1Bias);
         fc1.handover = handover;
         fc1.smoothing = layer.part<float>(tail_part::kFc2InverseScale);
-        fc1.gelu_table = table;
         const TailNorm norm{layer.part<float>(tail_part::kPostNormGamma), layer.part<float>(tail_part::kPostNormBeta),
                             layer.part<float>(tail_part::kMergerNormGamma),
                             layer.part<float>(tail_part::kMergerNormBeta)};
         const runtime::Status status = normalize_and_multiply<TailFc1>(
-            below, x, nullptr, tokens, (tokens + 63) / 64 * 64, norm, w->row_scales.get(), fc1, timer,
+            table, x, nullptr, tokens, (tokens + 63) / 64 * 64, norm, w->row_scales.get(), fc1, timer,
             vision_stat::kTailMicroseconds, vision_stat::kTailMicroseconds);
         if (!status) return status;
     }
