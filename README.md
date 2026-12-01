@@ -32,7 +32,7 @@ work/               model data: datasets, checkpoints, evaluation outputs, expor
 3. Set `BOARD_HOST` in `config/board.env`. It currently uses the `Host ventunoq` alias from the host's `~/.ssh/config`.
    - The IP, user, and key come from `~/.ssh/config`. post-create copies the host's `~/.ssh` into the container.
    - Without an alias, set `BOARD_HOST` to `<name>.local` or an IP address, and register your key with `ssh-copy-id arduino@<host>`.
-4. Fetch the models' external inputs into `work/` (about 26 GB) with `scripts/download-inputs.sh`: the source
+4. Fetch the models' external inputs into `work/` (about 27 GB) with `scripts/download-inputs.sh`: the source
    checkouts at pinned commits, the weights checked by SHA-256, the Hugging Face models and datasets at pinned
    revisions, and the TUM RGB-D and Mip-NeRF 360 datasets. What is already there is checked and kept.
 
@@ -56,12 +56,15 @@ benzene/build.sh                  # -> build/benzene/pkg/{bin/benzene, lib/libbe
 The models: `cosmos3_edge` (the reasoner of nvidia/Cosmos3-Edge), `vggt` (facebook/VGGT-1B), `anysplat`
 (lhjiang/anysplat), `horizonstream` (NicolasCC/HorizonStream), `abot_recon` (acvlab/ABot-Recon), `sam2`
 (facebook/sam2.1-hiera-small), the feature matchers `superpoint_lightglue` (SuperPoint + LightGlue), `xfeat_lightglue`
-(XFeat + its LighterGlue) and `aliked_lightglue` (ALIKED + LightGlue), and `loma` (davnords/LoMa). The matchers share
-`benzene.models.lightglue` (the LightGlue checkout, matching, the evaluation pairs and metrics, the device input
-bundles, the model file's LightGlue tensors and the device checks) and on the DSP `dsp/models/lightglue`. AnySplat
-builds on the VGGT port (`benzene.models.vggt`; on the DSP `dsp/models/vggt` and `dsp/models/shared/dpt_head`),
-HorizonStream on its weight layouts and on VGGT's DSP parts in `dsp/models/shared` (the vision transformer blocks, the
-camera and DPT heads), ABot-Recon on the weight layouts and the vision transformer blocks. The host-side Python is the
+(XFeat + its LighterGlue) and `aliked_lightglue` (ALIKED + LightGlue), `loma` (davnords/LoMa), and the dense matcher
+`romav2` (Parskatt/RoMaV2: DINOv3 ViT-L/16 features, a multi-view transformer, a DPT head for the coarse warp, CNN
+refiners). The keypoint matchers share `benzene.models.lightglue` (the LightGlue checkout, matching, the evaluation
+pairs and metrics, the device input bundles, the model file's LightGlue tensors and the device checks) and on the DSP
+`dsp/models/lightglue`; RoMa v2 takes the evaluation pairs and metrics from it. AnySplat builds on the VGGT port
+(`benzene.models.vggt`; on the DSP `dsp/models/vggt` and `dsp/models/shared/dpt_head`), HorizonStream on its weight
+layouts and on VGGT's DSP parts in `dsp/models/shared` (the vision transformer blocks, the camera and DPT heads),
+ABot-Recon on the weight layouts and the vision transformer blocks, RoMa v2 on the vision transformer blocks, the DPT
+head and LoMa's int8 convolutions (`dsp/models/shared/int8_maps`). The host-side Python is the
 package `benzene` in `benzene/python`: per model (`benzene.models.<model>`) the quantization recipes and their accuracy
 evaluation (`calibrate`, `evaluate`; `prepare_data` in `vggt`, `anysplat`, `horizonstream`, `abot_recon`, `sam2`,
 `cosmos3_edge` and, for the matchers, `lightglue`), the export to the device model file (`export_hexmodel`), device
@@ -88,10 +91,12 @@ calibration, exported models, device input bundles).
 
 Measured with the checks below, on the board's Hexagon v75 cDSP (1498 MHz, 4 HVX contexts, 1 HMX, 8 MiB VTCM). Times
 are on the DSP. Per image: the median, leaving out the first image of a run (warm-up); per pair: the range over the 3
-evaluation pairs (TUM RGB-D); LoMa: means, leaving out each run's first image and pair; AnySplat: times the medians
-and accuracy the means over 24 samples; HorizonStream and ABot-Recon: the same over the 10 evaluation streams; SAM 2.1:
-times per call the medians over the 30 DAVIS 2017 val videos, accuracy over all of them. The device's outputs are
-compared with the same recipe run in PyTorch, unless the entry names another reference.
+evaluation pairs (TUM RGB-D); LoMa: means, leaving out each run's first image and pair; RoMa v2: means of the 3 pairs'
+second runs in a session (the first allocates the workspaces), accuracy over the 180 evaluation pairs, pose AUC from
+the median pose error over 5 RANSAC seeds; AnySplat: times the medians and accuracy the means over 24 samples;
+HorizonStream and ABot-Recon: the same over the 10 evaluation streams; SAM 2.1: times per call the medians over the 30
+DAVIS 2017 val videos, accuracy over all of them. The device's outputs are compared with the same recipe run in
+PyTorch, unless the entry names another reference.
 
 | Model (recipe) | Input | Time on the DSP | Device vs PyTorch |
 |---|---|---|---|
@@ -99,6 +104,7 @@ compared with the same recipe run in PyTorch, unless the entry names another ref
 | XFeat + LighterGlue (`dev+fp16`) | 480×640, 1024 keypoints | XFeat 2.9 ms; LighterGlue 6.5–9.3 ms, adaptive 5.0–8.4 ms | same as SuperPoint's; matches 98.3%, 98.5% (adaptive 97.9%, 98.0%) |
 | ALIKED + LightGlue (`dev+fp16`) | 480×640, up to 1024 keypoints | ALIKED 23.4 ms; LightGlue 12–19 ms, adaptive 7–13 ms | keypoints, scores and descriptors bit for bit; matches 99.0%, 99.2% (adaptive 99.2%, 99.2%) |
 | LoMa (`dev+w8a8+fp16`) | detector 1024×768, descriptor 644×476 | 399 ms per image, matcher 145 ms, 0.94 s per pair | keypoints and probabilities bit for bit; matches 98.4%, 97.9% |
+| RoMa v2 (`w8a8_dev`) | 640×640 pairs, one direction, no high-resolution pass | 0.72 s per pair: DINOv3 133 ms per image, matcher and DPT 238 ms, VGG 20 ms per image, refiners 179 ms | fine features and refiners bit for bit (from the device's coarse warp); coarse warp 0.10 px at 1/4; vs fp32: warp 0.47 px on the confident pixels, 6.3% over 1 px; pose AUC@5/10/20 48.7/64.4/78.1 (fp32 48.7/65.0/78.7) |
 | VGGT-1B (`w8a8_tfc`) | 8 frames 392×518 (8328 tokens) | transformer 3.94 s, heads 1.32 s (camera 0.05, depth 0.66, points 0.61) | vs fp32: depth 0.38%, points 0.80%, rotation 0.07°; pose AUC@30 0.915 (fp32 0.917) |
 | AnySplat (`w8a8_tfc`) | 8 frames 448×448 (8232 tokens) | transformer 3.87 s, heads 1.51 s (camera 0.05, depth 0.64, Gaussians 0.82) | vs fp32: renders PSNR 25.4 dB, depth 0.59%, rotation 0.41°; vs the held-out views PSNR 14.4 dB (fp32 14.5) |
 | HorizonStream (`w8a8_tfc`) | 52-frame streams 378×518 (1320 tokens per frame) | first chunk (10 frames) 7.93 s; per later frame 0.98 s, heads 0.12 s (camera 0.05, depth 0.07) | vs fp32: depth 0.37%, metric scale 0.22%, trajectory rotation 0.22°, translation 0.44%; ATE 0.020 m (fp32 0.019) |
@@ -117,6 +123,8 @@ $PY -m benzene.models.superpoint_lightglue.checks.end_to_end dev+fp16 --pairs 0 
 $PY -m benzene.models.xfeat_lightglue.checks.end_to_end dev+fp16 --pairs 0 1 2           # and with --adaptive
 $PY -m benzene.models.aliked_lightglue.checks.end_to_end dev+fp16 --pairs 0 1 2          # and with --adaptive
 $PY -m benzene.models.loma.checks.end_to_end --pairs 0 1 2
+$PY -m benzene.models.romav2.checks.end_to_end --pairs 0 1 2 --repeat 2                  # times: each pair's second run
+$PY -m benzene.models.romav2.checks.end_to_end --all --light --save device_w8a8_dev      # accuracy over the 180 pairs
 $PY -m benzene.models.vggt.checks.end_to_end w8a8_tfc --samples 0 1 2
 $PY -m benzene.models.anysplat.checks.end_to_end w8a8_tfc --samples 0-23
 $PY -m benzene.models.horizonstream.checks.end_to_end w8a8_tfc --samples 0-9

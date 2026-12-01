@@ -39,13 +39,15 @@ struct NormJob {
     int first_row;
 };
 
-// LayerNorm (kernels/layer_norm.h) of a row of 2048 fp16 values, in f32.
+// LayerNorm (kernels/layer_norm.h) of a row of kWidth fp16 values, in f32.
+template <int kWidth>
 void normalize_token(void * context, int row, int) {
     const auto * job = static_cast<const NormJob *>(context);
-    const auto * x = hvx::vectors(job->source + static_cast<size_t>(job->first_row + row) * 2048);
-    hvx::prefetch_to_l2(x + 32, 4096, 4096, 1);
-    kernels::layer_norm::normalize_f16_row<64>(x, hvx::vectors(job->destination + static_cast<size_t>(row) * 2048),
-                                               hvx::vectors(job->gamma), hvx::vectors(job->beta), 1e-5f);
+    const auto * x = hvx::vectors(job->source + static_cast<size_t>(job->first_row + row) * kWidth);
+    hvx::prefetch_to_l2(x + kWidth / 64, kWidth * 2, kWidth * 2, 1);
+    kernels::layer_norm::normalize_f16_row<kWidth / 32>(
+        x, hvx::vectors(job->destination + static_cast<size_t>(row) * kWidth), hvx::vectors(job->gamma),
+        hvx::vectors(job->beta), 1e-5f);
 }
 
 struct ResampleJob {
@@ -177,6 +179,7 @@ runtime::Status residual_conv_unit(runtime::Session & session, const HeadWeights
 runtime::Status allocate_workspace(Workspace * w, int patch_rows, int patch_columns, int patch_size,
                                    const float * position_tables) {
     *w = Workspace{};
+    w->positions = position_tables != nullptr;
     w->patch_rows = patch_rows;
     w->patch_columns = patch_columns;
     w->height = patch_rows * patch_size;
@@ -188,7 +191,9 @@ runtime::Status allocate_workspace(Workspace * w, int patch_rows, int patch_colu
     const size_t W = w->width;
 
     bool allocated = runtime::allocate(w->normalized, patches * 2048);
-    for (int k = 0; k < 4; k++) allocated &= runtime::allocate(w->project_positions[k], patches * kProjectChannels[k]);
+    for (int k = 0; k < 4 && w->positions; k++) {
+        allocated &= runtime::allocate(w->project_positions[k], patches * kProjectChannels[k]);
+    }
     for (int k = 0; k < 4; k++) allocated &= runtime::allocate(w->projected[k], patches * kProjectChannels[k]);
     allocated &= runtime::allocate(w->layer1, 16 * patches * 256);
     allocated &= runtime::allocate(w->layer2, 4 * patches * 512);
@@ -205,12 +210,15 @@ runtime::Status allocate_workspace(Workspace * w, int patch_rows, int patch_colu
     allocated &= runtime::allocate(w->fusion_output, 64 * patches * kFeatures);
     allocated &= runtime::allocate(w->head_features, 64 * patches * kHeadFeatures);
     allocated &= runtime::allocate(w->image_features, H * W * kHeadFeatures);
-    allocated &= runtime::allocate(w->column_positions, W * 64);
-    allocated &= runtime::allocate(w->row_positions, H * 64);
+    if (w->positions) {
+        allocated &= runtime::allocate(w->column_positions, W * 64);
+        allocated &= runtime::allocate(w->row_positions, H * 64);
+    }
     if (!allocated) {
         *w = Workspace{};
         return std::unexpected(runtime::Error::kNoMemory);
     }
+    if (!w->positions) return {};
 
     const float * table = position_tables;
     for (int k = 0; k < 4; k++) {
@@ -359,7 +367,8 @@ runtime::Result<Workspace *> session_workspace(runtime::Session & session, int p
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     Workspace * w = &state->workspace;
     if (!w->normalized || w->patch_rows != patch_rows || w->patch_columns != patch_columns ||
-        w->height != patch_rows * patch_size || w->width != patch_columns * patch_size) {
+        w->height != patch_rows * patch_size || w->width != patch_columns * patch_size ||
+        w->positions != (position_tables != nullptr)) {
         const runtime::Status allocated = allocate_workspace(w, patch_rows, patch_columns, patch_size, position_tables);
         if (!allocated) return std::unexpected(allocated.error());
     }
@@ -370,20 +379,19 @@ const uint8_t * convolution_weights(const HeadWeights & head, int which) {
     return head.parts[which].part<uint8_t>(convolution_part::kWeights);
 }
 
-runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, Workspace * w,
-                          const _Float16 * const kept[kKeptOutputs], int first_token, const float * norm_gamma,
-                          const float * norm_beta, int32_t * statistics) {
+namespace {
+
+// The projects of the trunk on kept rows of kWidth.
+template <int kWidth>
+runtime::Status project_tokens(runtime::Session & session, const HeadWeights & head, Workspace * w,
+                               const _Float16 * const kept[kKeptOutputs], int first_token, const float * norm_gamma,
+                               const float * norm_beta, runtime::StageTimer & timer) {
     const int H = w->patch_rows;
     const int W = w->patch_columns;
-    const int patches = H * W;
-    const int H2 = w->stride2_rows;
-    const int W2 = w->stride2_columns;
     runtime::Status status;
-    runtime::StageTimer timer(statistics);
-
     for (int k = 0; k < kKeptOutputs; k++) {
         NormJob norm_job{kept[k], norm_gamma, norm_beta, w->normalized.get(), first_token};
-        status = runtime::parallel_for(session, runtime::kHvxThreads, patches, normalize_token, &norm_job);
+        status = runtime::parallel_for(session, runtime::kHvxThreads, H * W, normalize_token<kWidth>, &norm_job);
         if (!status) return status;
         timer.lap(dpt_stat::kElementwiseMicroseconds);
         const conv::ToRows<256>::Arguments out{w->projected[k].get(), nullptr, w->project_positions[k].get()};
@@ -391,21 +399,39 @@ runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, 
         const int which = convolution::kProject0 + k;
         switch (k) {
             case 0:
-                status = convolve<conv::Shape<2048, 1, 1, 1, 256, 1, false, true>, conv::ToRows<256>>(
+                status = convolve<conv::Shape<kWidth, 1, 1, 1, 256, 1, false, true>, conv::ToRows<256>>(
                     session, head, which, normalized, H, W, H, W, out);
                 break;
             case 1:
-                status = convolve<conv::Shape<2048, 1, 1, 1, 512, 1, false, true>, conv::ToRows<512>>(
+                status = convolve<conv::Shape<kWidth, 1, 1, 1, 512, 1, false, true>, conv::ToRows<512>>(
                     session, head, which, normalized, H, W, H, W, {out.out, nullptr, out.second});
                 break;
             default:
-                status = convolve<conv::Shape<2048, 1, 1, 1, 1024, 1, false, true>, conv::ToRows<1024>>(
+                status = convolve<conv::Shape<kWidth, 1, 1, 1, 1024, 1, false, true>, conv::ToRows<1024>>(
                     session, head, which, normalized, H, W, H, W, {out.out, nullptr, out.second});
                 break;
         }
         if (!status) return status;
         timer.lap(dpt_stat::kProjectsMicroseconds);
     }
+    return {};
+}
+
+}  // namespace
+
+runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, Workspace * w,
+                          const _Float16 * const kept[kKeptOutputs], int first_token, const float * norm_gamma,
+                          const float * norm_beta, int32_t * statistics, int token_width) {
+    const int H = w->patch_rows;
+    const int W = w->patch_columns;
+    const int H2 = w->stride2_rows;
+    const int W2 = w->stride2_columns;
+    runtime::StageTimer timer(statistics);
+    if (token_width != 2048 && token_width != 1024) return std::unexpected(runtime::Error::kBadParameter);
+    runtime::Status status =
+        token_width == 2048 ? project_tokens<2048>(session, head, w, kept, first_token, norm_gamma, norm_beta, timer)
+                            : project_tokens<1024>(session, head, w, kept, first_token, norm_gamma, norm_beta, timer);
+    if (!status) return status;
 
     status = convolve<conv::Shape<256, 1, 1, 1, 16 * 256, 1, false, true>, conv::ToTransposed<4, 256>>(
         session, head, convolution::kResize0, w->projected[0].get(), H, W, H, W, {w->layer1.get(), W});
@@ -480,8 +506,17 @@ runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, 
 }
 
 runtime::Status upsample_to_image(runtime::Session & session, Workspace * w, bool accumulate) {
+    if (!w->positions) return std::unexpected(runtime::Error::kBadParameter);
     return resample(session, w->head_features.get(), 8 * w->patch_rows, 8 * w->patch_columns, w->image_features.get(),
                     w->height, w->width, kHeadFeatures, w->column_positions.get(), w->row_positions.get(), accumulate);
+}
+
+runtime::Status resample_head_features(runtime::Session & session, Workspace * w, int rows, int columns) {
+    if (rows < 1 || columns < 1 || rows > w->height || columns > w->width) {
+        return std::unexpected(runtime::Error::kBadParameter);
+    }
+    return resample(session, w->head_features.get(), 8 * w->patch_rows, 8 * w->patch_columns, w->image_features.get(),
+                    rows, columns, kHeadFeatures, nullptr, nullptr);
 }
 
 runtime::Status run_prediction(runtime::Session & session, const HeadWeights & head, Workspace * w,

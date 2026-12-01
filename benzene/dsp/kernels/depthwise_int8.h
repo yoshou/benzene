@@ -27,7 +27,8 @@ using hvx::Vector;
 using hvx::VectorPair;
 
 constexpr int kTaps = 25;
-constexpr int kMaximumRowBytes = 72 << 10;  // (width + 8) * channels
+constexpr int kMaximumRowBytes = 72 << 10;       // an output row's scratch, at least
+constexpr size_t kVtcmBudget = size_t{7} << 20;  // a call's VTCM: the bands' slots and the prepared weights
 
 // A layer's parts.
 struct Layer {
@@ -111,17 +112,20 @@ inline size_t group_vectors(int width, int chunks) {
 }
 
 // A band's VTCM, from its lane's slots: two groups, two stagings of four input rows (row_bytes apart), then an output
-// row's chunks (by spans of four pixels) before they become pixels.
+// row's chunks (by spans of four pixels) before they become pixels: kMaximumRowBytes, or a wider row's.
 struct BandMemory {
     size_t group_bytes;
     size_t row_bytes;
-    size_t bytes() const { return 2 * group_bytes + 8 * row_bytes + kMaximumRowBytes; }
+    size_t scratch_bytes;
+    size_t bytes() const { return 2 * group_bytes + 8 * row_bytes + scratch_bytes; }
 };
 
 template <int kC>
 inline BandMemory band_memory(int width) {
+    const size_t scratch = static_cast<size_t>(kChunks<kC>) * ((width + 3) / 4) * hvx::kVectorBytes;
     return {group_vectors(width, kChunks<kC>) * hvx::kVectorBytes,
-            (static_cast<size_t>(width) * kC + hvx::kVectorBytes - 1) / hvx::kVectorBytes * hvx::kVectorBytes};
+            (static_cast<size_t>(width) * kC + hvx::kVectorBytes - 1) / hvx::kVectorBytes * hvx::kVectorBytes,
+            scratch > kMaximumRowBytes ? scratch : static_cast<size_t>(kMaximumRowBytes)};
 }
 
 // Per unit a band of blocks, in order: a block's group B (rows y0 + 2 .. y0 + 5) is the next block's group A, so a
@@ -380,19 +384,20 @@ template <int kC>
 runtime::Status run(runtime::Session & session, const Layer & layer, const uint8_t * input, int height, int width,
                     int input_stride, uint8_t * output, Prepared<kC> * prepared) {
     static_assert(kC == 32 || kC == 64 || kC % 128 == 0);
-    if ((kC < 128 && input_stride != kC) || static_cast<size_t>(width + 8) * kC > kMaximumRowBytes) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
+    if (kC < 128 && input_stride != kC) return std::unexpected(runtime::Error::kBadParameter);
     const size_t slot_bytes = (band_memory<kC>(width).bytes() + 3 * 128 - 1) / (3 * 128) * 128;
     constexpr size_t kPreparedBytes = (sizeof(Prepared<kC>) + 127) / 128 * 128;
+    const int blocks = (height + 3) / 4;
+    const int bands = blocks < fetch::kLanes ? blocks : fetch::kLanes;
+    if (3 * slot_bytes * static_cast<size_t>(bands) + kPreparedBytes > kVtcmBudget) {
+        return std::unexpected(runtime::Error::kBadParameter);
+    }
     schedule::Frame<PreparedRegion<kC>> frame(session);
     if (const runtime::Status placed = frame.status(); !placed) return placed;
     prepare<kC>(layer, prepared);
     const auto * from = reinterpret_cast<const Vector<uint8_t> *>(prepared);
     auto * to = reinterpret_cast<Vector<uint8_t> *>(frame.template get<PreparedRegion<kC>>());
     for (size_t v = 0; v < kPreparedBytes / 128; v++) to[v] = from[v];
-    const int blocks = (height + 3) / 4;
-    const int bands = blocks < fetch::kLanes ? blocks : fetch::kLanes;
     const Arguments<kC> a{input, height, width, input_stride, output, slot_bytes, bands};
     return Schedule<kC>::run(frame, a, bands);
 }

@@ -255,12 +255,12 @@ struct QkvArguments {
     int blocks;     // layout rows / 32
 };
 
-// kGroups groups of kHidden columns: q, k, v (and the attention output's gates).
-template <int kGroupsValue>
+// kGroups groups of kWidth columns: q, k, v (and the attention output's gates).
+template <int kGroupsValue, int kWidth>
 struct QkvLayout {
     using Arguments = QkvArguments;
     static constexpr int kGroups = kGroupsValue;
-    static constexpr int kHidden = vision_transformer::kHidden;
+    static constexpr int kHidden = kWidth;
     struct Tiles : ByteTiles<static_cast<size_t>(kHidden / 32) * w8a8::kTileVectors> {};
     struct Sums : ByteTiles<static_cast<size_t>(kGroups * kHidden / 32) * w8a8::kSliceVectors> {};
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
@@ -338,19 +338,20 @@ struct QkvLayout {
     }
 }
 
-// Split by heads: part p of kParts the heads p kHeads / kParts ...
-template <int kGroups>
+// Split by heads: part p of kParts the heads p heads / kParts ...
+template <int kGroups, int kWidth>
 struct QkvTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr int kWidthHeads = kWidth / kHeadDimensions;
 
     template <int kParts>
     static void run(const QkvArguments & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<typename QkvLayout<kGroups>::Sums> sums) {
+                    schedule::In<typename QkvLayout<kGroups, kWidth>::Sums> sums) {
         const int unit_index = unit.index;
         for (int half = 0; half < 2; half++) {
             const int block = 2 * unit_index + half;
             if (block >= a.blocks) break;
-            for (int head = part.index * kHeads / kParts; head < (part.index + 1) * kHeads / kParts; head++) {
+            for (int head = part.index * kWidthHeads / kParts; head < (part.index + 1) * kWidthHeads / kParts; head++) {
                 for (int group = 0; group < 3; group++) head_tiles(a, sums.data, block, half, head, group);
                 if constexpr (kGroups == 4) head_gates(a, sums.data, block, half, head);
             }
@@ -359,7 +360,7 @@ struct QkvTiles {
 
     // The head's 32 rows of the gates group of the block: sigmoid of the values, f32 rows of the head's 64.
     static void head_gates(const QkvArguments & a, const Vector<uint8_t> * sums, int block, int half, int head) {
-        const int first_block = 3 * (kHidden / 32) + head * kHeadTiles;
+        const int first_block = 3 * (kWidth / 32) + head * kHeadTiles;
         for (int quad = 0; quad < 8; quad++) {
 #pragma clang loop unroll(full)
             for (int t = 0; t < 2; t++) {
@@ -381,7 +382,7 @@ struct QkvTiles {
     static void head_tiles(const QkvArguments & a, const Vector<uint8_t> * sums, int block, int half, int head,
                            int group) {
         const float * row_scales = a.row_scales + 32 * block;
-        const int first_block = group * (kHidden / 32) + head * kHeadTiles;
+        const int first_block = group * (kWidth / 32) + head * kHeadTiles;
         const Vector<float> scales[2] = {hvx::load(a.column_scales + 32 * first_block),
                                          hvx::load(a.column_scales + 32 * first_block + 32)};
         const Vector<float> biases[2] = {hvx::load(a.bias + 32 * first_block),
@@ -442,21 +443,21 @@ struct QkvTiles {
     static constexpr int kTileVectors = 16;
 };
 
-template <int kGroups>
-using QkvSchedule =
-    schedule::Pipeline<QkvArguments,
-                       schedule::Chain<schedule::Stage<NormTiles<QkvLayout<kGroups>>, schedule::OnWorkers<1>,
-                                                       schedule::Split<4>, schedule::Ring<12>>,
-                                       schedule::Stage<GemmMultiply<QkvLayout<kGroups>, kHidden, kGroups * kHidden>,
-                                                       schedule::OnDriver<0>, schedule::Ring<2>>,
-                                       schedule::Stage<QkvTiles<kGroups>, schedule::OnWorkers<0>, schedule::Split<4>>>>;
+template <int kGroups, int kWidth>
+using QkvSchedule = schedule::Pipeline<
+    QkvArguments,
+    schedule::Chain<schedule::Stage<NormTiles<QkvLayout<kGroups, kWidth>>, schedule::OnWorkers<1>, schedule::Split<4>,
+                                    schedule::Ring<12>>,
+                    schedule::Stage<GemmMultiply<QkvLayout<kGroups, kWidth>, kWidth, kGroups * kWidth>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<QkvTiles<kGroups, kWidth>, schedule::OnWorkers<0>, schedule::Split<4>>>>;
 
 // ---- the attention of one head: its K / V^T tiles copied into VTCM, per query block its segment's keys in passes of
 // kKeyPass keys (the passes merged by their offsets and sums)
 
 struct AttentionArguments {
     const _Float16 * queries;  // Q^T of every head
-    _Float16 * outputs;        // [layout rows][1024]
+    _Float16 * outputs;        // [layout rows][width]
     float * state;             // [layout rows][64] running outputs, then [layout rows][4] statistics
     int head;
     int blocks;
@@ -546,9 +547,9 @@ struct PassSoftmax {
     }
 };
 
-// The block's 32 rows of the head: one pass written as fp16 rows, passes merged in f32 (attention::merge_weights), the
-// last written.
-template <class Layout>
+// The block's 32 rows of the head (rows of kWidth): one pass written as fp16 rows, passes merged in f32
+// (attention::merge_weights), the last written.
+template <class Layout, int kWidth>
 struct WriteHeadRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -557,10 +558,10 @@ struct WriteHeadRows {
         Words rows[32];
         attention::untranspose_rows(in.data, in.data + 16, rows);
         _Float16 * out =
-            a.outputs + static_cast<size_t>(32) * block * kHidden + static_cast<size_t>(a.head) * kHeadDimensions;
+            a.outputs + static_cast<size_t>(32) * block * kWidth + static_cast<size_t>(a.head) * kHeadDimensions;
         if (a.single) {
             for (int r = 0; r < 32; r++)
-                hvx::vectors(out + static_cast<size_t>(r) * kHidden)[0] = hvx::reinterpret<_Float16>(rows[r]);
+                hvx::vectors(out + static_cast<size_t>(r) * kWidth)[0] = hvx::reinterpret<_Float16>(rows[r]);
             return;
         }
         float * s = pass_statistics(a, block);
@@ -571,13 +572,13 @@ struct WriteHeadRows {
             const VectorPair<float> merged =
                 attention::merge_row(hvx::vectors(a.state + (static_cast<size_t>(32) * block + r) * kHeadDimensions),
                                      hvx::reinterpret<_Float16>(rows[r]), weights, r, a.first_pass);
-            if (last) hvx::vectors(out + static_cast<size_t>(r) * kHidden)[0] = to_float16(merged.low(), merged.high());
+            if (last) hvx::vectors(out + static_cast<size_t>(r) * kWidth)[0] = to_float16(merged.low(), merged.high());
         }
     }
 };
 
 // Passes of kPass key blocks: rings deep enough for every worker to run a softmax.
-template <int kPass, int kRing>
+template <int kPass, int kRing, int kWidth>
 using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
     schedule::Chain<
@@ -586,15 +587,18 @@ using AttentionSchedule = schedule::Pipeline<
                         schedule::Ring<kRing>>,
         schedule::Stage<PassSoftmax<AttentionLayout<kPass>>, schedule::OnWorkers<1>, schedule::Ring<kRing>>,
         schedule::Stage<attention::StreamedValues<AttentionLayout<kPass>>, schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteHeadRows<AttentionLayout<kPass>>, schedule::OnWorkers<2>>>>;
+        schedule::Stage<WriteHeadRows<AttentionLayout<kPass>, kWidth>, schedule::OnWorkers<2>>>>;
 
 constexpr int kLongPassBlocks = 272;  // 8704 keys in one pass
 
-// Every head: its K / V^T tiles in a slot of the frame's stream (a segment per head); its query blocks in one run per
-// pass. Passes of kPassBlocks key blocks keep two slots, the next head's tiles arriving while the current one runs; the
-// long pass gives that space to its rings (every worker in a softmax) and waits for each head's tiles.
-runtime::Status attend(runtime::Session & session, Workspace * w, int layout_rows, int segment_blocks,
-                       int segment_tokens) {
+// Every head of a kWidth workspace: its K / V^T tiles in a slot of the frame's stream (a segment per head); its query
+// blocks in one run per pass. Passes of kPassBlocks key blocks keep two slots, the next head's tiles arriving while the
+// current one runs; the long pass gives that space to its rings (every worker in a softmax) and waits for each head's
+// tiles.
+template <int kWidth>
+runtime::Status attend_heads(runtime::Session & session, Workspace * w, int layout_rows, int segment_blocks,
+                             int segment_tokens) {
+    constexpr int kWidthHeads = kWidth / kHeadDimensions;
     const int blocks = layout_rows / 32;
     const size_t head_tiles = static_cast<size_t>(blocks) * kHeadTiles;
     const bool long_pass = segment_blocks > kPassBlocks && segment_blocks <= kLongPassBlocks;
@@ -602,7 +606,7 @@ runtime::Status attend(runtime::Session & session, Workspace * w, int layout_row
     schedule::Frame<HeadKeyValues> frame(
         session, schedule::Slots<HeadKeyValues>{long_pass ? 1 : 2, 2 * head_tiles * fp16_tile::kBytes});
     if (const runtime::Status placed = frame.status(); !placed) return placed;
-    frame.start<HeadKeyValues>(tiles, kHeads);
+    frame.start<HeadKeyValues>(tiles, kWidthHeads);
 
     AttentionArguments a{};
     a.queries = w->query_tiles.get();
@@ -613,13 +617,14 @@ runtime::Status attend(runtime::Session & session, Workspace * w, int layout_row
     a.segment_tokens = segment_tokens;
     a.single = segment_blocks <= (long_pass ? kLongPassBlocks : kPassBlocks);
     const int pass_blocks = long_pass ? kLongPassBlocks : kPassBlocks;
-    for (int head = 0; head < kHeads; head++) {
+    for (int head = 0; head < kWidthHeads; head++) {
         a.head = head;
         for (int pass = 0; pass < segment_blocks; pass += pass_blocks) {
             a.pass_first = pass;
             a.first_pass = pass == 0;
-            const runtime::Status status = long_pass ? AttentionSchedule<kLongPassBlocks, 5>::run(frame, a, blocks)
-                                                     : AttentionSchedule<kPassBlocks, 6>::run(frame, a, blocks);
+            const runtime::Status status = long_pass
+                                               ? AttentionSchedule<kLongPassBlocks, 5, kWidth>::run(frame, a, blocks)
+                                               : AttentionSchedule<kPassBlocks, 6, kWidth>::run(frame, a, blocks);
             if (!status) return status;
         }
     }
@@ -629,7 +634,7 @@ runtime::Status attend(runtime::Session & session, Workspace * w, int layout_row
 // ---- the output projection: the attention's fp16 rows times the inverse smoothing, quantized; the GEMM; x += v + b
 
 struct ProjectionArguments {
-    const _Float16 * rows;    // [layout rows][1024]
+    const _Float16 * rows;    // [layout rows][kK]
     const int * layout_rows;  // token -> layout row; nullptr: the token
     int tokens;
     const float * inverse_scale;
@@ -1071,6 +1076,7 @@ void finish_input_token(void * context, int token, int) {
         for (int k = 0; k < kHidden / 32; k++) x[k] = source[k];
         return;
     }
+    if (job->positions == nullptr) return;
 
     const auto * position =
         hvx::vectors(job->positions + static_cast<size_t>(index - job->special_token_count) * kHidden);
@@ -1088,6 +1094,7 @@ void set_rope_position(runtime::HeapArray<int16_t> & positions, int row, int tok
 
 runtime::Status normalize(runtime::Session & session, Workspace * w, const float * gamma, const float * beta,
                           float epsilon, const int * rows, int layout_rows) {
+    if (w->width != kHidden) return std::unexpected(runtime::Error::kBadParameter);
     const NormArguments a{w->x.get(),
                           rows,
                           w->tokens,
@@ -1101,25 +1108,27 @@ runtime::Status normalize(runtime::Session & session, Workspace * w, const float
     return NormSchedule::run(session, a, row_units(layout_rows));
 }
 
-runtime::Status allocate_workspace(Workspace * w, int tokens, int rows) {
-    if (w->token_capacity >= tokens && w->row_capacity >= rows) return {};
+runtime::Status allocate_workspace(Workspace * w, int tokens, int rows, int width) {
+    if (width != kHidden && width != kNarrowWidth) return std::unexpected(runtime::Error::kBadParameter);
+    if (w->width == width && w->token_capacity >= tokens && w->row_capacity >= rows) return {};
 
     *w = Workspace{};
     const size_t rows64 = static_cast<size_t>(rows + 63) / 64 * 64;
-    const size_t tile_halfwords = static_cast<size_t>(kHeads) * (rows / 32) * kHeadTiles * kTileHalfwords;
+    const size_t heads = static_cast<size_t>(width / kHeadDimensions);
+    const size_t tile_halfwords = heads * (rows / 32) * kHeadTiles * kTileHalfwords;
     const size_t tokens64 = static_cast<size_t>(tokens + 63) / 64 * 64;
     const size_t chunk64 = tokens64 < static_cast<size_t>(kMlpChunkTokens) ? tokens64 : kMlpChunkTokens;
 
-    w->x = runtime::allocate_array<float>(static_cast<size_t>(tokens) * kHidden);
-    w->input_tiles = runtime::allocate_array<uint8_t>(rows64 * kHidden, 4096);
+    w->x = runtime::allocate_array<float>(static_cast<size_t>(tokens) * width);
+    w->input_tiles = runtime::allocate_array<uint8_t>(rows64 * width, 4096);
     w->input_row_scales = runtime::allocate_array<float>(rows64);
     w->query_tiles = runtime::allocate_array<_Float16>(tile_halfwords, 4096);
     w->key_tiles = runtime::allocate_array<_Float16>(tile_halfwords, 4096);
     w->value_tiles = runtime::allocate_array<_Float16>(tile_halfwords, 4096);
     w->attention_state = runtime::allocate_array<float>(static_cast<size_t>(rows) * (kHeadDimensions + 4));
-    w->attention_output = runtime::allocate_array<_Float16>(static_cast<size_t>(rows) * kHidden);
+    w->attention_output = runtime::allocate_array<_Float16>(static_cast<size_t>(rows) * width);
     w->row_scales = runtime::allocate_array<float>(rows64 > static_cast<size_t>(tokens) + 64 ? rows64 : tokens + 64);
-    w->hidden_tiles = runtime::allocate_array<uint8_t>(chunk64 * kMlpHidden, 4096);
+    w->hidden_tiles = runtime::allocate_array<uint8_t>(chunk64 * 4 * width, 4096);
     w->hidden_scales = runtime::allocate_array<float>(chunk64 + 64);
     w->frame_rows = runtime::allocate_array<int>(rows);
     w->global_rows = runtime::allocate_array<int>(rows);
@@ -1137,6 +1146,7 @@ runtime::Status allocate_workspace(Workspace * w, int tokens, int rows) {
         return std::unexpected(runtime::Error::kNoMemory);
     }
 
+    w->width = width;
     w->token_capacity = tokens;
     w->row_capacity = rows;
     return {};
@@ -1219,8 +1229,19 @@ runtime::Status qkv(runtime::Session & session, const LayerWeights & layer, Work
     a.values = w->value_tiles.get();
     a.gates = gates;
     a.blocks = layout_rows / 32;
-    return gates != nullptr ? QkvSchedule<4>::run(session, a, row_units(layout_rows))
-                            : QkvSchedule<3>::run(session, a, row_units(layout_rows));
+    if (w->width == kNarrowWidth) {
+        if (gates != nullptr) return std::unexpected(runtime::Error::kBadParameter);
+        return QkvSchedule<3, kNarrowWidth>::run(session, a, row_units(layout_rows));
+    }
+    return gates != nullptr ? QkvSchedule<4, kHidden>::run(session, a, row_units(layout_rows))
+                            : QkvSchedule<3, kHidden>::run(session, a, row_units(layout_rows));
+}
+
+runtime::Status attend(runtime::Session & session, Workspace * w, int layout_rows, int segment_blocks,
+                       int segment_tokens) {
+    return w->width == kNarrowWidth
+               ? attend_heads<kNarrowWidth>(session, w, layout_rows, segment_blocks, segment_tokens)
+               : attend_heads<kHidden>(session, w, layout_rows, segment_blocks, segment_tokens);
 }
 
 template <int kK, int kColumns, bool kAccumulate>
@@ -1229,11 +1250,18 @@ runtime::Status project_rows(runtime::Session & session, const ProjectionArgumen
 }
 
 runtime::Status project(runtime::Session & session, const LayerWeights & layer, Workspace * w, const int * token_rows) {
-    return project_rows<kHidden, kHidden, true>(
-        session,
-        {w->attention_output.get(), token_rows, w->tokens, layer.part<float>(block_part::kOutputInverseScale),
-         runtime::int8_scales(session), w->row_scales.get(), layer.part<uint8_t>(block_part::kOutputWeights),
-         layer.part<float>(block_part::kOutputScales), layer.part<float>(block_part::kOutputBias), w->x.get()});
+    const ProjectionArguments a{w->attention_output.get(),
+                                token_rows,
+                                w->tokens,
+                                layer.part<float>(block_part::kOutputInverseScale),
+                                runtime::int8_scales(session),
+                                w->row_scales.get(),
+                                layer.part<uint8_t>(block_part::kOutputWeights),
+                                layer.part<float>(block_part::kOutputScales),
+                                layer.part<float>(block_part::kOutputBias),
+                                w->x.get()};
+    return w->width == kNarrowWidth ? project_rows<kNarrowWidth, kNarrowWidth, true>(session, a)
+                                    : project_rows<kHidden, kHidden, true>(session, a);
 }
 
 template <int kK, int kColumns, bool kAccumulate>
@@ -1257,6 +1285,12 @@ template runtime::Status linear<2 * kHidden, 2 * kHidden, true>(runtime::Session
                                                                 float *);
 template runtime::Status linear<1152, 1152, true>(runtime::Session &, float *, const _Float16 *, int, const float *,
                                                   const GemmWeights &, const float *, float *);
+template runtime::Status linear<2 * kHidden, kNarrowWidth, false>(runtime::Session &, float *, const _Float16 *, int,
+                                                                  const float *, const GemmWeights &, const float *,
+                                                                  float *);
+template runtime::Status linear<kNarrowWidth, kHidden, false>(runtime::Session &, float *, const _Float16 *, int,
+                                                              const float *, const GemmWeights &, const float *,
+                                                              float *);
 
 void copy_to_cache(const Workspace & w, int head, int stride, int first, int blocks, uint8_t * keys, uint8_t * values,
                    int capacity, int slot) {
@@ -1348,13 +1382,18 @@ template runtime::Status mlp<kHidden, kMlpHidden>(runtime::Session &, const MlpB
                                                   vector_math::GeluForm, int32_t *);
 template runtime::Status mlp<1152, 4320>(runtime::Session &, const MlpBuffers &, const MlpWeights &, float,
                                          vector_math::GeluForm, int32_t *);
+template runtime::Status mlp<kNarrowWidth, 4 * kNarrowWidth>(runtime::Session &, const MlpBuffers &, const MlpWeights &,
+                                                             float, vector_math::GeluForm, int32_t *);
 
 runtime::Status run_mlp(runtime::Session & session, Workspace * w, const MlpWeights & weights, float epsilon,
                         int32_t * statistics) {
-    return mlp<kHidden, kMlpHidden>(
-        session,
-        {w->x.get(), w->tokens, w->row_scales.get(), w->hidden_tiles.get(), w->hidden_scales.get(), &w->gelu_table},
-        weights, epsilon, vector_math::GeluForm::kErf, statistics);
+    const MlpBuffers buffers{
+        w->x.get(), w->tokens, w->row_scales.get(), w->hidden_tiles.get(), w->hidden_scales.get(), &w->gelu_table};
+    if (w->width == kNarrowWidth) {
+        return mlp<kNarrowWidth, 4 * kNarrowWidth>(session, buffers, weights, epsilon, vector_math::GeluForm::kErf,
+                                                   statistics);
+    }
+    return mlp<kHidden, kMlpHidden>(session, buffers, weights, epsilon, vector_math::GeluForm::kErf, statistics);
 }
 
 runtime::Status embed(runtime::Session & session, Workspace * w, const uint8_t * embedding_weights,
@@ -1366,8 +1405,11 @@ runtime::Status embed(runtime::Session & session, Workspace * w, const uint8_t *
         embedding_weights, w->x.get()};
     const int units = (embedding.count + 31) / 32;
     runtime::Status status;
+    if (w->width != kHidden) return std::unexpected(runtime::Error::kBadParameter);
     if (patch_inputs == 640) {
         status = EmbeddingSchedule<640>::run(session, embedding, units);
+    } else if (patch_inputs == 768) {
+        status = EmbeddingSchedule<768>::run(session, embedding, units);
     } else if (patch_inputs == 256) {
         status = EmbeddingSchedule<256>::run(session, embedding, units);
     } else {

@@ -38,3 +38,30 @@ def reciprocal_f32(x: torch.Tensor) -> torch.Tensor:
         correction = f32(2.0) - x * r
         r = r * correction
     return r
+
+
+# vector_math::log1p_unit's series coefficients 1 / k as the C++ float divisions (1.0f / 15, ...)
+LOG1P_SERIES = [np.float32(1.0) / np.float32(k) for k in (15, 13, 11, 9, 7, 5, 3)]
+
+
+def exponential_f32(x: torch.Tensor) -> torch.Tensor:
+    """vector_math::exponential: exp2_f32(f32(x log2 e))."""
+    return exp2_f32(x * f32(1.4426950408889634))
+
+
+def log1p_unit_f32(t: torch.Tensor) -> torch.Tensor:
+    """vector_math::log1p_unit (t in [0, 1]): 2 atanh(s), s = t reciprocal_f32(t + 2), its series to s^15."""
+    s = t * reciprocal_f32(t + f32(2.0))
+    s2 = s * s
+    series = torch.full_like(s, float(LOG1P_SERIES[0]))
+    for c in LOG1P_SERIES[1:]:
+        series = series * s2
+        series = series + f32(float(c))
+    series = series * s2
+    series = series + f32(1.0)
+    return (s + s) * series
+
+
+def softplus_f32(x: torch.Tensor) -> torch.Tensor:
+    """log(1 + e^x) = max(x, 0) + log1p_unit_f32(exponential_f32(-|x|)), as the refiners' updates compute it."""
+    return x.clamp_min(0.0) + log1p_unit_f32(exponential_f32(-x.abs()))

@@ -13,6 +13,7 @@
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/kernels/depthwise_int8.h"
 #include "dsp/models/shared/feature_slots.h"
+#include "dsp/models/shared/int8_maps.h"
 #include "dsp/models/shared/layer_weights.h"
 #include "dsp/models/shared/vision_transformer.h"
 #include "dsp/runtime/cache.h"
@@ -38,20 +39,20 @@ namespace convolution_int8 = kernels::convolution_int8;
 using hvx::Mask;
 using hvx::Vector;
 using hvx::VectorPair;
+using int8_maps::allocate_with_slack;
+using int8_maps::bilinear_taps;
+using int8_maps::BilinearTap;
+using int8_maps::codes;
+using int8_maps::concatenate;
+using int8_maps::ConvolutionArguments;
+using int8_maps::float_rows;
+using int8_maps::kSlack;
+using int8_maps::LayerOf;
+using int8_maps::max_pool;
 using vision_transformer::kHidden;
 
-// After every map: convolutions write whole output groups past a map's end, and vector reads run past it.
-constexpr size_t kSlack = 64 * 1024;
 constexpr int kDimensions = loma::kDescriptorDimensions;
 constexpr int kMaximumKeypoints = 8192;
-
-// One output index of device_model.bilinear_taps: the input indices i0, i1 and their weights l0, l1.
-struct BilinearTap {
-    int i0;
-    int i1;
-    float l0;
-    float l1;
-};
 
 // The context upsampled into the next scale's input codes:
 // - The rows, fp32 [height][width][row_stride], hold the out convolution's context part in columns [0, channels)
@@ -114,12 +115,6 @@ struct RefinerArguments {
     RefinerBuffers buffers{};
 };
 
-// Room for `bytes` and kSlack more.
-template <class T>
-bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
-    return runtime::allocate(buffer, (bytes + kSlack + sizeof(T) - 1) / sizeof(T));
-}
-
 const int32_t * reference(const int32_t * references, int tensor) {
     return references + tensor * loma::kReferenceStride;
 }
@@ -142,127 +137,6 @@ runtime::Result<Quantizer> quantizer(const runtime::Session & session, const int
 
 constexpr int kMaximumSide = 4096;
 constexpr int kMaximumContextChannels = 1024;
-
-// One fp32 operation per statement (no fused multiply-add), rounded as in device_model.bilinear_taps.
-void bilinear_taps(int inputs, int outputs, BilinearTap * taps) {
-    const float scale = static_cast<float>(inputs) / static_cast<float>(outputs);
-
-    for (int i = 0; i < outputs; i++) {
-        float source = static_cast<float>(i) + 0.5f;
-        source = source * scale;
-        source = source - 0.5f;
-        if (source < 0.0f) source = 0.0f;
-
-        const float floor_source = floorf(source);
-        const int i0 = static_cast<int>(floor_source);
-        const float l1 = source - floor_source;
-        const float l0 = 1.0f - l1;
-        taps[i] = {i0, i0 + 1 < inputs ? i0 + 1 : inputs - 1, l0, l1};
-    }
-}
-
-struct PoolJob {
-    const uint8_t * input;
-    int width;
-    int channels;
-    int input_stride;
-    uint8_t * output;
-};
-
-inline Vector<uint8_t> window_maximum(const uint8_t * a, const uint8_t * b, const uint8_t * c, const uint8_t * d) {
-    return max(max(hvx::load_unaligned(a), hvx::load_unaligned(b)),
-               max(hvx::load_unaligned(c), hvx::load_unaligned(d)));
-}
-
-void pool_row(void * context, int y, int) {
-    const auto * job = static_cast<const PoolJob *>(context);
-    const int output_width = job->width / 2;
-    const int channels = job->channels;
-    const size_t stride = job->input_stride;
-    const uint8_t * top = job->input + static_cast<size_t>(2 * y) * job->width * stride;
-    const uint8_t * bottom = top + static_cast<size_t>(job->width) * stride;
-    uint8_t * out = job->output + static_cast<size_t>(y) * output_width * channels;
-
-    int x = 0;
-    if (channels == 64) {
-        const Mask first_half = Mask::first_bytes(64);
-        for (; x + 1 < output_width; x += 2) {
-            const uint8_t * a = top + static_cast<size_t>(2 * x) * stride;
-            const uint8_t * c = bottom + static_cast<size_t>(2 * x) * stride;
-            const Vector<uint8_t> left = window_maximum(a, a + stride, c, c + stride);
-            const Vector<uint8_t> right =
-                window_maximum(a + 2 * stride, a + 3 * stride, c + 2 * stride, c + 3 * stride);
-            store_unaligned(out + static_cast<size_t>(x) * 64, select(first_half, left, rotate_right_bytes(right, 64)));
-        }
-    } else if (channels % 128 == 0) {
-        for (; x < output_width; x++) {
-            const uint8_t * a = top + static_cast<size_t>(2 * x) * stride;
-            const uint8_t * c = bottom + static_cast<size_t>(2 * x) * stride;
-            for (int k = 0; k < channels; k += 128) {
-                store_unaligned(out + static_cast<size_t>(x) * channels + k,
-                                window_maximum(a + k, a + stride + k, c + k, c + stride + k));
-            }
-        }
-    }
-
-    for (; x < output_width; x++) {
-        const uint8_t * a = top + static_cast<size_t>(2 * x) * job->input_stride;
-        const uint8_t * b = a + job->input_stride;
-        const uint8_t * c = bottom + static_cast<size_t>(2 * x) * job->input_stride;
-        const uint8_t * d = c + job->input_stride;
-        uint8_t * o = out + static_cast<size_t>(x) * channels;
-        for (int k = 0; k < channels; k += 64) {
-            const Vector<uint8_t> m = window_maximum(a + k, b + k, c + k, d + k);
-            alignas(128) uint8_t bytes[128];
-            store(bytes, m);
-            memcpy(o + k, bytes, 64);
-        }
-    }
-}
-
-constexpr int kConcatenateItemPixels = 256;
-
-struct ConcatenationJob {
-    const uint8_t * first;
-    int first_channels;
-    const uint8_t * second;
-    int second_channels;
-    int pixels;
-    uint8_t * output;
-    int output_channels;
-};
-
-void concatenate_pixels(void * context, int item, int) {
-    const auto * job = static_cast<const ConcatenationJob *>(context);
-    const int end =
-        (item + 1) * kConcatenateItemPixels < job->pixels ? (item + 1) * kConcatenateItemPixels : job->pixels;
-    const int tail = job->output_channels - job->first_channels - job->second_channels;
-
-    int p = item * kConcatenateItemPixels;
-    if (job->first_channels == 64 && job->second_channels == 64 && job->output_channels == 128) {
-        const Mask first_half = Mask::first_bytes(64);
-        for (; p < end; p++) {
-            const Vector<uint8_t> first = hvx::load_unaligned(job->first + static_cast<size_t>(p) * 64);
-            const Vector<uint8_t> second = hvx::load_unaligned(job->second + static_cast<size_t>(p) * 64);
-            store_unaligned(job->output + static_cast<size_t>(p) * 128,
-                            select(first_half, first, rotate_right_bytes(second, 64)));
-        }
-    } else if (job->first_channels == 32 && job->second_channels == 32 && job->output_channels == 64) {
-        for (; p + 1 < end; p += 2) {
-            const Vector<uint8_t> first = hvx::load_unaligned(job->first + static_cast<size_t>(p) * 32);
-            const Vector<uint8_t> second = hvx::load_unaligned(job->second + static_cast<size_t>(p) * 32);
-            store_unaligned(job->output + static_cast<size_t>(p) * 64, interleave_chunks<32>(second, first).low());
-        }
-    }
-
-    for (; p < end; p++) {
-        uint8_t * o = job->output + static_cast<size_t>(p) * job->output_channels;
-        memcpy(o, job->first + static_cast<size_t>(p) * job->first_channels, job->first_channels);
-        memcpy(o + job->first_channels, job->second + static_cast<size_t>(p) * job->second_channels,
-               job->second_channels);
-        if (tail > 0) memset(o + job->first_channels + job->second_channels, 0, tail);
-    }
-}
 
 struct ContextJob {
     const ContextArguments * a;
@@ -568,24 +442,6 @@ void copy_logit_block(void * context, int item, int) {
     }
 }
 
-runtime::Status max_pool(runtime::Session & session, const uint8_t * input, int height, int width, int channels,
-                         int input_stride, uint8_t * output) {
-    if (height < 2 || width < 2 || channels % 64 != 0 || input_stride < channels) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
-    PoolJob job{input, width, channels, input_stride, output};
-    return runtime::parallel_for(session, runtime::kHvxThreads, height / 2, pool_row, &job);
-}
-
-runtime::Status concatenate(runtime::Session & session, const uint8_t * first, int first_channels,
-                            const uint8_t * second, int second_channels, int pixels, uint8_t * output,
-                            int output_channels) {
-    if (first_channels + second_channels > output_channels) return std::unexpected(runtime::Error::kBadParameter);
-    ConcatenationJob job{first, first_channels, second, second_channels, pixels, output, output_channels};
-    const int items = (pixels + kConcatenateItemPixels - 1) / kConcatenateItemPixels;
-    return runtime::parallel_for(session, runtime::kHvxThreads, items, concatenate_pixels, &job);
-}
-
 runtime::Status upsample_context(runtime::Session & session, const ContextArguments & arguments) {
     if (arguments.channels % 32 != 0 || arguments.channels > kMaximumContextChannels ||
         arguments.output_width > kMaximumSide || arguments.output_height > kMaximumSide ||
@@ -649,63 +505,6 @@ runtime::Status copy_logits(runtime::Session & session, const float * deltas, in
     return runtime::parallel_for(session, runtime::kHvxThreads, items, copy_logit_block, &job);
 }
 
-// ---- the int8 convolutions (kernels/convolution_int8.h): 3 x 3 padded with the input's zero point, or 1 x 1, into
-// uint8 maps (`output_channels` apart, the stream's m and b) or fp32 rows (`row_columns` of each row, `row_stride`
-// apart; the stream's S and B)
-
-struct ConvolutionArguments {
-    const uint8_t * input;
-    int height;
-    int width;
-    const uint8_t * weights;
-    int zero_point;
-    uint8_t * output;
-    int output_channels;
-    float * rows;
-    int row_stride;
-    int row_columns;
-};
-
-template <int kChannels, int kTaps, int kColumns, int kRowBlocks>
-struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRowBlocks> {
-    using Arguments = ConvolutionArguments;
-    static const uint8_t * input(const Arguments & a) { return a.input; }
-    static int height(const Arguments & a) { return a.height; }
-    static int width(const Arguments & a) { return a.width; }
-    static Vector<uint8_t> padding(const Arguments & a, int) {
-        return Vector<uint8_t>::splat(static_cast<uint8_t>(a.zero_point));
-    }
-    static const uint8_t * stream(const Arguments & a) { return a.weights; }
-    static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
-    static int map_stride(const Arguments & a) { return a.output_channels; }
-    static float * rows(const Arguments & a) { return a.rows; }
-    static int row_stride(const Arguments & a) { return a.row_stride; }
-    static int row_columns(const Arguments & a) { return a.row_columns; }
-};
-
-// The row blocks of a unit: its activation tiles within a quarter of VTCM's working room.
-template <int kChannels, int kTaps>
-constexpr int kBlocksOf = kChannels * kTaps / 32 >= 144  ? 1
-                          : kChannels * kTaps / 32 >= 64 ? 2
-                                                         : 4;
-
-template <int kChannels, int kTaps, int kColumns>
-using LayerOf = Layer<kChannels, kTaps, kColumns, kBlocksOf<kChannels, kTaps>>;
-
-template <class L>
-runtime::Status codes(runtime::Session & session, const uint8_t * weights, const uint8_t * input, int height, int width,
-                      int zero_point, uint8_t * output, int output_channels) {
-    const ConvolutionArguments a{input, height, width, weights, zero_point, output, output_channels, nullptr, 0, 0};
-    return convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
-}
-
-template <class L>
-runtime::Status float_rows(runtime::Session & session, const uint8_t * weights, const uint8_t * input, int height,
-                           int width, float * rows, int row_stride, int row_columns) {
-    const ConvolutionArguments a{input, height, width, weights, 0, nullptr, 0, rows, row_stride, row_columns};
-    return convolution_int8::run_rows<L>(session, a);
-}
-
 template <int kChannels, int kColumns>
 runtime::Status pointwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input, int height,
                           int width, uint8_t * output, int output_channels) {
@@ -723,15 +522,11 @@ runtime::Status pointwise_rows(runtime::Session & session, const LayerWeights & 
 template <int kChannels>
 runtime::Status depthwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input,
                           int input_stride, int height, int width, uint8_t * output) {
-    const runtime::HeapObject<kernels::depthwise_int8::Prepared<kChannels>> prepared =
-        runtime::allocate_object<kernels::depthwise_int8::Prepared<kChannels>>(128);
-    if (!prepared) return std::unexpected(runtime::Error::kNoMemory);
     const kernels::depthwise_int8::Layer layer{
         weights.part<int8_t>(depthwise_part::kWeights), weights.part<int32_t>(depthwise_part::kInitial),
         weights.part<float>(depthwise_part::kMultipliers), weights.part<float>(depthwise_part::kBiases),
         weights.part<uint8_t>(depthwise_part::kZeroPoints)};
-    return kernels::depthwise_int8::run<kChannels>(session, layer, input, height, width, input_stride, output,
-                                                   prepared.get());
+    return int8_maps::depthwise<kChannels>(session, layer, input, input_stride, height, width, output);
 }
 
 // A refiner of kInput input channels, kHidden hidden ones, out.context's kContext columns (0: none) and out.deltas'

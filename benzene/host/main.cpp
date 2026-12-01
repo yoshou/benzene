@@ -18,6 +18,7 @@ const Command kCommands[] = {
     {"xfeat_lightglue", run_xfeat_lightglue},
     {"aliked_lightglue", run_aliked_lightglue},
     {"loma", run_loma},
+    {"romav2", run_romav2},
     {"vggt", run_vggt},
     {"anysplat", run_anysplat},
     {"horizonstream", run_horizonstream},

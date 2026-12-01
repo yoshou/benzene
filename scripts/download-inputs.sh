@@ -3,8 +3,10 @@
 # checked (commit, checksum, Hugging Face revision) and kept:
 #   source checkouts   cvg/LightGlue, verlab/accelerated_features (XFeat, with its weights), davnords/LoMa,
 #                      facebookresearch/vggt, InternRobotics/AnySplat, 3DAgentWorld/HorizonStream,
-#                      amap-cvlab/ABot-Recon, facebookresearch/sam2
-#   weights            LightGlue v0.1_arxiv (SuperPoint, LightGlue for SuperPoint and ALIKED), ALIKED-n16, LoMa, DaD
+#                      amap-cvlab/ABot-Recon, facebookresearch/sam2, Parskatt/RoMaV2, facebookresearch/dinov3 (the
+#                      code of RoMa v2's backbone)
+#   weights            LightGlue v0.1_arxiv (SuperPoint, LightGlue for SuperPoint and ALIKED), ALIKED-n16, LoMa, DaD,
+#                      RoMa v2 (with its DINOv3 ViT-L/16, DINOv3 License)
 #   Hugging Face hub   facebook/VGGT-1B, lhjiang/anysplat, NicolasCC/HorizonStream, acvlab/ABot-Recon,
 #                      facebook/sam2.1-hiera-small, nvidia/Cosmos3-Edge; the Cosmos 3 Edge benchmarks
 #                      nyu-visionx/CV-Bench, lmms-lab/RealWorldQA
@@ -54,6 +56,8 @@ checkout https://github.com/3DAgentWorld/HorizonStream.git 48d564181ed27e602b2b8
 checkout https://github.com/amap-cvlab/ABot-Recon.git 6e3b2e1257464a74dfceff22eb33190bd228276e \
   "$WORK/abot_recon/src"
 checkout https://github.com/facebookresearch/sam2.git 2b90b9f5ceec907a1c18123530e92e794ad901a4 "$WORK/sam2/src"
+checkout https://github.com/Parskatt/RoMaV2.git 95c9968145c8906b7b59383258e9f73b02853d89 "$WORK/romav2/src"
+checkout https://github.com/facebookresearch/dinov3.git adc254450203739c8149213a7a69d8d905b4fcfa "$WORK/romav2/dinov3"
 
 L=https://github.com/cvg/LightGlue/releases/download/v0.1_arxiv
 weight $L/superpoint_v1.pth 52b6708629640ca883673b5d5c097c4ddad37d8048b33f09c8ca0d69db12c40e \
@@ -72,6 +76,8 @@ weight $L/loma_B64.pth bd977b672e9ae92f7acbc346acb93c6d71a0ca73dad6a29a2680f8bd2
   "$WORK/loma/weights/loma_B64.pth"
 weight https://github.com/Parskatt/dad/releases/download/v0.1.0/dad.pth \
   7d827844649faf5213ba97e7adb43e16b936dd3d11ab2d0fc0d602c67fae781f "$WORK/loma/weights/dad.pth"
+weight https://github.com/Parskatt/RoMaV2/releases/download/v2.0.1/romav2.0.1.pt \
+  1557dec0d21b62366465f7ff4d5fdf228cc695d0582e196ad2b80e05230828b7 "$WORK/romav2/weights/romav2.0.1.pt"
 
 hub facebook/VGGT-1B model 860abec7937da0a4c03c41d3c269c366e82abdf9 "$WORK/vggt/hf/VGGT-1B" \
   README.md config.json model.safetensors

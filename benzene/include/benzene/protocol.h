@@ -1325,4 +1325,162 @@ enum : int {
 
 }  // namespace sam2
 
+// RoMa v2 (dsp/models/romav2): one pass A -> B at one resolution. romav2_features: DINOv3 ViT-L/16 on an image, its
+// features (blocks 11 and 17 through the final norm) kept in an image slot; romav2_match: the multi-view ViT-B on both
+// slots' features, the match embedding and the DPT head -> the coarse warp at a quarter of the resolution.
+namespace romav2 {
+
+constexpr int kPatchSize = 16;
+constexpr int kPatchInputs = 768;  // per patch: 3 x 16 x 16 normalized pixels in (channel, row, column) order
+constexpr int kSpecialTokens = 5;  // DINOv3's cls and 4 storage tokens
+constexpr int kDinov3Blocks = 18;  // blocks 0 .. 17: the features are the outputs of 11 and 17, normalized
+constexpr int kDinov3Hidden = 1024;
+constexpr int kFeatureWidth = 2048;  // a patch's features: block 11 | block 17 (fp16)
+constexpr int kMatcherWidth = 768;
+constexpr int kMatcherBlocks = 12;  // even ones over both images' tokens, odd ones within each image (with RoPE)
+constexpr int kMatchWidth = 1024;   // the matcher's outputs and the match embedding
+constexpr int kImageSlots = 2;      // A, B
+constexpr int kMaximumPatchSide = 80;
+// A RoPE table: per entry the cosines of a head half's 32 lanes, then its sines (-sin for lanes 0 .. 15, +sin for
+// 16 .. 31); entry 0 the identity (the special tokens), 1 .. rows the patch rows, rows + 1 .. rows + columns the patch
+// columns. The q / k head dimensions are in the device's order (the model file's).
+constexpr int kRopeValues = 64;
+constexpr int rope_table_values(int patch_rows, int patch_columns) {
+    return (1 + patch_rows + patch_columns) * kRopeValues;
+}
+
+constexpr int kBlockReferences = blob_references(vision_transformer::block_part::kCount);
+
+// DINOv3's blob after its blocks
+namespace dinov3_tail_part {
+enum : int {
+    kNormGamma = 0,   // the final norm [1024]
+    kNormBeta,        //
+    kSpecialTokens,   // cls, the storage tokens [5][1024]
+    kPatchEmbedding,  // the fp16 GEMM stream (K kPatchInputs) with its bias
+    kCount
+};
+}  // namespace dinov3_tail_part
+
+// Per block {slot, offset, block_part parts}, then {slot, offset, dinov3_tail_part parts}.
+constexpr int kFeatureReferences = kDinov3Blocks * kBlockReferences + blob_references(dinov3_tail_part::kCount);
+
+namespace feature_stat {
+enum : int {
+    kEmbeddingMicroseconds = block_stat::kCount,
+    kFeaturesMicroseconds,  // the final norms into the slot
+    kWorkspaceMicroseconds,
+    kTotalMicroseconds,
+    kCount
+};
+}  // namespace feature_stat
+
+// The matcher's blob besides its blocks
+namespace matcher_part {
+enum : int {
+    kProjectorWeights = 0,   // projector 2048 -> 768 (W8A8)
+    kProjectorScales,        //
+    kProjectorBias,          //
+    kProjectorInverseScale,  // 1 / its smoothing [2048]
+    kNormGamma,              // the final norm (eps 1e-6) [768]
+    kNormBeta,               //
+    kOutputWeights,          // output_projector 768 -> 1024 (W8A8)
+    kOutputScales,           //
+    kOutputBias,             //
+    kOutputInverseScale,     // 1 / its smoothing [768]
+    kTemperature,            // the match softmax's temperature [1]
+    kCount
+};
+}  // namespace matcher_part
+
+// {slot, offset, matcher_part parts}, per block {slot, offset, block_part parts}, then the DPT head's
+// (dpt_head::kPredictionReferences: its norm [1024], output_conv2.2 [3][32] and bias [3]).
+constexpr int kMatchReferences =
+    blob_references(matcher_part::kCount) + kMatcherBlocks * kBlockReferences + dpt_head::kPredictionReferences;
+constexpr int kCoarseChannels = 3;  // the DPT head's output: the warp (x, y), the overlap logit
+
+namespace match_stat {
+enum : int {
+    kProjectorMicroseconds = block_stat::kCount,
+    kOutputMicroseconds,          // the final norm and output_projector
+    kMatchEmbeddingMicroseconds,  // the normalized rows, the attention over B, the DPT's input rows
+    kDptMicroseconds,             // the DPT head (dpt_head::stat from kDptStatistics on)
+    kWorkspaceMicroseconds,
+    kTotalMicroseconds,
+    kDptStatistics,
+    kCount = kDptStatistics + dpt_head::stat::kCount
+};
+}  // namespace match_stat
+
+// romav2_fine: VGG19-BN's int8 convolutions on an image into an image slot's fine maps; romav2_refine: the three
+// refiners on the slots' fine maps from the coarse warp -> the warp and confidence at the image's resolution.
+constexpr int kImageChannels = 32;    // the first convolution's input per pixel: the R, G, B codes, then zeros
+constexpr int kFineConvolutions = 8;  // conv1_1 .. conv3_4 (BatchNorm folded, ReLU in their codes)
+constexpr int kFineChannels[3] = {64, 128, 256};  // the fine maps at 1, 1/2 and 1/4 (the codes before VGG's pools)
+constexpr int kRefinerScales = 3;                 // 4, 2, 1
+constexpr int kRefinerBlocks = 9;
+constexpr int kRefinerHidden[3] = {512, 128, 32};
+constexpr int kRefinerProjections[3] = {192, 48, 12};  // proj's outputs; its rows padded to 192, 64, 32 columns
+constexpr int kRefinerRadius[3] = {3, 1, 0};           // the local correlation's (0: none)
+constexpr int kRefinerDisplacements[3] = {79, 23, 8};  // the displacement embedding's outputs
+constexpr int kHeadColumns = 32;  // the head's rows: the warp's displacement (2), the confidence's deltas (4), zeros
+
+// An int8 convolution's blob: the kernels/convolution_int8 weight stream with its output constants (python/benzene/
+// kernels/convolution_int8.py), K tap-major over the input's channels.
+namespace convolution_part {
+enum : int { kWeights = 0, kCount };
+}  // namespace convolution_part
+
+// A 5 x 5 depthwise layer's blob (kernels/depthwise_int8.h)
+namespace depthwise_part {
+enum : int { kWeights = 0, kInitial, kMultipliers, kBiases, kZeroPoints, kCount };
+}  // namespace depthwise_part
+
+// The fine features' blob besides the convolutions: the image's padding codes (the first convolution's input zero
+// points, kImageChannels bytes in a vector's first lanes).
+namespace image_part {
+enum : int { kPadding = 0, kCount };
+}  // namespace image_part
+
+// Per convolution {slot, offset, convolution_part parts}, then {slot, offset, image_part parts}.
+constexpr int kFineReferences =
+    kFineConvolutions * blob_references(convolution_part::kCount) + blob_references(image_part::kCount);
+
+namespace fine_stat {
+enum : int { kConvolutionsMicroseconds = 0, kPoolsMicroseconds, kWorkspaceMicroseconds, kTotalMicroseconds, kCount };
+}  // namespace fine_stat
+
+// A refiner's blob besides its convolutions: the displacement embedding (fp32 weights [D][2], bias [D]), the
+// blocks' input quantizer (per channel R = 1 / scale and Zq = zero point + 0.5, fp32 [hidden]).
+namespace refiner_part {
+enum : int { kDisplacementWeights = 0, kDisplacementBias, kInputReciprocalScales, kInputOffsets, kCount };
+}  // namespace refiner_part
+
+// Per refiner (scales 4, 2, 1): {proj, then per block depthwise, pointwise, then head} as {slot, offset, parts}
+// (depthwise: depthwise_part, the others convolution_part), then {slot, offset, refiner_part parts}.
+constexpr int kRefinerReferences =
+    2 * blob_references(convolution_part::kCount) +
+    kRefinerBlocks * (blob_references(depthwise_part::kCount) + blob_references(convolution_part::kCount)) +
+    blob_references(refiner_part::kCount);
+constexpr int kRefineReferences = kRefinerScales * kRefinerReferences;
+
+// Per refiner (scale index i) its stages at i * kPerScale + stage, then the call's.
+namespace refine_stat {
+enum : int {
+    kProjectionMicroseconds = 0,  // proj of both maps
+    kInputMicroseconds,           // the sampling, the correlation, the displacement embedding, their codes
+    kBlocksMicroseconds,
+    kDepthwiseMicroseconds,  // (part of the blocks)
+    kHeadMicroseconds,       // the head's convolution
+    kUpdateMicroseconds,     // the warp and confidence updates
+    kResampleMicroseconds,   // the warp and confidence to the scale (the coarse warp's states at the first)
+    kPerScale
+};
+constexpr int kWorkspaceMicroseconds = kRefinerScales * kPerScale;
+constexpr int kTotalMicroseconds = kWorkspaceMicroseconds + 1;
+constexpr int kCount = kTotalMicroseconds + 1;
+}  // namespace refine_stat
+
+}  // namespace romav2
+
 }  // namespace benzene::protocol

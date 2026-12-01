@@ -12,9 +12,10 @@
 namespace benzene::models::dpt_head {
 
 // The DPT head of VGGT's architecture (protocol::dpt_head) on a transformer's kKeptOutputs kept outputs (fp16 rows of
-// 2048, frame | global block outputs), for the heads built on it (VGGT's depth and point heads, AnySplat's Gaussian
-// head): the trunk from the kept outputs to output_conv1, the upsampling of its features to the image with the UV
-// position embedding, its convolutions on kernels/conv_fp16.h. The heads' own parts are the callers'.
+// 2048, frame | global block outputs, or of 1024), for the heads built on it (VGGT's depth and point heads, AnySplat's
+// Gaussian head, RoMa v2's warp head): the trunk from the kept outputs to output_conv1, the upsampling of its features
+// to the image with the UV position embedding (or without, to another grid), its convolutions on kernels/conv_fp16.h.
+// The heads' own parts are the callers'.
 
 constexpr int kKeptOutputs = 4;
 constexpr int kFeatures = 256;      // the fusion's channels
@@ -30,6 +31,7 @@ runtime::Status load_head(const runtime::Session & session, const int32_t * refe
 
 // The buffers for a patch grid.
 struct Workspace {
+    bool positions;  // with the UV position embeddings
     int patch_rows;
     int patch_columns;
     int height;
@@ -58,21 +60,25 @@ struct Workspace {
 // (dsp/models/vggt/vggt.h DptHeadArguments::position_tables).
 int position_table_values(int patch_rows, int patch_columns, int patch_size);
 
-// The session's workspace for the patch grid, with the position tables: one for all the heads (they run one at a
-// time), allocated again when the grid changes; kNoMemory when out of memory.
+// The session's workspace for the patch grid, with the position tables (nullptr: none, the trunk without position
+// embeddings): one for all the heads (they run one at a time), allocated again when the grid or the tables' presence
+// changes; kNoMemory when out of memory.
 runtime::Result<Workspace *> session_workspace(runtime::Session & session, int patch_rows, int patch_columns,
                                                int patch_size, const float * position_tables);
 
-// The trunk on one frame's patch tokens, the patch_rows * patch_columns rows from first_token of each kept output:
-// norm, projects, resizes, layer_rn, refinenets, output_conv1 -> w->head_features. Stage times in
-// protocol::dpt_head::stat.
+// The trunk on one frame's patch tokens, the patch_rows * patch_columns rows from first_token of each kept output
+// (fp16 rows of token_width, 2048 or 1024): norm, projects, resizes, layer_rn, refinenets, output_conv1 ->
+// w->head_features. Stage times in protocol::dpt_head::stat.
 runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, Workspace * w,
                           const _Float16 * const kept[kKeptOutputs], int first_token, const float * norm_gamma,
-                          const float * norm_beta, int32_t * statistics);
+                          const float * norm_beta, int32_t * statistics, int token_width = 2048);
 
 // w->head_features bilinearly (align_corners) to the image, plus the UV position embedding (channels < 64 by column,
 // the others by row), into w->image_features; accumulate: added to what w->image_features holds.
 runtime::Status upsample_to_image(runtime::Session & session, Workspace * w, bool accumulate);
+
+// w->head_features bilinearly (align_corners) to rows x columns (at most the image's), into w->image_features.
+runtime::Status resample_head_features(runtime::Session & session, Workspace * w, int rows, int columns);
 
 // Convolution `which` of the head: its weight stream.
 const uint8_t * convolution_weights(const HeadWeights & head, int which);

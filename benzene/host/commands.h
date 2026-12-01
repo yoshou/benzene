@@ -8,6 +8,7 @@ int run_superpoint_lightglue(int argc, char ** argv);
 int run_xfeat_lightglue(int argc, char ** argv);
 int run_aliked_lightglue(int argc, char ** argv);
 int run_loma(int argc, char ** argv);
+int run_romav2(int argc, char ** argv);
 int run_vggt(int argc, char ** argv);
 int run_anysplat(int argc, char ** argv);
 int run_horizonstream(int argc, char ** argv);

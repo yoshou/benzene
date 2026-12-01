@@ -31,8 +31,6 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from benzene.workspace import MIPNERF360, TUM_RGBD
-
 from ..lightglue import evaluation
 from ..lightglue.matcher import autocast
 from .network import filter_matches, load_network, sample_descriptions
@@ -61,29 +59,9 @@ def load_model(variant: str = VARIANT, device: str = "cuda:0"):
     return load_network(variant, WEIGHTS, device)
 
 
-def _frame_path(rec: dict, i: int) -> Path:
-    if rec["dataset"] == "tum":
-        return TUM_RGBD / rec["scene"] / rec["names"][i]
-    return MIPNERF360 / rec["scene"] / "images_8" / rec["names"][i]
-
-
-def _rgb_frame(rec: dict, i: int) -> np.ndarray:
-    a = np.array(Image.open(_frame_path(rec, i)).convert("RGB"))
-    height, width = rec[f"image{i}"].shape
-    y0, x0 = (a.shape[0] - height) // 2, (a.shape[1] - width) // 2
-    a = np.ascontiguousarray(a[y0 : y0 + height, x0 : x0 + width])
-    f = a.astype(np.float64)
-    gray = np.clip(np.round(f[..., 0] * 0.299 + f[..., 1] * 0.587 + f[..., 2] * 0.114), 0, 255).astype(np.uint8)
-    assert np.array_equal(gray, rec[f"image{i}"].numpy()), f"{rec['name']}: frame {i} does not match its gray image"
-    return a
-
-
 def load_pair(path: str | Path) -> dict:
     """An evaluation / calibration pair with its colour frames rgb0, rgb1."""
-    rec = evaluation.load_pair(path)
-    for i in (0, 1):
-        rec[f"rgb{i}"] = torch.from_numpy(_rgb_frame(rec, i))
-    return rec
+    return evaluation.load_color_pair(path)
 
 
 def detector_shape(width: int, height: int, size: str | int) -> tuple[int, int]:

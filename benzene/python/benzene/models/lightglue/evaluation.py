@@ -31,6 +31,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from PIL import Image
+
+from benzene.workspace import MIPNERF360, TUM_RGBD
 
 from .geometry import EPI_TH, epipolar_error, estimate_pose, pose_auc, pose_error
 from .paths import DATA_DIR
@@ -53,6 +56,34 @@ def load_pair(path: str | Path) -> dict:
     """A pair file of prepare_data.py (images, intrinsics, relative pose) with its name (the file stem)."""
     rec = torch.load(path, map_location="cpu", weights_only=False)
     rec["name"] = Path(path).stem
+    return rec
+
+
+def frame_path(rec: dict, i: int) -> Path:
+    """The raw dataset file of image i of a pair."""
+    if rec["dataset"] == "tum":
+        return TUM_RGBD / rec["scene"] / rec["names"][i]
+    return MIPNERF360 / rec["scene"] / "images_8" / rec["names"][i]
+
+
+def color_frame(rec: dict, i: int) -> np.ndarray:
+    """uint8 [H, W, 3] colour image i of a pair, read from the raw dataset with prepare_data's crop; its grayscale must
+    reproduce the stored image."""
+    a = np.array(Image.open(frame_path(rec, i)).convert("RGB"))
+    height, width = rec[f"image{i}"].shape
+    y0, x0 = (a.shape[0] - height) // 2, (a.shape[1] - width) // 2
+    a = np.ascontiguousarray(a[y0 : y0 + height, x0 : x0 + width])
+    f = a.astype(np.float64)
+    gray = np.clip(np.round(f[..., 0] * 0.299 + f[..., 1] * 0.587 + f[..., 2] * 0.114), 0, 255).astype(np.uint8)
+    assert np.array_equal(gray, rec[f"image{i}"].numpy()), f"{rec['name']}: frame {i} does not match its gray image"
+    return a
+
+
+def load_color_pair(path: str | Path) -> dict:
+    """A pair file with its colour images rgb0, rgb1 (uint8 [H, W, 3]), for the matchers that read colour."""
+    rec = load_pair(path)
+    for i in (0, 1):
+        rec[f"rgb{i}"] = torch.from_numpy(color_frame(rec, i))
     return rec
 
 

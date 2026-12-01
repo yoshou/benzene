@@ -181,6 +181,31 @@ interface benzene : remote_handle64 {
     // (empty or fp16 [kTokens][kMemoryDimensions]): a copy of the slot.
     AEEResult sam2_memory_encoder(in sequence<int32> references, in uint32 slot, rout sequence<uint16> features,
                                   rout sequence<int32> statistics);
+
+    // RoMa v2: DINOv3 on one image into image slot `slot` (0: A, 1: B): references kFeatureReferences; patches
+    // [patch_rows * patch_columns][kPatchInputs] fp16 (the ImageNet-normalized pixels, (c, ky, kx) order); rope_table
+    // rope_table_values(patch_rows, patch_columns), DINOv3's; features (may be empty): a copy of the slot's features
+    // fp16 [patches][kFeatureWidth]. A slot of another patch grid empties the other slot.
+    AEEResult romav2_features(in sequence<int32> references, in sequence<uint16> patches,
+                              in sequence<float> rope_table, in uint32 patch_rows, in uint32 patch_columns,
+                              in uint32 slot, rout sequence<uint16> features, rout sequence<int32> statistics);
+    // The matcher on both slots' features: references kMatchReferences; rope_table the matcher's; fourier
+    // [patches][kMatchWidth] the Fourier embedding of the patch grid; coarse (may be empty): the coarse warp [4 rows]
+    // [4 columns][kCoarseChannels], which stays on the DSP for the refiners; matched (may be empty): the matcher's
+    // outputs m_A, m_B fp16 [2][patches][kMatchWidth].
+    AEEResult romav2_match(in sequence<int32> references, in sequence<float> rope_table, in sequence<float> fourier,
+                           rout sequence<float> coarse, rout sequence<uint16> matched,
+                           rout sequence<int32> statistics);
+    // VGG19-BN's int8 convolutions on an image into image slot `slot`'s fine maps: references kFineReferences; image
+    // [height][width][kImageChannels] codes (R, G, B, zeros), height and width multiples of 16; maps (may be empty): a
+    // copy of the slot's maps at 1, 1/2, 1/4 ([h][w][kFineChannels[k]] codes each, concatenated).
+    AEEResult romav2_fine(in sequence<int32> references, in sequence<uint8> image, in uint32 height, in uint32 width,
+                          in uint32 slot, rout sequence<uint8> maps, rout sequence<int32> statistics);
+    // The refiners on the slots' fine maps from the last romav2_match's coarse warp: references kRefineReferences;
+    // warp [height][width][2] (positions in B normalized to [-1, 1]), confidence [height][width][4] (the overlap logit,
+    // the precision p00, p10, p11) at the image's resolution.
+    AEEResult romav2_refine(in sequence<int32> references, rout sequence<float> warp, rout sequence<float> confidence,
+                            rout sequence<int32> statistics);
 };
 
 #endif

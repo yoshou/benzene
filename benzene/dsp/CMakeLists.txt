@@ -28,6 +28,10 @@ set(MODEL_SOURCES
     models/lightglue/layer_norm_gelu.cpp
     models/lightglue/lightglue.cpp
     models/loma/loma.cpp
+    models/romav2/features.cpp
+    models/romav2/fine.cpp
+    models/romav2/match.cpp
+    models/romav2/refine.cpp
     models/sam2/image_encoder.cpp
     models/sam2/mask_decoder.cpp
     models/sam2/memory_attention.cpp
@@ -37,6 +41,7 @@ set(MODEL_SOURCES
     models/shared/cell_heatmap.cpp
     models/shared/dpt_head.cpp
     models/shared/feature_slots.cpp
+    models/shared/int8_maps.cpp
     models/shared/segment_attention.cpp
     models/shared/vision_transformer.cpp
     models/superpoint/superpoint.cpp
@@ -50,6 +55,7 @@ set(RPC_SOURCES
     rpc/horizonstream_calls.cpp
     rpc/lightglue_calls.cpp
     rpc/loma_calls.cpp
+    rpc/romav2_calls.cpp
     rpc/sam2_calls.cpp
     rpc/session_calls.cpp
     rpc/vggt_calls.cpp)
