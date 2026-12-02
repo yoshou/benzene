@@ -46,7 +46,7 @@ concept Layer = std::derived_from<L, Shape<L::kChannels>> && requires(const type
 };
 
 template <int kChannels>
-struct Prepared {
+struct PackedFilter {
     static constexpr int kChunks = kChannels / 32;
     alignas(128) int8_t weights[kChunks][4][2][5][128];
     alignas(128) int32_t initial[kChunks][32];
@@ -63,7 +63,7 @@ struct RunArguments : L::Arguments {
 };
 
 template <int kChannels>
-struct PreparedRegion : schedule::Region<Prepared<kChannels>, 1> {};
+struct PackedFilterRegion : schedule::Region<PackedFilter<kChannels>, 1> {};
 
 template <Layer L>
 struct BandSlots : schedule::Staging<uint8_t> {
@@ -71,8 +71,8 @@ struct BandSlots : schedule::Staging<uint8_t> {
 };
 
 template <int kChannels>
-void prepare(const Filter & filter, Prepared<kChannels> * p) {
-    for (int k = 0; k < Prepared<kChannels>::kChunks; k++) {
+void pack(const Filter & filter, PackedFilter<kChannels> * p) {
+    for (int k = 0; k < PackedFilter<kChannels>::kChunks; k++) {
         alignas(128) int8_t taps[kTaps * 32 + 128] = {};
         for (int tap = 0; tap < kTaps; tap++) memcpy(taps + 32 * tap, filter.weights + tap * kChannels + 32 * k, 32);
         for (int j = 0; j < 4; j++) {
@@ -130,14 +130,14 @@ struct Convolution {
     static constexpr int kSpanGroups = L::kChannels >= 128 ? L::kChannels / 128 : 1;
 
     static void run(const RunArguments<L> & a, schedule::Unit unit,
-                    schedule::Held<PreparedRegion<L::kChannels>> prepared,
+                    schedule::Held<PackedFilterRegion<L::kChannels>> packed,
                     schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<BandSlots<L>> slots) {
         const int blocks = (L::height(a) + 3) / 4;
         const int band = unit.index;
         const int first = blocks * band / a.bands;
         const int end = blocks * (band + 1) / a.bands;
         if (first >= end) return;
-        const Prepared<L::kChannels> & p = *prepared.data;
+        const PackedFilter<L::kChannels> & p = *packed.data;
         const BandMemory m = band_memory<L::kChannels>(L::width(a));
         schedule::Lane lane(*lane_ring.data, slots.data, a.slot_bytes, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
@@ -181,7 +181,7 @@ struct Convolution {
         return pushed;
     }
 
-    static void build(const RunArguments<L> & a, const Prepared<L::kChannels> & p, const uint8_t * staging,
+    static void build(const RunArguments<L> & a, const PackedFilter<L::kChannels> & p, const uint8_t * staging,
                       size_t row_bytes, int first_row, Vector<uint8_t> * group) {
         const int width = L::width(a);
         const uint8_t * rows[4];
@@ -282,7 +282,7 @@ struct Convolution {
         }
     }
 
-    static void convolve_row(const RunArguments<L> & a, const Prepared<L::kChannels> & p,
+    static void convolve_row(const RunArguments<L> & a, const PackedFilter<L::kChannels> & p,
                              const Vector<uint8_t> * group_a, const Vector<uint8_t> * group_b, int y, int j,
                              Vector<uint8_t> * scratch) {
         const int width = L::width(a);
