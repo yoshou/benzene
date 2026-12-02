@@ -4,10 +4,10 @@
 #include <cstdint>
 #include <utility>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/vector.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/vector.h"
 
-namespace benzene::hvx {
+namespace benzene::vector {
 namespace transpose_network {
 
 using Words = Vector<uint32_t>;
@@ -202,4 +202,4 @@ static inline void untranspose_words_64x32(const Vector<uint32_t> * input, Vecto
     }
 }
 
-}  // namespace benzene::hvx
+}  // namespace benzene::vector

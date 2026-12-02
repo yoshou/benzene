@@ -2,8 +2,6 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
@@ -14,31 +12,33 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
-#include "dsp/tiles/rows.h"
-#include "dsp/vector_math/functions.h"
-#include "dsp/vector_math/gelu_table.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/tile/rows.h"
+#include "dsp/vector/gelu_table.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::sam2 {
 namespace {
 
 namespace encoder_part = protocol::sam2::memory_encoder_part;
-namespace fp16 = tiles::fp16;
+namespace fp16 = tile::fp16;
 namespace gemm_fp16 = primitives::gemm_fp16;
 namespace activations = primitives::activations;
-namespace rows = tiles::rows;
+namespace rows = tile::rows;
 namespace stat = protocol::sam2::memory_encoder_stat;
 using fp16::kVectors;
-using hvx::Vector;
-using hvx::VectorPair;
 using protocol::sam2::kGrid;
 using protocol::sam2::kHidden;
 using protocol::sam2::kImageSize;
 using protocol::sam2::kLowRes;
 using protocol::sam2::kMemoryDimensions;
 using protocol::sam2::kTokens;
+using vector::Vector;
+using vector::VectorPair;
 
 constexpr float kNorm2dEpsilon = 1e-6f;
 constexpr float kSigmoidScale = 20.0f;  // sigmoid_scale_for_mem_enc
@@ -123,16 +123,16 @@ void interpolate_columns(void * context, int y, int) {
     const Interpolation i = interpolation(y);
     const Vector<float> first_weight = Vector<float>::splat(i.first_weight);
     const Vector<float> second_weight = Vector<float>::splat(i.second_weight);
-    const Vector<float> * first = hvx::vectors(job->rows + static_cast<size_t>(i.first) * kImageSize);
-    const Vector<float> * second = hvx::vectors(job->rows + static_cast<size_t>(i.second) * kImageSize);
-    Vector<float> * out = hvx::vectors(job->mask + static_cast<size_t>(y) * kImageSize);
+    const Vector<float> * first = vector::vectors(job->rows + static_cast<size_t>(i.first) * kImageSize);
+    const Vector<float> * second = vector::vectors(job->rows + static_cast<size_t>(i.second) * kImageSize);
+    Vector<float> * out = vector::vectors(job->mask + static_cast<size_t>(y) * kImageSize);
     const Vector<float> one = Vector<float>::splat(1.0f);
     for (int v = 0; v < kImageSize / 32; v++) {
         const Vector<float> logit = first_weight * first[v] + second_weight * second[v];
         // sigmoid: with e = exp(-|x|) in (0, 1], 1 / (1 + e) for x >= 0, e / (1 + e) below
-        const Vector<float> e = vector_math::exp2(vector_math::minus_absolute(logit) * 1.4426950408889634f);
-        const Vector<float> r = vector_math::reciprocal(one + e);
-        const Vector<float> sigmoid = select(vector_math::sign_bit_set(logit), e * r, r);
+        const Vector<float> e = vector::exp2(vector::minus_absolute(logit) * 1.4426950408889634f);
+        const Vector<float> r = vector::reciprocal(one + e);
+        const Vector<float> sigmoid = select(vector::sign_bit_set(logit), e * r, r);
         out[v] = sigmoid * kSigmoidScale + kSigmoidBias;
     }
 }
@@ -171,7 +171,7 @@ void convolve_strided(void * context, int item, int) {
             const int row = 2 * y + ky - 1;
             if (row < 0 || row >= input_height) continue;
             const float * in = job->input + (static_cast<size_t>(c) * input_height + row) * input_width + 64 * group;
-            const VectorPair<float> pairs = deinterleave(hvx::load(in + 32), hvx::load(in));
+            const VectorPair<float> pairs = deinterleave(vector::load(in + 32), vector::load(in));
             const Vector<float> center = pairs.low();  // column 2 x
             const Vector<float> right = pairs.high();  // 2 x + 1
             const Vector<float> left = slide_up(right, Vector<float>::splat(group > 0 ? in[-1] : 0.0f), 4);  // 2 x - 1
@@ -192,23 +192,23 @@ void convolve_strided(void * context, int item, int) {
         sums[o] = sums[o] - mean;
         variance = variance + sums[o] * sums[o];
     }
-    const Vector<float> inverse = vector_math::precise_reciprocal_square_root(
+    const Vector<float> inverse = vector::precise_reciprocal_square_root(
         variance * (1.0f / static_cast<float>(outputs)) + Vector<float>::splat(kNorm2dEpsilon));
     for (int o = 0; o < outputs; o++) {
-        sums[o] = vector_math::gelu_erf(sums[o] * inverse * job->norm[o] + job->norm[outputs + o]);
+        sums[o] = vector::gelu_erf(sums[o] * inverse * job->norm[o] + job->norm[outputs + o]);
     }
 
     const size_t first_pixel = static_cast<size_t>(y) * job->width + 32 * group;
     if (job->planes != nullptr) {
         for (int o = 0; o < outputs; o++) {
-            hvx::store(job->planes + static_cast<size_t>(o) * job->height * job->width + first_pixel, sums[o]);
+            vector::store(job->planes + static_cast<size_t>(o) * job->height * job->width + first_pixel, sums[o]);
         }
         return;
     }
     // per channel its 32 pixels as fp16 (explicit conversions: see to_f16_rows in mask_decoder.cpp), then per pixel
     // its channels
     alignas(128) _Float16 values[kMaximumStridedChannels][64];
-    for (int o = 0; o < outputs; o++) hvx::store(values[o], to_float16(sums[o], Vector<float>::zero()));
+    for (int o = 0; o < outputs; o++) vector::store(values[o], to_float16(sums[o], Vector<float>::zero()));
     for (int p = 0; p < 32; p++) {
         _Float16 * row = job->rows + (first_pixel + p) * outputs;
         for (int o = 0; o < outputs; o++) row[o] = values[o][p];
@@ -289,14 +289,14 @@ struct NormalizeGelu {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const EncoderArguments & a, schedule::In<DownsampledTiles> in, schedule::Out<NormalizedTiles> out) {
-        const auto * gamma = hvx::vectors(a.gamma);
-        const auto * beta = hvx::vectors(a.beta);
+        const auto * gamma = vector::vectors(a.gamma);
+        const auto * beta = vector::vectors(a.beta);
         for (int line = 0; line < 16; line++) {
             Vector<float> x[2][kHiddenTiles];
             rows::tile_rows_f32<kHidden>(in.data, line, x[0], x[1]);
-            vector_math::layer_norm<2, kHiddenTiles>(x, gamma, beta, kNorm2dEpsilon);
-            vector_math::gelu_erf_batch<kHiddenTiles>(x[0]);
-            vector_math::gelu_erf_batch<kHiddenTiles>(x[1]);
+            tile::layer_norm<2, kHiddenTiles>(x, gamma, beta, kNorm2dEpsilon);
+            vector::gelu_erf_batch<kHiddenTiles>(x[0]);
+            vector::gelu_erf_batch<kHiddenTiles>(x[1]);
             rows::store_pair_to_tiles<kHidden>(x[0], x[1], out.data, line);
         }
     }
@@ -353,7 +353,7 @@ struct WriteProjected {
                 for (int i = 0; i < kHiddenTiles; i++) x[p][i] = x[p][i] + residual[i];
                 rows::store<kHidden>(a.output + row * kHidden, x[p]);
                 rows::load<kHidden>(a.output + row * kHidden, x[p]);
-                Vector<float> * stream = hvx::vectors(a.x + row * kHidden);
+                Vector<float> * stream = vector::vectors(a.x + row * kHidden);
                 for (int i = 0; i < kHiddenTiles; i++) stream[i] = x[p][i];
             }
         }
@@ -392,7 +392,8 @@ using ProjectionSchedule = schedule::Pipeline<
         for (int i = 0; i < 8 + kDepthwiseKernel - 1; i++) {
             const int column = x0 + i - kDepthwiseKernel / 2;
             const HVX_Vector in =
-                hvx::load(column >= 0 && column < kGrid ? row_values + static_cast<size_t>(column) * kHidden : kZeros)
+                vector::load(column >= 0 && column < kGrid ? row_values + static_cast<size_t>(column) * kHidden
+                                                           : kZeros)
                     .bits;
 #pragma clang loop unroll(full)
             for (int kx = 0; kx < kDepthwiseKernel; kx++) {
@@ -418,8 +419,8 @@ struct DepthwiseNorm {
     static void run(const EncoderArguments & a, schedule::Unit unit, schedule::Out<FuserInputTiles> tiles) {
         const int y = unit.index / 2;
         const int first = (unit.index % 2) * 32;
-        const auto * weights = hvx::vectors(a.depthwise16);
-        const auto * biases = hvx::vectors(a.depthwise_parameters);
+        const auto * weights = vector::vectors(a.depthwise16);
+        const auto * biases = vector::vectors(a.depthwise_parameters);
         const auto * gamma = biases + kHiddenTiles;
         const auto * beta = gamma + kHiddenTiles;
         for (int batch = 0; batch < 4; batch++) {
@@ -433,7 +434,7 @@ struct DepthwiseNorm {
                     rows2[0][i] = x[2 * pair][i];
                     rows2[1][i] = x[2 * pair + 1][i];
                 }
-                vector_math::layer_norm<2, kHiddenTiles>(rows2, gamma, beta, kNorm2dEpsilon);
+                tile::layer_norm<2, kHiddenTiles>(rows2, gamma, beta, kNorm2dEpsilon);
                 const int line = 4 * batch + pair;
                 for (int group = 0; group < kHiddenTiles / 2; group++) {
                     const VectorPair<_Float16> lines =
@@ -451,15 +452,15 @@ struct DepthwiseNorm {
 // channels (f32).
 void prepare_depthwise(const float * depthwise, const float * gamma, const float * beta, Vector<_Float16> * weights16,
                        Vector<float> * parameters) {
-    const Vector<float> * w = hvx::vectors(depthwise);
+    const Vector<float> * w = vector::vectors(depthwise);
     for (int tap = 0; tap < kDepthwiseKernel * kDepthwiseKernel; tap++) {
         for (int group = 0; group < kHiddenTiles / 2; group++) {
             weights16[tap * 4 + group] =
                 to_float16(w[tap * kHiddenTiles + 2 * group], w[tap * kHiddenTiles + 2 * group + 1]);
         }
     }
-    const Vector<float> * sources[3] = {w + kDepthwiseKernel * kDepthwiseKernel * kHiddenTiles, hvx::vectors(gamma),
-                                        hvx::vectors(beta)};
+    const Vector<float> * sources[3] = {w + kDepthwiseKernel * kDepthwiseKernel * kHiddenTiles, vector::vectors(gamma),
+                                        vector::vectors(beta)};
     for (int k = 0; k < 3; k++) {
         for (int group = 0; group < kHiddenTiles / 2; group++) {
             const VectorPair<float> halves = deinterleave(sources[k][2 * group + 1], sources[k][2 * group]);
@@ -479,7 +480,7 @@ struct AccumulateFuser {
             rows::tile_rows_f32<kHidden>(tiles.data, line, x[0], x[1]);
             for (int p = 0; p < 2; p++) {
                 const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
-                Vector<float> * stream = hvx::vectors(a.x + row * kHidden);
+                Vector<float> * stream = vector::vectors(a.x + row * kHidden);
                 for (int i = 0; i < kHiddenTiles; i++) {
                     x[p][i] = x[p][i] + stream[i];
                     stream[i] = x[p][i];
@@ -521,7 +522,7 @@ struct WriteMemory {
             for (int p = 0; p < 2; p++) {
                 const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
                 for (int i = 0; i < kMemoryDimensions / 32; i++) {
-                    if (a.no_object != nullptr) x[p][i] = x[p][i] + hvx::vectors(a.no_object)[i];
+                    if (a.no_object != nullptr) x[p][i] = x[p][i] + vector::vectors(a.no_object)[i];
                     x[p][i] = round_to_bfloat16(x[p][i]);
                 }
                 rows::store<kMemoryDimensions>(a.output + row * kMemoryDimensions, x[p]);
@@ -604,7 +605,7 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     if (status) {  // the fuser's blocks in a frame of the GELU table
         schedule::Frame<activations::GeluTable> fuser(session);
         status = fuser.status();
-        if (status) vector_math::place_gelu_table(fuser.get<activations::GeluTable>());
+        if (status) vector::place_gelu_table(fuser.get<activations::GeluTable>());
         for (int block = 0; status && block < 2; block++) {
             const int first_part = block == 0 ? encoder_part::kFuser1Depthwise : encoder_part::kFuser2Depthwise;
             e.input = block_rows[block];

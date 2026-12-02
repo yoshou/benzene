@@ -3,11 +3,8 @@
 #include <cstdint>
 #include <utility>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/vector.h"
+#include "dsp/kernels/convolution_int8.h"
 #include "dsp/kernels/depthwise_int8.h"
-#include "dsp/kernels/int8_maps.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
@@ -15,8 +12,11 @@
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/vector_math/bilinear.h"
-#include "dsp/vector_math/functions.h"
+#include "dsp/scalar/bilinear.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::romav2 {
@@ -27,12 +27,14 @@ namespace refine_stat = protocol::romav2::refine_stat;
 namespace convolution_part = protocol::romav2::convolution_part;
 namespace depthwise_part = protocol::romav2::depthwise_part;
 namespace refiner_part = protocol::romav2::refiner_part;
-namespace int8_maps = kernels::int8_maps;
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
-using int8_maps::LayerOf;
-using vector_math::BilinearTap;
+namespace convolution_int8 = kernels::convolution_int8;
+namespace depthwise_int8 = kernels::depthwise_int8;
+using convolution_int8::allocate_with_slack;
+using convolution_int8::kSlack;
+using scalar::BilinearTap;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
 
 constexpr int kScales[rv::kRefinerScales] = {4, 2, 1};
 constexpr int kStateValues = 8;  // per pixel: the warp (x, y), the confidence (4), two zeros
@@ -92,10 +94,10 @@ runtime::Status allocate_refine(RefineMemory * m, int pixels, int height, int wi
     for (auto & s : m->states) ok &= runtime::allocate(s, P * kStateValues);
     // the largest scale's maps: at 1/4 (P / 16 pixels) 192 columns, 512 channels; at 1 (P pixels) 32 and 32
     const size_t projected = P / 16 * 192 > P * 32 ? P / 16 * 192 : P * 32;
-    for (auto & p : m->projected) ok &= int8_maps::allocate_with_slack(p, projected * sizeof(float));
+    for (auto & p : m->projected) ok &= allocate_with_slack(p, projected * sizeof(float));
     const size_t codes = P / 16 * 512 > P * 32 ? P / 16 * 512 : P * 32;
-    for (auto & c : m->codes) ok &= int8_maps::allocate_with_slack(c, codes);
-    ok &= int8_maps::allocate_with_slack(m->head, P * rv::kHeadColumns * sizeof(float));
+    for (auto & c : m->codes) ok &= allocate_with_slack(c, codes);
+    ok &= allocate_with_slack(m->head, P * rv::kHeadColumns * sizeof(float));
     ok &= runtime::allocate(m->taps, static_cast<size_t>(height + width));
     ok &= runtime::allocate(m->tables, 3 * kTableChannels + static_cast<size_t>(height + width));
     if (!ok) {
@@ -107,7 +109,7 @@ runtime::Status allocate_refine(RefineMemory * m, int pixels, int height, int wi
 }
 
 // ---- the warp and confidence to a scale (states [pixels][kStateValues]): bilinear, align_corners False
-// (vector_math::bilinear_taps), columns first: t = f32(f32(l0 x0) + f32(l1 x1)), then rows the same on t. At twice the
+// (scalar::bilinear_taps), columns first: t = f32(f32(l0 x0) + f32(l1 x1)), then rows the same on t. At twice the
 // columns the interior pixels go by vectors of four: output pixels 4 j .. 4 j + 3 take the inputs 2 j - 1, 2 j, 2 j,
 // 2 j + 1 with l0 = 1/4, 3/4, 1/4, 3/4 and 2 j, 2 j + 1, 2 j + 1, 2 j + 2 with l1 = 3/4, 1/4, 3/4, 1/4.
 
@@ -162,8 +164,8 @@ alignas(128) constexpr float kDoubledSecond[32] = {
 
 // The states of input pixels p, p + 1, p + 1, p + 2 (`pixels` at p).
 [[gnu::always_inline]] inline Vector<float> spread(const float * pixels) {
-    const Vector<float> four = hvx::load_unaligned(pixels);
-    return hvx::select(Mask::first_bytes(64), four, hvx::rotate_right_bytes(four, 96));
+    const Vector<float> four = vector::load_unaligned(pixels);
+    return vector::select(Mask::first_bytes(64), four, vector::rotate_right_bytes(four, 96));
 }
 
 void resample_row(void * context, int y, int) {
@@ -177,8 +179,8 @@ void resample_row(void * context, int y, int) {
         return;
     }
     resample_pixels(job, row, top, bottom, out, 0, 4);
-    const Vector<float> l0 = hvx::load(kDoubledFirst);
-    const Vector<float> l1 = hvx::load(kDoubledSecond);
+    const Vector<float> l0 = vector::load(kDoubledFirst);
+    const Vector<float> l1 = vector::load(kDoubledSecond);
     const Vector<float> r0 = Vector<float>::splat(row.l0);
     const Vector<float> r1 = Vector<float>::splat(row.l1);
     for (int j = 1; j < job->width / 4 - 1; j++) {
@@ -186,15 +188,15 @@ void resample_row(void * context, int y, int) {
             l0 * spread(top + (2 * j - 1) * kStateValues) + l1 * spread(top + 2 * j * kStateValues);
         const Vector<float> t1 =
             l0 * spread(bottom + (2 * j - 1) * kStateValues) + l1 * spread(bottom + 2 * j * kStateValues);
-        hvx::store(out + 4 * j * kStateValues, r0 * t0 + r1 * t1);
+        vector::store(out + 4 * j * kStateValues, r0 * t0 + r1 * t1);
     }
     resample_pixels(job, row, top, bottom, out, job->width - 4, job->width);
 }
 
 runtime::Status resample_states(runtime::Session & session, RefineMemory * m, const float * input, int input_height,
                                 int input_width, float * output, int height, int width) {
-    vector_math::bilinear_taps(input_width, width, m->taps.get());
-    vector_math::bilinear_taps(input_height, height, m->taps.get() + width);
+    scalar::bilinear_taps(input_width, width, m->taps.get());
+    scalar::bilinear_taps(input_height, height, m->taps.get() + width);
     ResampleJob job{input,
                     input_width,
                     output,
@@ -334,7 +336,7 @@ template <int kFirst, int kEnd>
     if constexpr (kFirst == 0) {
         return below_end;
     } else {
-        return hvx::and_not(below_end, Mask::first_bytes(4 * kFirst));
+        return vector::and_not(below_end, Mask::first_bytes(4 * kFirst));
     }
 }
 
@@ -348,18 +350,18 @@ template <int kOffset, int kLength, int kGroup, class Source>
         constexpr int end = kLength - s < 32 ? kLength - s : 32;
         Vector<float> window;
         if constexpr (s < 0) {
-            window = hvx::rotate_right_bytes(source(0), 4 * (s + 32));
+            window = vector::rotate_right_bytes(source(0), 4 * (s + 32));
         } else if constexpr (s % 32 == 0) {
             window = source(s / 32);
         } else if constexpr (32 * (s / 32 + 1) < kLength && 32 * (s / 32 + 1) < s + 32) {
-            window = hvx::slide_down(source(s / 32 + 1), source(s / 32), 4 * (s % 32));
+            window = vector::slide_down(source(s / 32 + 1), source(s / 32), 4 * (s % 32));
         } else {
-            window = hvx::rotate_right_bytes(source(s / 32), 4 * (s % 32));
+            window = vector::rotate_right_bytes(source(s / 32), 4 * (s % 32));
         }
         if constexpr (first == 0 && end == 32) {
             group = window;
         } else {
-            group = hvx::select(lane_range<first, end>(), window, group);
+            group = vector::select(lane_range<first, end>(), window, group);
         }
     }
 }
@@ -373,7 +375,8 @@ template <int kOffset, int kLength, int kBase, int kGroup>
         constexpr int first = s < 0 ? -s : 0;
         constexpr int end = kLength - s < 32 ? kLength - s : 32;
         constexpr int shift = ((kBase + s) % 32 + 32) % 32;
-        group = hvx::select(lane_range<first, end>(), shift == 0 ? v : hvx::rotate_right_bytes(v, 4 * shift), group);
+        group =
+            vector::select(lane_range<first, end>(), shift == 0 ? v : vector::rotate_right_bytes(v, 4 * shift), group);
     }
 }
 
@@ -388,23 +391,23 @@ template <int kFirst, int kCount, int kValid, class Product>
     } else {
         const Vector<float> low = tree_sums<kFirst, kCount / 2, kValid>(product);
         const Vector<float> high = tree_sums<kFirst + kCount / 2, kCount / 2, kValid>(product);
-        const VectorPair<float> pair = hvx::interleave_chunks<2 * kCount>(high, low);
+        const VectorPair<float> pair = vector::interleave_chunks<2 * kCount>(high, low);
         return pair.low() + pair.high();
     }
 }
 
 template <int kGroup>
 [[gnu::always_inline]] inline Vector<int32_t> group_codes(Vector<float> v, const InputJob & job) {
-    Vector<float> q = v * hvx::load(job.reciprocal_scales + 32 * kGroup);
-    q = q + hvx::load(job.offsets + 32 * kGroup);
+    Vector<float> q = v * vector::load(job.reciprocal_scales + 32 * kGroup);
+    q = q + vector::load(job.offsets + 32 * kGroup);
     q = min(max(q, Vector<float>::zero()), 255.5f);
     return truncate_to_int32(q);
 }
 
 // The bytes of four groups' codes in order.
 [[gnu::always_inline]] inline Vector<uint8_t> pack_codes(const Vector<int32_t> (&words)[4]) {
-    return hvx::pack_to_uint8_saturating(hvx::pack_to_int16_saturating(words[3], words[2]),
-                                         hvx::pack_to_int16_saturating(words[1], words[0]));
+    return vector::pack_to_uint8_saturating(vector::pack_to_int16_saturating(words[3], words[2]),
+                                            vector::pack_to_int16_saturating(words[1], words[0]));
 }
 
 // A pixel's codes: emit.template operator()<G>(codes of group G) for G = 0 .. kCodeGroups - 1. kInside: the warp's
@@ -419,9 +422,9 @@ template <int kIndex, bool kInside, class Emit>
         if constexpr (!kInside) {
             if (xx < 0 || xx >= width || yy < 0 || yy >= height) return nullptr;
         }
-        return hvx::vectors(job.projected_b + (static_cast<ptrdiff_t>(yy) * width + xx) * S::kColumns);
+        return vector::vectors(job.projected_b + (static_cast<ptrdiff_t>(yy) * width + xx) * S::kColumns);
     };
-    const Vector<float> * a = hvx::vectors(a_row);
+    const Vector<float> * a = vector::vectors(a_row);
 
     // proj_B at the warp: the corners nw, ne, sw, se weighted and summed in that order (zeros outside)
     const Vector<float> * corners[4] = {row_of(w.x0, w.y0), row_of(w.x0 + 1, w.y0), row_of(w.x0, w.y0 + 1),
@@ -443,9 +446,9 @@ template <int kIndex, bool kInside, class Emit>
         const Vector<float> dy = Vector<float>::splat(w.dy);
 #pragma clang loop unroll(full)
         for (int k = 0; k < S::kEmbeddingVectors; k++) {
-            Vector<float> e = hvx::load(job.tables + 32 * k) * dx;
-            e = e + hvx::load(job.tables + kTableChannels + 32 * k) * dy;
-            embedding[k] = e + hvx::load(job.tables + 2 * kTableChannels + 32 * k);
+            Vector<float> e = vector::load(job.tables + 32 * k) * dx;
+            e = e + vector::load(job.tables + kTableChannels + 32 * k) * dy;
+            embedding[k] = e + vector::load(job.tables + 2 * kTableChannels + 32 * k);
         }
     }
 
@@ -480,9 +483,9 @@ template <int kIndex, bool kInside, class Emit>
         for (int v = 0; v < kGridVectors; v++) {
             const Vector<float> next = v + 1 < kGridVectors ? dots[v + 1] : Vector<float>::zero();
             Vector<float> c = w00 * dots[v];
-            c = c + w01 * hvx::slide_down(next, dots[v], 4);                   // lane + 1
-            c = c + w10 * hvx::slide_down(next, dots[v], 4 * S::kSide);        // lane + side
-            c = c + w11 * hvx::slide_down(next, dots[v], 4 * (S::kSide + 1));  // lane + side + 1
+            c = c + w01 * vector::slide_down(next, dots[v], 4);                   // lane + 1
+            c = c + w10 * vector::slide_down(next, dots[v], 4 * S::kSide);        // lane + side
+            c = c + w11 * vector::slide_down(next, dots[v], 4 * (S::kSide + 1));  // lane + side + 1
             grid[v] = c * inverse;
         }
     }
@@ -519,14 +522,14 @@ void input_row(void * context, int y, int) {
     const int width = job->width;
     const size_t row = static_cast<size_t>(y) * width;
     const float * a_rows = job->projected_a + row * S::kColumns;
-    hvx::prefetch_to_l2(a_rows, 4096, 4096, (static_cast<uint32_t>(width) * S::kColumns * 4 + 4095) / 4096);
+    vector::prefetch_to_l2(a_rows, 4096, 4096, (static_cast<uint32_t>(width) * S::kColumns * 4 + 4095) / 4096);
     const float * grid_x = job->tables + 3 * kTableChannels;
     const float grid_y = grid_x[width + y];
     const float * states = job->states + row * kStateValues;
     uint8_t * codes = job->codes + row * S::kHidden;
     if constexpr (S::kCodeGroups == 1) {
         for (int x = 0; x < width; x += 4) {
-            if (x + 16 < width) hvx::prefetch_to_l1(states + (x + 16) * kStateValues);
+            if (x + 16 < width) vector::prefetch_to_l1(states + (x + 16) * kStateValues);
             Vector<int32_t> words[4];
 #pragma clang loop unroll(full)
             for (int q = 0; q < 4; q++) {
@@ -538,17 +541,17 @@ void input_row(void * context, int y, int) {
                     pixel_codes<kIndex, false>(*job, w, a_rows + (x + q) * S::kColumns, emit);
                 }
             }
-            hvx::store(codes + x * S::kHidden, pack_codes(words));
+            vector::store(codes + x * S::kHidden, pack_codes(words));
         }
     } else {
         for (int x = 0; x < width; x++) {
-            if (x % 2 == 0 && x + 16 < width) hvx::prefetch_to_l1(states + (x + 16) * kStateValues);
+            if (x % 2 == 0 && x + 16 < width) vector::prefetch_to_l1(states + (x + 16) * kStateValues);
             const Warped w = warped(*job, states + x * kStateValues, grid_x[x], grid_y);
             uint8_t * out = codes + x * S::kHidden;
             Vector<int32_t> words[4];
             const auto emit = [&]<int G>(Vector<int32_t> c) {
                 words[G % 4] = c;
-                if constexpr (G % 4 == 3) hvx::store(out + 128 * (G / 4), pack_codes(words));
+                if constexpr (G % 4 == 3) vector::store(out + 128 * (G / 4), pack_codes(words));
             };
             if (grid_inside<kIndex>(*job, w)) {
                 pixel_codes<kIndex, true>(*job, w, a_rows + x * S::kColumns, emit);
@@ -576,8 +579,8 @@ alignas(128) constexpr int32_t kStateLanes[32] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 
 
 // log(1 + e^x) = max(x, 0) + log(1 + e^-|x|)
 [[gnu::always_inline]] inline Vector<float> softplus(Vector<float> x) {
-    const Vector<float> t = vector_math::exponential(vector_math::minus_absolute(x));
-    return max(x, Vector<float>::zero()) + vector_math::log1p_unit(t);
+    const Vector<float> t = vector::exponential(vector::minus_absolute(x));
+    return max(x, Vector<float>::zero()) + vector::log1p_unit(t);
 }
 
 void update_row(void * context, int y, int) {
@@ -585,8 +588,8 @@ void update_row(void * context, int y, int) {
     const size_t row = static_cast<size_t>(y) * job->width;
     const float * head = job->head + row * rv::kHeadColumns;
     float * states = job->states + row * kStateValues;
-    hvx::prefetch_to_l2(head, 4096, 4096, (static_cast<uint32_t>(job->width) * rv::kHeadColumns * 4 + 4095) / 4096);
-    const Vector<int32_t> lane = hvx::load(kStateLanes);
+    vector::prefetch_to_l2(head, 4096, 4096, (static_cast<uint32_t>(job->width) * rv::kHeadColumns * 4 + 4095) / 4096);
+    const Vector<int32_t> lane = vector::load(kStateLanes);
     const Mask warp_x = lane == Vector<int32_t>::splat(0);
     const Mask warp_y = lane == Vector<int32_t>::splat(1);
     const Mask l00_l00 = lane == Vector<int32_t>::splat(3);
@@ -594,24 +597,24 @@ void update_row(void * context, int y, int) {
     const Mask squares_sum = lane == Vector<int32_t>::splat(5);
     const Mask unused = lane > Vector<int32_t>::splat(5);
     const Vector<float> factors =
-        hvx::select(warp_x, Vector<float>::splat(job->factor_x),
-                    hvx::select(warp_y, Vector<float>::splat(job->factor_y), Vector<float>::splat(1.0f)));
+        vector::select(warp_x, Vector<float>::splat(job->factor_x),
+                       vector::select(warp_y, Vector<float>::splat(job->factor_y), Vector<float>::splat(1.0f)));
     for (int x = 0; x < job->width; x += 4) {
-        const Vector<float> * h = hvx::vectors(head + static_cast<size_t>(x) * rv::kHeadColumns);
+        const Vector<float> * h = vector::vectors(head + static_cast<size_t>(x) * rv::kHeadColumns);
         // the head's first 8 columns of the four pixels
-        const VectorPair<float> h01 = hvx::interleave_chunks<32>(h[1], h[0]);
-        const VectorPair<float> h23 = hvx::interleave_chunks<32>(h[3], h[2]);
-        const Vector<float> d = hvx::interleave_chunks<64>(h23.low(), h01.low()).low();
-        const Vector<float> l = softplus(d) + kCholeskyEpsilon;        // lanes 3, 5: l00, l11
-        const Vector<float> l_next = hvx::rotate_right_bytes(l, 124);  // lane k: lane k - 1 (lane 4: l00)
-        const Vector<float> d_next = hvx::rotate_right_bytes(d, 124);  // lane 5: l10
-        const Vector<float> squares = l * l;                           // lanes 3, 5: l00 l00, l11 l11
-        Vector<float> delta = d * factors;                             // lanes 0, 1: the warp's; lane 2: delta0
-        delta = hvx::select(l00_l00, squares, delta);
-        delta = hvx::select(l00_l10, l_next * d, delta);
-        delta = hvx::select(squares_sum, d_next * d_next + squares, delta);
-        delta = hvx::select(unused, Vector<float>::zero(), delta);
-        Vector<float> & s = hvx::vector_at<float>(states + static_cast<size_t>(x) * kStateValues);
+        const VectorPair<float> h01 = vector::interleave_chunks<32>(h[1], h[0]);
+        const VectorPair<float> h23 = vector::interleave_chunks<32>(h[3], h[2]);
+        const Vector<float> d = vector::interleave_chunks<64>(h23.low(), h01.low()).low();
+        const Vector<float> l = softplus(d) + kCholeskyEpsilon;           // lanes 3, 5: l00, l11
+        const Vector<float> l_next = vector::rotate_right_bytes(l, 124);  // lane k: lane k - 1 (lane 4: l00)
+        const Vector<float> d_next = vector::rotate_right_bytes(d, 124);  // lane 5: l10
+        const Vector<float> squares = l * l;                              // lanes 3, 5: l00 l00, l11 l11
+        Vector<float> delta = d * factors;                                // lanes 0, 1: the warp's; lane 2: delta0
+        delta = vector::select(l00_l00, squares, delta);
+        delta = vector::select(l00_l10, l_next * d, delta);
+        delta = vector::select(squares_sum, d_next * d_next + squares, delta);
+        delta = vector::select(unused, Vector<float>::zero(), delta);
+        Vector<float> & s = vector::vector_at<float>(states + static_cast<size_t>(x) * kStateValues);
         s = s + delta;
     }
 }
@@ -688,11 +691,11 @@ runtime::Status run_convolutions(runtime::Session & session, const Refiner & r, 
     const int height = H / kScales[kIndex];
     const int width = W / kScales[kIndex];
     runtime::StageTimer timer(statistics);
-    runtime::Status status = int8_maps::float_rows<LayerOf<kFine, 1, kColumns>>(
-        session, r.proj, fine_a, height, width, m->projected[0].get(), kColumns, kColumns);
+    runtime::Status status = convolution_int8::run_rows<kFine, 1, kColumns>(session, r.proj, fine_a, height, width,
+                                                                            m->projected[0].get(), kColumns, kColumns);
     if (!status) return status;
-    status = int8_maps::float_rows<LayerOf<kFine, 1, kColumns>>(session, r.proj, fine_b, height, width,
-                                                                m->projected[1].get(), kColumns, kColumns);
+    status = convolution_int8::run_rows<kFine, 1, kColumns>(session, r.proj, fine_b, height, width,
+                                                            m->projected[1].get(), kColumns, kColumns);
     if (!status) return status;
     timer.lap(refine_stat::kProjectionMicroseconds);
 
@@ -725,11 +728,11 @@ runtime::Status run_convolutions(runtime::Session & session, const Refiner & r, 
     uint8_t * y = m->codes[2].get();
     for (int block = 0; block < rv::kRefinerBlocks; block++) {
         runtime::StageTimer depthwise_timer(statistics);
-        status = int8_maps::depthwise<kHidden>(session, r.depthwise[block], x, kHidden, height, width, middle);
+        status = depthwise_int8::run<kHidden>(session, r.depthwise[block], x, height, width, kHidden, middle);
         if (!status) return status;
         depthwise_timer.lap(refine_stat::kDepthwiseMicroseconds);
-        status = int8_maps::codes<LayerOf<kHidden, 1, kHidden>>(session, r.pointwise[block], middle, height, width, 0,
-                                                                y, kHidden);
+        status = convolution_int8::run_codes<kHidden, 1, kHidden>(session, r.pointwise[block], middle, height, width, 0,
+                                                                  y, kHidden);
         if (!status) return status;
         uint8_t * swap = x;
         x = y;
@@ -737,8 +740,8 @@ runtime::Status run_convolutions(runtime::Session & session, const Refiner & r, 
     }
     timer.lap(refine_stat::kBlocksMicroseconds);
 
-    status = int8_maps::float_rows<LayerOf<kHidden, 1, rv::kHeadColumns>>(
-        session, r.head, x, height, width, m->head.get(), rv::kHeadColumns, rv::kHeadColumns);
+    status = convolution_int8::run_rows<kHidden, 1, rv::kHeadColumns>(session, r.head, x, height, width, m->head.get(),
+                                                                      rv::kHeadColumns, rv::kHeadColumns);
     if (!status) return status;
     timer.lap(refine_stat::kHeadMicroseconds);
     UpdateJob update{m->head.get(), states, width, 1.0f / (kRefineInit * static_cast<float>(width)),

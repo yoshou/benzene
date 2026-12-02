@@ -3,21 +3,22 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/vector.h"
-#include "dsp/vector_math/functions.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/vector.h"
 
 namespace benzene::models {
 namespace {
 
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
 
 // The softmax of the 65 logits of `count` (1 or 2) cells from `cell`: probabilities[2c], [2c + 1] = cell + c's 64
 // pixels.
 inline void softmax_cells(const CellHeatmapJob * job, int cell, int count, Vector<float> * probabilities) {
-    const auto * logits = hvx::vectors(job->logits + static_cast<size_t>(cell) * 96);
+    const auto * logits = vector::vectors(job->logits + static_cast<size_t>(cell) * 96);
     const Mask dustbin_lane = Mask::first_bytes(4);
     const Vector<float> minus_infinity = Vector<float>::splat_bits(0xff800000u);
     const Vector<float> log2e = Vector<float>::splat(1.4426950408889634f);
@@ -32,14 +33,14 @@ inline void softmax_cells(const CellHeatmapJob * job, int cell, int count, Vecto
     for (int c = 0; c < 2; c++) {
         maximum[c] = max(max(x[3 * c], x[3 * c + 1]), select(dustbin_lane, x[3 * c + 2], minus_infinity));
     }
-    maximum[0] = vector_math::max_to_all_lanes(maximum[0]);
-    maximum[1] = vector_math::max_to_all_lanes(maximum[1]);
+    maximum[0] = vector::max_to_all_lanes(maximum[0]);
+    maximum[1] = vector::max_to_all_lanes(maximum[1]);
 
 #pragma clang loop unroll(full)
     for (int k = 0; k < 6; k++) e[k] = x[k] - maximum[k / 3];
 #pragma clang loop unroll(full)
     for (int k = 0; k < 6; k++) e[k] = e[k] * log2e;
-    vector_math::exp2_batch<6>(e);
+    vector::exp2_batch<6>(e);
     e[2] = select(dustbin_lane, e[2], Vector<float>::zero());
     e[5] = select(dustbin_lane, e[5], Vector<float>::zero());
 
@@ -48,11 +49,11 @@ inline void softmax_cells(const CellHeatmapJob * job, int cell, int count, Vecto
     Vector<float> reciprocal[2];
 #pragma clang loop unroll(full)
     for (int c = 0; c < 2; c++) sum[c] = e[3 * c] + e[3 * c + 1] + e[3 * c + 2];
-    sum[0] = vector_math::sum_to_all_lanes(sum[0]);
-    sum[1] = vector_math::sum_to_all_lanes(sum[1]);
+    sum[0] = vector::sum_to_all_lanes(sum[0]);
+    sum[1] = vector::sum_to_all_lanes(sum[1]);
     if (count < 2) sum[1] = Vector<float>::splat(1.0f);
 
-    // 1 / sum: vector_math::reciprocal's steps
+    // 1 / sum: vector::reciprocal's steps
 #pragma clang loop unroll(full)
     for (int c = 0; c < 2; c++) {
         denominator[c] = sum[c];

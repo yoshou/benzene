@@ -3,24 +3,24 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hmx/instructions.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/accumulator.h"
+#include "dsp/vector/vector.h"
 
-// The fp16 GEMM on HMX: fp16 activation tiles (tiles/fp16.h) times the fp16 weight stream, resident in VTCM.
+// The fp16 GEMM on HMX: fp16 activation tiles (tile/fp16.h) times the fp16 weight stream, resident in VTCM.
 namespace benzene::primitives::gemm_fp16 {
 
-using hvx::Vector;
-using tiles::fp16::kVectors;
+using tile::fp16::kVectors;
+using vector::Vector;
 
 // The fp16 weight stream (python/benzene/kernels/gemm_fp16.py) of a [kColumnBlocks * 32][kKTiles * 32] matrix: per
 // column block its kKTiles weight tiles, then a 2 KB output block (first vector: per column 1.0 | bias << 16).
 template <int kKTilesValue, int kColumnBlocksValue>
-struct Weights : schedule::Weights<static_cast<size_t>(kColumnBlocksValue) * (kKTilesValue + 1) * hmx::kTileBytes> {
+struct Weights : schedule::Weights<static_cast<size_t>(kColumnBlocksValue) * (kKTilesValue + 1) * tile::kTileBytes> {
     static constexpr int kKTiles = kKTilesValue;
     static constexpr int kColumnBlocks = kColumnBlocksValue;
-    static constexpr size_t kColumnBlockBytes = static_cast<size_t>(kKTilesValue + 1) * hmx::kTileBytes;
+    static constexpr size_t kColumnBlockBytes = static_cast<size_t>(kKTilesValue + 1) * tile::kTileBytes;
 };
 
 // Every row block of the unit (kRowBlocks blocks of W::kKTiles activation tiles) times all of W's column blocks, into
@@ -33,14 +33,14 @@ struct Multiply {
     static_assert(kFirstTile + W::kColumnBlocks <= kOutputTiles);
 
     static void run(schedule::In<Input> input, schedule::Resident<W> weights, schedule::Out<Output> output) {
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         const int column_blocks = static_cast<int>(weights.bytes / W::kColumnBlockBytes);
         for (int block = 0; block < kRowBlocks; block++) {
             const Vector<_Float16> * activations = input.data + static_cast<size_t>(block) * W::kKTiles * kVectors;
             Vector<_Float16> * out = output.data + (static_cast<size_t>(block) * kOutputTiles + kFirstTile) * kVectors;
             for (int column = 0; column < column_blocks; column++) {
-                tiles::fp16::multiply(activations, weights.data + column * W::kColumnBlockBytes, W::kKTiles,
-                                      out + static_cast<size_t>(column) * kVectors);
+                tile::fp16::multiply(activations, weights.data + column * W::kColumnBlockBytes, W::kKTiles,
+                                     out + static_cast<size_t>(column) * kVectors);
             }
         }
     }

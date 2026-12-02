@@ -4,12 +4,12 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/hvx/dot_products.h"
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/vector/dot_products.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/vector.h"
 
 // 5x5 depthwise convolutions (padding 2) of uint8 NHWC maps on HVX: per channel c the exact sum over the taps of
 // w[tap][c] (int8) times the input codes (outside the map the padding codes), plus initial[c] (int32), requantized:
@@ -20,8 +20,8 @@
 // row's taps), four pixels of 32 channels at a time.
 namespace benzene::primitives::depthwise_int8 {
 
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Vector;
+using vector::VectorPair;
 
 constexpr int kTaps = 25;
 constexpr int kMaximumRowBytes = 72 << 10;  // an output row's scratch, at least
@@ -80,12 +80,12 @@ void prepare(const Layer & layer, Prepared<kC> * p) {
                     Vector<int8_t> rows[4];
                     for (int r = 0; r < 4; r++) {
                         const int dy = group == 0 ? r - j : r + 4 - j;
-                        rows[r] = dy >= 0 && dy <= 4 ? hvx::load_unaligned(taps + 32 * (5 * dy + kx))
+                        rows[r] = dy >= 0 && dy <= 4 ? vector::load_unaligned(taps + 32 * (5 * dy + kx))
                                                      : Vector<int8_t>::zero();
                     }
                     Vector<int8_t> words[4];
-                    hvx::interleave_four(rows[0], rows[1], rows[2], rows[3], words);
-                    hvx::store(p->weights[k][j][group][kx], words[0]);
+                    vector::interleave_four(rows[0], rows[1], rows[2], rows[3], words);
+                    vector::store(p->weights[k][j][group][kx], words[0]);
                 }
             }
         }
@@ -118,9 +118,9 @@ struct BandMemory {
 
 template <int kC>
 inline BandMemory band_memory(int width) {
-    const size_t scratch = static_cast<size_t>(kChunks<kC>) * ((width + 3) / 4) * hvx::kVectorBytes;
-    return {group_vectors(width, kChunks<kC>) * hvx::kVectorBytes,
-            (static_cast<size_t>(width) * kC + hvx::kVectorBytes - 1) / hvx::kVectorBytes * hvx::kVectorBytes,
+    const size_t scratch = static_cast<size_t>(kChunks<kC>) * ((width + 3) / 4) * vector::kVectorBytes;
+    return {group_vectors(width, kChunks<kC>) * vector::kVectorBytes,
+            (static_cast<size_t>(width) * kC + vector::kVectorBytes - 1) / vector::kVectorBytes * vector::kVectorBytes,
             scratch > kMaximumRowBytes ? scratch : static_cast<size_t>(kMaximumRowBytes)};
 }
 
@@ -171,9 +171,9 @@ struct Convolution {
             for (int g = 0; g < kSpanGroups; g++) {
                 Vector<uint8_t> v[4];
 #pragma clang loop unroll(full)
-                for (int r = 0; r < 4; r++) v[r] = hvx::load_unaligned(rows[r] + span * steps[r] + 128 * g);
-                hvx::interleave_four(v[0], v[1], v[2], v[3],
-                                     group + static_cast<size_t>(span * kSpanPixels + 2) * kChunks<kC> + 4 * g);
+                for (int r = 0; r < 4; r++) v[r] = vector::load_unaligned(rows[r] + span * steps[r] + 128 * g);
+                vector::interleave_four(v[0], v[1], v[2], v[3],
+                                        group + static_cast<size_t>(span * kSpanPixels + 2) * kChunks<kC> + 4 * g);
             }
         }
         if (full * kSpanPixels < width) {  // a short last span: its pixels, then padding codes
@@ -184,12 +184,12 @@ struct Convolution {
                 memcpy(bytes, p.padding_row, 128);
                 if (steps[r] != 0)
                     memcpy(bytes, rows[r] + static_cast<size_t>(x) * kC, static_cast<size_t>(width - x) * kC);
-                v[r] = hvx::load<uint8_t>(bytes);
+                v[r] = vector::load<uint8_t>(bytes);
             }
-            hvx::interleave_four(v[0], v[1], v[2], v[3], group + static_cast<size_t>(x + 2) * kChunks<kC>);
+            vector::interleave_four(v[0], v[1], v[2], v[3], group + static_cast<size_t>(x + 2) * kChunks<kC>);
         }
         for (int k = 0; k < kChunks<kC>; k++) {
-            const Vector<uint8_t> padding = hvx::load(p.padding[k]);
+            const Vector<uint8_t> padding = vector::load(p.padding[k]);
             for (int x = -2; x < 0; x++) group[static_cast<size_t>(x + 2) * kChunks<kC> + k] = padding;
             for (int x = width; x < width + 6; x++) group[static_cast<size_t>(x + 2) * kChunks<kC> + k] = padding;
         }
@@ -211,8 +211,8 @@ struct Convolution {
 #pragma clang loop unroll(full)
             for (int t = 0; t < 4; t++) {
                 if (s - t < 0 || s - t > 4) continue;
-                sums[t] = hvx::dot_product_accumulate(sums[t], from_a, wa[s - t]);
-                sums[t] = hvx::dot_product_accumulate(sums[t], from_b, wb[s - t]);
+                sums[t] = vector::dot_product_accumulate(sums[t], from_a, wa[s - t]);
+                sums[t] = vector::dot_product_accumulate(sums[t], from_b, wb[s - t]);
             }
         }
     }
@@ -227,8 +227,8 @@ struct Convolution {
             const Vector<float> y = min(max(to_float(sums[t]) * multipliers + biases, Vector<float>::zero()), ceiling);
             words[t] = truncate_to_int32(y);
         }
-        return hvx::pack_to_uint8_saturating(hvx::pack_to_int16_saturating(words[3], words[2]),
-                                             hvx::pack_to_int16_saturating(words[1], words[0]));
+        return vector::pack_to_uint8_saturating(vector::pack_to_int16_saturating(words[3], words[2]),
+                                                vector::pack_to_int16_saturating(words[1], words[0]));
     }
 
     // Spans [0, spans) of chunk k: span s's codes into write(s, codes), its sums accumulated while the previous span's
@@ -269,30 +269,30 @@ struct Convolution {
             Vector<int8_t> wa[5];
             Vector<int8_t> wb[5];
             for (int kx = 0; kx < 5; kx++) {
-                wa[kx] = hvx::load(p.weights[k][j][0][kx]);
-                wb[kx] = hvx::load(p.weights[k][j][1][kx]);
+                wa[kx] = vector::load(p.weights[k][j][0][kx]);
+                wb[kx] = vector::load(p.weights[k][j][1][kx]);
             }
-            const Vector<int32_t> initial = hvx::load(p.initial[k]);
-            const Vector<float> multipliers = hvx::load(p.multipliers[k]);
-            const Vector<float> biases = hvx::load(p.biases[k]);
+            const Vector<int32_t> initial = vector::load(p.initial[k]);
+            const Vector<float> multipliers = vector::load(p.multipliers[k]);
+            const Vector<float> biases = vector::load(p.biases[k]);
             if constexpr (kChunks<kC> == 1) {
                 const int full = width / 4;
                 if (reinterpret_cast<uintptr_t>(out) % 128 == 0) {
                     spans_of(group_a, group_b, full, k, wa, wb, initial, multipliers, biases,
                              [out](int s, Vector<uint8_t> codes) __attribute__((always_inline)) {
-                                 hvx::store(out + static_cast<size_t>(4 * s) * kC, codes);
+                                 vector::store(out + static_cast<size_t>(4 * s) * kC, codes);
                              });
                 } else {
                     spans_of(group_a, group_b, full, k, wa, wb, initial, multipliers, biases,
                              [out](int s, Vector<uint8_t> codes) __attribute__((always_inline)) {
-                                 hvx::store_unaligned(out + static_cast<size_t>(4 * s) * kC, codes);
+                                 vector::store_unaligned(out + static_cast<size_t>(4 * s) * kC, codes);
                              });
                 }
                 if (full < spans) {  // the last pixels
                     Vector<int32_t> sums[4];
                     four_sums(group_a, group_b, 4 * full, k, wa, wb, initial, sums);
                     alignas(128) uint8_t bytes[128];
-                    hvx::store(bytes, four_codes(sums, multipliers, biases));
+                    vector::store(bytes, four_codes(sums, multipliers, biases));
                     memcpy(out + static_cast<size_t>(4 * full) * kC, bytes, static_cast<size_t>(width - 4 * full) * kC);
                 }
             } else {
@@ -316,9 +316,9 @@ struct Convolution {
         schedule::Lane lane(*lane_ring.data, slots.data, a.slot_bytes, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
         uint8_t * memory = lane.slot(0);
-        Vector<uint8_t> * groups[2] = {hvx::vectors(memory), hvx::vectors(memory + m.group_bytes)};
+        Vector<uint8_t> * groups[2] = {vector::vectors(memory), vector::vectors(memory + m.group_bytes)};
         uint8_t * stagings[2] = {memory + 2 * m.group_bytes, memory + 2 * m.group_bytes + 4 * m.row_bytes};
-        Vector<uint8_t> * scratch = hvx::vectors(memory + 2 * m.group_bytes + 8 * m.row_bytes);
+        Vector<uint8_t> * scratch = vector::vectors(memory + 2 * m.group_bytes + 8 * m.row_bytes);
 
         for (int i = stage(a, ring, stagings[0], m.row_bytes, 4 * first - 2); i > 0; i--) ring.pop();
         build(a, p, stagings[0], m.row_bytes, 4 * first - 2, groups[0]);
@@ -341,29 +341,29 @@ struct Convolution {
         for (int s = 0; s < spans; s++) {
             const int x = 4 * s;
             if constexpr (kChunks<kC> == 2) {
-                const VectorPair<uint8_t> pixels = hvx::interleave_chunks<32>(scratch[spans + s], scratch[s]);
+                const VectorPair<uint8_t> pixels = vector::interleave_chunks<32>(scratch[spans + s], scratch[s]);
                 const Vector<uint8_t> halves[2] = {pixels.low(), pixels.high()};  // pixels x, x + 1 | x + 2, x + 3
                 for (int h = 0; h < 2; h++) {
                     if (x + 2 * h + 2 <= width) {
-                        hvx::store_unaligned(out + static_cast<size_t>(x + 2 * h) * kC, halves[h]);
+                        vector::store_unaligned(out + static_cast<size_t>(x + 2 * h) * kC, halves[h]);
                     } else if (x + 2 * h < width) {
                         alignas(128) uint8_t bytes[128];
-                        hvx::store(bytes, halves[h]);
+                        vector::store(bytes, halves[h]);
                         memcpy(out + static_cast<size_t>(x + 2 * h) * kC, bytes, kC);
                     }
                 }
             } else {
                 for (int k = 0; k < kChunks<kC>; k += 4) {
-                    const VectorPair<uint8_t> ab = hvx::interleave_chunks<32>(
+                    const VectorPair<uint8_t> ab = vector::interleave_chunks<32>(
                         scratch[static_cast<size_t>(k + 1) * spans + s], scratch[static_cast<size_t>(k) * spans + s]);
                     const VectorPair<uint8_t> cd =
-                        hvx::interleave_chunks<32>(scratch[static_cast<size_t>(k + 3) * spans + s],
-                                                   scratch[static_cast<size_t>(k + 2) * spans + s]);
-                    const VectorPair<uint8_t> low = hvx::interleave_chunks<64>(cd.low(), ab.low());
-                    const VectorPair<uint8_t> high = hvx::interleave_chunks<64>(cd.high(), ab.high());
+                        vector::interleave_chunks<32>(scratch[static_cast<size_t>(k + 3) * spans + s],
+                                                      scratch[static_cast<size_t>(k + 2) * spans + s]);
+                    const VectorPair<uint8_t> low = vector::interleave_chunks<64>(cd.low(), ab.low());
+                    const VectorPair<uint8_t> high = vector::interleave_chunks<64>(cd.high(), ab.high());
                     const Vector<uint8_t> pixels[4] = {low.low(), low.high(), high.low(), high.high()};
                     for (int t = 0; t < 4 && x + t < width; t++) {
-                        hvx::store_unaligned(out + static_cast<size_t>(x + t) * kC + 32 * k, pixels[t]);
+                        vector::store_unaligned(out + static_cast<size_t>(x + t) * kC + 32 * k, pixels[t]);
                     }
                 }
             }

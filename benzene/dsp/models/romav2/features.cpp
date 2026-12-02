@@ -1,8 +1,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/models/romav2/romav2.h"
@@ -11,7 +9,9 @@
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::romav2 {
@@ -21,7 +21,7 @@ namespace rv = protocol::romav2;
 namespace tail_part = protocol::romav2::dinov3_tail_part;
 namespace feature_stat = protocol::romav2::feature_stat;
 namespace block_stat = protocol::block_stat;
-using hvx::Vector;
+using vector::Vector;
 using vision_transformer::kHidden;
 
 constexpr int kFeatureBlocks[2] = {11, 17};  // their outputs, normalized: columns 0 .. 1023 and 1024 .. 2047
@@ -38,12 +38,12 @@ struct KeepJob {
 // The final norm of patch token `patch` (token kSpecialTokens + patch of x) into its features' columns.
 void keep_patch(void * context, int patch, int) {
     const auto * job = static_cast<const KeepJob *>(context);
-    const auto * x = hvx::vectors(job->x + static_cast<size_t>(rv::kSpecialTokens + patch) * kHidden);
-    hvx::prefetch_to_l2(x + kHidden / 32, kHidden * 4, kHidden * 4, 1);
+    const auto * x = vector::vectors(job->x + static_cast<size_t>(rv::kSpecialTokens + patch) * kHidden);
+    vector::prefetch_to_l2(x + kHidden / 32, kHidden * 4, kHidden * 4, 1);
     Vector<float> normalized[kHidden / 32];
-    vector_math::layer_norm_row<kHidden / 32>(x, normalized, hvx::vectors(job->gamma), hvx::vectors(job->beta),
-                                              kEpsilon);
-    auto * out = hvx::vectors(job->features + static_cast<size_t>(patch) * rv::kFeatureWidth + job->column);
+    tile::layer_norm_row<kHidden / 32>(x, normalized, vector::vectors(job->gamma), vector::vectors(job->beta),
+                                       kEpsilon);
+    auto * out = vector::vectors(job->features + static_cast<size_t>(patch) * rv::kFeatureWidth + job->column);
     for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(normalized[2 * k], normalized[2 * k + 1]);
 }
 

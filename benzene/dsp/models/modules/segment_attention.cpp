@@ -3,21 +3,22 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/primitives/attention.h"
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
+#include "dsp/tile/attention.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/vector.h"
 
 namespace benzene::models::segment_attention {
 namespace {
 
 namespace attention = primitives::attention;
-namespace fp16 = tiles::fp16;
-using hvx::Vector;
-using hvx::VectorPair;
+namespace fp16 = tile::fp16;
+using vector::Vector;
+using vector::VectorPair;
 using vision_transformer::kHeadDimensions;
 using vision_transformer::kHeads;
 using vision_transformer::kHidden;
@@ -112,7 +113,7 @@ inline UnitOf unit_of(const Arguments & a, int unit) {
     return {a.head + unit / a.head_units, a.pass_unit + unit % a.head_units};
 }
 
-// Query block `block`'s statistics (attention::merge_weights), after the running outputs [layout rows][64].
+// Query block `block`'s statistics (tile::attention::merge_weights), after the running outputs [layout rows][64].
 inline float * pass_statistics(const Arguments & a, int block) {
     return a.w->attention_state.get() + static_cast<size_t>(a.layout_rows) * kHeadDimensions +
            static_cast<size_t>(block) * 4 * 32;
@@ -184,18 +185,18 @@ struct LoadQueries {
         const UnitOf u = unit_of(a, unit.index);
         const size_t head_block = static_cast<size_t>(u.head) * (a.layout_rows / 32) + a.units->blocks[u.index];
         if (a.segments->gates != nullptr) {  // the block's gates (WriteRows') into L2
-            hvx::prefetch_to_l2(a.segments->gates + head_block * 32 * kHeadDimensions, 32 * kHeadDimensions * 4,
-                                32 * kHeadDimensions * 4, 1);
+            vector::prefetch_to_l2(a.segments->gates + head_block * 32 * kHeadDimensions, 32 * kHeadDimensions * 4,
+                                   32 * kHeadDimensions * 4, 1);
         }
         const Vector<_Float16> * tiles =
-            hvx::vectors(a.w->query_tiles.get() + head_block * kHeadTiles * fp16::kHalfwords);
+            vector::vectors(a.w->query_tiles.get() + head_block * kHeadTiles * fp16::kHalfwords);
         for (int v = 0; v < kHeadTiles * 16; v++) out.data[v] = tiles[v];
-        attention::write_score_block(out.data + kHeadTiles * 16, kHeadDimensions);
+        tile::attention::write_score_block(out.data + kHeadTiles * 16, kHeadDimensions);
     }
 };
 
 // The query block's rows of its segment (padding rows left out) at the head's columns, times their gates; a segment's
-// passes merged in f32 (attention::merge_weights), the last written.
+// passes merged in f32 (tile::attention::merge_weights), the last written.
 struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -209,14 +210,14 @@ struct WriteRows {
         Words rows[32];
         fp16::untranspose_rows(in.data, in.data + 16, rows);
         alignas(128) float weights[2][32];
-        if (passes > 1) attention::merge_weights(a.pass == 0, pass_statistics(a, block), weights);
+        if (passes > 1) tile::attention::merge_weights(a.pass == 0, pass_statistics(a, block), weights);
         for (int r = 0; r < 32 && 32 * block + r < end; r++) {
             const int row = 32 * block + r;
-            Vector<_Float16> values = hvx::reinterpret<_Float16>(rows[r]);
+            Vector<_Float16> values = vector::reinterpret<_Float16>(rows[r]);
             if (passes > 1) {
-                const VectorPair<float> merged = attention::merge_row(
+                const VectorPair<float> merged = tile::attention::merge_row(
                     values, weights, r, a.pass == 0,
-                    hvx::vectors(a.w->attention_state.get() + static_cast<size_t>(row) * kHeadDimensions));
+                    vector::vectors(a.w->attention_state.get() + static_cast<size_t>(row) * kHeadDimensions));
                 if (a.pass < passes - 1) continue;
                 values = to_float16(merged.low(), merged.high());
             }
@@ -224,9 +225,9 @@ struct WriteRows {
             if (s.gates != nullptr) {
                 const float * gates = s.gates + (static_cast<size_t>(u.head) * a.layout_rows + row) * kHeadDimensions;
                 const VectorPair<float> v = to_float32(values);
-                values = to_float16(v.low() * hvx::load(gates), v.high() * hvx::load(gates + 32));
+                values = to_float16(v.low() * vector::load(gates), v.high() * vector::load(gates + 32));
             }
-            hvx::vectors(a.w->attention_output.get() + at)[0] = values;
+            vector::vectors(a.w->attention_output.get() + at)[0] = values;
         }
     }
 };

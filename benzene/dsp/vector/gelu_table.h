@@ -3,11 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/vector.h"
+#include "dsp/vector/vector.h"
 
-namespace benzene::vector_math {
-
-using hvx::Vector;
+namespace benzene::vector {
 
 // The GELU table of the GEMM output stages: values[b] = T(x) = GELU(-x) for the fp16 magnitude x with bits b (0 from 16
 // on), so that GELU(x) = T(|x|) + max(x, 0); a halfword gather (gather_halfwords on a VTCM copy) finds T(|x|) at byte
@@ -19,7 +17,7 @@ constexpr size_t kGeluTableBytes = static_cast<size_t>(kGeluTableEntries) * size
 enum class GeluForm : uint8_t { kErf, kTanh };
 
 // The table of `form` into VTCM at `destination`, from its copy computed at compile time (gelu_table.cpp: GELU as
-// vector_math/functions.h's gelu_erf / gelu_tanh compute it on HVX).
+// vector/math.h's gelu_erf / gelu_tanh compute it on HVX).
 void place_gelu_table(void * destination, GeluForm form = GeluForm::kErf);
 
 // T(|x|) of the 64 values x into `destination` (VTCM), asynchronously: GELU(x) = what it holds + max(x, 0).
@@ -36,4 +34,4 @@ void place_gelu_table(void * destination, GeluForm form = GeluForm::kErf);
     *destination = *destination + max(x, Vector<_Float16>::zero());
 }
 
-}  // namespace benzene::vector_math
+}  // namespace benzene::vector

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "dsp/hvx/vector.h"
+#include "dsp/vector/vector.h"
 
-namespace benzene::hvx {
+namespace benzene::vector {
 
 // Word lane i holds 1 << i: the lane masks of a 32-lane word vector.
 struct WordLaneBits {
@@ -152,4 +152,4 @@ BENZENE_VECTOR_FUNCTION VectorPair<uint32_t> widen(Vector<uint16_t> v) {
     return {Q6_Wuw_vunpack_Vuh(v.bits)};
 }
 
-}  // namespace benzene::hvx
+}  // namespace benzene::vector

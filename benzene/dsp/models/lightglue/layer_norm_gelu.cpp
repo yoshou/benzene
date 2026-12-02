@@ -1,16 +1,17 @@
 #include "dsp/models/lightglue/layer_norm_gelu.h"
 
-#include "dsp/vector_math/functions.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/reductions.h"
 
 namespace benzene::models::lightglue {
 namespace {
 
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Vector;
+using vector::VectorPair;
 
-// Exact GELU as vector_math::gelu_erf, of 4 f32 vectors, in stages for layer_norm_gelu_lines' software pipeline:
+// Exact GELU as vector::gelu_erf, of 4 f32 vectors, in stages for layer_norm_gelu_lines' software pipeline:
 //   gelu_z, gelu_r   z = |x| / sqrt 2, r = 1 / (1 + 0.3275911 z)
-//   gelu_power       e = 2^(-z^2 log2 e) as vector_math::exp2_softmax
+//   gelu_power       e = 2^(-z^2 log2 e) as vector::exp2_softmax
 //   gelu_finish      Q / 2 = p e / 2 (p: Abramowitz-Stegun 7.1.26 in r), x (x < 0 ? Q / 2 : 1 - Q / 2)
 [[gnu::always_inline]] inline void gelu_z(const Vector<float> x[4], Vector<float> z[4]) {
 #pragma clang loop unroll(full)
@@ -21,7 +22,7 @@ using hvx::VectorPair;
     Vector<float> denominator[4];
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; k++) denominator[k] = z[k] * 0.3275911f + 1.0f;
-    vector_math::reciprocal_batch<4>(denominator, r);
+    vector::reciprocal_batch<4>(denominator, r);
 }
 
 // e = 2^y = 2^n p(y - n), y = -z^2 log2 e clamped at -26, n = trunc(y): 2^n added to the exponent bits
@@ -113,7 +114,7 @@ void layer_norm_gelu_lines(int pairs, const Vector<_Float16> * __restrict output
             sums[2 * line + 1] = sums[2 * line + 1] + (first.high() + second.high());
         }
     }
-    vector_math::sum_to_all_lanes_batch<2 * kLines>(sums);
+    vector::sum_to_all_lanes_batch<2 * kLines>(sums);
 #pragma clang loop unroll(full)
     for (int r = 0; r < 2 * kLines; r++) {
         means[r] = sums[r] * (1.0f / (64 * pairs));
@@ -132,10 +133,10 @@ void layer_norm_gelu_lines(int pairs, const Vector<_Float16> * __restrict output
             sums[2 * line + 1] = sums[2 * line + 1] + e0 * e0 + e1 * e1;
         }
     }
-    vector_math::sum_to_all_lanes_batch<2 * kLines>(sums);
+    vector::sum_to_all_lanes_batch<2 * kLines>(sums);
 #pragma clang loop unroll(full)
     for (int r = 0; r < 2 * kLines; r++) sums[r] = sums[r] * (1.0f / (64 * pairs)) + 1e-5f;
-    vector_math::precise_reciprocal_square_root_batch<2 * kLines>(sums);
+    vector::precise_reciprocal_square_root_batch<2 * kLines>(sums);
 
 #pragma clang loop unroll(full)
     for (int line = 0; line < kLines; line++) {

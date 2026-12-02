@@ -15,7 +15,7 @@ q = trunc(clamp(f32(f32(acc) m) + b, 0, 255.5)) or fp32 rows v = f32(f32(acc) S)
              quantized: q = trunc(clamp(f32(f32(v R) + Zq), 0, 255.5)),
              R = f32(1 / s), Zq = f32(z + 0.5); nine blocks (5x5 depthwise to codes with the ReLU, 1x1 to codes);
              the head (1x1) to fp32 rows; the updates in fp32: warp + head f32(1 / (4 w)) (a multiplication: the
-             device has no vector division), softplus as vector_math computes it (softplus_f32)
+             device has no vector division), softplus as the refiners compute it (softplus_f32)
 Every fp32 operation is rounded on its own (the device fuses no multiply and add).
 """
 
@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 
 from benzene.quantization import FORMATS, activation_quantizer, int8_weight_codes, rtn
-from benzene.vector_math import f32, softplus_f32
+from benzene.vector import f32, softplus_f32
 
 from .calibrate import load_cnn_stats
 from .network import ANCHOR, CHOLESKY_EPS, CORRELATION_RADIUS, IMAGENET_MEAN, IMAGENET_STD, REFINE_INIT, SCALES

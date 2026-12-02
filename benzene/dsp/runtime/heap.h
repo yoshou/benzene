@@ -31,6 +31,12 @@ bool allocate(HeapArray<T> & buffer, size_t count, size_t alignment = 128) {
     return static_cast<bool>(buffer);
 }
 
+// allocate_array for at least `bytes` bytes; false when out of memory.
+template <class T>
+bool allocate_bytes(HeapArray<T> & buffer, size_t bytes, size_t alignment = 128) {
+    return allocate(buffer, (bytes + sizeof(T) - 1) / sizeof(T), alignment);
+}
+
 // Room for one T (`bytes`, at least sizeof(T)) at an `alignment`-byte boundary (empty when out of memory). Not
 // initialized: a T with a constructor is placement-new'd into it.
 template <class T>

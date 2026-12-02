@@ -10,7 +10,7 @@
 // HVX_Vector).
 #define BENZENE_VECTOR_FUNCTION [[gnu::always_inline]] inline
 
-namespace benzene::hvx {
+namespace benzene::vector {
 
 constexpr int kVectorBytes = 128;
 
@@ -446,4 +446,4 @@ BENZENE_VECTOR_FUNCTION Vector<int8_t> round_to_int8_interleaved(Vector<_Float16
     return {Q6_Vb_vcvt_VhfVhf(first.bits, second.bits)};
 }
 
-}  // namespace benzene::hvx
+}  // namespace benzene::vector

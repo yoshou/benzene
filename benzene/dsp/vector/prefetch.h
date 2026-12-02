@@ -5,7 +5,7 @@
 
 #include <hexagon_protos.h>
 
-namespace benzene::hvx {
+namespace benzene::vector {
 
 // Asynchronous: a new l2fetch on the same thread replaces the one still running.
 inline void prefetch_to_l2(const void * address, uint32_t width, uint32_t stride, uint32_t rows) {
@@ -23,4 +23,4 @@ inline void prefetch_to_l1(const void * address) {
     Q6_dcfetch_A(const_cast<void *>(address));
 }
 
-}  // namespace benzene::hvx
+}  // namespace benzene::vector

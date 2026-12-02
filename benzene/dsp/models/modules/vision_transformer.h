@@ -8,7 +8,7 @@
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/vector_math/gelu_table.h"
+#include "dsp/vector/gelu_table.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::vision_transformer {
@@ -21,7 +21,7 @@ constexpr int kNarrowWidth = 768;  // the other width a Workspace may have: 12 h
 constexpr int kMaximumFrames = 64;
 constexpr int kMlpChunkTokens = 16384;  // run_mlp's most tokens per fc1 / fc2 pass
 
-// A W8A8 GEMM's weights: the stream (tiles/int8.h) and its column scales.
+// A W8A8 GEMM's weights: the stream (tile/int8.h) and its column scales.
 struct GemmWeights {
     const uint8_t * stream;
     const float * column_scales;
@@ -43,7 +43,7 @@ struct Workspace {
     int token_capacity;
     int row_capacity;
     runtime::HeapArray<float> x;  // the residual stream [tokens][width], frame-major
-    // normalize(): per 64-row block its 32 activation tiles (tiles/int8.h), and the rows' scales
+    // normalize(): per 64-row block its 32 activation tiles (tile/int8.h), and the rows' scales
     runtime::HeapArray<uint8_t> input_tiles;
     runtime::HeapArray<float> input_row_scales;
     // the attention's fp16 tiles: Q^T [head][32-row block][2], K [head][block][2], V^T [head][2][block]
@@ -162,7 +162,7 @@ struct MlpBuffers {
 // 4 kNarrowWidth).
 template <int kH, int kM>
 runtime::Status mlp(runtime::Session & session, const MlpBuffers & buffers, const MlpWeights & weights, float epsilon,
-                    vector_math::GeluForm form, int32_t * statistics);
+                    vector::GeluForm form, int32_t * statistics);
 
 // mlp<width, 4 width> (GELU erf) on the w->tokens rows of w->x through w's buffers.
 runtime::Status run_mlp(runtime::Session & session, Workspace * w, const MlpWeights & weights, float epsilon,

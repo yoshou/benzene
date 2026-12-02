@@ -4,12 +4,12 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/vector_math/functions.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/vector.h"
 
 namespace benzene::models::dpt_head {
 namespace {
@@ -19,9 +19,9 @@ namespace convolution_part = protocol::dpt_head::convolution_part;
 namespace dpt_stat = protocol::dpt_head::stat;
 namespace prediction_part = protocol::dpt_head::prediction_part;
 namespace conv = kernels::convolution_fp16;
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
 
 constexpr int kProjectChannels[4] = {256, 512, 1024, 1024};
 constexpr int kMaximumImageColumns = 4096;
@@ -39,14 +39,14 @@ struct NormJob {
     int first_row;
 };
 
-// LayerNorm (vector_math/layer_norm.h) of a row of kWidth fp16 values, in f32.
+// LayerNorm (tile/layer_norm.h) of a row of kWidth fp16 values, in f32.
 template <int kWidth>
 void normalize_token(void * context, int row, int) {
     const auto * job = static_cast<const NormJob *>(context);
-    const auto * x = hvx::vectors(job->source + static_cast<size_t>(job->first_row + row) * kWidth);
-    hvx::prefetch_to_l2(x + kWidth / 64, kWidth * 2, kWidth * 2, 1);
-    vector_math::layer_norm_f16_row<kWidth / 32>(x, hvx::vectors(job->destination + static_cast<size_t>(row) * kWidth),
-                                                 hvx::vectors(job->gamma), hvx::vectors(job->beta), 1e-5f);
+    const auto * x = vector::vectors(job->source + static_cast<size_t>(job->first_row + row) * kWidth);
+    vector::prefetch_to_l2(x + kWidth / 64, kWidth * 2, kWidth * 2, 1);
+    tile::layer_norm_f16_row<kWidth / 32>(x, vector::vectors(job->destination + static_cast<size_t>(row) * kWidth),
+                                          vector::vectors(job->gamma), vector::vectors(job->beta), 1e-5f);
 }
 
 struct ResampleJob {
@@ -75,14 +75,14 @@ void resample_row(void * context, int oy, int) {
     const float ly = fy - static_cast<float>(y0);
     const int vectors = job->channels / 64;
     if (job->accumulate) {  // the row's destination, read back (pixels as the box's rows: a row passes 64 KB)
-        hvx::prefetch_to_l2(job->destination + static_cast<size_t>(oy) * job->output_columns * job->channels,
-                            static_cast<uint32_t>(job->channels) * 2, static_cast<uint32_t>(job->channels) * 2,
-                            static_cast<uint32_t>(job->output_columns));
+        vector::prefetch_to_l2(job->destination + static_cast<size_t>(oy) * job->output_columns * job->channels,
+                               static_cast<uint32_t>(job->channels) * 2, static_cast<uint32_t>(job->channels) * 2,
+                               static_cast<uint32_t>(job->output_columns));
         // the source rows by the hardware prefetcher (a thread's next prefetch cancels a running one)
     } else {
-        hvx::prefetch_to_l2(job->source + static_cast<size_t>(y0) * job->input_columns * job->channels,
-                            static_cast<uint32_t>(job->input_columns) * job->channels * 2,
-                            static_cast<uint32_t>(y1 - y0) * job->input_columns * job->channels * 2, 2);
+        vector::prefetch_to_l2(job->source + static_cast<size_t>(y0) * job->input_columns * job->channels,
+                               static_cast<uint32_t>(job->input_columns) * job->channels * 2,
+                               static_cast<uint32_t>(y1 - y0) * job->input_columns * job->channels * 2, 2);
     }
 
     for (int ox = 0; ox < job->output_columns; ox++) {
@@ -95,15 +95,15 @@ void resample_row(void * context, int oy, int) {
         const Vector<float> w11 = Vector<float>::splat(ly * lx);
 
         const auto * a =
-            hvx::vectors(job->source + (static_cast<size_t>(y0) * job->input_columns + x0) * job->channels);
+            vector::vectors(job->source + (static_cast<size_t>(y0) * job->input_columns + x0) * job->channels);
         const auto * b =
-            hvx::vectors(job->source + (static_cast<size_t>(y0) * job->input_columns + x1) * job->channels);
+            vector::vectors(job->source + (static_cast<size_t>(y0) * job->input_columns + x1) * job->channels);
         const auto * c =
-            hvx::vectors(job->source + (static_cast<size_t>(y1) * job->input_columns + x0) * job->channels);
+            vector::vectors(job->source + (static_cast<size_t>(y1) * job->input_columns + x0) * job->channels);
         const auto * d =
-            hvx::vectors(job->source + (static_cast<size_t>(y1) * job->input_columns + x1) * job->channels);
+            vector::vectors(job->source + (static_cast<size_t>(y1) * job->input_columns + x1) * job->channels);
         auto * out =
-            hvx::vectors(job->destination + (static_cast<size_t>(oy) * job->output_columns + ox) * job->channels);
+            vector::vectors(job->destination + (static_cast<size_t>(oy) * job->output_columns + ox) * job->channels);
 
         for (int k = 0; k < vectors; k++) {
             const VectorPair<float> ea = to_float32(a[k]);
@@ -120,8 +120,8 @@ void resample_row(void * context, int oy, int) {
             if (job->column_positions) {
                 const float * table = k == 0 ? job->column_positions + static_cast<size_t>(ox) * 64
                                              : job->row_positions + static_cast<size_t>(oy) * 64;
-                low = low + hvx::vectors(table)[0];
-                high = high + hvx::vectors(table)[1];
+                low = low + vector::vectors(table)[0];
+                high = high + vector::vectors(table)[1];
             }
             out[k] = to_float16(low, high);
         }
@@ -235,10 +235,10 @@ runtime::Status allocate_workspace(Workspace * w, int patch_rows, int patch_colu
                 const float * column = columns + static_cast<size_t>(x) * C / 2;
                 const float * row = rows + static_cast<size_t>(y) * C / 2;
                 for (int c = 0; c < C / 2; c += 64) {
-                    hvx::store_unaligned(destination + c, to_float16(hvx::load_unaligned(column + c),
-                                                                     hvx::load_unaligned(column + c + 32)));
-                    hvx::store_unaligned(destination + C / 2 + c,
-                                         to_float16(hvx::load_unaligned(row + c), hvx::load_unaligned(row + c + 32)));
+                    vector::store_unaligned(destination + c, to_float16(vector::load_unaligned(column + c),
+                                                                        vector::load_unaligned(column + c + 32)));
+                    vector::store_unaligned(destination + C / 2 + c, to_float16(vector::load_unaligned(row + c),
+                                                                                vector::load_unaligned(row + c + 32)));
                 }
             }
         }
@@ -267,7 +267,7 @@ template <int kBytes = 4, int kCount = 32>
     } else {
 #pragma clang loop unroll(full)
         for (int k = 0; k < kCount / 2; k++) {
-            const VectorPair<float> pair = hvx::interleave_chunks<kBytes>(v[2 * k + 1], v[2 * k]);
+            const VectorPair<float> pair = vector::interleave_chunks<kBytes>(v[2 * k + 1], v[2 * k]);
             v[k] = pair.low() + pair.high();
         }
         return lane_sums<2 * kBytes, kCount / 2>(v);
@@ -284,21 +284,21 @@ void last_convolution(void * context, int item, int) {
     const Vector<float> magnitude_mask = Vector<float>::splat_bits(0x7fffffffu);
     const int first_pixel = item * 32;
     const int pixels = job->pixels - first_pixel < 32 ? job->pixels - first_pixel : 32;
-    const Vector<float> * hidden = hvx::vectors(job->hidden_rows + static_cast<size_t>(first_pixel) * 32);
-    hvx::prefetch_to_l2(hidden + 32, 4096, 4096, 1);
+    const Vector<float> * hidden = vector::vectors(job->hidden_rows + static_cast<size_t>(first_pixel) * 32);
+    vector::prefetch_to_l2(hidden + 32, 4096, 4096, 1);
 
     Vector<float> results[4];
     for (int o = 0; o < job->channels; o++) {
-        const Vector<float> weights = hvx::load(job->weights + o * 32);
+        const Vector<float> weights = vector::load(job->weights + o * 32);
         Vector<float> products[32];
 #pragma clang loop unroll(full)
         for (int p = 0; p < 32; p++) products[p] = hidden[p < pixels ? p : 0] * weights;
         Vector<float> y = lane_sums(products) + job->bias[o];
         if (o == job->channels - 1 || job->channels == 2) {  // confidence: 1 + exp; depth: exp
-            const Vector<float> e = vector_math::exp2(y * log2e);
+            const Vector<float> e = vector::exp2(y * log2e);
             y = o == job->channels - 1 ? e + one : e;
         } else {  // points: inv_log = sign(y) (exp |y| - 1)
-            const Vector<float> e = vector_math::exp2((y & magnitude_mask) * log2e) - one;
+            const Vector<float> e = vector::exp2((y & magnitude_mask) * log2e) - one;
             y = e | (y & sign_bit);
         }
         results[o] = y;
@@ -306,23 +306,23 @@ void last_convolution(void * context, int item, int) {
 
     float * out = job->out + static_cast<size_t>(first_pixel) * job->channels;
     if (pixels == 32) {  // the channels interleaved per pixel
-        const VectorPair<float> low = hvx::interleave(results[1], results[0]);
+        const VectorPair<float> low = vector::interleave(results[1], results[0]);
         if (job->channels == 2) {
-            hvx::store_unaligned(out, low.low());
-            hvx::store_unaligned(out + 32, low.high());
+            vector::store_unaligned(out, low.low());
+            vector::store_unaligned(out + 32, low.high());
             return;
         }
-        const VectorPair<float> high = hvx::interleave(results[3], results[2]);
-        const VectorPair<float> first = hvx::interleave_chunks<8>(high.low(), low.low());
-        const VectorPair<float> second = hvx::interleave_chunks<8>(high.high(), low.high());
-        hvx::store_unaligned(out, first.low());
-        hvx::store_unaligned(out + 32, first.high());
-        hvx::store_unaligned(out + 64, second.low());
-        hvx::store_unaligned(out + 96, second.high());
+        const VectorPair<float> high = vector::interleave(results[3], results[2]);
+        const VectorPair<float> first = vector::interleave_chunks<8>(high.low(), low.low());
+        const VectorPair<float> second = vector::interleave_chunks<8>(high.high(), low.high());
+        vector::store_unaligned(out, first.low());
+        vector::store_unaligned(out + 32, first.high());
+        vector::store_unaligned(out + 64, second.low());
+        vector::store_unaligned(out + 96, second.high());
         return;
     }
     alignas(128) float values[4][32];
-    for (int o = 0; o < job->channels; o++) hvx::store(values[o], results[o]);
+    for (int o = 0; o < job->channels; o++) vector::store(values[o], results[o]);
     for (int p = 0; p < pixels; p++) {
         for (int o = 0; o < job->channels; o++) out[p * job->channels + o] = values[o][p];
     }

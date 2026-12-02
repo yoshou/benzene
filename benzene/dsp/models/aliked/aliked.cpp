@@ -12,12 +12,6 @@
 #include <hexagon_protos.h>
 #include <hexagon_types.h>
 
-#include "dsp/hvx/dot_products.h"
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/scalar_math.h"
-#include "dsp/hvx/transpose.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/models/feature_slots.h"
 #include "dsp/models/layer_weights.h"
@@ -28,8 +22,16 @@
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/scalar/round.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/vector_math/functions.h"
+#include "dsp/vector/dot_products.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/quantization.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/transpose.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::aliked {
@@ -38,14 +40,14 @@ namespace {
 namespace tensor = protocol::aliked::tensor;
 namespace stat = protocol::aliked::stat;
 namespace convolution_int8 = kernels::convolution_int8;
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
-using SeluVectors = vector_math::SeluConstants;
+using convolution_int8::allocate_with_slack;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
+using SeluVectors = vector::SeluConstants;
 
 constexpr int kMaximumWidth = 2048;
 constexpr int kMaximumDescriptorHeight = 4096;
-constexpr size_t kSlack = 64 * 1024;  // past every buffer: kernels read and write whole groups, gather past a row's end
 constexpr size_t kDeformableLaneTableBytes = 96 * 128;
 constexpr size_t kDeformableTableBytes = 32 * 96 * 4;
 constexpr int kDescriptorScratchVectors = 64 * 4;
@@ -56,7 +58,7 @@ constexpr int kSortSlices = 4;
 // - the SELU constants [16 channels][convolution_int8::kSeluConstantCount].
 struct Block1Conv1Tensor {
     static constexpr int kChannels = 16;
-    static constexpr size_t kWeightBytes = hvx::round_up<size_t>(kChannels * 9 * 4, hvx::kVectorBytes);
+    static constexpr size_t kWeightBytes = scalar::round_up<size_t>(kChannels * 9 * 4, vector::kVectorBytes);
     const int32_t * weights;
     const float * constants;
     explicit Block1Conv1Tensor(const uint8_t * tensor)
@@ -80,10 +82,11 @@ struct ScoreHeadTensor {
     ScoreHeadTensor(const uint8_t * tensor, int output_channels, int input_groups)
         : weights(reinterpret_cast<const int32_t *>(tensor)),
           corrections(reinterpret_cast<const int32_t *>(tensor + weight_bytes(output_channels, input_groups))),
-          constants(reinterpret_cast<const float *>(tensor + weight_bytes(output_channels, input_groups) +
-                                                    hvx::round_up<size_t>(output_channels * 4, hvx::kVectorBytes))) {}
+          constants(
+              reinterpret_cast<const float *>(tensor + weight_bytes(output_channels, input_groups) +
+                                              scalar::round_up<size_t>(output_channels * 4, vector::kVectorBytes))) {}
     static constexpr size_t weight_bytes(int output_channels, int input_groups) {
-        return hvx::round_up<size_t>(output_channels * 9 * input_groups * 4, hvx::kVectorBytes);
+        return scalar::round_up<size_t>(output_channels * 9 * input_groups * 4, vector::kVectorBytes);
     }
 };
 
@@ -163,7 +166,7 @@ inline SeluVectors splat_selu_constants(const float * constants) {
 }
 
 inline SeluVectors lane_selu_constants(const float * vectors) {
-    const auto lanes = [&](int k) { return hvx::load_unaligned(vectors + 32 * k); };
+    const auto lanes = [&](int k) { return vector::load_unaligned(vectors + 32 * k); };
     SeluVectors c;
     c.positive_scale = lanes(0);
     c.positive_offset = lanes(1);
@@ -175,13 +178,13 @@ inline SeluVectors lane_selu_constants(const float * vectors) {
 }
 
 inline Vector<int32_t> selu_codes(Vector<int32_t> accumulators, const SeluVectors & constants) {
-    const Vector<float> y = vector_math::selu_requantize(to_float(accumulators), constants);
+    const Vector<float> y = vector::selu_requantize(to_float(accumulators), constants);
     return truncate_to_int32(y);
 }
 
 // For fp32 pre-activations: the constants of S = 1, B = 0.
 inline Vector<int32_t> selu_codes_of_values(Vector<float> values, const SeluVectors & constants) {
-    return truncate_to_int32(vector_math::selu_requantize(values, constants));
+    return truncate_to_int32(vector::selu_requantize(values, constants));
 }
 
 // bytes [32 k, 32 k + 32) = vector k's lanes, saturated to 0 .. 255.
@@ -239,7 +242,7 @@ void block1_conv1_row(void * context, int y, int) {
     for (int x0 = 0; x0 < a.width; x0 += 128) {
         VectorPair<uint16_t> taps[9];
         for (int dy = 0; dy < 3; dy++) {
-            const auto * row = hvx::vectors(rows[dy] + x0);
+            const auto * row = vector::vectors(rows[dy] + x0);
             const Vector<uint8_t> current = row[0];
             taps[3 * dy] = widen(slide_up(current, row[-1], 1));
             taps[3 * dy + 1] = widen(current);
@@ -279,7 +282,7 @@ void block1_conv1_row(void * context, int y, int) {
             interleave_pixel_words(even_words, even_pixels);
             interleave_pixel_words(odd_words, odd_pixels);
 
-            auto * destination = hvx::vectors(output_row + static_cast<size_t>(first_pixel) * 32);
+            auto * destination = vector::vectors(output_row + static_cast<size_t>(first_pixel) * 32);
             for (int k = 0; k < 4; k++) {
                 const VectorPair<uint8_t> pixels = interleave_chunks<16>(odd_pixels[k], even_pixels[k]);
                 for (int part = 0; part < 2; part++) {
@@ -334,9 +337,9 @@ inline Vector<int32_t> low_lanes_as_words(Vector<int16_t> halfwords) {
 }
 
 inline VectorPair<int16_t> row_sum(const uint8_t * first, size_t row_bytes, int rows) {
-    VectorPair<int16_t> sum = reinterpret<int16_t>(widen(hvx::load(first)));
+    VectorPair<int16_t> sum = reinterpret<int16_t>(widen(vector::load(first)));
     for (int r = 1; r < rows; r++) {
-        const VectorPair<int16_t> next = reinterpret<int16_t>(widen(hvx::load(first + r * row_bytes)));
+        const VectorPair<int16_t> next = reinterpret<int16_t>(widen(vector::load(first + r * row_bytes)));
         sum = make_pair(sum.high() + next.high(), sum.low() + next.low());
     }
     return sum;
@@ -390,13 +393,13 @@ void pool_row(void * context, int y, int) {
     const int output_width = a->width / a->window;
     const size_t row_bytes = static_cast<size_t>(a->width) * a->channels;
     const uint8_t * rows = a->input + static_cast<size_t>(y) * a->window * row_bytes;
-    const Vector<float> k0 = hvx::load_unaligned(a->multipliers);
-    const Vector<float> z0 = hvx::load_unaligned(a->offsets);
+    const Vector<float> k0 = vector::load_unaligned(a->multipliers);
+    const Vector<float> z0 = vector::load_unaligned(a->offsets);
 
     // 64 channels: the row is assembled in an aligned buffer, as rows of odd output widths are not 128-byte aligned.
     if (a->channels == 64) {
-        const Vector<float> k1 = hvx::load_unaligned(a->multipliers + 32);
-        const Vector<float> z1 = hvx::load_unaligned(a->offsets + 32);
+        const Vector<float> k1 = vector::load_unaligned(a->multipliers + 32);
+        const Vector<float> z1 = vector::load_unaligned(a->offsets + 32);
         alignas(128) uint8_t row_codes[kMaximumPooledWidth * 64 + 128];
 
         for (int x = 0; x < output_width; x += 2) {
@@ -474,7 +477,7 @@ void dequantize_pixels(void * context, int item, int) {
     const int first = kDequantizeItemPixels * item;
 
     for (int p = first; p < first + kDequantizeItemPixels && p <= pixels; p++) {
-        auto * out = hvx::vectors(a.dequantized + static_cast<size_t>(p) * a.channels);
+        auto * out = vector::vectors(a.dequantized + static_cast<size_t>(p) * a.channels);
         if (p == pixels) {
             for (int chunk = 0; chunk < chunks; chunk++) out[chunk] = Vector<float>::zero();
             continue;
@@ -482,7 +485,7 @@ void dequantize_pixels(void * context, int item, int) {
 
         const uint8_t * codes = a.input + static_cast<size_t>(p) * a.channels;
         for (int chunk = 0; chunk < chunks; chunk++) {
-            const VectorPair<uint16_t> halfwords = widen(hvx::load_unaligned(codes + 32 * chunk));
+            const VectorPair<uint16_t> halfwords = widen(vector::load_unaligned(codes + 32 * chunk));
             const Vector<int32_t> words = reinterpret<int32_t>(widen(halfwords.low()).low());
             out[chunk] = to_float(words - job->zero_codes[chunk]);
         }
@@ -499,7 +502,7 @@ struct TapTable {
 void position_table(const DeformableArguments & a, const float * offsets, HVX_Vector rows, HVX_Vector columns,
                     TapTable * table) {
     Vector<uint32_t> offset_columns[32];
-    hvx::transpose_words_32x32_in_registers(offsets, 128, offset_columns, offset_columns + 16);
+    vector::transpose_words_32x32_in_registers(offsets, 128, offset_columns, offset_columns + 16);
 
     const float limit = static_cast<float>(a.height > a.width ? a.height : a.width) / 4.0f;
     const Vector<float> upper = Vector<float>::splat(limit);
@@ -604,7 +607,7 @@ template <int Chunks, int ResidualChunks>
     for (int index = 9 * Chunks; index < 4 * kVectors; index++) {
         const int chunk = index - 9 * Chunks;
         if (chunk < ResidualChunks) {
-            const VectorPair<uint16_t> halfwords = widen(hvx::load_unaligned(residual + 32 * chunk));
+            const VectorPair<uint16_t> halfwords = widen(vector::load_unaligned(residual + 32 * chunk));
             codes[index] = reinterpret<int32_t>(widen(halfwords.low()).low());
         } else {
             codes[index] = Vector<int32_t>::zero();
@@ -638,13 +641,13 @@ void item_positions(void * context, int item, int thread) {
     }
 
     auto * lanes = reinterpret_cast<TapTable *>(a.tables + static_cast<size_t>(thread) * kDeformableLaneTableBytes);
-    position_table(a, a.offsets + static_cast<size_t>(first) * 32, hvx::load(lane_rows).bits,
-                   hvx::load(lane_columns).bits, lanes);
+    position_table(a, a.offsets + static_cast<size_t>(first) * 32, vector::load(lane_rows).bits,
+                   vector::load(lane_columns).bits, lanes);
 
     auto * rows = reinterpret_cast<Vector<uint32_t> *>(item_table(a, item));
     for (int block = 0; block < kPixelRowWords / 32; block++) {
         Vector<uint32_t> columns[32];
-        hvx::transpose_words_32x32_in_registers(lanes + 4 * block, 128, columns, columns + 16);
+        vector::transpose_words_32x32_in_registers(lanes + 4 * block, 128, columns, columns + 16);
         for (int pixel = 0; pixel < 32; pixel++) rows[pixel * (kPixelRowWords / 32) + block] = columns[pixel];
     }
 }
@@ -664,12 +667,12 @@ void sample_pixel_columns(void * context, int item, int) {
     for (int p = first; p < end; p++) {
         const uint8_t * row = table + static_cast<size_t>(p - first) * kPixelRowWords * 4;
         for (int line = 0; line < kPixelRowWords * 4; line += 32) {
-            hvx::prefetch_to_l1(row + kPixelRowWords * 4 + line);
+            vector::prefetch_to_l1(row + kPixelRowWords * 4 + line);
         }
         sample_pixel<Chunks, ResidualChunks>(reinterpret_cast<const float *>(row),
-                                             reinterpret_cast<const int32_t *>(row), hvx::vectors(a.dequantized),
+                                             reinterpret_cast<const int32_t *>(row), vector::vectors(a.dequantized),
                                              rounding, a.residual + static_cast<size_t>(p) * (32 * ResidualChunks),
-                                             hvx::vectors(a.columns + static_cast<size_t>(p) * a.column_stride));
+                                             vector::vectors(a.columns + static_cast<size_t>(p) * a.column_stride));
     }
 }
 
@@ -698,8 +701,8 @@ runtime::Status run_deformable_sampling(runtime::Session & session, const Deform
             zero_codes[lane] = static_cast<int32_t>(z);
             rounding[lane] = z + 0.5f;
         }
-        job.zero_codes[chunk] = hvx::load(zero_codes);
-        job.rounding[chunk] = hvx::load(rounding);
+        job.zero_codes[chunk] = vector::load(zero_codes);
+        job.rounding[chunk] = vector::load(rounding);
     }
 
     const int pixels = arguments.height * arguments.width;
@@ -754,10 +757,10 @@ struct ScoreHeadArguments {
 
 // 32 bytes of each of four sources at bytes [32 j, 32 j + 32) of one vector.
 inline Vector<float> gather_four_pixels(const float * a, const float * b, const float * c, const float * d) {
-    const Vector<float> v0 = hvx::load_unaligned(a);
-    const Vector<float> v1 = rotate_right_bytes(hvx::load_unaligned(b), 96);
-    const Vector<float> v2 = rotate_right_bytes(hvx::load_unaligned(c), 64);
-    const Vector<float> v3 = rotate_right_bytes(hvx::load_unaligned(d), 32);
+    const Vector<float> v0 = vector::load_unaligned(a);
+    const Vector<float> v1 = rotate_right_bytes(vector::load_unaligned(b), 96);
+    const Vector<float> v2 = rotate_right_bytes(vector::load_unaligned(c), 64);
+    const Vector<float> v3 = rotate_right_bytes(vector::load_unaligned(d), 32);
     const Vector<float> low = select(Mask::first_bytes(32), v0, v1);
     const Vector<float> high = select(Mask::first_bytes(96), v2, v3);
     return select(Mask::first_bytes(64), low, high);
@@ -798,26 +801,26 @@ inline int ring(int row) {
 }
 
 void fill_pad_row(uint8_t * row, int width, Vector<uint8_t> pad) {
-    auto * words = hvx::vectors(row);
+    auto * words = vector::vectors(row);
     for (int v = 0; v < (width + 2 * kPadPixels) / 32; v++) words[v] = pad;
 }
 
 const Vector<float> * horizontal_row(const ScoreJob * job, ThreadRows & thread, int k, int r) {
     float * row = thread.horizontal[k][r & 1];
-    if (thread.horizontal_source[k][r & 1] == r) return hvx::vectors(row);
+    if (thread.horizontal_source[k][r & 1] == r) return vector::vectors(row);
 
     thread.horizontal_source[k][r & 1] = r;
     const uint64_t start = HAP_perf_get_time_us();
     const ScoreHeadArguments & a = *job->arguments;
     const int source_width = a.width / kFactors[k];
     const float * source = a.parts[k] + static_cast<size_t>(r) * source_width * 8;
-    auto * staging = hvx::vectors(thread.staging);
-    for (int v = 0; v < (source_width * 32 + 127) / 128; v++) staging[v] = hvx::load_unaligned(source + 32 * v);
+    auto * staging = vector::vectors(thread.staging);
+    for (int v = 0; v < (source_width * 32 + 127) / 128; v++) staging[v] = vector::load_unaligned(source + 32 * v);
 
     const UpsampleTaps & taps = a.column_taps[k];
     const Vector<float> * weights = job->weight_lanes[k];
     const float * pixels = thread.staging;
-    auto * out = hvx::vectors(row);
+    auto * out = vector::vectors(row);
     for (int x = 0; x < a.width; x += 4) {
         const Vector<float> first = gather_four_pixels(pixels + 8 * taps.first[x], pixels + 8 * taps.first[x + 1],
                                                        pixels + 8 * taps.first[x + 2], pixels + 8 * taps.first[x + 3]);
@@ -833,7 +836,7 @@ const Vector<float> * horizontal_row(const ScoreJob * job, ThreadRows & thread, 
 void score1_row(const ScoreJob * job, ThreadRows & thread, int y, uint8_t * plane0, uint8_t * plane1) {
     const ScoreHeadArguments & a = *job->arguments;
     const int W = a.width;
-    const auto * u1 = hvx::vectors(a.parts[0] + static_cast<size_t>(y) * W * 8);
+    const auto * u1 = vector::vectors(a.parts[0] + static_cast<size_t>(y) * W * 8);
     const Vector<float> * h[3][2];
     Vector<float> m[3][2];
     for (int k = 1; k <= 3; k++) {
@@ -844,8 +847,8 @@ void score1_row(const ScoreJob * job, ThreadRows & thread, int y, uint8_t * plan
         m[k - 1][1] = Vector<float>::splat(taps.second_weight[y]);
     }
 
-    auto * out0 = hvx::vectors(plane0 + kPadPixels * 4);
-    auto * out1 = hvx::vectors(plane1 + kPadPixels * 4);
+    auto * out0 = vector::vectors(plane0 + kPadPixels * 4);
+    auto * out1 = vector::vectors(plane1 + kPadPixels * 4);
     const SeluVectors constants = job->score1;
     const auto sixteen_pixels = [&](int index) {
         Vector<int32_t> codes[4];
@@ -890,7 +893,7 @@ inline void layer_sums(const ScoreHeadTensor & layer, const uint8_t * const rows
     for (int dy = 0; dy < 3; dy++) {
 #pragma clang loop unroll(full)
         for (int plane = 0; plane < Planes; plane++) {
-            const auto * words = hvx::vectors(rows[dy][plane] + static_cast<size_t>(kPadPixels + x) * 4);
+            const auto * words = vector::vectors(rows[dy][plane] + static_cast<size_t>(kPadPixels + x) * 4);
             Vector<uint8_t> loaded[Groups + 2];
 #pragma clang loop unroll(full)
             for (int g = 0; g < Groups + 2; g++) loaded[g] = words[g - 1];
@@ -941,7 +944,7 @@ inline void hidden_step(const ScoreJob * job, int index, const uint8_t * const r
 
 template <int Planes>
 void hidden_row(const ScoreJob * job, int index, const uint8_t * const rows[3][2], uint8_t * output) {
-    auto * out = hvx::vectors(output + kPadPixels * 4);
+    auto * out = vector::vectors(output + kPadPixels * 4);
     const int width = job->arguments->width;
     int x = 0;
     for (; x + 32 * kLayerGroups <= width; x += 32 * kLayerGroups)
@@ -962,8 +965,8 @@ inline void score_step(const ScoreJob * job, const uint8_t * const rows[3][2], i
 #pragma clang loop unroll(full)
     for (int g = 0; g < Groups; g++) {
         const Vector<float> logit = to_float(sums[0][g]) * scale + bias;
-        const Vector<float> exponential = vector_math::exp2(logit * minus_log2e);
-        store(output + x + 32 * g, vector_math::reciprocal(one + exponential));
+        const Vector<float> exponential = vector::exp2(logit * minus_log2e);
+        store(output + x + 32 * g, vector::reciprocal(one + exponential));
     }
 }
 
@@ -1062,7 +1065,7 @@ void score_band(void * context, int band, int thread) {
 Vector<uint8_t> pad_words(const float * zero_points) {
     alignas(128) uint8_t bytes[128];
     for (int i = 0; i < 128; i++) bytes[i] = static_cast<uint8_t>(zero_points[i % 4]);
-    return hvx::load(bytes);
+    return vector::load(bytes);
 }
 
 size_t score_head_vtcm_bytes(int width) {
@@ -1102,7 +1105,7 @@ runtime::Status run_score_head(runtime::Session & session, const ScoreHeadArgume
     for (int k = 1; k < 4; k++) {
         auto * lanes =
             reinterpret_cast<Vector<float> *>(arguments.vtcm + static_cast<size_t>(k - 1) * arguments.width * 64);
-        const auto * source = hvx::vectors(arguments.column_weight_lanes[k]);
+        const auto * source = vector::vectors(arguments.column_weight_lanes[k]);
         for (int v = 0; v < arguments.width / 2; v++) lanes[v] = source[v];
         job.weight_lanes[k] = lanes;
     }
@@ -1176,8 +1179,8 @@ inline Vector<float> next_lanes(Vector<float> current, Vector<float> next, int l
 
 // The max pools pad with zeros: max_pool2d's -inf padding, as the scores and masks are >= 0.
 void horizontal_max_row(const float * input, float * output, int width) {
-    const auto * row = hvx::vectors(input);
-    auto * out = hvx::vectors(output);
+    const auto * row = vector::vectors(input);
+    auto * out = vector::vectors(output);
     const int vectors = width / 32;
     const Vector<float> zero = Vector<float>::zero();
 
@@ -1196,7 +1199,7 @@ inline Vector<float> vertical_max(const float * map, int width, int height, int 
     Vector<float> m = Vector<float>::zero();
     for (int dy = -kRadius; dy <= kRadius; dy++) {
         if (y + dy < 0 || y + dy >= height) continue;
-        m = max(m, hvx::vectors(map + static_cast<size_t>(y + dy) * width)[v]);
+        m = max(m, vector::vectors(map + static_cast<size_t>(y + dy) * width)[v]);
     }
     return m;
 }
@@ -1217,10 +1220,10 @@ void row_pass(void * context, int y, int) {
     const DetectionArguments & a = *pass->a;
     const int W = a.width;
     const size_t offset = static_cast<size_t>(y) * W;
-    const auto * scores = hvx::vectors(a.nms_scores + offset);
-    auto * mask = hvx::vectors(a.maps[1] + offset);
-    auto * suppressed = hvx::vectors(a.maps[2] + offset);
-    auto * supp = hvx::vectors(a.maps[3] + offset);
+    const auto * scores = vector::vectors(a.nms_scores + offset);
+    auto * mask = vector::vectors(a.maps[1] + offset);
+    auto * suppressed = vector::vectors(a.maps[2] + offset);
+    auto * supp = vector::vectors(a.maps[3] + offset);
     const Vector<float> one = Vector<float>::splat(1.0f);
     const Vector<float> zero = Vector<float>::zero();
 
@@ -1279,7 +1282,7 @@ void collect_candidates(void * job_pointer, int band) {
     float * scores = a.candidate_scores + static_cast<size_t>(band) * job->capacity;
     int32_t * positions = a.candidate_positions + static_cast<size_t>(band) * job->capacity;
     const Vector<float> threshold = Vector<float>::splat(job->threshold);
-    const Vector<uint32_t> lane_bits = hvx::load(hvx::kWordLaneBits.bits);
+    const Vector<uint32_t> lane_bits = vector::load(vector::kWordLaneBits.bits);
     const Vector<float> one = Vector<float>::splat(1.0f);
     int count = 0;
     alignas(128) uint32_t reduced[32];
@@ -1288,13 +1291,13 @@ void collect_candidates(void * job_pointer, int band) {
         if (y < kRadius || y >= H - kRadius) continue;
 
         const float * score_row = a.nms_scores + static_cast<size_t>(y) * W;
-        const auto * scores_v = hvx::vectors(score_row);
-        const auto * mask = hvx::vectors(a.maps[1] + static_cast<size_t>(y) * W);
+        const auto * scores_v = vector::vectors(score_row);
+        const auto * mask = vector::vectors(a.maps[1] + static_cast<size_t>(y) * W);
         for (int v = 0; v < W / 32; v++) {
             const Mask candidate =
                 (reinterpret<int32_t>(mask[v]) == reinterpret<int32_t>(one)) & (scores_v[v] > threshold);
             Vector<uint32_t> bits = select(candidate, lane_bits, Vector<uint32_t>::zero());
-            bits = vector_math::or_to_all_lanes(bits);
+            bits = vector::or_to_all_lanes(bits);
             store(reduced, bits);
             for (uint32_t m = reduced[0]; m != 0; m &= m - 1) {
                 const int x = 32 * v + static_cast<int>(Q6_R_ct0_R(m));
@@ -1370,8 +1373,8 @@ void refine_keypoints(void * context, int item, int) {
         float maximum = window[0];
         for (int t = 1; t < 25; t++) maximum = window[t] > maximum ? window[t] : maximum;
         for (int t = 25; t < 32; t++) window[t] = maximum;
-        const Vector<float> exponents = (hvx::load(window) - maximum) * kSoftArgmaxScale;
-        store(window, vector_math::exp2(exponents));
+        const Vector<float> exponents = (vector::load(window) - maximum) * kSoftArgmaxScale;
+        store(window, vector::exp2(exponents));
 
         float total = 0.0f;
         float sum_x = 0.0f;
@@ -1508,16 +1511,16 @@ struct alignas(8) DescriptorArguments {
     uint8_t * samples;
     uint8_t * features;
     float * descriptors_f32;
-    _Float16 * descriptors;        // output: [count][128], normalized
-    hvx::Vector<float> * scratch;  // per thread kDescriptorScratchVectors
-    float * small_maps;            // workspace: [(h / 8)(w / 8) + (h / 32)(w / 32)][32] fp32
-    SamplePosition * positions;    // workspace: [16 capacity]
-    int * sample_order;            // workspace: [16 capacity]
-    int * row_counts;              // workspace: [kSortSlices][kMaximumDescriptorHeight + 2]
+    _Float16 * descriptors;           // output: [count][128], normalized
+    vector::Vector<float> * scratch;  // per thread kDescriptorScratchVectors
+    float * small_maps;               // workspace: [(h / 8)(w / 8) + (h / 32)(w / 32)][32] fp32
+    SamplePosition * positions;       // workspace: [16 capacity]
+    int * sample_order;               // workspace: [16 capacity]
+    int * row_counts;                 // workspace: [kSortSlices][kMaximumDescriptorHeight + 2]
 };
 
 inline Vector<int32_t> codes_as_words(const uint8_t * codes) {
-    const VectorPair<uint16_t> halfwords = widen(hvx::load_unaligned(codes));
+    const VectorPair<uint16_t> halfwords = widen(vector::load_unaligned(codes));
     return reinterpret<int32_t>(widen(halfwords.low()).low());
 }
 
@@ -1538,7 +1541,7 @@ struct ValueMap {
     const float * values;
     int width;
     Vector<float> at(int row, int column) const {
-        return hvx::load(values + (static_cast<size_t>(row) * width + column) * 32);
+        return vector::load(values + (static_cast<size_t>(row) * width + column) * 32);
     }
 };
 
@@ -1677,7 +1680,7 @@ inline Vector<float> squares_tree(const Vector<float> v[4]) {
     Vector<float> lanes = v[0] * v[0] + v[1] * v[1];
     lanes = lanes + v[2] * v[2];
     lanes = lanes + v[3] * v[3];
-    return vector_math::sum_to_all_lanes(lanes);
+    return vector::sum_to_all_lanes(lanes);
 }
 
 // Normalizes `count` (<= 32) vectors of 128 lanes (vectors[4 i .. 4 i + 3]) in place, as device_model.normalized.
@@ -1689,7 +1692,7 @@ void normalize_batch(Vector<float> * vectors, int count) {
     }
     if (count < 32) sums = slide_down(Vector<float>::zero(), sums, 4 * (32 - count));  // lane i: vector i
 
-    const Vector<float> reciprocal = vector_math::l2_normalization_scale(sums);
+    const Vector<float> reciprocal = vector::l2_normalization_scale(sums);
     alignas(128) float scales[32];
     store(scales, reciprocal);
 
@@ -1702,8 +1705,8 @@ void normalize_batch(Vector<float> * vectors, int count) {
 inline Vector<uint8_t> quantize(const Vector<float> v[4], const float * r, const float * z) {
     Vector<int32_t> codes[4];
     for (int k = 0; k < 4; k++) {
-        const Vector<float> rk = hvx::load_unaligned(r + 32 * k);
-        const Vector<float> zk = hvx::load_unaligned(z + 32 * k);
+        const Vector<float> rk = vector::load_unaligned(r + 32 * k);
+        const Vector<float> zk = vector::load_unaligned(z + 32 * k);
         codes[k] = truncate_to_int32(v[k] * rk + zk);
     }
     return pack_codes(codes[0], codes[1], codes[2], codes[3]);
@@ -1729,8 +1732,8 @@ inline Vector<float> * thread_scratch(const DescriptorArguments & a, int thread)
 CodeMap code_map(const DescriptorArguments & a, int part) {
     constexpr int kDownsampling[4] = {1, 2, 8, 32};
     return {a.aggregations[part], a.width / kDownsampling[part],
-            hvx::load_unaligned(a.constants->aggregation_zero[part]),
-            hvx::load_unaligned(a.constants->aggregation_scale[part])};
+            vector::load_unaligned(a.constants->aggregation_zero[part]),
+            vector::load_unaligned(a.constants->aggregation_scale[part])};
 }
 
 void dequantize_small_maps(void * context, int item, int) {
@@ -1741,7 +1744,7 @@ void dequantize_small_maps(void * context, int item, int) {
     const CodeMap codes = code_map(a, agg3 ? 2 : 3);
     const ValueMap & values = agg3 ? f->maps.agg3 : f->maps.agg4;
     const int row = agg3 ? item : item - agg3_rows;
-    auto * out = hvx::vectors(const_cast<float *>(values.values) + static_cast<size_t>(row) * values.width * 32);
+    auto * out = vector::vectors(const_cast<float *>(values.values) + static_cast<size_t>(row) * values.width * 32);
     for (int x = 0; x < values.width; x++) out[x] = codes.at(row, x);
 }
 
@@ -1764,7 +1767,7 @@ void patch_codes(void * context, int item, int thread) {
         for (int row = 0; row < 3; row++) feature_block<1, 3>(maps, corner_y + row, corner_x, window + 12 * row);
         normalize_batch(window, 9);
 
-        auto * row = hvx::vectors(a.patches + static_cast<size_t>(n) * kPatchBytes);
+        auto * row = vector::vectors(a.patches + static_cast<size_t>(n) * kPatchBytes);
         for (int tap = 0; tap < 9; tap++)
             row[tap] = quantize(window + 4 * tap, a.constants->patch_r, a.constants->patch_z);
     }
@@ -1865,7 +1868,7 @@ inline void prefetch_rows_after(const uint8_t * codes, int width, int previous, 
     const int first = previous + 1 > bottom - 3 ? previous + 1 : bottom - 3;
     if (first > bottom) return;
     const uint32_t row_bytes = static_cast<uint32_t>(width) * 32;
-    hvx::prefetch_to_l2(codes + first * row_bytes, row_bytes / 4, row_bytes / 4, 4 * (bottom - first + 1));
+    vector::prefetch_to_l2(codes + first * row_bytes, row_bytes / 4, row_bytes / 4, 4 * (bottom - first + 1));
 }
 
 void prefetch_new_rows(const DescriptorArguments & a, const FeatureMaps & maps, int item) {
@@ -1919,7 +1922,7 @@ void sample_codes(void * context, int item, int thread) {
             }
         }
 
-        hvx::vector_at<uint8_t>(a.samples + static_cast<size_t>(index) * 128) =
+        vector::vector_at<uint8_t>(a.samples + static_cast<size_t>(index) * 128) =
             quantize(value, a.constants->samples_r, a.constants->samples_z);
     }
 }
@@ -1932,7 +1935,7 @@ void normalize_descriptors(void * context, int item, int thread) {
     Vector<float> * v = thread_scratch(a, thread);
 
     for (int i = 0; i < count; i++) {
-        const auto * row = hvx::vectors(a.descriptors_f32 + static_cast<size_t>(first + i) * 128);
+        const auto * row = vector::vectors(a.descriptors_f32 + static_cast<size_t>(first + i) * 128);
         for (int k = 0; k < 4; k++) v[4 * i + k] = row[k];
     }
     normalize_batch(v, count);
@@ -1973,7 +1976,7 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRo
         alignas(128) uint8_t bytes[128] = {};
         if (a.padding != nullptr)
             memcpy(bytes, a.padding + 128 * g, kChannels - 128 * g < 128 ? kChannels - 128 * g : 128);
-        return hvx::load<uint8_t>(bytes);
+        return vector::load<uint8_t>(bytes);
     }
     static const uint8_t * stream(const Arguments & a) { return a.weights; }
     static const float * selu(const Arguments & a) { return a.selu; }
@@ -1989,7 +1992,7 @@ template <class L>
 runtime::Status selu_codes(runtime::Session & session, const uint8_t * input, int height, int width,
                            const uint8_t * weights, const uint8_t * aux, uint8_t * output, int output_channels) {
     const size_t constants =
-        hvx::round_up<size_t>(static_cast<size_t>(convolution_int8::kSeluConstantCount) * L::kColumns * 4, 128);
+        scalar::round_up<size_t>(static_cast<size_t>(convolution_int8::kSeluConstantCount) * L::kColumns * 4, 128);
     const ConvolutionArguments a{input,
                                  height,
                                  width,
@@ -2149,17 +2152,11 @@ struct Workspace {
     runtime::HeapArray<SamplePosition> sample_positions;
     runtime::HeapArray<int> sample_order;
     runtime::HeapArray<int> sample_row_counts;
-    runtime::HeapArray<hvx::Vector<float>> descriptor_scratch;
+    runtime::HeapArray<vector::Vector<float>> descriptor_scratch;
     runtime::HeapArray<float> descriptor_small_maps;
     runtime::HeapArray<float> column_weight_lanes;
     runtime::HeapArray<uint8_t> deformable_tables;
 };
-
-// Room for `bytes` and kSlack more.
-template <class T>
-bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
-    return runtime::allocate(buffer, (bytes + kSlack + sizeof(T) - 1) / sizeof(T));
-}
 
 void free_keypoint_buffers(Workspace & workspace) {
     workspace.capacity = 0;
@@ -2223,7 +2220,7 @@ runtime::Status allocate_workspace(Workspace & workspace, int height, int width)
     ok &= allocate_with_slack(workspace.sort_scores, pixels);
     ok &= allocate_with_slack(workspace.sort_positions, pixels);
     ok &= allocate_with_slack(workspace.descriptor_scratch, static_cast<size_t>(runtime::kHvxThreads) *
-                                                                kDescriptorScratchVectors * hvx::kVectorBytes);
+                                                                kDescriptorScratchVectors * vector::kVectorBytes);
     ok &= allocate_with_slack(workspace.descriptor_small_maps, (eighth + thirty_second) * 32 * 4);
     ok &= allocate_with_slack(workspace.column_weight_lanes, static_cast<size_t>(4) * width * 16 * 4);
     if (!ok) {

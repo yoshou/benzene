@@ -1,9 +1,9 @@
-#include "dsp/vector_math/int8_scale_table.h"
+#include "dsp/vector/quantization.h"
 
 #include <bit>
 #include <limits>
 
-namespace benzene::vector_math {
+namespace benzene::vector {
 namespace {
 
 constexpr float kLargestFp16 = 65504.0f;
@@ -33,4 +33,4 @@ consteval std::array<Int8Scale, kInt8ScaleEntries> compute_int8_scales() {
 
 constexpr std::array<Int8Scale, kInt8ScaleEntries> kInt8Scales = compute_int8_scales();
 
-}  // namespace benzene::vector_math
+}  // namespace benzene::vector

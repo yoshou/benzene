@@ -4,8 +4,6 @@
 #include <cmath>
 #include <cstring>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/models/feature_slots.h"
 #include "dsp/models/layer_weights.h"
@@ -18,8 +16,11 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/int8.h"
-#include "dsp/vector_math/functions.h"
+#include "dsp/tile/int8.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::superpoint {
@@ -27,11 +28,11 @@ namespace {
 
 namespace convolution = protocol::superpoint::convolution;
 namespace stat = protocol::superpoint::stat;
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
 namespace convolution_int8 = primitives::convolution_int8;
-namespace int8 = tiles::int8;
+namespace int8 = tile::int8;
 
 constexpr int kCompactWidth = 64;
 
@@ -372,8 +373,8 @@ void nms_band(void * job_pointer, int thread) {
                            : job->pass == kSuppression ? job->maxima
                                                        : job->suppressed;
     float * ring = job->rings[thread];
-    const auto * zero_row = hvx::vectors(ring + static_cast<size_t>(kRingRows) * ring_row_stride);
-    auto * spare_row = hvx::vectors(ring + static_cast<size_t>(kRingRows + 1) * ring_row_stride);
+    const auto * zero_row = vector::vectors(ring + static_cast<size_t>(kRingRows) * ring_row_stride);
+    auto * spare_row = vector::vectors(ring + static_cast<size_t>(kRingRows + 1) * ring_row_stride);
     int next = first_y - 4 > 0 ? first_y - 4 : 0;
 
     for (int y = first_y; y < end_y; y += 2) {
@@ -381,11 +382,11 @@ void nms_band(void * job_pointer, int thread) {
         while (next <= needed) {
             const int two = next + 1 <= needed;
             const Vector<float> * in[2] = {
-                hvx::vectors(source + static_cast<size_t>(next) * job->stride),
-                two != 0 ? hvx::vectors(source + static_cast<size_t>(next + 1) * job->stride) : zero_row};
+                vector::vectors(source + static_cast<size_t>(next) * job->stride),
+                two != 0 ? vector::vectors(source + static_cast<size_t>(next + 1) * job->stride) : zero_row};
             Vector<float> * const out[2] = {
-                hvx::vectors(ring + static_cast<size_t>(next % kRingRows) * ring_row_stride),
-                two != 0 ? hvx::vectors(ring + static_cast<size_t>((next + 1) % kRingRows) * ring_row_stride)
+                vector::vectors(ring + static_cast<size_t>(next % kRingRows) * ring_row_stride),
+                two != 0 ? vector::vectors(ring + static_cast<size_t>((next + 1) % kRingRows) * ring_row_stride)
                          : spare_row};
             pool_rows_horizontally(in, out, vectors);
             next += two != 0 ? 2 : 1;
@@ -394,21 +395,21 @@ void nms_band(void * job_pointer, int thread) {
         const Vector<float> * window[10];
         for (int r = 0; r < 10; r++) {
             window[r] = y - 4 + r >= 0 && y - 4 + r < height
-                            ? hvx::vectors(ring + static_cast<size_t>((y - 4 + r) % kRingRows) * ring_row_stride)
+                            ? vector::vectors(ring + static_cast<size_t>((y - 4 + r) % kRingRows) * ring_row_stride)
                             : zero_row;
         }
 
         const int two = y + 1 < end_y;
         const size_t offset0 = static_cast<size_t>(y) * job->stride;
         const size_t offset1 = two != 0 ? offset0 + job->stride : offset0;
-        const auto * scores0 = hvx::vectors(job->scores + offset0);
-        const auto * scores1 = hvx::vectors(job->scores + offset1);
-        auto * maxima0 = hvx::vectors(job->maxima + offset0);
-        auto * maxima1 = hvx::vectors(job->maxima + offset1);
-        auto * suppressed0 = hvx::vectors(job->suppressed + offset0);
-        auto * suppressed1 = hvx::vectors(job->suppressed + offset1);
-        auto * pooled0 = hvx::vectors(job->pooled + offset0);
-        auto * pooled1 = hvx::vectors(job->pooled + offset1);
+        const auto * scores0 = vector::vectors(job->scores + offset0);
+        const auto * scores1 = vector::vectors(job->scores + offset1);
+        auto * maxima0 = vector::vectors(job->maxima + offset0);
+        auto * maxima1 = vector::vectors(job->maxima + offset1);
+        auto * suppressed0 = vector::vectors(job->suppressed + offset0);
+        auto * suppressed1 = vector::vectors(job->suppressed + offset1);
+        auto * pooled0 = vector::vectors(job->pooled + offset0);
+        auto * pooled1 = vector::vectors(job->pooled + offset1);
         const Vector<float> * last_row = two != 0 ? window[9] : window[0];
 
         if (job->pass == kInitialMaxima) {
@@ -425,9 +426,9 @@ void nms_band(void * job_pointer, int thread) {
                 Vector<float> max1;
                 window_maxima(window, last_row, v, two, &max0, &max1);
                 pooled0[v] = max0;
-                suppressed0[v] = select(vector_math::positive(max0), zero, scores0[v]);
+                suppressed0[v] = select(vector::positive(max0), zero, scores0[v]);
                 pooled1[v] = max1;
-                suppressed1[v] = select(vector_math::positive(max1), zero, scores1[v]);
+                suppressed1[v] = select(vector::positive(max1), zero, scores1[v]);
             }
         } else {
             for (int v = 0; v < vectors; v++) {
@@ -435,9 +436,9 @@ void nms_band(void * job_pointer, int thread) {
                 Vector<float> max1;
                 window_maxima(window, last_row, v, two, &max0, &max1);
                 const Mask new0 = and_not(reinterpret<int32_t>(suppressed0[v]) == reinterpret<int32_t>(max0),
-                                          vector_math::positive(pooled0[v]));
+                                          vector::positive(pooled0[v]));
                 const Mask new1 = and_not(reinterpret<int32_t>(suppressed1[v]) == reinterpret<int32_t>(max1),
-                                          vector_math::positive(pooled1[v]));
+                                          vector::positive(pooled1[v]));
                 maxima0[v] = select(new0, one, maxima0[v]);
                 maxima1[v] = select(new1, one, maxima1[v]);
             }
@@ -475,12 +476,12 @@ void collect_candidates(void * job_pointer, int thread) {
     int count = 0;
 
     for (int y = first_y > border ? first_y : border; y < end_y && y < job->height - border; y++) {
-        const auto * scores = hvx::vectors(job->scores + static_cast<size_t>(y) * job->stride);
-        const auto * maxima = hvx::vectors(job->maxima + static_cast<size_t>(y) * job->stride);
+        const auto * scores = vector::vectors(job->scores + static_cast<size_t>(y) * job->stride);
+        const auto * maxima = vector::vectors(job->maxima + static_cast<size_t>(y) * job->stride);
         Vector<int32_t> marks = Vector<int32_t>::zero();
         for (int v = 0; v < vectors; v++) {
-            const Vector<float> x = select(vector_math::positive(maxima[v]), scores[v], Vector<float>::zero());
-            hvx::vectors(row)[v] = x;
+            const Vector<float> x = select(vector::positive(maxima[v]), scores[v], Vector<float>::zero());
+            vector::vectors(row)[v] = x;
             marks = marks | pattern_where<int32_t>(x > threshold_vector, 0x01010101);
         }
         store(marked_lanes, marks);
@@ -581,8 +582,8 @@ void locate_keypoint_cells(void * context, int item, int) {
 void compact_cell_row(void * context, int row, int) {
     const Workspace & workspace = *static_cast<const Workspace *>(context);
     const auto * source =
-        hvx::vectors(workspace.descriptor_map.get() + static_cast<size_t>(workspace.row_cells[row]) * 256);
-    auto * destination = hvx::vectors(workspace.compact_rows.get() + static_cast<size_t>(row) * 256);
+        vector::vectors(workspace.descriptor_map.get() + static_cast<size_t>(workspace.row_cells[row]) * 256);
+    auto * destination = vector::vectors(workspace.compact_rows.get() + static_cast<size_t>(row) * 256);
     destination[0] = source[0];
     destination[1] = source[1];
 }
@@ -594,15 +595,14 @@ void normalize_cells(void * context, int item, int) {
     Vector<float> sums[4];
     Vector<float> reciprocals[4];
     for (int c = 0; c < 4; c++) {
-        cells[c] = hvx::vectors(job->cell_descriptors + static_cast<size_t>(4 * item + (c < count ? c : 0)) * 256);
+        cells[c] = vector::vectors(job->cell_descriptors + static_cast<size_t>(4 * item + (c < count ? c : 0)) * 256);
         sums[c] = Vector<float>::zero();
     }
 
     for (int k = 0; k < 8; k++) {
         for (int c = 0; c < 4; c++) sums[c] = sums[c] + cells[c][k] * cells[c][k];
     }
-    for (int c = 0; c < count; c++)
-        reciprocals[c] = vector_math::l2_normalization_scale(vector_math::sum_to_all_lanes(sums[c]));
+    for (int c = 0; c < count; c++) reciprocals[c] = vector::l2_normalization_scale(vector::sum_to_all_lanes(sums[c]));
 
     for (int c = 0; c < count; c++) {
         for (int k = 0; k < 8; k++) cells[c][k] = cells[c][k] * reciprocals[c];
@@ -623,8 +623,8 @@ void sample_descriptors(void * context, int item, int) {
         const KeypointCells * entry = &job->keypoint_cells[2 * item + p];
         for (int corner = 0; corner < 4; corner++) {
             if (entry->cells[corner] < 0) continue;
-            const auto * cell =
-                hvx::vectors(job->cell_descriptors + static_cast<size_t>(job->cell_rows[entry->cells[corner]]) * 256);
+            const auto * cell = vector::vectors(job->cell_descriptors +
+                                                static_cast<size_t>(job->cell_rows[entry->cells[corner]]) * 256);
             const Vector<float> weight = Vector<float>::splat(entry->weights[corner]);
             for (int k = 0; k < 8; k++) sums_of_corners[p][k] = sums_of_corners[p][k] + cell[k] * weight;
         }
@@ -635,11 +635,10 @@ void sample_descriptors(void * context, int item, int) {
     for (int k = 0; k < 8; k++) {
         for (int p = 0; p < 2; p++) sums[p] = sums[p] + sums_of_corners[p][k] * sums_of_corners[p][k];
     }
-    for (int p = 0; p < count; p++)
-        reciprocals[p] = vector_math::l2_normalization_scale(vector_math::sum_to_all_lanes(sums[p]));
+    for (int p = 0; p < count; p++) reciprocals[p] = vector::l2_normalization_scale(vector::sum_to_all_lanes(sums[p]));
 
     for (int p = 0; p < count; p++) {
-        auto * out = hvx::vectors(job->descriptors + static_cast<size_t>(2 * item + p) * 256);
+        auto * out = vector::vectors(job->descriptors + static_cast<size_t>(2 * item + p) * 256);
         for (int k = 0; k < 4; k++) {
             const VectorPair<float> dealt = deinterleave(sums_of_corners[p][2 * k + 1] * reciprocals[p],
                                                          sums_of_corners[p][2 * k] * reciprocals[p]);
@@ -756,7 +755,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
 
     if (stride > width) {
         for (int y = 0; y < height; y++) {
-            hvx::vectors(heatmap + static_cast<size_t>(y) * stride)[stride / 32 - 1] = Vector<float>::zero();
+            vector::vectors(heatmap + static_cast<size_t>(y) * stride)[stride / 32 - 1] = Vector<float>::zero();
         }
     }
     CellHeatmapJob score_job{workspace.logits.get(), heatmap, cell_columns, stride};
@@ -768,7 +767,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     for (int thread = 0; thread < runtime::kHvxThreads; thread++) {
         nms_job.rings[thread] =
             reinterpret_cast<float *>(vtcm + 4 * map_bytes + static_cast<size_t>(thread) * ring_bytes);
-        auto * zero_row = hvx::vectors(nms_job.rings[thread] + static_cast<size_t>(kRingRows) * ring_stride(stride));
+        auto * zero_row = vector::vectors(nms_job.rings[thread] + static_cast<size_t>(kRingRows) * ring_stride(stride));
         for (int v = 0; v < ring_stride(stride) / 32; v++) zero_row[v] = Vector<float>::zero();
     }
     status = runtime::run_parallel(session, runtime::kHvxThreads, nms_band, &nms_job);

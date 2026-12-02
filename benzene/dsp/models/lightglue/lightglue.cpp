@@ -1,5 +1,6 @@
 #include "dsp/models/lightglue/lightglue.h"
 #include "dsp/primitives/gemm_fp16.h"
+#include "dsp/tile/attention.h"
 
 #include <atomic>
 #include <bit>
@@ -9,14 +10,6 @@
 #include <cstring>
 #include <optional>
 
-#include "dsp/hmx/instructions.h"
-#include "dsp/hvx/dot_products.h"
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/reductions.h"
-#include "dsp/hvx/scalar_math.h"
-#include "dsp/hvx/transpose.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/models/feature_slots.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/lightglue/layer_norm_gelu.h"
@@ -27,10 +20,18 @@
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/scalar/round.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
-#include "dsp/tiles/rows.h"
-#include "dsp/vector_math/functions.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/accumulator.h"
+#include "dsp/tile/rows.h"
+#include "dsp/vector/dot_products.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/transpose.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::lightglue {
@@ -38,11 +39,11 @@ namespace {
 
 namespace part = protocol::lightglue::part;
 namespace stat = protocol::lightglue::stat;
-namespace fp16 = tiles::fp16;
+namespace fp16 = tile::fp16;
 namespace gemm_fp16 = primitives::gemm_fp16;
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
 using Model = protocol::lightglue::Model;
 
 // The most token rows: n0p + n1p, each image's tokens rounded up to 32.
@@ -58,9 +59,9 @@ struct LightGlueShape {
     static constexpr bool kInputProjection = InputDimensionsValue != DimensionsValue;
     // Halfwords of a head's columns in a q / k / v / o row, of a q / k / v / o row and of an x row: whole HVX vectors,
     // the columns beyond the dimensions zero.
-    static constexpr int kHeadStride = hvx::round_up(kHeadDimensions, 64);
+    static constexpr int kHeadStride = scalar::round_up(kHeadDimensions, 64);
     static constexpr int kAttentionRowStride = kHeads * kHeadStride;
-    static constexpr int kTokenRowStride = hvx::round_up(DimensionsValue, 64);
+    static constexpr int kTokenRowStride = scalar::round_up(DimensionsValue, 64);
     static constexpr int kTiles = DimensionsValue / 32;  // HMX tiles of a D-wide matrix
     // Row vectors of a D-wide matrix; with an odd kTiles, the buffers have an extra tile, kept zero.
     static constexpr int kTilePairs = (kTiles + 1) / 2;
@@ -179,7 +180,7 @@ struct BlockPipelineArguments {
 // kTokenRowStride, the matchability's the same from matchability_parameters<Shape>() (a vector boundary).
 template <class Shape>
 constexpr int matchability_parameters() {
-    return hvx::round_up(Shape::kTokenRowStride + 1, 32);
+    return scalar::round_up(Shape::kTokenRowStride + 1, 32);
 }
 template <class Shape>
 constexpr int head_parameter_floats() {
@@ -224,7 +225,7 @@ constexpr int similarity_k_tiles() {
 // (scale 1, bias 0).
 struct SimilarityWeightsJob {
     const _Float16 * second_image_descriptors;  // [n1p][Shape::kTokenRowStride]
-    hvx::Vector<uint32_t> * stream;
+    vector::Vector<uint32_t> * stream;
 };
 
 // LightGlue's log_assignment: scores = 2 sim - lse_rows - lse_cols + ls0 + ls1.
@@ -291,7 +292,7 @@ inline void sine_and_cosine(Vector<float> x, Vector<float> * sine, Vector<float>
 template <class Shape>
 inline void rotate_row(const RotationJob * job, int row) {
     constexpr int kVectors = Shape::kHeadStride / 64;
-    const Vector<_Float16> * table_row = hvx::vectors(job->table) + 2 * kVectors * job->table_rows[row];
+    const Vector<_Float16> * table_row = vector::vectors(job->table) + 2 * kVectors * job->table_rows[row];
     Vector<_Float16> cosine[kVectors];
     Vector<_Float16> sine[kVectors];
     for (int v = 0; v < kVectors; v++) {
@@ -301,8 +302,8 @@ inline void rotate_row(const RotationJob * job, int row) {
 
     const Vector<uint32_t> negate_low = Vector<uint32_t>::splat(0x8000);
     for (int w = 0; w < 2; w++) {
-        auto * values =
-            hvx::vectors((w != 0 ? job->keys : job->queries) + static_cast<size_t>(row) * Shape::kAttentionRowStride);
+        auto * values = vector::vectors((w != 0 ? job->keys : job->queries) +
+                                        static_cast<size_t>(row) * Shape::kAttentionRowStride);
         for (int head = 0; head < Shape::kHeads; head++) {
             for (int v = 0; v < kVectors; v++) {
                 const Vector<_Float16> t = values[head * kVectors + v];
@@ -331,12 +332,12 @@ void compute_rotary_rows(void * context, int item, int) {
     Vector<float> first_weights[kAngleVectors];
     Vector<float> second_weights[kAngleVectors];
     for (int a = 0; a < kAngleVectors; a++) {
-        first_weights[a] = hvx::load(first_frequencies[a]);
-        second_weights[a] = hvx::load(second_frequencies[a]);
+        first_weights[a] = vector::load(first_frequencies[a]);
+        second_weights[a] = vector::load(second_frequencies[a]);
     }
 
     for (int row = item * 32; row < item * 32 + 32 && row < job->rows; row++) {
-        auto * out = hvx::vectors(job->table + static_cast<size_t>(row) * 2 * Shape::kHeadStride);
+        auto * out = vector::vectors(job->table + static_cast<size_t>(row) * 2 * Shape::kHeadStride);
         const int image = row >= job->second_image_first_row;
         const int index = image != 0 ? row - job->second_image_first_row : row;
         if (index >= (image != 0 ? job->second_image_tokens : job->first_image_tokens)) {
@@ -375,7 +376,7 @@ void rotate_rows(void * context, int item, int) {
 
     if ((item + 4) * kRotationRowsPerItem < job->rows) {
         const uint32_t bytes = (kRotationRowsPerItem + 4) * kTableRowHalfwords * 2;
-        hvx::prefetch_to_l2(
+        vector::prefetch_to_l2(
             job->table + static_cast<size_t>(job->table_rows[(item + 4) * kRotationRowsPerItem]) * kTableRowHalfwords,
             bytes, bytes, 1);
     }
@@ -441,15 +442,15 @@ void prepare_block(void * context, int item, int) {
         arguments.keys + static_cast<size_t>(block) * 32 * arguments.row_stride + head * kPreciseHeadDimensions;
     Vector<uint32_t> * key_pairs = job->key_pairs + first_vector;
     Vector<uint32_t> scratch[2][32];
-    hvx::transpose_words_32x32(keys, row_bytes, 32, key_pairs, key_pairs + 16, scratch[0], scratch[1]);
+    vector::transpose_words_32x32(keys, row_bytes, 32, key_pairs, key_pairs + 16, scratch[0], scratch[1]);
 
     Vector<_Float16> * value_pairs = job->value_pairs + first_vector;
     for (int m = 0; m < 16; m++) {
         const _Float16 * even_row = arguments.values +
                                     (static_cast<size_t>(block) * 32 + 2 * m) * arguments.row_stride +
                                     head * kPreciseHeadDimensions;
-        const auto * even = hvx::vectors(even_row);
-        const auto * odd = hvx::vectors(even_row + arguments.row_stride);
+        const auto * even = vector::vectors(even_row);
+        const auto * odd = vector::vectors(even_row + arguments.row_stride);
         const VectorPair<_Float16> interleaved = interleave(*odd, *even);
         value_pairs[2 * m] = interleaved.low();
         value_pairs[2 * m + 1] = interleaved.high();
@@ -499,8 +500,8 @@ void score_pair(HVX_Vector q0, HVX_Vector q1, const Vector<uint32_t> * key_pairs
         }
 
         for (int b = 0; b < count; b++) {
-            hvx::vectors(s0)[chunk + b] = a0[b];
-            hvx::vectors(s1)[chunk + b] = a1[b];
+            vector::vectors(s0)[chunk + b] = a0[b];
+            vector::vectors(s1)[chunk + b] = a1[b];
         }
     }
 }
@@ -509,7 +510,7 @@ void score_pair(HVX_Vector q0, HVX_Vector q1, const Vector<uint32_t> * key_pairs
 // even vector count); returns sum e.
 float exponentials(float * s, int keys) {
     const int vectors = (keys + 31) / 32;
-    auto * v = hvx::vectors(s);
+    auto * v = vector::vectors(s);
     const Vector<float> scale = Vector<float>::splat(kScoreScale);
     const Vector<float> lowest = Vector<float>::splat(-3.0e38f);
     const Mask last_lanes = Mask::first_bytes_up_to_128(4 * (keys - 32 * (vectors - 1)));
@@ -521,7 +522,7 @@ float exponentials(float * s, int keys) {
         v[i] = x;
         maximum = max(maximum, x);
     }
-    maximum = vector_math::max_to_all_lanes(maximum);
+    maximum = vector::max_to_all_lanes(maximum);
     Vector<float> sum = Vector<float>::zero();
 
     // exp2 clamps its argument at -100 (fraction 0, polynomial 1.0): exactly 2^-100 there, so a batch with every lane
@@ -539,7 +540,7 @@ float exponentials(float * s, int keys) {
         }
 
         if (any_lane(above)) {
-            vector_math::exp2_batch<8>(e);
+            vector::exp2_batch<8>(e);
         } else {
 #pragma clang loop unroll(full)
             for (int k = 0; k < 8; k++) e[k] = at_clamp;
@@ -553,7 +554,7 @@ float exponentials(float * s, int keys) {
         }
     }
     for (; i < vectors; i++) {
-        Vector<float> e = vector_math::exp2(v[i] - maximum);
+        Vector<float> e = vector::exp2(v[i] - maximum);
         if (i + 1 == vectors) e = select(last_lanes, e, Vector<float>::zero());
         v[i] = e;
         sum = sum + e;
@@ -587,23 +588,23 @@ void attend_block(void * context, int item, int thread) {
         _Float16 * out[2] = {head_columns(arguments.outputs, arguments.row_stride, token0, head),
                              head_columns(arguments.outputs, arguments.row_stride, token0 + 1, head)};
         if (pair >= queries) {
-            hvx::vector_at<_Float16>(out[0]) = Vector<_Float16>::zero();
-            hvx::vector_at<_Float16>(out[1]) = Vector<_Float16>::zero();
+            vector::vector_at<_Float16>(out[0]) = Vector<_Float16>::zero();
+            vector::vector_at<_Float16>(out[1]) = Vector<_Float16>::zero();
             continue;
         }
 
         const Vector<_Float16> q0 =
-            hvx::load<_Float16>(head_columns(arguments.queries, arguments.row_stride, token0, head));
+            vector::load<_Float16>(head_columns(arguments.queries, arguments.row_stride, token0, head));
         const Vector<_Float16> q1 =
-            hvx::load<_Float16>(head_columns(arguments.queries, arguments.row_stride, token0 + 1, head));
+            vector::load<_Float16>(head_columns(arguments.queries, arguments.row_stride, token0 + 1, head));
         float * s[2] = {scores, scores + kScoreFloats};
         score_pair(q0.bits, q1.bits, key_pairs, keys, s[0], s[1]);
         const float sums[2] = {exponentials(s[0], keys), exponentials(s[1], keys)};
 
         Vector<float> o[2][2] = {{Vector<float>::zero(), Vector<float>::zero()},
                                  {Vector<float>::zero(), Vector<float>::zero()}};
-        const auto * e0 = hvx::vectors(s[0]);
-        const auto * e1 = hvx::vectors(s[1]);
+        const auto * e0 = vector::vectors(s[0]);
+        const auto * e1 = vector::vectors(s[1]);
         for (int group = 0; group < (keys + 63) / 64; group++) {
             const Vector<_Float16> p0 = to_float16(e0[2 * group], e0[2 * group + 1]);
             const Vector<_Float16> p1 = to_float16(e1[2 * group], e1[2 * group + 1]);
@@ -625,12 +626,12 @@ void attend_block(void * context, int item, int thread) {
 
         for (int q = 0; q < 2; q++) {
             if (pair + q >= queries) {
-                hvx::vector_at<_Float16>(out[q]) = Vector<_Float16>::zero();
+                vector::vector_at<_Float16>(out[q]) = Vector<_Float16>::zero();
                 continue;
             }
 
             const Vector<float> inverse = Vector<float>::splat(1.0f / sums[q]);
-            hvx::vector_at<_Float16>(out[q]) = to_float16(o[q][0] * inverse, o[q][1] * inverse);
+            vector::vector_at<_Float16>(out[q]) = to_float16(o[q][0] * inverse, o[q][1] * inverse);
         }
     }
 }
@@ -650,7 +651,7 @@ inline float block_maximum(const _Float16 * rows, int row_stride, int head) {
 #pragma clang loop unroll(full)
     for (int r = 0; r < 32; r++) {
         const Vector<_Float16> row =
-            hvx::load<_Float16>(rows + static_cast<size_t>(r) * row_stride + head * kPreciseHeadDimensions);
+            vector::load<_Float16>(rows + static_cast<size_t>(r) * row_stride + head * kPreciseHeadDimensions);
         v[r] = dot_product_accumulate(Vector<float>::zero(), row, row);
     }
 
@@ -829,15 +830,15 @@ template <int kLines>
 struct LayerNormStatistics : schedule::Scratch<Vector<float>, 4 * kLines> {};
 
 inline Vector<_Float16> * row_block_start(_Float16 * rows, int row_stride, int row_block) {
-    return hvx::vectors(rows + static_cast<size_t>(row_block) * 32 * row_stride);
+    return vector::vectors(rows + static_cast<size_t>(row_block) * 32 * row_stride);
 }
 
 inline void multiply_tile(const Vector<_Float16> * activations, const uint8_t * weights, int k_tiles,
                           Vector<_Float16> * output) {
-    hmx::clear_fp16_accumulator();
-    hmx::multiply_fp16(activations, weights, static_cast<uint32_t>(k_tiles) * fp16::kBytes - 1);
-    hmx::load_output_block(weights + static_cast<size_t>(k_tiles) * fp16::kBytes);
-    hmx::store_fp16(output);
+    tile::clear_fp16_accumulator();
+    tile::multiply_fp16(activations, weights, static_cast<uint32_t>(k_tiles) * fp16::kBytes - 1);
+    tile::load_output_block(weights + static_cast<size_t>(k_tiles) * fp16::kBytes);
+    tile::store_fp16(output);
 }
 
 // With an odd Shape::kTiles, the x rows' zero columns also fill tile Shape::kTiles of the FFN1 input, which the out
@@ -922,7 +923,7 @@ struct LayerNormGeluTile {
 
         layer_norm_gelu_lines<kLines>(PipelineTiles<Shape>::kFfnPairs, outputs.data + kLines * part.index,
                                       hidden.data + kLines * part.index, statistics.data, rows.data,
-                                      hvx::vectors(arguments.layer_norm), valid_lines);
+                                      vector::vectors(arguments.layer_norm), valid_lines);
     }
 };
 
@@ -1049,9 +1050,9 @@ struct GatherProjectionRows {
                     schedule::Out<ProjectionInput<kColumns>> tiles) {
         const _Float16 * rows = a.input + static_cast<size_t>(32 * unit.index) * a.input_stride;
         for (int line = 0; line < 16; line++) {
-            tiles::rows::pair_to_tiles<kColumns>(rows + static_cast<size_t>(2 * line) * a.input_stride,
-                                                 rows + static_cast<size_t>(2 * line + 1) * a.input_stride, tiles.data,
-                                                 line);
+            tile::rows::pair_to_tiles<kColumns>(rows + static_cast<size_t>(2 * line) * a.input_stride,
+                                                rows + static_cast<size_t>(2 * line + 1) * a.input_stride, tiles.data,
+                                                line);
         }
     }
 };
@@ -1064,9 +1065,9 @@ struct WriteProjectionRows {
                     schedule::In<ProjectionOutput<kColumns>> tiles) {
         _Float16 * rows = a.output + static_cast<size_t>(32 * unit.index) * a.output_stride;
         for (int line = 0; line < 16; line++) {
-            tiles::rows::tiles_to_pair<kColumns>(tiles.data, line,
-                                                 rows + static_cast<size_t>(2 * line) * a.output_stride,
-                                                 rows + static_cast<size_t>(2 * line + 1) * a.output_stride);
+            tile::rows::tiles_to_pair<kColumns>(tiles.data, line,
+                                                rows + static_cast<size_t>(2 * line) * a.output_stride,
+                                                rows + static_cast<size_t>(2 * line + 1) * a.output_stride);
         }
     }
 };
@@ -1090,7 +1091,7 @@ struct GatherTokenTiles {
                     schedule::Out<ProjectionInputTiles<Shape>> tiles) {
         const _Float16 * rows = arguments.token_rows + static_cast<size_t>(32 * unit.index) * Shape::kTokenRowStride;
         for (int line = 0; line < 16; line++) {
-            tiles::rows::pair_to_tiles<Shape::kTokenRowStride>(
+            tile::rows::pair_to_tiles<Shape::kTokenRowStride>(
                 rows + static_cast<size_t>(2 * line) * Shape::kTokenRowStride,
                 rows + static_cast<size_t>(2 * line + 1) * Shape::kTokenRowStride, tiles.data, line);
         }
@@ -1116,7 +1117,7 @@ struct SimilarityTile {
     static void run(const ProjectionArguments & a, schedule::In<ProjectionInput<Shape::kTokenRowStride>> inputs,
                     schedule::Out<SimilarityOutput> outputs) {
         constexpr int kKTiles = similarity_k_tiles<Shape>();
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         for (int cb = 0; cb < a.columns / 32; cb++) {
             fp16::multiply(inputs.data, a.similarity_weights + static_cast<size_t>(cb) * (kKTiles + 1) * fp16::kBytes,
                            kKTiles, outputs.data + static_cast<size_t>(cb) * fp16::kVectors);
@@ -1134,7 +1135,7 @@ struct WriteSimilarity {
                 const VectorPair<_Float16> rows = deinterleave(tile[line], tile[line]);
                 for (int p = 0; p < 2; p++) {
                     const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
-                    hvx::vector_at<float>(a.similarity + row * a.columns + 32 * cb) =
+                    vector::vector_at<float>(a.similarity + row * a.columns + 32 * cb) =
                         to_float32(p != 0 ? rows.high() : rows.low()).low();
                 }
             }
@@ -1192,7 +1193,7 @@ struct PackKeys {
         const _Float16 * first = rows + static_cast<size_t>(head) * Shape::kHeadStride;
         for (int line = 0; line < 16; line++) {
             const Vector<_Float16> * even =
-                hvx::vectors(first + static_cast<size_t>(2 * line) * Shape::kAttentionRowStride);
+                vector::vectors(first + static_cast<size_t>(2 * line) * Shape::kAttentionRowStride);
             const Vector<_Float16> * odd = even + Shape::kAttentionRowStride / 64;
             for (int v = 0; v < kDTiles / 2; v++) {
                 const VectorPair<_Float16> lines = fp16::lines_of_rows(even[v], odd[v]);
@@ -1266,7 +1267,7 @@ struct HeadQueries {
     static void run(const AttentionArguments & a, schedule::Unit unit,
                     schedule::Out<typename Layout::Queries> queries) {
         transposed_tiles<Shape>(a.queries + head_rows<Shape>(a, unit.index), queries.data, fp16::kVectors);
-        primitives::attention::write_score_block(queries.data + kDTiles * fp16::kVectors, Shape::kHeadDimensions);
+        tile::attention::write_score_block(queries.data + kDTiles * fp16::kVectors, Shape::kHeadDimensions);
     }
 };
 
@@ -1347,8 +1348,8 @@ void evaluate_heads(void * context, int item, int) {
     constexpr int kVectors = Shape::kTokenRowStride / 64;
     constexpr int kMatchability = matchability_parameters<Shape>();
     const auto * job = static_cast<const HeadJob *>(context);
-    const auto * confidence_weights = hvx::vectors(job->parameters);
-    const auto * matchability_weights = hvx::vectors(job->parameters + kMatchability);
+    const auto * confidence_weights = vector::vectors(job->parameters);
+    const auto * matchability_weights = vector::vectors(job->parameters + kMatchability);
     Vector<float> confidence_sums = Vector<float>::zero();
     Vector<float> matchability_sums = Vector<float>::zero();
 
@@ -1366,7 +1367,7 @@ void evaluate_heads(void * context, int item, int) {
 #pragma clang loop unroll(full)
             for (int q = 0; q < 4; q++) {
                 const VectorPair<float> x = to_float32(
-                    hvx::vectors(job->token_rows + static_cast<size_t>(first_row + q) * Shape::kTokenRowStride)[k]);
+                    vector::vectors(job->token_rows + static_cast<size_t>(first_row + q) * Shape::kTokenRowStride)[k]);
                 confidence[q] =
                     confidence[q] + (x.low() * confidence_weights[2 * k] + x.high() * confidence_weights[2 * k + 1]);
                 matchability[q] = matchability[q] +
@@ -1374,8 +1375,8 @@ void evaluate_heads(void * context, int item, int) {
             }
         }
 
-        vector_math::sum_to_all_lanes_batch<4>(confidence);
-        vector_math::sum_to_all_lanes_batch<4>(matchability);
+        vector::sum_to_all_lanes_batch<4>(confidence);
+        vector::sum_to_all_lanes_batch<4>(matchability);
 #pragma clang loop unroll(full)
         for (int q = 0; q < 4; q++) {  // after the 32 rows, lane i: row 32 item + i
             confidence_sums = slide_down(confidence[q], confidence_sums, 4);
@@ -1448,11 +1449,11 @@ void move_rows(void * context, int item, int) {
         const int source = job->source_rows[row];
         if (source == row) continue;
 
-        auto * destination = hvx::vectors(job->arrays[item] + static_cast<size_t>(row) * stride);
+        auto * destination = vector::vectors(job->arrays[item] + static_cast<size_t>(row) * stride);
         if (source < 0) {
             for (int k = 0; k < vectors; k++) destination[k] = Vector<_Float16>::zero();
         } else {
-            const auto * x = hvx::vectors(job->arrays[item] + static_cast<size_t>(source) * stride);
+            const auto * x = vector::vectors(job->arrays[item] + static_cast<size_t>(source) * stride);
             for (int k = 0; k < vectors; k++) destination[k] = x[k];
         }
     }
@@ -1467,12 +1468,12 @@ float log_sigmoid(float z) {
 
 inline float horizontal_max_f32(Vector<float> v) {
     alignas(128) float lanes[32];
-    store(lanes, vector_math::max_to_all_lanes(v));
+    store(lanes, vector::max_to_all_lanes(v));
     return lanes[0];
 }
 
 inline const Vector<float> * similarity_row(const AssignmentJob * job, int row) {
-    return hvx::vectors(job->similarity + static_cast<size_t>(row) * job->stride);
+    return vector::vectors(job->similarity + static_cast<size_t>(row) * job->stride);
 }
 
 [[gnu::always_inline]] inline void row_argmax_step(const Vector<float> * const * rows,
@@ -1494,7 +1495,7 @@ template <class Shape>
 void compute_matchability(void * context, int item, int) {
     constexpr int kVectors = Shape::kTokenRowStride / 64;
     const auto * job = static_cast<const MatchabilityJob *>(context);
-    const auto * weights = hvx::vectors(job->parameters);
+    const auto * weights = vector::vectors(job->parameters);
     Vector<float> z = Vector<float>::zero();
 
     for (int first_row = 32 * item; first_row < 32 * item + 32; first_row += 4) {
@@ -1507,12 +1508,12 @@ void compute_matchability(void * context, int item, int) {
 #pragma clang loop unroll(full)
             for (int q = 0; q < 4; q++) {
                 const VectorPair<float> x = to_float32(
-                    hvx::vectors(job->token_rows + static_cast<size_t>(first_row + q) * Shape::kTokenRowStride)[k]);
+                    vector::vectors(job->token_rows + static_cast<size_t>(first_row + q) * Shape::kTokenRowStride)[k]);
                 sums[q] = sums[q] + (x.low() * weights[2 * k] + x.high() * weights[2 * k + 1]);
             }
         }
 
-        vector_math::sum_to_all_lanes_batch<4>(sums);
+        vector::sum_to_all_lanes_batch<4>(sums);
 #pragma clang loop unroll(full)
         for (int q = 0; q < 4; q++) z = slide_down(sums[q], z, 4);  // after the 32 rows, lane i: row 32 item + i
     }
@@ -1540,8 +1541,8 @@ void write_similarity_weights(void * context, int item, int) {
     const _Float16 * rows = job->second_image_descriptors + static_cast<size_t>(32 * item) * Shape::kTokenRowStride;
 
     for (int v = 0; v < kTiles / 2; v++) {
-        hvx::transpose_words_32x32(rows + v * 64, Shape::kTokenRowStride * 2, 32, tiles + v * 32, tiles + v * 32 + 16,
-                                   scratch_b, scratch_a);
+        vector::transpose_words_32x32(rows + v * 64, Shape::kTokenRowStride * 2, 32, tiles + v * 32,
+                                      tiles + v * 32 + 16, scratch_b, scratch_a);
     }
 
     tiles[16 * kTiles] = Vector<uint32_t>::splat(0x3C00);  // output block: scale fp16 1.0, bias 0
@@ -1583,7 +1584,7 @@ void row_log_sum_exp(void * context, int item, int) {
 #pragma clang loop unroll(full)
             for (int k = 0; k < 4; k++) e[4 * q + k] = (rows[q][v + k] - maximum_vectors[q]) * log2e;
         }
-        vector_math::exp2_batch<8>(e);
+        vector::exp2_batch<8>(e);
 #pragma clang loop unroll(full)
         for (int k = 0; k < 4; k++) {
 #pragma clang loop unroll(full)
@@ -1599,7 +1600,7 @@ void row_log_sum_exp(void * context, int item, int) {
                 e[4 * q + k] = ((v + k < vectors ? rows[q][v + k] : maximum_vectors[q]) - maximum_vectors[q]) * log2e;
             }
         }
-        vector_math::exp2_batch<8>(e);
+        vector::exp2_batch<8>(e);
         for (int k = 0; k < 4 && v + k < vectors; k++) {
             for (int q = 0; q < 2; q++) {
                 sums[q] = sums[q] + (v + k + 1 < vectors ? e[4 * q + k]
@@ -1622,7 +1623,7 @@ void column_log_sum_exp(void * context, int item, int) {
     Vector<float> sums[2] = {Vector<float>::zero(), Vector<float>::zero()};
 
     for (int i = 0; i < job->first_image_tokens; i++) {
-        const auto * row = hvx::vectors(job->similarity + static_cast<size_t>(i) * job->stride);
+        const auto * row = vector::vectors(job->similarity + static_cast<size_t>(i) * job->stride);
         maxima[0] = max(maxima[0], row[columns[0]]);
         maxima[1] = max(maxima[1], row[columns[1]]);
     }
@@ -1635,11 +1636,12 @@ void column_log_sum_exp(void * context, int item, int) {
 #pragma clang loop unroll(full)
             for (int k = 0; k < 4; k++) {
                 e[4 * q + k] =
-                    (hvx::vectors(job->similarity + static_cast<size_t>(i + k) * job->stride)[columns[q]] - maxima[q]) *
+                    (vector::vectors(job->similarity + static_cast<size_t>(i + k) * job->stride)[columns[q]] -
+                     maxima[q]) *
                     log2e;
             }
         }
-        vector_math::exp2_batch<8>(e);
+        vector::exp2_batch<8>(e);
 #pragma clang loop unroll(full)
         for (int k = 0; k < 4; k++) {
             sums[0] = sums[0] + e[k];
@@ -1654,13 +1656,13 @@ void column_log_sum_exp(void * context, int item, int) {
             for (int k = 0; k < 4; k++) {
                 e[4 * q + k] =
                     ((i + k < job->first_image_tokens
-                          ? hvx::vectors(job->similarity + static_cast<size_t>(i + k) * job->stride)[columns[q]]
+                          ? vector::vectors(job->similarity + static_cast<size_t>(i + k) * job->stride)[columns[q]]
                           : maxima[q]) -
                      maxima[q]) *
                     log2e;
             }
         }
-        vector_math::exp2_batch<8>(e);
+        vector::exp2_batch<8>(e);
         for (int k = 0; k < 4 && i + k < job->first_image_tokens; k++) {
             sums[0] = sums[0] + e[k];
             sums[1] = sums[1] + e[4 + k];
@@ -1685,10 +1687,10 @@ void row_argmax(void * context, int item, int) {
     const int rows_here = job->first_image_tokens - first_row < 2 ? 1 : 2;
     const int vectors = (job->second_image_tokens + 31) / 32;
     const Vector<float> * rows[2] = {similarity_row(job, first_row), similarity_row(job, first_row + rows_here - 1)};
-    const auto * column_terms = hvx::vectors(job->column_terms);
+    const auto * column_terms = vector::vectors(job->column_terms);
     const Mask last_lanes = Mask::first_bytes_up_to_128(4 * (job->second_image_tokens - 32 * (vectors - 1)));
     const Vector<float> minus_infinity = Vector<float>::splat_bits(kMinusInfinityBits);
-    const Vector<int32_t> lane = hvx::load(job->lane_indices);
+    const Vector<int32_t> lane = vector::load(job->lane_indices);
     Vector<float> best[2] = {minus_infinity, minus_infinity};
     Vector<int32_t> argument[2] = {Vector<int32_t>::zero(), Vector<int32_t>::zero()};
 
@@ -1725,7 +1727,7 @@ void column_argmax(void * context, int item, int) {
     Vector<int32_t> argument = Vector<int32_t>::zero();
 
     for (int i = 0; i < job->first_image_tokens; i++) {
-        const auto * row = hvx::vectors(job->similarity + static_cast<size_t>(i) * job->stride);
+        const auto * row = vector::vectors(job->similarity + static_cast<size_t>(i) * job->stride);
         const Vector<float> x = row[item] + row[item] + job->row_terms[i];
         const Mask greater = x > best;
         best = select(greater, x, best);
@@ -1883,19 +1885,20 @@ void write_descriptor_rows(void * context, int item, int) {
     const int vectors = job->input_dimensions / 64;
     const uint32_t item_bytes = static_cast<uint32_t>(32 * 2 * job->input_dimensions);
     const _Float16 * const ahead = descriptor_of_row(job, (item + 2) * 32);
-    if (ahead) hvx::prefetch_to_l2(ahead, item_bytes, item_bytes, 1);
+    if (ahead) vector::prefetch_to_l2(ahead, item_bytes, item_bytes, 1);
 
     for (int row = item * 32; row < item * 32 + 32; row++) {
-        auto * destination = hvx::vectors(job->rows + static_cast<size_t>(row) * job->row_stride);
+        auto * destination = vector::vectors(job->rows + static_cast<size_t>(row) * job->row_stride);
         const _Float16 * source = descriptor_of_row(job, row);
-        for (int k = 0; k < vectors; k++) destination[k] = source ? hvx::vectors(source)[k] : Vector<_Float16>::zero();
+        for (int k = 0; k < vectors; k++)
+            destination[k] = source ? vector::vectors(source)[k] : Vector<_Float16>::zero();
     }
 }
 
 void zero_rows(_Float16 * rows, int row_stride, int first, int end, int first_vector, int vectors) {
     for (int row = first; row < end; row++) {
         for (int k = first_vector; k < vectors; k++) {
-            hvx::vectors(rows + static_cast<size_t>(row) * row_stride)[k] = Vector<_Float16>::zero();
+            vector::vectors(rows + static_cast<size_t>(row) * row_stride)[k] = Vector<_Float16>::zero();
         }
     }
 }
@@ -1939,8 +1942,8 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     const LayerWeights weights{session.model_base(model_slot), arguments.references};
     const int first_keypoint_count = n0;
     const int second_keypoint_count = n1;
-    int n0p = hvx::round_up(n0, 32);
-    int n1p = hvx::round_up(n1, 32);
+    int n0p = scalar::round_up(n0, 32);
+    int n1p = scalar::round_up(n1, 32);
     int N = n0p + n1p;
     runtime::StageTimer timer(arguments.statistics);
 
@@ -2182,7 +2185,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
                                               workspace.source_rows.get(), workspace.confidence_logits.get(),
                                               workspace.matchability_logits.get(), confidence_limit, matchability_limit,
                                               depth_confidence > 0, 0, n0, 0);
-                const int kept0_padded = hvx::round_up(kept0, 32);
+                const int kept0_padded = scalar::round_up(kept0, 32);
                 const int kept1 = keep_tokens(workspace.table_rows.get(), workspace.second_keypoints.get(),
                                               workspace.source_rows.get(), workspace.confidence_logits.get(),
                                               workspace.matchability_logits.get(), confidence_limit, matchability_limit,
@@ -2191,7 +2194,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
                     n0 = kept0;
                     n1 = kept1;
                     n0p = kept0_padded;
-                    n1p = hvx::round_up(kept1, 32);
+                    n1p = scalar::round_up(kept1, 32);
                     N = n0p + n1p;
 
                     for (int row = n0; row < n0p; row++) {
@@ -2266,7 +2269,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
 
     SimilarityWeightsJob weights_job{
         workspace.projected_descriptors.get() + static_cast<size_t>(n0p) * Shape::kTokenRowStride,
-        reinterpret_cast<hvx::Vector<uint32_t> *>(similarity_weights)};
+        reinterpret_cast<vector::Vector<uint32_t> *>(similarity_weights)};
     status =
         runtime::parallel_for(session, runtime::kHvxThreads, n1p / 32, write_similarity_weights<Shape>, &weights_job);
     if (!status) return status;

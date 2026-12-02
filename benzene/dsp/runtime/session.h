@@ -25,9 +25,12 @@ class Session {
     // Pins power to the maximum corners and acquires VTCM + HMX.
     static Result<Owner> open();
 
-    uint32_t compute_resource() const { return compute_resource_; }
     uint8_t * vtcm() const { return vtcm_; }
     uint32_t vtcm_bytes() const { return vtcm_bytes_; }
+
+    // Takes and releases the session's HMX resource for the calling thread.
+    void lock_hmx() const;
+    void unlock_hmx() const;
 
     // Maps an rpcmem buffer (registered by the host with fastrpc_mmap) into the free slot `slot`.
     Status map_model(int slot, int file_descriptor, uint32_t bytes);

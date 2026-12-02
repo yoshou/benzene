@@ -3,8 +3,6 @@
 #include <cstring>
 #include <type_traits>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
@@ -17,27 +15,28 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
-#include "dsp/tiles/rows.h"
-#include "dsp/vector_math/gelu_table.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/attention.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/tile/rows.h"
+#include "dsp/vector/gelu_table.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::sam2 {
 namespace {
 
 namespace attention = primitives::attention;
-namespace fp16 = tiles::fp16;
+namespace fp16 = tile::fp16;
 namespace gemm_fp16 = primitives::gemm_fp16;
 namespace activations = primitives::activations;
-namespace rows = tiles::rows;
+namespace rows = tile::rows;
 namespace block_part = protocol::sam2::hiera_block_part;
 namespace block_stat = protocol::block_stat;
 namespace encoder_part = protocol::sam2::image_encoder_part;
 namespace encoder_stat = protocol::sam2::image_encoder_stat;
 using fp16::kVectors;
-using hvx::Vector;
-using hvx::VectorPair;
 using protocol::sam2::kFeatS0Channels;
 using protocol::sam2::kFeatS1Channels;
 using protocol::sam2::kGrid;
@@ -49,7 +48,9 @@ using protocol::sam2::kHieraPatchKernel;
 using protocol::sam2::kHieraPatchStrip;
 using protocol::sam2::kImageSize;
 using protocol::sam2::kTokens;
-using Words = hvx::transpose_network::Words;
+using vector::Vector;
+using vector::VectorPair;
+using Words = vector::transpose_network::Words;
 
 constexpr int kHeadDimensions = 96;
 constexpr int kHeadTiles = kHeadDimensions / 32;
@@ -192,15 +193,15 @@ template <class B, Input kInput>
         rows::load<B::kChannels>(a.rows + offset, x);
     } else if constexpr (kInput == Input::kPatches) {
         rows::load<B::kChannels>(a.patches + offset, x);
-        const Vector<float> * positions = hvx::vectors(a.positions + offset);
-        Vector<float> * residual = hvx::vectors(a.residual32 + offset);
+        const Vector<float> * positions = vector::vectors(a.positions + offset);
+        Vector<float> * residual = vector::vectors(a.residual32 + offset);
 #pragma clang loop unroll(full)
         for (int i = 0; i < B::kInputTiles; i++) {
             x[i] = x[i] + positions[i];
             residual[i] = x[i];
         }
     } else {
-        const Vector<float> * residual = hvx::vectors(a.residual32 + offset);
+        const Vector<float> * residual = vector::vectors(a.residual32 + offset);
 #pragma clang loop unroll(full)
         for (int i = 0; i < B::kInputTiles; i++) x[i] = residual[i];
         rows::store<B::kChannels>(a.stage_rows + offset, x);
@@ -214,8 +215,8 @@ struct WindowNorm {
 
     static void run(const WindowArguments & a, schedule::Unit unit,
                     schedule::Out<NormTiles<B, kWindowsPerUnit>> tiles) {
-        const auto * gamma = hvx::vectors(a.gamma);
-        const auto * beta = hvx::vectors(a.beta);
+        const auto * gamma = vector::vectors(a.gamma);
+        const auto * beta = vector::vectors(a.beta);
         for (int w = 0; w < kWindowsPerUnit; w++) {
             const int window = unit.index * kWindowsPerUnit + w;
             Vector<_Float16> * window_tiles =
@@ -228,7 +229,7 @@ struct WindowNorm {
                 if (even >= 0 || odd >= 0) {
                     load_input<B, kInput>(a, even, x[0]);
                     load_input<B, kInput>(a, odd, x[1]);
-                    vector_math::layer_norm<2, B::kInputTiles>(x, gamma, beta, kNormEpsilon);
+                    tile::layer_norm<2, B::kInputTiles>(x, gamma, beta, kNormEpsilon);
                 }
                 rows::zero_unless<B::kInputTiles>(even >= 0, x[0]);
                 rows::zero_unless<B::kInputTiles>(odd >= 0, x[1]);
@@ -269,8 +270,8 @@ inline void arrange_window(const Vector<_Float16> * qkv, Vector<_Float16> * chun
                         first = max(first, rows::tile_row(qkv, kRowTiles, row, q));
                         second = max(second, rows::tile_row(qkv, kRowTiles, row, q + 2));
                     }
-                    rows[c] = hvx::reinterpret<uint32_t>(first);
-                    tails[c] = hvx::reinterpret<uint32_t>(second);
+                    rows[c] = vector::reinterpret<uint32_t>(first);
+                    tails[c] = vector::reinterpret<uint32_t>(second);
                 }
                 fp16::transpose_rows(rows, queries, queries + kVectors);
                 fp16::transpose_rows(tails, queries + 2 * kVectors, nullptr);
@@ -280,7 +281,7 @@ inline void arrange_window(const Vector<_Float16> * qkv, Vector<_Float16> * chun
                                           queries + kVectors);
                 fp16::transpose_tile(row_block + (q + 2) * kVectors, queries + 2 * kVectors);
             }
-            attention::write_score_block(queries + kHeadTiles * kVectors, kHeadDimensions);
+            tile::attention::write_score_block(queries + kHeadTiles * kVectors, kHeadDimensions);
         }
 
         for (int block = 0; block < B::kKeyBlocks; block++) {
@@ -303,7 +304,7 @@ inline void pool_shortcut(const WindowArguments & a, int window, const Vector<_F
         const int token = query_token<B>(window, query);
         if (token < 0) continue;
         const int corner = 2 * (query / B::kQueryWindow) * B::kWindow + 2 * (query % B::kQueryWindow);
-        Vector<_Float16> * out = hvx::vectors(a.shortcut_rows + static_cast<size_t>(token) * B::kOutputChannels);
+        Vector<_Float16> * out = vector::vectors(a.shortcut_rows + static_cast<size_t>(token) * B::kOutputChannels);
         for (int pair = 0; pair < B::kOutputTiles / 2; pair++) {
             Vector<_Float16> pooled = rows::tile_row(shortcut, B::kOutputTiles, corner, 2 * pair);
             for (const int row : {corner + 1, corner + B::kWindow, corner + B::kWindow + 1}) {
@@ -327,7 +328,7 @@ struct ArrangeWindows {
             const Vector<_Float16> * window_qkv =
                 qkv + static_cast<size_t>(w) * B::kKeyBlocks * 3 * B::kOutputTiles * kVectors;
             Vector<_Float16> * window_chunks =
-                kSplit ? hvx::vectors(a.chunks) + static_cast<size_t>(window) * B::kHeads * B::kInputChunk * kVectors
+                kSplit ? vector::vectors(a.chunks) + static_cast<size_t>(window) * B::kHeads * B::kInputChunk * kVectors
                        : chunks + static_cast<size_t>(w) * B::kHeads * B::kInputChunk * kVectors;
             arrange_window<B>(window_qkv, window_chunks);
             if constexpr (B::kPools) {
@@ -377,7 +378,7 @@ struct LoadChunk {
 
     static void run(const WindowArguments & a, schedule::Unit unit, schedule::Out<InputChunks<B, 1>> chunk) {
         const Vector<_Float16> * source =
-            hvx::vectors(a.chunks) + static_cast<size_t>(unit.index) * B::kInputChunk * kVectors;
+            vector::vectors(a.chunks) + static_cast<size_t>(unit.index) * B::kInputChunk * kVectors;
         for (int i = 0; i < B::kInputChunk * kVectors; i++) chunk.data[i] = source[i];
     }
 };
@@ -388,16 +389,16 @@ struct WindowScores {
 
     static void run(schedule::In<InputChunks<B, kChunks>> inputs, schedule::Resident<IdentityWeights> identity,
                     schedule::Out<ScoreChunks<B, kChunks>> scores) {
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         for (int chunk = 0; chunk < kChunks; chunk++) {
             const Vector<_Float16> * in = inputs.data + static_cast<size_t>(chunk) * B::kInputChunk * kVectors;
             const Vector<_Float16> * keys = in + static_cast<size_t>(B::kQueryChunk) * kVectors;
             const Vector<_Float16> * values = keys + static_cast<size_t>(B::kKeyChunk) * kVectors;
             Vector<_Float16> * out = scores.data + static_cast<size_t>(chunk) * B::kScoreChunk * kVectors;
             for (int block = 0; block < B::kQueryBlocks; block++) {
-                attention::multiply_keys(keys, in + static_cast<size_t>(block) * (kHeadTiles + 1) * kVectors,
-                                         kHeadTiles, B::kKeyBlocks,
-                                         out + static_cast<size_t>(block) * B::kKeyBlocks * kVectors);
+                tile::attention::multiply_keys(keys, in + static_cast<size_t>(block) * (kHeadTiles + 1) * kVectors,
+                                               kHeadTiles, B::kKeyBlocks,
+                                               out + static_cast<size_t>(block) * B::kKeyBlocks * kVectors);
             }
             Vector<_Float16> * copies = out + static_cast<size_t>(B::kQueryBlocks) * B::kKeyBlocks * kVectors;
             for (int tile = 0; tile < B::kKeyChunk; tile++) {
@@ -418,8 +419,8 @@ struct WindowSoftmax {
             const Vector<_Float16> * in = scores.data + static_cast<size_t>(chunk) * B::kScoreChunk * kVectors;
             Vector<_Float16> * out = probabilities.data + static_cast<size_t>(chunk) * B::kProbabilityChunk * kVectors;
             for (int block = 0; block < B::kQueryBlocks; block++) {
-                attention::softmax(in + static_cast<size_t>(block) * B::kKeyBlocks * kVectors, B::kWindowTokens,
-                                   out + static_cast<size_t>(block) * (B::kKeyBlocks + 1) * kVectors);
+                tile::attention::softmax(in + static_cast<size_t>(block) * B::kKeyBlocks * kVectors, B::kWindowTokens,
+                                         out + static_cast<size_t>(block) * (B::kKeyBlocks + 1) * kVectors);
             }
             const Vector<_Float16> * values = in + static_cast<size_t>(B::kQueryBlocks) * B::kKeyBlocks * kVectors;
             Vector<_Float16> * copies = out + static_cast<size_t>(B::kQueryBlocks) * (B::kKeyBlocks + 1) * kVectors;
@@ -434,7 +435,7 @@ struct WindowValues {
 
     static void run(schedule::In<ProbabilityChunks<B, kChunks>> probabilities,
                     schedule::Out<OutputChunks<B, kChunks>> outputs) {
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         for (int chunk = 0; chunk < kChunks; chunk++) {
             const Vector<_Float16> * in =
                 probabilities.data + static_cast<size_t>(chunk) * B::kProbabilityChunk * kVectors;
@@ -442,9 +443,10 @@ struct WindowValues {
                 in + static_cast<size_t>(B::kQueryBlocks) * (B::kKeyBlocks + 1) * kVectors;
             Vector<_Float16> * out = outputs.data + static_cast<size_t>(chunk) * B::kOutputChunk * kVectors;
             for (int block = 0; block < B::kQueryBlocks; block++) {
-                attention::multiply_values(values, static_cast<size_t>(B::kKeyBlocks) * kVectors,
-                                           in + static_cast<size_t>(block) * (B::kKeyBlocks + 1) * kVectors, kHeadTiles,
-                                           B::kKeyBlocks, out + static_cast<size_t>(block) * kHeadTiles * kVectors);
+                tile::attention::multiply_values(values, static_cast<size_t>(B::kKeyBlocks) * kVectors,
+                                                 in + static_cast<size_t>(block) * (B::kKeyBlocks + 1) * kVectors,
+                                                 kHeadTiles, B::kKeyBlocks,
+                                                 out + static_cast<size_t>(block) * kHeadTiles * kVectors);
             }
         }
     }
@@ -459,9 +461,10 @@ inline void write_head_rows(const Vector<_Float16> * tiles, _Float16 * attended,
     fp16::untranspose_rows(tiles + 2 * kVectors, nullptr, tails);
     for (int c = 0; c < 32; c++) {
         if (tokens[c] < 0) continue;
-        Vector<_Float16> * out = hvx::vectors(attended + (static_cast<size_t>(tokens[c]) * heads + head) * kHeadStride);
-        out[0] = hvx::reinterpret<_Float16>(rows[c]);
-        out[1] = hvx::reinterpret<_Float16>(tails[c]);
+        Vector<_Float16> * out =
+            vector::vectors(attended + (static_cast<size_t>(tokens[c]) * heads + head) * kHeadStride);
+        out[0] = vector::reinterpret<_Float16>(rows[c]);
+        out[1] = vector::reinterpret<_Float16>(tails[c]);
     }
 }
 
@@ -570,14 +573,14 @@ struct GlobalNorm {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const GlobalArguments & a, schedule::Unit unit, schedule::Out<GlobalNormTiles<B>> tiles) {
-        const auto * gamma = hvx::vectors(a.gamma);
-        const auto * beta = hvx::vectors(a.beta);
+        const auto * gamma = vector::vectors(a.gamma);
+        const auto * beta = vector::vectors(a.beta);
         for (int pair = 0; pair < 16; pair++) {
             const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * pair;
             Vector<float> x[2][B::kInputTiles];
             rows::load<B::kChannels>(a.rows + row * B::kChannels, x[0]);
             rows::load<B::kChannels>(a.rows + (row + 1) * B::kChannels, x[1]);
-            vector_math::layer_norm<2, B::kInputTiles>(x, gamma, beta, kNormEpsilon);
+            tile::layer_norm<2, B::kInputTiles>(x, gamma, beta, kNormEpsilon);
             rows::store_pair_to_tiles<B::kChannels>(x[0], x[1], tiles.data, pair);
         }
     }
@@ -594,17 +597,17 @@ struct GlobalArrange {
             const Vector<_Float16> * q = qkv.data + static_cast<size_t>(head) * kHeadTiles * kVectors;
             const Vector<_Float16> * k = q + static_cast<size_t>(B::kOutputTiles) * kVectors;
             const Vector<_Float16> * v = k + static_cast<size_t>(B::kOutputTiles) * kVectors;
-            Vector<_Float16> * queries =
-                hvx::vectors(a.queries) + (static_cast<size_t>(head) * kBlocks + block) * (kHeadTiles + 1) * kVectors;
+            Vector<_Float16> * queries = vector::vectors(a.queries) +
+                                         (static_cast<size_t>(head) * kBlocks + block) * (kHeadTiles + 1) * kVectors;
             fp16::transpose_tile_pair(q, q + kVectors, queries, queries + kVectors);
             fp16::transpose_tile(q + 2 * kVectors, queries + 2 * kVectors);
-            attention::write_score_block(queries + kHeadTiles * kVectors, kHeadDimensions);
+            tile::attention::write_score_block(queries + kHeadTiles * kVectors, kHeadDimensions);
 
             Vector<_Float16> * keys =
-                hvx::vectors(a.keys) + (static_cast<size_t>(head) * kBlocks + block) * kHeadTiles * kVectors;
+                vector::vectors(a.keys) + (static_cast<size_t>(head) * kBlocks + block) * kHeadTiles * kVectors;
             for (int i = 0; i < kHeadTiles * kVectors; i++) keys[i] = k[i];
             Vector<_Float16> * values =
-                hvx::vectors(a.values) + static_cast<size_t>(head) * kHeadTiles * kBlocks * kVectors;
+                vector::vectors(a.values) + static_cast<size_t>(head) * kHeadTiles * kBlocks * kVectors;
             fp16::transpose_tile_pair(v, v + kVectors, values + static_cast<size_t>(block) * kVectors,
                                       values + static_cast<size_t>(kBlocks + block) * kVectors);
             fp16::transpose_tile(v + 2 * kVectors, values + static_cast<size_t>(2 * kBlocks + block) * kVectors);
@@ -649,7 +652,7 @@ struct GlobalQueries {
     static void run(const GlobalArguments & a, schedule::Unit unit,
                     schedule::Out<typename GlobalLayout<B>::Queries> queries) {
         const Vector<_Float16> * source =
-            hvx::vectors(a.queries) +
+            vector::vectors(a.queries) +
             (static_cast<size_t>(a.head) * B::kKeyBlocks + unit.index) * (kHeadTiles + 1) * kVectors;
         for (int i = 0; i < (kHeadTiles + 1) * kVectors; i++) queries.data[i] = source[i];
     }
@@ -726,7 +729,7 @@ struct GatherAttended {
         constexpr int kRowVectors = B::kHeads * kHeadStride / 64;
         for (int block = 0; block < kRowBlocks; block++) {
             const size_t first = (static_cast<size_t>(unit.index) * kRowBlocks + block) * 32;
-            const Vector<_Float16> * rows = hvx::vectors(a.attended + first * B::kHeads * kHeadStride);
+            const Vector<_Float16> * rows = vector::vectors(a.attended + first * B::kHeads * kHeadStride);
             Vector<_Float16> * block_tiles = tiles.data + static_cast<size_t>(block) * B::kOutputTiles * kVectors;
             for (int line = 0; line < 16; line++) {
                 const Vector<_Float16> * even = rows + static_cast<size_t>(2 * line) * kRowVectors;
@@ -750,8 +753,8 @@ struct ResidualNorm {
 
     static void run(const MlpArguments & a, schedule::Unit unit, schedule::In<ProjectionOutput<B, kRowBlocks>> outputs,
                     schedule::Out<Norm2Tiles<B, kRowBlocks>> tiles) {
-        const auto * gamma = hvx::vectors(a.gamma);
-        const auto * beta = hvx::vectors(a.beta);
+        const auto * gamma = vector::vectors(a.gamma);
+        const auto * beta = vector::vectors(a.beta);
         for (int block = 0; block < kRowBlocks; block++) {
             const size_t first = (static_cast<size_t>(unit.index) * kRowBlocks + block) * 32;
             const Vector<_Float16> * out = outputs.data + static_cast<size_t>(block) * B::kOutputTiles * kVectors;
@@ -762,7 +765,7 @@ struct ResidualNorm {
                 for (int p = 0; p < 2; p++) {
                     const size_t row = first + 2 * line + p;
                     if constexpr (kResidual32) {
-                        Vector<float> * residual = hvx::vectors(a.residual32 + row * B::kOutputChannels);
+                        Vector<float> * residual = vector::vectors(a.residual32 + row * B::kOutputChannels);
                         for (int i = 0; i < B::kOutputTiles; i++) {
                             x[p][i] = x[p][i] + residual[i];
                             residual[i] = x[p][i];
@@ -771,7 +774,7 @@ struct ResidualNorm {
                         rows::add_f16_and_store<B::kOutputChannels>(a.x + row * B::kOutputChannels, x[p]);
                     }
                 }
-                vector_math::layer_norm<2, B::kOutputTiles>(x, gamma, beta, kNormEpsilon);
+                tile::layer_norm<2, B::kOutputTiles>(x, gamma, beta, kNormEpsilon);
                 rows::store_pair_to_tiles<B::kOutputChannels>(x[0], x[1], block_tiles, line);
             }
         }
@@ -793,7 +796,7 @@ struct Residual {
                 for (int p = 0; p < 2; p++) {
                     const size_t row = first + 2 * line + p;
                     if constexpr (kResidual32) {
-                        Vector<float> * residual = hvx::vectors(a.residual32 + row * B::kOutputChannels);
+                        Vector<float> * residual = vector::vectors(a.residual32 + row * B::kOutputChannels);
                         for (int i = 0; i < B::kOutputTiles; i++) residual[i] = residual[i] + x[p][i];
                     } else {
                         rows::add_f16_and_store<B::kOutputChannels>(a.x + row * B::kOutputChannels, x[p]);
@@ -832,7 +835,7 @@ struct WriteActivated {
         constexpr int kHidden4 = 4 * B::kOutputChannels;
         _Float16 * rows = a.hidden + static_cast<size_t>(unit.index) * 32 * kHidden4;
         for (int line = 0; line < 16; line++) {
-            Vector<_Float16> * even = hvx::vectors(rows + static_cast<size_t>(2 * line) * kHidden4);
+            Vector<_Float16> * even = vector::vectors(rows + static_cast<size_t>(2 * line) * kHidden4);
             Vector<_Float16> * odd = even + kHidden4 / 64;
             for (int pair = 0; pair < 2 * B::kOutputTiles; pair++) {
                 const VectorPair<_Float16> values = fp16::rows_of_lines(
@@ -852,7 +855,7 @@ struct GatherHidden {
         constexpr int kHidden4 = 4 * B::kOutputChannels;
         const _Float16 * rows = a.hidden + static_cast<size_t>(unit.index) * 32 * kHidden4;
         for (int line = 0; line < 16; line++) {
-            const Vector<_Float16> * even = hvx::vectors(rows + static_cast<size_t>(2 * line) * kHidden4);
+            const Vector<_Float16> * even = vector::vectors(rows + static_cast<size_t>(2 * line) * kHidden4);
             const Vector<_Float16> * odd = even + kHidden4 / 64;
             for (int pair = 0; pair < 2 * B::kOutputTiles; pair++) {
                 const VectorPair<_Float16> lines = fp16::lines_of_rows(even[pair], odd[pair]);
@@ -940,9 +943,9 @@ struct GatherStrips {
                         const int token = even + p;
                         const int row = 4 * (token / kHieraPatchGrid) + tap - kHieraPatchKernel / 2;
                         strips[p] = row >= 0 && row < kImageSize
-                                        ? hvx::load_unaligned(a.input + (static_cast<size_t>(row) * kHieraPatchGrid +
-                                                                         token % kHieraPatchGrid) *
-                                                                            kHieraPatchStrip)
+                                        ? vector::load_unaligned(a.input + (static_cast<size_t>(row) * kHieraPatchGrid +
+                                                                            token % kHieraPatchGrid) *
+                                                                               kHieraPatchStrip)
                                         : Vector<_Float16>::zero();
                     }
                     block_tiles[tap * kVectors + line] = fp16::lines_of_rows(strips[0], strips[1]).low();
@@ -983,7 +986,7 @@ struct WriteTopDown {
                 const int source = (row / kGrid / 2) * (kGrid / 2) + (row % kGrid) / 2;
                 Vector<float> top[kHidden / 32];
                 rows::load<kHidden>(a.lateral + static_cast<size_t>(source) * kHidden, top);
-                Vector<float> * out = hvx::vectors(a.output32 + static_cast<size_t>(row) * kHidden);
+                Vector<float> * out = vector::vectors(a.output32 + static_cast<size_t>(row) * kHidden);
                 for (int i = 0; i < kHidden / 32; i++) {
                     x[p][i] = x[p][i] + top[i];
                     out[i] = x[p][i];
@@ -1082,13 +1085,14 @@ void make_strips(void * context, int y, int) {
         values[kRowLead + j + 2] = job->pixel_values[512 + row[j + 2]];
     }
     const Vector<_Float16> nothing = Vector<_Float16>::zero();
-    const hvx::Mask first = hvx::Mask::first_bytes(kStripValues * 2);
-    const hvx::Mask second = hvx::Mask::first_bytes(64 + kStripValues * 2) & !hvx::Mask::first_bytes(64);
-    Vector<_Float16> * strips = hvx::vectors(job->strips + static_cast<size_t>(y) * kHieraPatchGrid * kHieraPatchStrip);
+    const vector::Mask first = vector::Mask::first_bytes(kStripValues * 2);
+    const vector::Mask second = vector::Mask::first_bytes(64 + kStripValues * 2) & !vector::Mask::first_bytes(64);
+    Vector<_Float16> * strips =
+        vector::vectors(job->strips + static_cast<size_t>(y) * kHieraPatchGrid * kHieraPatchStrip);
     const _Float16 * start = values + kRowLead - 3 * (kHieraPatchKernel / 2);  // byte 12 x - 9 of strip x = 0
     for (int pair = 0; pair < kHieraPatchGrid / 2; pair++) {
-        const Vector<_Float16> a = hvx::load_unaligned(start + 24 * pair);
-        const Vector<_Float16> b = hvx::load_unaligned(start + 24 * pair + 12);
+        const Vector<_Float16> a = vector::load_unaligned(start + 24 * pair);
+        const Vector<_Float16> b = vector::load_unaligned(start + 24 * pair + 12);
         strips[pair] = select(first, a, select(second, rotate_right_bytes(b, 64), nothing));
     }
 }
@@ -1295,7 +1299,7 @@ runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoder
     if (status) status = allocate_features(features);
     schedule::Frame<activations::GeluTable> frame(session);
     if (status) status = frame.status();
-    if (status) vector_math::place_gelu_table(frame.get<activations::GeluTable>());
+    if (status) vector::place_gelu_table(frame.get<activations::GeluTable>());
     timer.lap(encoder_stat::kWorkspaceMicroseconds);
     if (!status) return status;
 

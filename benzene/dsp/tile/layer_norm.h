@@ -1,14 +1,15 @@
 #pragma once
 
-#include "dsp/hvx/vector.h"
-#include "dsp/vector_math/functions.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/vector.h"
 
 // LayerNorm of rows held as f32 vectors: y = (x - mean) / sqrt(variance + epsilon) * gamma + beta, the mean and the
 // variance over the row in f32, two passes. RMSNorm below.
-namespace benzene::vector_math {
+namespace benzene::tile {
 
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Vector;
+using vector::VectorPair;
 
 template <int kRows, int kVectors>
 [[gnu::always_inline]] inline void layer_norm(Vector<float> (&x)[kRows][kVectors], const Vector<float> * gamma,
@@ -24,7 +25,7 @@ template <int kRows, int kVectors>
     }
 #pragma clang loop unroll(full)
     for (int r = 0; r < kRows; r++) {
-        const Vector<float> mean = vector_math::sum_to_all_lanes(statistic[r]) * kInverseCount;
+        const Vector<float> mean = vector::sum_to_all_lanes(statistic[r]) * kInverseCount;
         Vector<float> squares = Vector<float>::zero();
 #pragma clang loop unroll(full)
         for (int i = 0; i < kVectors; i++) {
@@ -35,8 +36,8 @@ template <int kRows, int kVectors>
     }
 #pragma clang loop unroll(full)
     for (int r = 0; r < kRows; r++) {
-        const Vector<float> scale = vector_math::precise_reciprocal_square_root(
-            vector_math::sum_to_all_lanes(statistic[r]) * kInverseCount + epsilon);
+        const Vector<float> scale =
+            vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(statistic[r]) * kInverseCount + epsilon);
 #pragma clang loop unroll(full)
         for (int i = 0; i < kVectors; i++) x[r][i] = x[r][i] * scale * gamma[i] + beta[i];
     }
@@ -57,7 +58,7 @@ template <int kCount>
         x[c] = x[c] - mean;
         squares = squares + x[c] * x[c];
     }
-    const Vector<float> scale = vector_math::precise_reciprocal_square_root(squares * kInverseCount + epsilon);
+    const Vector<float> scale = vector::precise_reciprocal_square_root(squares * kInverseCount + epsilon);
 #pragma clang loop unroll(full)
     for (int c = 0; c < kCount; c++) x[c] = x[c] * scale * gamma[c] + beta[c];
 }
@@ -69,14 +70,14 @@ template <int kCount>
     const float inverse_count = 1.0f / static_cast<float>(32 * vectors);
     Vector<float> sum = x[0];
     for (int i = 1; i < vectors; i++) sum = sum + x[i];
-    const Vector<float> mean = vector_math::sum_to_all_lanes(sum) * inverse_count;
+    const Vector<float> mean = vector::sum_to_all_lanes(sum) * inverse_count;
     Vector<float> squares = Vector<float>::zero();
     for (int i = 0; i < vectors; i++) {
         const Vector<float> centered = x[i] - mean;
         squares = squares + centered * centered;
     }
     const Vector<float> scale =
-        vector_math::precise_reciprocal_square_root(vector_math::sum_to_all_lanes(squares) * inverse_count + epsilon);
+        vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(squares) * inverse_count + epsilon);
     for (int i = 0; i < vectors; i++) {
         const Vector<float> y = (x[i] - mean) * scale;
         out[i] = gamma != nullptr ? y * gamma[i] + beta[i] : y;
@@ -103,7 +104,7 @@ inline void layer_norm_f16_row(const Vector<_Float16> * x, Vector<_Float16> * ou
         sum = sum + values.low();
         sum = sum + values.high();
     }
-    const Vector<float> mean = vector_math::sum_to_all_lanes(sum) * kInverseCount;
+    const Vector<float> mean = vector::sum_to_all_lanes(sum) * kInverseCount;
     Vector<float> squares = Vector<float>::zero();
     for (int i = 0; i < kVectors / 2; i++) {
         values = to_float32(x[i]);
@@ -113,7 +114,7 @@ inline void layer_norm_f16_row(const Vector<_Float16> * x, Vector<_Float16> * ou
         squares = squares + high * high;
     }
     const Vector<float> scale =
-        vector_math::precise_reciprocal_square_root(vector_math::sum_to_all_lanes(squares) * kInverseCount + epsilon);
+        vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(squares) * kInverseCount + epsilon);
     for (int i = 0; i < kVectors / 2; i++) {
         values = to_float32(x[i]);
         out[i] = to_float16((values.low() - mean) * scale * gamma[2 * i] + beta[2 * i],
@@ -145,7 +146,7 @@ template <int kVectors>
         for (int r = 0; r < 4; r++) mean[r] = mean[r] + x[r][i];
     }
 #pragma clang loop unroll(full)
-    for (int r = 0; r < 4; r++) mean[r] = vector_math::sum_to_all_lanes(mean[r]) * kInverseCount;
+    for (int r = 0; r < 4; r++) mean[r] = vector::sum_to_all_lanes(mean[r]) * kInverseCount;
     for (int i = 0; i < kVectors; i++) {
 #pragma clang loop unroll(full)
         for (int r = 0; r < 4; r++) {
@@ -155,8 +156,7 @@ template <int kVectors>
     }
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; r++) {
-        scale[r] = vector_math::precise_reciprocal_square_root(vector_math::sum_to_all_lanes(scale[r]) * kInverseCount +
-                                                               epsilon);
+        scale[r] = vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(scale[r]) * kInverseCount + epsilon);
     }
     for (int i = 0; i < kVectors / 2; i++) {
         const Vector<float> g0 = g[2 * i];
@@ -178,8 +178,7 @@ inline Vector<float> rms_scale(const Vector<float> * x, int vectors, float epsil
     const float inverse_count = 1.0f / static_cast<float>(32 * vectors);
     Vector<float> squares = Vector<float>::zero();
     for (int i = 0; i < vectors; i++) squares = squares + x[i] * x[i];
-    return vector_math::precise_reciprocal_square_root(vector_math::sum_to_all_lanes(squares) * inverse_count +
-                                                       epsilon);
+    return vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(squares) * inverse_count + epsilon);
 }
 
 template <int kVectors>
@@ -212,8 +211,7 @@ template <int kVectors>
     }
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; r++) {
-        scale[r] = vector_math::precise_reciprocal_square_root(vector_math::sum_to_all_lanes(scale[r]) * kInverseCount +
-                                                               epsilon);
+        scale[r] = vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(scale[r]) * kInverseCount + epsilon);
     }
     for (int i = 0; i < kVectors / 2; i++) {
         const Vector<float> g0 = g[2 * i];
@@ -223,4 +221,4 @@ template <int kVectors>
     }
 }
 
-}  // namespace benzene::vector_math
+}  // namespace benzene::tile

@@ -7,9 +7,9 @@
 #include <qurt.h>
 #include <qurt_futex.h>
 
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/runtime/heap.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/vector.h"
 
 namespace benzene::runtime {
 namespace {
@@ -244,12 +244,13 @@ void copy_chunk(void * context, int chunk, int) {
     const size_t bytes = remaining < kCopyChunkBytes ? remaining : kCopyChunkBytes;
     const size_t vectors = bytes / 128;
 
-    hvx::prefetch_to_l2(copy->source + offset, kPrefetchRowBytes, kPrefetchRowBytes,
-                        static_cast<uint32_t>((bytes + kPrefetchRowBytes - 1) / kPrefetchRowBytes));
+    vector::prefetch_to_l2(copy->source + offset, kPrefetchRowBytes, kPrefetchRowBytes,
+                           static_cast<uint32_t>((bytes + kPrefetchRowBytes - 1) / kPrefetchRowBytes));
 
     uint8_t * destination = copy->destination + offset;
     const uint8_t * source = copy->source + offset;
-    for (size_t k = 0; k < vectors; k++) store_unaligned(destination + 128 * k, hvx::load_unaligned(source + 128 * k));
+    for (size_t k = 0; k < vectors; k++)
+        store_unaligned(destination + 128 * k, vector::load_unaligned(source + 128 * k));
 
     const size_t tail_offset = offset + vectors * 128;
     if (bytes % 128 != 0) memcpy(copy->destination + tail_offset, copy->source + tail_offset, bytes % 128);

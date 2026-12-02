@@ -10,7 +10,6 @@
 #include <type_traits>
 #include <utility>
 
-#include "dsp/hmx/instructions.h"
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
@@ -1509,7 +1508,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     [[gnu::noinline]] static void driver_main(void * pointer) {
         const Run run = *static_cast<const Run *>(pointer);
         runtime::DmaRing & ring = *run.driver_ring;
-        hmx::lock(*run.session);
+        run.session->lock_hmx();
         DriverState state;
         clear(state, std::make_integer_sequence<int, kStages>{});
         push_weights(run, state, Streams{});
@@ -1529,7 +1528,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         progressive.transfers = progressive.pushed;
         refill_all<F>(run, state, typename F::StreamList{});
         if (state.pushed) ring.wait_through(state.last);
-        hmx::unlock(*run.session);
+        run.session->unlock_hmx();
     }
 
     // ---- the workers

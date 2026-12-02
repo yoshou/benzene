@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/vector.h"
 #include "dsp/kernels/gemm_w8a8.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/primitives/activations.h"
@@ -14,10 +13,12 @@
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
-#include "dsp/tiles/int8.h"
-#include "dsp/vector_math/gelu_table.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/attention.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/int8.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/vector/gelu_table.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::camera_head {
@@ -27,12 +28,12 @@ namespace block_part = protocol::vision_transformer::block_part;
 namespace camera_part = protocol::camera_head::camera_part;
 namespace camera_stat = protocol::camera_head::stat;
 namespace attention = primitives::attention;
-namespace fp16 = tiles::fp16;
+namespace fp16 = tile::fp16;
 namespace activations = primitives::activations;
-namespace int8 = tiles::int8;
-using hvx::Vector;
+namespace int8 = tile::int8;
 using protocol::camera_head::kHidden;
 using protocol::camera_head::kPoseValues;
+using vector::Vector;
 using Words = fp16::Words;
 
 constexpr int kMlpHidden = 8192;
@@ -103,7 +104,7 @@ struct Gemm {
     static const float * column_scales(const Arguments & a) { return a.column_scales; }
     static const float * bias(const Arguments & a) { return a.bias; }
     static void write(const Arguments & a, int row, int column, Vector<float> v) {
-        Vector<float> & out = hvx::vectors(a.y + static_cast<size_t>(row) * a.stride + column)[0];
+        Vector<float> & out = vector::vectors(a.y + static_cast<size_t>(row) * a.stride + column)[0];
         out = a.accumulate ? out + v : v;
     }
 };
@@ -138,7 +139,8 @@ void quantize_scratch(Workspace * w, int quad, int rows, Vector<_Float16> * scra
     float scales[4];
     int8::quantize_quad<kK>(
         quad_rows, rows,
-        hvx::vectors(w->tiles.get() + static_cast<size_t>(quad / 16) * (kK / 32) * int8::kBytes) + quad % 16, scales);
+        vector::vectors(w->tiles.get() + static_cast<size_t>(quad / 16) * (kK / 32) * int8::kBytes) + quad % 16,
+        scales);
     for (int r = 0; r < 4; r++) w->row_scales[4 * quad + r] = scales[r];
 }
 
@@ -148,10 +150,10 @@ inline int quad_rows(const Workspace * w, int quad) {
 }
 
 inline Vector<_Float16> * thread_scratch(const Workspace * w, int thread) {
-    return hvx::vectors(w->scratch.get() + static_cast<size_t>(thread) * 4 * kMlpHidden);
+    return vector::vectors(w->scratch.get() + static_cast<size_t>(thread) * 4 * kMlpHidden);
 }
 
-// LayerNorm (two passes, as vector_math/layer_norm.h) of kHidden-wide f32 rows into fp16.
+// LayerNorm (two passes, as tile/layer_norm.h) of kHidden-wide f32 rows into fp16.
 void norm_quad(void * context, int quad, int thread) {
     const auto * job = static_cast<const TileJob *>(context);
     Workspace * w = job->w;
@@ -160,11 +162,11 @@ void norm_quad(void * context, int quad, int thread) {
     const Vector<float> * inputs[4];
     Vector<_Float16> * outputs[4];
     for (int r = 0; r < 4; r++) {
-        inputs[r] = hvx::vectors(job->x + static_cast<size_t>(r < rows ? 4 * quad + r : 4 * quad) * kHidden);
+        inputs[r] = vector::vectors(job->x + static_cast<size_t>(r < rows ? 4 * quad + r : 4 * quad) * kHidden);
         outputs[r] = scratch + r * (kHidden / 64);
     }
-    vector_math::layer_norm_quad<kHidden / 32>(inputs, hvx::vectors(job->gamma), hvx::vectors(job->beta), job->epsilon,
-                                               outputs);
+    tile::layer_norm_quad<kHidden / 32>(inputs, vector::vectors(job->gamma), vector::vectors(job->beta), job->epsilon,
+                                        outputs);
     quantize_scratch<kHidden>(w, quad, rows, scratch);
 }
 
@@ -175,7 +177,7 @@ void convert_quad(void * context, int quad, int thread) {
     const int rows = quad_rows(w, quad);
     Vector<_Float16> * scratch = thread_scratch(w, thread);
     for (int r = 0; r < rows; r++) {
-        const Vector<float> * in = hvx::vectors(job->x + static_cast<size_t>(4 * quad + r) * kHidden);
+        const Vector<float> * in = vector::vectors(job->x + static_cast<size_t>(4 * quad + r) * kHidden);
         for (int v = 0; v < kHidden / 64; v++) scratch[r * (kHidden / 64) + v] = to_float16(in[2 * v], in[2 * v + 1]);
     }
     quantize_scratch<kHidden>(w, quad, rows, scratch);
@@ -188,10 +190,10 @@ void scaled_quad(void * context, int quad, int thread) {
     const int rows = quad_rows(w, quad);
     Vector<_Float16> * scratch = thread_scratch(w, thread);
     for (int r = 0; r < rows; r++) {
-        const Vector<_Float16> * in = hvx::vectors(job->f16 + static_cast<size_t>(4 * quad + r) * kHidden);
+        const Vector<_Float16> * in = vector::vectors(job->f16 + static_cast<size_t>(4 * quad + r) * kHidden);
         for (int v = 0; v < kHidden / 64; v++) {
             scratch[r * (kHidden / 64) + v] =
-                in[v] * to_float16(hvx::load(job->scale + 64 * v), hvx::load(job->scale + 64 * v + 32));
+                in[v] * to_float16(vector::load(job->scale + 64 * v), vector::load(job->scale + 64 * v + 32));
         }
     }
     quantize_scratch<kHidden>(w, quad, rows, scratch);
@@ -209,18 +211,18 @@ void gelu_quad(void * context, int quad, int thread) {
     for (int v = 0; v < kK / 64; v++) {
         Vector<_Float16> x[4];
         for (int r = 0; r < rows; r++) {
-            const Vector<float> * in = hvx::vectors(job->x + static_cast<size_t>(4 * quad + r) * kK);
+            const Vector<float> * in = vector::vectors(job->x + static_cast<size_t>(4 * quad + r) * kK);
             x[r] = to_float16(in[2 * v], in[2 * v + 1]);
-            vector_math::gather_gelu_table(w->gelu_table, x[r], gathered + r);
+            vector::gather_gelu_table(w->gelu_table, x[r], gathered + r);
         }
-        const Vector<_Float16> scale =
-            job->scale != nullptr ? to_float16(hvx::load(job->scale + 64 * v), hvx::load(job->scale + 64 * v + 32))
-                                  : Vector<_Float16>::splat(1.0f);
+        const Vector<_Float16> scale = job->scale != nullptr ? to_float16(vector::load(job->scale + 64 * v),
+                                                                          vector::load(job->scale + 64 * v + 32))
+                                                             : Vector<_Float16>::splat(1.0f);
         for (int r = 0; r < rows; r++) {
             const Vector<_Float16> y = gathered[r] + max(x[r], Vector<_Float16>::zero());
             Vector<_Float16> & out = kQuantize
                                          ? scratch[r * (kK / 64) + v]
-                                         : hvx::vectors(w->rows.get() + static_cast<size_t>(4 * quad + r) * kK)[v];
+                                         : vector::vectors(w->rows.get() + static_cast<size_t>(4 * quad + r) * kK)[v];
             out = job->scale != nullptr ? y * scale : y;
         }
     }
@@ -292,11 +294,11 @@ struct LoadQueries {
                 }
                 const float * q = a.qkv + static_cast<size_t>(u.group * a.w->group_tokens + u.first + r) * 3 * kHidden +
                                   u.head * kHeadDimensions + 64 * half;
-                rows[r] = hvx::reinterpret<uint32_t>(to_float16(hvx::load(q), hvx::load(q + 32)));
+                rows[r] = vector::reinterpret<uint32_t>(to_float16(vector::load(q), vector::load(q + 32)));
             }
             fp16::transpose_rows(rows, out.data + 2 * half * 16, out.data + (2 * half + 1) * 16);
         }
-        attention::write_score_block(out.data + kHeadTiles * 16, kHeadDimensions);
+        tile::attention::write_score_block(out.data + kHeadTiles * 16, kHeadDimensions);
     }
 };
 
@@ -310,9 +312,9 @@ struct WriteRows {
             Words rows[32];
             fp16::untranspose_rows(in.data + 2 * half * 16, in.data + (2 * half + 1) * 16, rows);
             for (int r = 0; r < u.count; r++) {
-                hvx::vectors(a.w->rows.get() +
-                             static_cast<size_t>(u.group * a.w->group_tokens + u.first + r) * kHidden +
-                             u.head * kHeadDimensions + 64 * half)[0] = hvx::reinterpret<_Float16>(rows[r]);
+                vector::vectors(a.w->rows.get() +
+                                static_cast<size_t>(u.group * a.w->group_tokens + u.first + r) * kHidden +
+                                u.head * kHeadDimensions + 64 * half)[0] = vector::reinterpret<_Float16>(rows[r]);
             }
         }
     }
@@ -352,26 +354,27 @@ void key_value_tiles(void * context, int item, int) {
                 }
                 const float * row = job->qkv + static_cast<size_t>(group * w->group_tokens + token) * 3 * kHidden +
                                     head * kHeadDimensions + 64 * half;
-                keys[r] =
-                    hvx::reinterpret<uint32_t>(to_float16(hvx::load(row + kHidden), hvx::load(row + kHidden + 32)));
-                values[r] = hvx::reinterpret<uint32_t>(
-                    to_float16(hvx::load(row + 2 * kHidden), hvx::load(row + 2 * kHidden + 32)));
+                keys[r] = vector::reinterpret<uint32_t>(
+                    to_float16(vector::load(row + kHidden), vector::load(row + kHidden + 32)));
+                values[r] = vector::reinterpret<uint32_t>(
+                    to_float16(vector::load(row + 2 * kHidden), vector::load(row + 2 * kHidden + 32)));
             }
             Vector<_Float16> * key_tiles =
-                hvx::vectors(w->key_tiles.get() +
-                             (first_tile + static_cast<size_t>(block) * kHeadTiles + 2 * half) * fp16::kHalfwords);
+                vector::vectors(w->key_tiles.get() +
+                                (first_tile + static_cast<size_t>(block) * kHeadTiles + 2 * half) * fp16::kHalfwords);
             for (int line = 0; line < 16; line++) {
-                const hvx::VectorPair<_Float16> lines = fp16::lines_of_rows(
-                    hvx::reinterpret<_Float16>(keys[2 * line]), hvx::reinterpret<_Float16>(keys[2 * line + 1]));
+                const vector::VectorPair<_Float16> lines = fp16::lines_of_rows(
+                    vector::reinterpret<_Float16>(keys[2 * line]), vector::reinterpret<_Float16>(keys[2 * line + 1]));
                 key_tiles[line] = lines.low();
                 key_tiles[16 + line] = lines.high();
             }
             _Float16 * value_tiles = w->value_tiles.get() + first_tile * fp16::kHalfwords;
             fp16::transpose_rows(
                 values,
-                hvx::vectors(value_tiles + (static_cast<size_t>(2 * half) * w->key_blocks + block) * fp16::kHalfwords),
-                hvx::vectors(value_tiles +
-                             (static_cast<size_t>(2 * half + 1) * w->key_blocks + block) * fp16::kHalfwords));
+                vector::vectors(value_tiles +
+                                (static_cast<size_t>(2 * half) * w->key_blocks + block) * fp16::kHalfwords),
+                vector::vectors(value_tiles +
+                                (static_cast<size_t>(2 * half + 1) * w->key_blocks + block) * fp16::kHalfwords));
         }
     }
 }
@@ -477,13 +480,14 @@ runtime::Status run_head(runtime::Session & session, const LayerWeights blocks[k
     const auto * modulation_inverse = head.part<float>(camera_part::kModulationInverseScale);
     const auto * branch2_weights = head.part<float>(camera_part::kPoseBranch2Weights);
     const auto * branch2_bias = head.part<float>(camera_part::kPoseBranch2Bias);
-    const auto * token_gamma = hvx::vectors(head.part<float>(camera_part::kTokenNormGamma));
-    const auto * token_beta = hvx::vectors(head.part<float>(camera_part::kTokenNormBeta));
+    const auto * token_gamma = vector::vectors(head.part<float>(camera_part::kTokenNormGamma));
+    const auto * token_beta = vector::vectors(head.part<float>(camera_part::kTokenNormBeta));
     float prediction[kMaximumTokens][kPoseValues];
     for (int s = 0; s < count; s++) {
-        vector_math::layer_norm_row<kHidden / 32>(
-            hvx::vectors(tokens + static_cast<size_t>(s) * kHidden),
-            hvx::vectors(w.normalized_tokens.get() + static_cast<size_t>(s) * kHidden), token_gamma, token_beta, 1e-5f);
+        tile::layer_norm_row<kHidden / 32>(
+            vector::vectors(tokens + static_cast<size_t>(s) * kHidden),
+            vector::vectors(w.normalized_tokens.get() + static_cast<size_t>(s) * kHidden), token_gamma, token_beta,
+            1e-5f);
     }
 
     float * values = w.values.get();
@@ -506,10 +510,10 @@ runtime::Status run_head(runtime::Session & session, const LayerWeights blocks[k
         if (!status) return status;
 
         for (int s = 0; s < count; s++) {  // x = gate * (LN(pt) * (1 + scale) + shift) + pt
-            const auto * m = hvx::vectors(values + static_cast<size_t>(s) * 3 * kHidden);
-            const auto * pt = hvx::vectors(w.normalized_tokens.get() + static_cast<size_t>(s) * kHidden);
-            auto * x = hvx::vectors(w.x.get() + static_cast<size_t>(s) * kHidden);
-            vector_math::layer_norm_row<kHidden / 32>(pt, x, nullptr, nullptr, 1e-6f);
+            const auto * m = vector::vectors(values + static_cast<size_t>(s) * 3 * kHidden);
+            const auto * pt = vector::vectors(w.normalized_tokens.get() + static_cast<size_t>(s) * kHidden);
+            auto * x = vector::vectors(w.x.get() + static_cast<size_t>(s) * kHidden);
+            tile::layer_norm_row<kHidden / 32>(pt, x, nullptr, nullptr, 1e-6f);
             for (int i = 0; i < kHidden / 32; i++) {
                 x[i] = m[2 * kHidden / 32 + i] * (x[i] * (Vector<float>::splat(1.0f) + m[kHidden / 32 + i]) + m[i]) +
                        pt[i];
@@ -583,7 +587,7 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
     // the GELU table and the threads' gather vectors in a frame, the pipelines below
     schedule::Frame<activations::GeluTable, GatherVectors> frame(session);
     if (const runtime::Status placed = frame.status(); !placed) return placed;
-    vector_math::place_gelu_table(frame.get<activations::GeluTable>());
+    vector::place_gelu_table(frame.get<activations::GeluTable>());
     w.gelu_table = frame.get<activations::GeluTable>();
     w.gather_vectors = frame.get<GatherVectors>();
 

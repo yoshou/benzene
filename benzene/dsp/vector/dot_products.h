@@ -1,8 +1,8 @@
 #pragma once
 
-#include "dsp/hvx/vector.h"
+#include "dsp/vector/vector.h"
 
-namespace benzene::hvx {
+namespace benzene::vector {
 
 // 32-bit lane i += the dot product of bytes 4i .. 4i + 3 of a and b (exact).
 BENZENE_VECTOR_FUNCTION Vector<int32_t> dot_product_accumulate(Vector<int32_t> accumulator, Vector<uint8_t> a,
@@ -49,4 +49,4 @@ BENZENE_VECTOR_FUNCTION VectorPair<int32_t> multiply_accumulate_widening(VectorP
     return {Q6_Ww_vmpyacc_WwVhRh(accumulator.bits, a.bits, factors)};
 }
 
-}  // namespace benzene::hvx
+}  // namespace benzene::vector

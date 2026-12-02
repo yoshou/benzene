@@ -4,16 +4,15 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/dot_products.h"
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/reductions.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/int8.h"
-#include "dsp/vector_math/functions.h"
-#include "dsp/vector_math/int8_scale_table.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/int8.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/vector/dot_products.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/quantization.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/vector.h"
 
 // One row against a weight stream on HVX (the decode's linear layers): the row (Row: f32 values, their RMSNorm or fp16
 // values times a smoothing) quantized as the GEMMs' activations (int8 codes q, a row scale), the value of column c
@@ -21,7 +20,7 @@
 // word of 4 codes is the scalar operand of a vrmpy by the stream's bytes of 4 depths of 32 columns. A unit (one per
 // lane, schedule/lane.h) is a range of column blocks streamed into VTCM by its lane's DMA; the first unit quantizes the
 // row while the lanes' first transfers run, the others wait for its codes.
-//   int8: the W8A8 stream (tiles/int8.h), its bytes + 128 (unsigned) times the signed codes, less 128 sum q; only
+//   int8: the W8A8 stream (tile/int8.h), its bytes + 128 (unsigned) times the signed codes, less 128 sum q; only
 //         the blocks' weight tiles streamed (the output blocks, unused, stay in DDR), in pieces within a block (its
 //         sums carried from one to the next) or of whole blocks, a lane's first piece small (its first compute
 //         sooner).
@@ -31,8 +30,8 @@
 //         whole blocks.
 namespace benzene::primitives::gemv {
 
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Vector;
+using vector::VectorPair;
 
 enum class Format : uint8_t { kInt8, kQ4 };
 
@@ -52,7 +51,7 @@ struct Codes {
     std::atomic<int> ready;
 };
 
-// The row: fp16(values), fp16(values * rms_scale * gamma) (vector_math/layer_norm.h RMSNorm), or halves *
+// The row: fp16(values), fp16(values * rms_scale * gamma) (tile/layer_norm.h RMSNorm), or halves *
 // fp16(smoothing).
 struct Row {
     enum class Kind : uint8_t { kValues, kNormalized, kHalves };
@@ -92,7 +91,7 @@ struct ColumnSlots : schedule::Staging<uint8_t> {
 };
 
 inline size_t block_bytes(Format format, int k) {
-    return format == Format::kInt8 ? static_cast<size_t>(k / 32) * tiles::int8::kWeightBytes + 1024
+    return format == Format::kInt8 ? static_cast<size_t>(k / 32) * tile::int8::kWeightBytes + 1024
                                    : static_cast<size_t>(k) * 16 + static_cast<size_t>(k / 64) * 128;
 }
 
@@ -112,12 +111,12 @@ struct Multiply {
     }
 
     [[gnu::always_inline]] static void write(const Output & out, int block, Vector<float> v) {
-        Vector<float> & y = hvx::vectors(out.y)[block];
+        Vector<float> & y = vector::vectors(out.y)[block];
         if (out.epilogue == Epilogue::kAccumulate) {
             y = y + v;
         } else if (out.epilogue == Epilogue::kReluSquared) {
             const Vector<float> positive = max(v, Vector<float>::zero());
-            y = positive * positive * hvx::load(out.smoothing + 32 * block);
+            y = positive * positive * vector::load(out.smoothing + 32 * block);
         } else {
             y = v;
         }
@@ -130,45 +129,45 @@ struct Multiply {
         const int k = a.k;
         const Format format = a.format;
         Codes * codes = a.codes;
-        Vector<_Float16> * h = hvx::vectors(codes->halves);
+        Vector<_Float16> * h = vector::vectors(codes->halves);
         const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
         Vector<int16_t> maximum = Vector<int16_t>::zero();
         if (row.kind == Row::Kind::kHalves) {
             for (int v = 0; v < k / 64; v++) {
-                h[v] = hvx::vectors(row.halves)[v] *
-                       to_float16(hvx::load(row.smoothing + 64 * v), hvx::load(row.smoothing + 64 * v + 32));
-                maximum = max(maximum, hvx::reinterpret<int16_t>(h[v]) & magnitude);
+                h[v] = vector::vectors(row.halves)[v] *
+                       to_float16(vector::load(row.smoothing + 64 * v), vector::load(row.smoothing + 64 * v + 32));
+                maximum = max(maximum, vector::reinterpret<int16_t>(h[v]) & magnitude);
             }
         } else if (row.kind == Row::Kind::kNormalized) {
-            const Vector<float> * values = hvx::vectors(row.values);
-            const Vector<float> scale = vector_math::rms_scale(values, k / 32, row.epsilon);
+            const Vector<float> * values = vector::vectors(row.values);
+            const Vector<float> scale = tile::rms_scale(values, k / 32, row.epsilon);
             for (int v = 0; v < k / 64; v++) {
-                h[v] = to_float16(values[2 * v] * scale * hvx::load(row.gamma + 64 * v),
-                                  values[2 * v + 1] * scale * hvx::load(row.gamma + 64 * v + 32));
-                maximum = max(maximum, hvx::reinterpret<int16_t>(h[v]) & magnitude);
+                h[v] = to_float16(values[2 * v] * scale * vector::load(row.gamma + 64 * v),
+                                  values[2 * v + 1] * scale * vector::load(row.gamma + 64 * v + 32));
+                maximum = max(maximum, vector::reinterpret<int16_t>(h[v]) & magnitude);
             }
         } else {
-            const Vector<float> * values = hvx::vectors(row.values);
+            const Vector<float> * values = vector::vectors(row.values);
             for (int v = 0; v < k / 64; v++) {
                 h[v] = to_float16(values[2 * v], values[2 * v + 1]);
-                maximum = max(maximum, hvx::reinterpret<int16_t>(h[v]) & magnitude);
+                maximum = max(maximum, vector::reinterpret<int16_t>(h[v]) & magnitude);
             }
         }
-        const vector_math::Int8Scale scale = vector_math::kInt8Scales[hvx::max_f16_magnitude_bits(maximum)];
+        const vector::Int8Scale scale = vector::kInt8Scales[vector::max_f16_magnitude_bits(maximum)];
         const Vector<_Float16> inverse = Vector<_Float16>::splat_bits(scale.inverse_bits);
         Vector<int32_t> totals = Vector<int32_t>::zero();
         for (int v = 0; v < k / 128; v++) {
             const Vector<_Float16> low = h[2 * v] * inverse;
             const Vector<_Float16> high = h[2 * v + 1] * inverse;
-            const Vector<int8_t> c = hvx::reinterpret<int8_t>(  // depths 128 v ..
-                hvx::deinterleave_halves(hvx::reinterpret<int16_t>(round_to_int8_interleaved(low, high))));
-            hvx::vectors(codes->words)[v] = hvx::reinterpret<int32_t>(c);
+            const Vector<int8_t> c = vector::reinterpret<int8_t>(  // depths 128 v ..
+                vector::deinterleave_halves(vector::reinterpret<int16_t>(round_to_int8_interleaved(low, high))));
+            vector::vectors(codes->words)[v] = vector::reinterpret<int32_t>(c);
             const Vector<int32_t> fours =
-                hvx::dot_product_accumulate(Vector<int32_t>::zero(), c, Vector<int8_t>::splat(1));
+                vector::dot_product_accumulate(Vector<int32_t>::zero(), c, Vector<int8_t>::splat(1));
             totals = totals + fours;
             if (format == Format::kQ4) {
                 alignas(128) int32_t words[32];
-                hvx::store(words, fours);
+                vector::store(words, fours);
                 for (int group = 0; group < 4; group++) {
                     int32_t sum = 0;
                     for (int w = 0; w < 8; w++) sum += words[8 * group + w];
@@ -176,7 +175,7 @@ struct Multiply {
                 }
             }
         }
-        codes->total = hvx::extract_word(vector_math::sum_to_all_lanes(totals), 0);
+        codes->total = vector::extract_word(vector::sum_to_all_lanes(totals), 0);
         codes->row_scale = scale.scale;
     }
 
@@ -251,7 +250,7 @@ struct Multiply {
                     const int column_block = first + static_cast<int>((x - 1) / tiles);
                     const Vector<int32_t> sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
                     write(a.out, column_block,
-                          to_float(sum) * hvx::load(a.column_scales + 32 * column_block) * row_scale);
+                          to_float(sum) * vector::load(a.column_scales + 32 * column_block) * row_scale);
                 }
             }
             at = to;
@@ -265,7 +264,7 @@ struct Multiply {
         for (int v = 0; v < count; v += 4) {
 #pragma clang loop unroll(full)
             for (int u = 0; u < 4; u++)
-                sums[u] = hvx::dot_product_accumulate_scalar(sums[u], vectors[v + u] ^ 0x80, words[v + u]);
+                sums[u] = vector::dot_product_accumulate_scalar(sums[u], vectors[v + u] ^ 0x80, words[v + u]);
         }
     }
 
@@ -296,9 +295,9 @@ struct Multiply {
     }
 
     static Vector<float> q4_block(const Arguments & a, const uint8_t * __restrict weights) {
-        const Vector<uint8_t> * codes = hvx::vectors(weights);
+        const Vector<uint8_t> * codes = vector::vectors(weights);
         const Vector<_Float16> * scales =
-            hvx::vectors(reinterpret_cast<const _Float16 *>(weights + static_cast<size_t>(a.k) * 16));
+            vector::vectors(reinterpret_cast<const _Float16 *>(weights + static_cast<size_t>(a.k) * 16));
         const int32_t * __restrict words = a.codes->words;
         const Vector<uint8_t> low_nibbles = Vector<uint8_t>::splat(0x0F);
         Vector<float> y = Vector<float>::zero();
@@ -308,8 +307,8 @@ struct Multiply {
 #pragma clang loop unroll(full)
             for (int h = 0; h < 4; h++) {
                 const Vector<uint8_t> v = codes[4 * b + h];
-                sum = hvx::dot_product_accumulate_scalar(sum, v & low_nibbles, words[8 * b + 2 * h]);
-                sum = hvx::dot_product_accumulate_scalar(sum, v >> 4, words[8 * b + 2 * h + 1]);
+                sum = vector::dot_product_accumulate_scalar(sum, v & low_nibbles, words[8 * b + 2 * h]);
+                sum = vector::dot_product_accumulate_scalar(sum, v >> 4, words[8 * b + 2 * h + 1]);
             }
             const VectorPair<float> both = to_float32_deinterleaved(scales[b / 2]);
             y = y + to_float(sum) * (b % 2 == 0 ? both.low() : both.high());

@@ -46,13 +46,13 @@ work/               model data: datasets, checkpoints, evaluation outputs, expor
 
 ## benzene
 
-One DSP library (`benzene/dsp`: runtime, schedule, tiles, primitives, kernels, models) and the host runner
+One DSP library (`benzene/dsp`: runtime, schedule, tile, primitives, kernels, models) and the host runner
 (`benzene/host`), cross-compiled in the upstream Snapdragon toolchain image
 (`ghcr.io/snapdragon-toolchain/arm64-linux`, Hexagon SDK + LLVM) through the host's Docker. The DSP library's layers,
-each on the ones before it: `hvx`, `hmx` and `vector_math` (the instructions, functions of vectors), `runtime`,
-`schedule` (tile pipelines, their VTCM and DMA), `tiles` (the HMX operands' formats), `primitives` (what one unit of a
-pipeline computes, and the resources it needs), `kernels` (an operation: its pipelines' schedule and its entry),
-`models/modules` (the networks' components) and `models`.
+each on the ones before it: `scalar` (compile-time and scalar math), `vector` (HVX instructions, vector math,
+quantization and tables), `runtime`, `schedule` (tile pipelines, their VTCM and DMA), `tile` (HMX instructions, operand
+formats and tile operations), `primitives` (what one unit of a pipeline computes, and the resources it needs), `kernels`
+(an operation: its pipelines' schedule and its entry), `models/modules` (the networks' components) and `models`.
 
 ```bash
 benzene/build.sh                  # -> build/benzene/pkg/{bin/benzene, lib/libbenzene_skel.so}
@@ -69,7 +69,8 @@ pairs and metrics, the device input bundles, the model file's LightGlue tensors 
 (`benzene.models.vggt`; on the DSP `dsp/models/vggt` and `dsp/models/modules/dpt_head`), HorizonStream on its weight
 layouts and on VGGT's DSP parts in `dsp/models/modules` (the vision transformer blocks, the camera and DPT heads),
 ABot-Recon on the weight layouts and the vision transformer blocks, RoMa v2 on the vision transformer blocks, the DPT
-head and LoMa's int8 convolutions (`dsp/kernels/int8_maps`). The host-side Python is the
+head and the int8 convolution and pooling kernels (`dsp/kernels/convolution_int8`, `dsp/kernels/depthwise_int8`,
+`dsp/kernels/max_pool_int8`). The host-side Python is the
 package `benzene` in `benzene/python`: per model (`benzene.models.<model>`) the quantization recipes and their accuracy
 evaluation (`calibrate`, `evaluate`; `prepare_data` in `vggt`, `anysplat`, `horizonstream`, `abot_recon`, `sam2`,
 `cosmos3_edge` and, for the matchers, `lightglue`), the export to the device model file (`export_hexmodel`), device

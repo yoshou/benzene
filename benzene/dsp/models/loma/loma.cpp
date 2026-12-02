@@ -6,13 +6,9 @@
 #include <cmath>
 #include <cstring>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/reductions.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/kernels/depthwise_int8.h"
-#include "dsp/kernels/int8_maps.h"
+#include "dsp/kernels/max_pool_int8.h"
 #include "dsp/models/feature_slots.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/vision_transformer.h"
@@ -22,8 +18,12 @@
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/vector_math/bilinear.h"
-#include "dsp/vector_math/functions.h"
+#include "dsp/scalar/bilinear.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::loma {
@@ -37,20 +37,15 @@ namespace depthwise_part = protocol::loma::depthwise_part;
 namespace quantizer_part = protocol::loma::quantizer_part;
 namespace tail_part = protocol::loma::dinov2_tail_part;
 namespace convolution_int8 = kernels::convolution_int8;
-namespace int8_maps = kernels::int8_maps;
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
-using int8_maps::allocate_with_slack;
-using int8_maps::codes;
-using int8_maps::concatenate;
-using int8_maps::ConvolutionArguments;
-using int8_maps::float_rows;
-using int8_maps::kSlack;
-using int8_maps::LayerOf;
-using int8_maps::max_pool;
-using vector_math::bilinear_taps;
-using vector_math::BilinearTap;
+namespace depthwise_int8 = kernels::depthwise_int8;
+namespace max_pool_int8 = kernels::max_pool_int8;
+using convolution_int8::allocate_with_slack;
+using convolution_int8::kSlack;
+using scalar::bilinear_taps;
+using scalar::BilinearTap;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
 using vision_transformer::kHidden;
 
 constexpr int kDimensions = loma::kDescriptorDimensions;
@@ -161,10 +156,10 @@ void horizontal_context_row(const ContextJob & job, int r, float * out) {
         const Vector<float> a1 = Vector<float>::splat(column.l1);
         const float * x0 = row + static_cast<size_t>(column.i0) * a.row_stride;
         const float * x1 = row + static_cast<size_t>(column.i1) * a.row_stride;
-        auto * h = hvx::vectors(out + static_cast<size_t>(j) * a.channels);
+        auto * h = vector::vectors(out + static_cast<size_t>(j) * a.channels);
         for (int g = 0; g < groups; g++) {
-            const Vector<float> v0 = hvx::load_unaligned(x0 + 32 * g);
-            const Vector<float> v1 = hvx::load_unaligned(x1 + 32 * g);
+            const Vector<float> v0 = vector::load_unaligned(x0 + 32 * g);
+            const Vector<float> v1 = vector::load_unaligned(x1 + 32 * g);
             h[g] = a0 * v0 + a1 * v1;
         }
     }
@@ -200,8 +195,8 @@ void vertical_context_row(const ContextJob & job, int i, const float * h0, const
             const Vector<uint8_t> codes =
                 pack_to_uint8_saturating(reinterpret<int16_t>(zero), pack_to_int16_saturating(zero, words));
             const size_t pixel = first_pixel + j;
-            const Vector<uint8_t> feature = hvx::load_unaligned(a.feature + pixel * 64);
-            hvx::store(a.output + pixel * 128, select(first_half, feature, rotate_right_bytes(codes, 64)));
+            const Vector<uint8_t> feature = vector::load_unaligned(a.feature + pixel * 64);
+            vector::store(a.output + pixel * 128, select(first_half, feature, rotate_right_bytes(codes, 64)));
         }
         return;
     }
@@ -219,8 +214,8 @@ void vertical_context_row(const ContextJob & job, int i, const float * h0, const
                     const int g = 4 * v + k;
                     words[k] = context_words(u0[g], u1[g], b0, b1, job.R[g], job.Zq[g]);
                 }
-                hvx::store(out + 128 * v, pack_to_uint8_saturating(pack_to_int16_saturating(words[3], words[2]),
-                                                                   pack_to_int16_saturating(words[1], words[0])));
+                vector::store(out + 128 * v, pack_to_uint8_saturating(pack_to_int16_saturating(words[3], words[2]),
+                                                                      pack_to_int16_saturating(words[1], words[0])));
             }
         }
         return;
@@ -260,11 +255,11 @@ void context_band(void * job_pointer, int thread) {
         const BilinearTap row = job.rows[i];
         if (i + 1 < end) {
             const BilinearTap next = job.rows[i + 1];
-            hvx::prefetch_to_l2(a.rows + static_cast<size_t>(next.i1) * a.width * a.row_stride, 4096, 4096,
-                                static_cast<uint32_t>((input_row_bytes + 4095) / 4096));
+            vector::prefetch_to_l2(a.rows + static_cast<size_t>(next.i1) * a.width * a.row_stride, 4096, 4096,
+                                   static_cast<uint32_t>((input_row_bytes + 4095) / 4096));
             if (a.feature != nullptr) {
-                hvx::prefetch_to_l2(a.feature + static_cast<size_t>(i + 1) * feature_row_bytes, 4096, 4096,
-                                    static_cast<uint32_t>((feature_row_bytes + 4095) / 4096));
+                vector::prefetch_to_l2(a.feature + static_cast<size_t>(i + 1) * feature_row_bytes, 4096, 4096,
+                                       static_cast<uint32_t>((feature_row_bytes + 4095) / 4096));
             }
         }
 
@@ -320,7 +315,7 @@ void horizontal_row(void * context, int r, int) {
     }
 
     for (int m = 0; m < input_width; m += 32) {
-        const auto at = [&](int d) { return hvx::load_unaligned(x + m + d); };
+        const auto at = [&](int d) { return vector::load_unaligned(x + m + d); };
         Vector<float> even = even_coefficients[0] * at(-2);
         Vector<float> odd = odd_coefficients[0] * at(-1);
         for (int k = 1; k < 4; k++) {
@@ -361,7 +356,7 @@ void vertical_row(void * context, int i, int) {
     const float * delta_row = job->deltas + static_cast<size_t>(i) * job->width * job->delta_stride;
 
     for (int j = 0; j < job->width; j += 32) {
-        const auto at = [&](int k) { return hvx::load_unaligned(rows[k] + j); };
+        const auto at = [&](int k) { return vector::load_unaligned(rows[k] + j); };
         Vector<float> v = c[0] * at(0);
         for (int k = 1; k < 4; k++) v = v + c[k] * at(k);
         const int count = job->width - j < 32 ? job->width - j : 32;
@@ -370,7 +365,8 @@ void vertical_row(void * context, int i, int) {
             const float * d = delta_row + static_cast<size_t>(j) * 8;
             Vector<float> quarters[4];
             for (int k = 0; k < 4; k++) {
-                quarters[k] = deinterleave(hvx::load_unaligned(d + 64 * k + 32), hvx::load_unaligned(d + 64 * k)).low();
+                quarters[k] =
+                    deinterleave(vector::load_unaligned(d + 64 * k + 32), vector::load_unaligned(d + 64 * k)).low();
             }
             const Vector<float> halves[2] = {deinterleave(quarters[1], quarters[0]).low(),
                                              deinterleave(quarters[3], quarters[2]).low()};
@@ -378,7 +374,7 @@ void vertical_row(void * context, int i, int) {
         } else {
             alignas(128) float deltas[32] = {};
             for (int k = 0; k < count; k++) deltas[k] = delta_row[static_cast<size_t>(j + k) * job->delta_stride];
-            v = v + hvx::load(deltas);
+            v = v + vector::load(deltas);
         }
 
         if (count == 32) {
@@ -412,11 +408,11 @@ void description_row(void * context, int i, int) {
         const Vector<float> a0 = Vector<float>::splat(column.l0);
         const Vector<float> a1 = Vector<float>::splat(column.l1);
         const auto at = [&](int r, int c, int g) {
-            return hvx::load(job->previous + (static_cast<size_t>(r) * job->previous_width + c) * 256 + 32 * g);
+            return vector::load(job->previous + (static_cast<size_t>(r) * job->previous_width + c) * 256 + 32 * g);
         };
         const size_t pixel = static_cast<size_t>(i) * job->width + j;
-        const auto * d = hvx::vectors(job->deltas + pixel * 256);
-        auto * out = hvx::vectors(job->descriptions + pixel * 256);
+        const auto * d = vector::vectors(job->deltas + pixel * 256);
+        auto * out = vector::vectors(job->descriptions + pixel * 256);
 
         for (int g = 0; g < 8; g++) {
             const Vector<float> t0 = a0 * at(row.i0, column.i0, g) + a1 * at(row.i0, column.i1, g);
@@ -468,8 +464,8 @@ runtime::Status upsample_context(runtime::Session & session, const ContextArgume
     job->horizontal = reinterpret_cast<float *>(session.vtcm());
     job->horizontal_floats = horizontal_floats;
     for (int g = 0; g < arguments.channels / 32; g++) {
-        job->R[g] = hvx::load_unaligned(arguments.R + 32 * g);
-        job->Zq[g] = hvx::load_unaligned(arguments.Zq + 32 * g);
+        job->R[g] = vector::load_unaligned(arguments.R + 32 * g);
+        job->Zq[g] = vector::load_unaligned(arguments.Zq + 32 * g);
     }
     return runtime::run_parallel(session, runtime::kHvxThreads, context_band, job.get());
 }
@@ -507,28 +503,83 @@ runtime::Status copy_logits(runtime::Session & session, const float * deltas, in
     return runtime::parallel_for(session, runtime::kHvxThreads, items, copy_logit_block, &job);
 }
 
+constexpr int kConcatenateItemPixels = 256;
+
+struct ConcatenationJob {
+    const uint8_t * first;
+    int first_channels;
+    const uint8_t * second;
+    int second_channels;
+    int pixels;
+    uint8_t * output;
+    int output_channels;
+};
+
+void concatenate_pixels(void * context, int item, int) {
+    const auto * job = static_cast<const ConcatenationJob *>(context);
+    const int end =
+        (item + 1) * kConcatenateItemPixels < job->pixels ? (item + 1) * kConcatenateItemPixels : job->pixels;
+    const int tail = job->output_channels - job->first_channels - job->second_channels;
+
+    int p = item * kConcatenateItemPixels;
+    if (job->first_channels == 64 && job->second_channels == 64 && job->output_channels == 128) {
+        const Mask first_half = Mask::first_bytes(64);
+        for (; p < end; p++) {
+            const Vector<uint8_t> first = vector::load_unaligned(job->first + static_cast<size_t>(p) * 64);
+            const Vector<uint8_t> second = vector::load_unaligned(job->second + static_cast<size_t>(p) * 64);
+            store_unaligned(job->output + static_cast<size_t>(p) * 128,
+                            select(first_half, first, rotate_right_bytes(second, 64)));
+        }
+    } else if (job->first_channels == 32 && job->second_channels == 32 && job->output_channels == 64) {
+        for (; p + 1 < end; p += 2) {
+            const Vector<uint8_t> first = vector::load_unaligned(job->first + static_cast<size_t>(p) * 32);
+            const Vector<uint8_t> second = vector::load_unaligned(job->second + static_cast<size_t>(p) * 32);
+            store_unaligned(job->output + static_cast<size_t>(p) * 64, interleave_chunks<32>(second, first).low());
+        }
+    }
+
+    for (; p < end; p++) {
+        uint8_t * o = job->output + static_cast<size_t>(p) * job->output_channels;
+        memcpy(o, job->first + static_cast<size_t>(p) * job->first_channels, job->first_channels);
+        memcpy(o + job->first_channels, job->second + static_cast<size_t>(p) * job->second_channels,
+               job->second_channels);
+        if (tail > 0) memset(o + job->first_channels + job->second_channels, 0, tail);
+    }
+}
+
+// [first | second | zeros] per pixel into `output` (output_channels per pixel).
+runtime::Status concatenate(runtime::Session & session, const uint8_t * first, int first_channels,
+                            const uint8_t * second, int second_channels, int pixels, uint8_t * output,
+                            int output_channels) {
+    if (first_channels + second_channels > output_channels) return std::unexpected(runtime::Error::kBadParameter);
+    ConcatenationJob job{first, first_channels, second, second_channels, pixels, output, output_channels};
+    const int items = (pixels + kConcatenateItemPixels - 1) / kConcatenateItemPixels;
+    return runtime::parallel_for(session, runtime::kHvxThreads, items, concatenate_pixels, &job);
+}
+
 template <int kChannels, int kColumns>
 runtime::Status pointwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input, int height,
                           int width, uint8_t * output, int output_channels) {
-    return codes<LayerOf<kChannels, 1, kColumns>>(session, weights.part<uint8_t>(convolution_part::kWeights), input,
-                                                  height, width, 0, output, output_channels);
+    return convolution_int8::run_codes<kChannels, 1, kColumns>(
+        session, weights.part<uint8_t>(convolution_part::kWeights), input, height, width, 0, output, output_channels);
 }
 
 template <int kChannels, int kColumns>
 runtime::Status pointwise_rows(runtime::Session & session, const LayerWeights & weights, const uint8_t * input,
                                int height, int width, float * rows, int row_columns) {
-    return float_rows<LayerOf<kChannels, 1, kColumns>>(session, weights.part<uint8_t>(convolution_part::kWeights),
-                                                       input, height, width, rows, row_columns, row_columns);
+    return convolution_int8::run_rows<kChannels, 1, kColumns>(session,
+                                                              weights.part<uint8_t>(convolution_part::kWeights), input,
+                                                              height, width, rows, row_columns, row_columns);
 }
 
 template <int kChannels>
 runtime::Status depthwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input,
                           int input_stride, int height, int width, uint8_t * output) {
-    const kernels::depthwise_int8::Layer layer{
+    const depthwise_int8::Layer layer{
         weights.part<int8_t>(depthwise_part::kWeights), weights.part<int32_t>(depthwise_part::kInitial),
         weights.part<float>(depthwise_part::kMultipliers), weights.part<float>(depthwise_part::kBiases),
         weights.part<uint8_t>(depthwise_part::kZeroPoints)};
-    return int8_maps::depthwise<kChannels>(session, layer, input, input_stride, height, width, output);
+    return depthwise_int8::run<kChannels>(session, layer, input, height, width, input_stride, output);
 }
 
 // A refiner of kInput input channels, kHidden hidden ones, out.context's kContext columns (0: none) and out.deltas'
@@ -596,17 +647,10 @@ runtime::Status run_refiner(runtime::Session & session, const RefinerArguments &
     if constexpr (kDeltas > 0) {
         weights = tensor(session, arguments.references, refiner_part::deltas(arguments.hidden_blocks, kContext > 0));
         if (!weights) return std::unexpected(weights.error());
-        const ConvolutionArguments a{b.x_and_x0,
-                                     height,
-                                     width,
-                                     weights->part<uint8_t>(convolution_part::kWeights),
-                                     0,
-                                     nullptr,
-                                     0,
-                                     arguments.delta_rows,
-                                     kLogit ? 8 : kDeltas,
-                                     kLogit ? 8 : kDeltas};
-        status = convolution_int8::run_rows<LayerOf<kBoth, 1, kDeltas>>(session, a);
+        const int columns = kLogit ? 8 : kDeltas;
+        status = convolution_int8::run_rows<kBoth, 1, kDeltas>(
+            session, weights->part<uint8_t>(convolution_part::kWeights), b.x_and_x0, height, width,
+            arguments.delta_rows, columns, columns);
         if (!status) return status;
     }
     timer.lap(2);
@@ -685,8 +729,9 @@ runtime::Status encoder_convolution(runtime::Session & session, const int32_t * 
                                     int output_channels) {
     const runtime::Result<LayerWeights> weights = tensor(session, references, tensor_index);
     if (!weights) return std::unexpected(weights.error());
-    return codes<LayerOf<kChannels, 9, kColumns>>(session, weights->part<uint8_t>(convolution_part::kWeights), input,
-                                                  height, width, zero_point, output, output_channels);
+    return convolution_int8::run_codes<kChannels, 9, kColumns>(
+        session, weights->part<uint8_t>(convolution_part::kWeights), input, height, width, zero_point, output,
+        output_channels);
 }
 
 runtime::Status run_detector(runtime::Session & session, const int32_t * references, const uint8_t * gray, int height,
@@ -714,17 +759,17 @@ runtime::Status run_detector(runtime::Session & session, const int32_t * referen
     status = encoder_convolution<1, 64>(session, references, loma::detector_encoder(0), gray, height, width,
                                         image_zero_point, e0, 64);
     if (!status) return status;
-    status = max_pool(session, e0, height, width, 64, 64, pooled);
+    status = max_pool_int8::run(session, e0, height, width, 64, 64, pooled);
     if (!status) return status;
     status = encoder_convolution<64, 128>(session, references, loma::detector_encoder(1), pooled, h2, w2, 0, in2, 256);
     if (!status) return status;
-    status = max_pool(session, in2, h2, w2, 128, 256, pooled);
+    status = max_pool_int8::run(session, in2, h2, w2, 128, 256, pooled);
     if (!status) return status;
     status = encoder_convolution<128, 256>(session, references, loma::detector_encoder(2), pooled, h4, w4, 0, e2, 256);
     if (!status) return status;
     status = encoder_convolution<256, 256>(session, references, loma::detector_encoder(3), e2, h4, w4, 0, in4, 512);
     if (!status) return status;
-    status = max_pool(session, in4, h4, w4, 256, 512, pooled);
+    status = max_pool_int8::run(session, in4, h4, w4, 256, 512, pooled);
     if (!status) return status;
     status = encoder_convolution<256, 512>(session, references, loma::detector_encoder(4), pooled, h8, w8, 0, e4, 512);
     if (!status) return status;
@@ -850,7 +895,7 @@ struct PassJob {
 };
 
 inline Vector<float> load_lanes(const float * values, int count, Vector<float> fill) {
-    const Vector<float> v = hvx::load_unaligned(values);
+    const Vector<float> v = vector::load_unaligned(values);
     return count < 32 ? select(Mask::first_bytes(4 * count), v, fill) : v;
 }
 
@@ -884,7 +929,7 @@ void exponential_row(void * context, int y, int) {
     for (int x = 0; x < job->width; x += 32) {
         const int count = job->width - x < 32 ? job->width - x : 32;
         const Vector<float> d = load_lanes(row + x, count, Vector<float>::zero()) - maximum;
-        Vector<float> v = vector_math::exp2(d * log2e);
+        Vector<float> v = vector::exp2(d * log2e);
 
         if (count < 32) {
             v = select(Mask::first_bytes(4 * count), v, Vector<float>::zero());
@@ -1023,11 +1068,11 @@ void position_block(void * context, int item, int) {
     }
 
     Vector<float> z[9];
-    for (int k = 0; k < 9; k++) z[k] = hvx::load(patch[k]) * 2.0f;
+    for (int k = 0; k < 9; k++) z[k] = vector::load(patch[k]) * 2.0f;
     Vector<float> m = z[0];
     for (int k = 1; k < 9; k++) m = max(m, z[k]);
     Vector<float> w[9];
-    for (int k = 0; k < 9; k++) w[k] = vector_math::exp2((z[k] - m) * kLog2e);
+    for (int k = 0; k < 9; k++) w[k] = vector::exp2((z[k] - m) * kLog2e);
     Vector<float> total_w = w[0];
     for (int k = 1; k < 9; k++) total_w = total_w + w[k];
 
@@ -1174,12 +1219,12 @@ struct CodesJob {
 // Token 0 is the class token, then the patches.
 void quantize_token(void * context, int item, int) {
     const auto * job = static_cast<const CodesJob *>(context);
-    const auto * x = hvx::vectors(job->workspace->x.get() + static_cast<size_t>(item + 1) * kHidden);
-    const auto * R = hvx::vectors(job->R);
-    const auto * Zq = hvx::vectors(job->Zq);
+    const auto * x = vector::vectors(job->workspace->x.get() + static_cast<size_t>(item + 1) * kHidden);
+    const auto * R = vector::vectors(job->R);
+    const auto * Zq = vector::vectors(job->Zq);
     const Vector<float> zero = Vector<float>::zero();
     const Vector<float> top = Vector<float>::splat(255.5f);
-    auto * out = hvx::vectors(job->codes + static_cast<size_t>(item) * kHidden);
+    auto * out = vector::vectors(job->codes + static_cast<size_t>(item) * kHidden);
 
     for (int v = 0; v < kHidden / 128; v++) {
         Vector<int32_t> words[4];
@@ -1404,12 +1449,12 @@ runtime::Status sparse_deltas(runtime::Session & session, const DescriptorWorksp
 
     const uint8_t * stream = weights->part<uint8_t>(convolution_part::kWeights);
     if (channels == 128) {
-        return float_rows<LayerOf<128, 1, kDimensions>>(session, stream, workspace.gathered.get(), items, kGatherWidth,
-                                                        rows, kDimensions, kDimensions);
+        return convolution_int8::run_rows<128, 1, kDimensions>(session, stream, workspace.gathered.get(), items,
+                                                               kGatherWidth, rows, kDimensions, kDimensions);
     }
     if (channels == 64) {
-        return float_rows<LayerOf<64, 1, kDimensions>>(session, stream, workspace.gathered.get(), items, kGatherWidth,
-                                                       rows, kDimensions, kDimensions);
+        return convolution_int8::run_rows<64, 1, kDimensions>(session, stream, workspace.gathered.get(), items,
+                                                              kGatherWidth, rows, kDimensions, kDimensions);
     }
     return std::unexpected(runtime::Error::kBadParameter);
 }
@@ -1437,11 +1482,11 @@ void prefetch_keypoint(const CombineJob * job, int k, Region region) {
     if (k >= job->count) return;
 
     if (region == Region::kHalfDeltas) {
-        hvx::prefetch_to_l2(job->d2 + static_cast<size_t>(k) * kCorners * kSources * kDimensions, 4096, 4096,
-                            kCorners * kSources * kDimensions * 4 / 4096);
+        vector::prefetch_to_l2(job->d2 + static_cast<size_t>(k) * kCorners * kSources * kDimensions, 4096, 4096,
+                               kCorners * kSources * kDimensions * 4 / 4096);
     } else if (region == Region::kCornerDeltas) {
-        hvx::prefetch_to_l2(job->d1 + static_cast<size_t>(k) * kCorners * kDimensions, 4096, 4096,
-                            kCorners * kDimensions * 4 / 4096);
+        vector::prefetch_to_l2(job->d1 + static_cast<size_t>(k) * kCorners * kDimensions, 4096, 4096,
+                               kCorners * kDimensions * 4 / 4096);
     } else {
         const Sample & s = job->samples[k];
         for (int c = 0; c < kCorners; c++) {
@@ -1453,10 +1498,10 @@ void prefetch_keypoint(const CombineJob * job, int k, Region region) {
             const int last_row = job->rows42[row.i1].i1;
             const int first_column = job->columns42[column.i0].i0;
             const int last_column = job->columns42[column.i1].i1;
-            hvx::prefetch_to_l2(job->f4 + (static_cast<size_t>(first_row) * job->width4 + first_column) * kDimensions,
-                                static_cast<uint32_t>(last_column - first_column + 1) * kDimensions * 4,
-                                static_cast<uint32_t>(job->width4) * kDimensions * 4,
-                                static_cast<uint32_t>(last_row - first_row + 1));
+            vector::prefetch_to_l2(
+                job->f4 + (static_cast<size_t>(first_row) * job->width4 + first_column) * kDimensions,
+                static_cast<uint32_t>(last_column - first_column + 1) * kDimensions * 4,
+                static_cast<uint32_t>(job->width4) * kDimensions * 4, static_cast<uint32_t>(last_row - first_row + 1));
             break;
         }
     }
@@ -1489,9 +1534,9 @@ void combine_keypoint(void * context, int k, int) {
             const Vector<float> b0 = Vector<float>::splat(row4.l0);
             const Vector<float> b1 = Vector<float>::splat(row4.l1);
             const auto * d2 =
-                hvx::vectors(job->d2 + ((static_cast<size_t>(k) * kCorners + c) * kSources + q) * kDimensions);
+                vector::vectors(job->d2 + ((static_cast<size_t>(k) * kCorners + c) * kSources + q) * kDimensions);
             const auto at = [&](int r, int cc, int g) {
-                return hvx::load(job->f4 + (static_cast<size_t>(r) * job->width4 + cc) * kDimensions + 32 * g);
+                return vector::load(job->f4 + (static_cast<size_t>(r) * job->width4 + cc) * kDimensions + 32 * g);
             };
 
             for (int g = 0; g < 8; g++) {
@@ -1507,7 +1552,7 @@ void combine_keypoint(void * context, int k, int) {
         const Vector<float> b0 = Vector<float>::splat(row.l0);
         const Vector<float> b1 = Vector<float>::splat(row.l1);
         const Vector<float> weight = Vector<float>::splat(s.weights[c]);
-        const auto * d1 = hvx::vectors(job->d1 + (static_cast<size_t>(k) * kCorners + c) * kDimensions);
+        const auto * d1 = vector::vectors(job->d1 + (static_cast<size_t>(k) * kCorners + c) * kDimensions);
         for (int g = 0; g < 8; g++) {
             const Vector<float> t0 = a0 * f2[0][g] + a1 * f2[1][g];
             const Vector<float> t1 = a0 * f2[2][g] + a1 * f2[3][g];
@@ -1562,13 +1607,13 @@ runtime::Status run_descriptor(runtime::Session & session, const int32_t * refer
     status =
         encoder_convolution<64, 64>(session, references, loma::descriptor_encoder(1), e0, height, width, 0, f1, 64);
     if (!status) return status;
-    status = max_pool(session, f1, height, width, 64, 64, pooled);
+    status = max_pool_int8::run(session, f1, height, width, 64, 64, pooled);
     if (!status) return status;
     status = encoder_convolution<64, 128>(session, references, loma::descriptor_encoder(2), pooled, h2, w2, 0, t2, 128);
     if (!status) return status;
     status = encoder_convolution<128, 128>(session, references, loma::descriptor_encoder(3), t2, h2, w2, 0, in2, 256);
     if (!status) return status;
-    status = max_pool(session, in2, h2, w2, 128, 256, pooled);
+    status = max_pool_int8::run(session, in2, h2, w2, 128, 256, pooled);
     if (!status) return status;
     status =
         encoder_convolution<128, 256>(session, references, loma::descriptor_encoder(4), pooled, h4, w4, 0, t4a, 256);
@@ -1579,7 +1624,7 @@ runtime::Status run_descriptor(runtime::Session & session, const int32_t * refer
     if (!status) return status;
     status = encoder_convolution<256, 256>(session, references, loma::descriptor_encoder(7), t4a, h4, w4, 0, in4, 512);
     if (!status) return status;
-    status = max_pool(session, in4, h4, w4, 256, 512, pooled);
+    status = max_pool_int8::run(session, in4, h4, w4, 256, 512, pooled);
     if (!status) return status;
     status =
         encoder_convolution<256, 512>(session, references, loma::descriptor_encoder(8), pooled, h8, w8, 0, t8a, 512);
@@ -1723,7 +1768,7 @@ void convert_descriptions(void * context, int item, int) {
         _Float16 * out = job->halves + static_cast<size_t>(k) * kDimensions;
         for (int v = 0; v < kDimensions / 64; v++) {
             store_unaligned(out + 64 * v,
-                            to_float16(hvx::load_unaligned(in + 64 * v), hvx::load_unaligned(in + 64 * v + 32)));
+                            to_float16(vector::load_unaligned(in + 64 * v), vector::load_unaligned(in + 64 * v + 32)));
         }
     }
 }

@@ -15,12 +15,11 @@ include_directories(
 set(RUNTIME_SOURCES
     runtime/session.cpp
     runtime/thread_pool.cpp)
-set(VECTOR_MATH_SOURCES
-    vector_math/bilinear.cpp
-    vector_math/gelu_table.cpp
-    vector_math/int8_scale_table.cpp)
-set(KERNEL_SOURCES
-    kernels/int8_maps.cpp)
+set(SCALAR_SOURCES
+    scalar/bilinear.cpp)
+set(VECTOR_SOURCES
+    vector/gelu_table.cpp
+    vector/quantization.cpp)
 set(MODEL_SOURCES
     models/abot_recon/decoder.cpp
     models/abot_recon/heads.cpp
@@ -65,7 +64,7 @@ set(RPC_SOURCES
     rpc/vggt_calls.cpp)
 
 set(SKEL benzene_skel)
-add_library(${SKEL} SHARED ${RUNTIME_SOURCES} ${VECTOR_MATH_SOURCES} ${KERNEL_SOURCES} ${MODEL_SOURCES} ${RPC_SOURCES}
+add_library(${SKEL} SHARED ${RUNTIME_SOURCES} ${SCALAR_SOURCES} ${VECTOR_SOURCES} ${MODEL_SOURCES} ${RPC_SOURCES}
             ${CMAKE_CURRENT_BINARY_DIR}/benzene_skel.c)
 target_compile_definitions(${SKEL} PRIVATE NDEBUG=1)
 # the kernels use the IEEE sf / hf HVX instructions (v75 executes them; without the flag the backend cannot select them)

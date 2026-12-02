@@ -14,15 +14,16 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_fp16.h"
 #include "dsp/kernels/gated_delta_rule.h"
 #include "dsp/models/horizonstream/state.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/vector_math/functions.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::horizonstream {
@@ -31,9 +32,9 @@ namespace {
 namespace kda_part = protocol::horizonstream::kda_part;
 namespace frames_stat = protocol::horizonstream::frames_stat;
 namespace conv = kernels::convolution_fp16;
-using hvx::Vector;
-using vector_math::exponential;
-using vector_math::sigmoid;
+using vector::exponential;
+using vector::sigmoid;
+using vector::Vector;
 
 constexpr int kLowRank = 64;
 constexpr int kLowRankColumns = protocol::horizonstream::kKdaLowRankColumns;
@@ -43,7 +44,7 @@ constexpr int kVectors = kHidden / 32;
 
 // ln(1 + e^x) = max(x, 0) + ln(1 + e^-|x|)
 BENZENE_VECTOR_FUNCTION Vector<float> softplus(Vector<float> x) {
-    return max(x, Vector<float>::zero()) + vector_math::log1p_unit(exponential(vector_math::minus_absolute(x)));
+    return max(x, Vector<float>::zero()) + vector::log1p_unit(exponential(vector::minus_absolute(x)));
 }
 
 // The chunk's buffers (C tokens): the stream's, allocated for C tokens once.
@@ -82,10 +83,11 @@ void prepare_token(void * context, int t, int) {
         const Vector<float> * rows[kKdaConvolutionTaps];
         for (int tap = 0; tap < kKdaConvolutionTaps; tap++) {
             rows[tap] =
-                hvx::vectors(b.projections.get() + static_cast<size_t>(t + tap) * kKdaProjections + p * kHidden);
+                vector::vectors(b.projections.get() + static_cast<size_t>(t + tap) * kKdaProjections + p * kHidden);
         }
-        const auto * weights = hvx::vectors(job->convolutions + static_cast<size_t>(p) * kKdaConvolutionTaps * kHidden);
-        auto * out = hvx::vectors(outputs[p] + static_cast<size_t>(t) * kHidden);
+        const auto * weights =
+            vector::vectors(job->convolutions + static_cast<size_t>(p) * kKdaConvolutionTaps * kHidden);
+        auto * out = vector::vectors(outputs[p] + static_cast<size_t>(t) * kHidden);
         for (int c = 0; c < kVectors; c++) {
             Vector<float> y = weights[c] * rows[0][c];
             for (int tap = 1; tap < kKdaConvolutionTaps; tap++) y = y + weights[tap * kVectors + c] * rows[tap][c];
@@ -94,20 +96,20 @@ void prepare_token(void * context, int t, int) {
     }
 
     for (int p = 0; p < 2; p++) {  // q and k per head / sqrt(sum x^2 + 1e-6), q times 1 / 8
-        auto * x = hvx::vectors(outputs[p] + static_cast<size_t>(t) * kHidden);
+        auto * x = vector::vectors(outputs[p] + static_cast<size_t>(t) * kHidden);
         const float scale = p == 0 ? 0.125f : 1.0f;
         for (int h = 0; h < kHeads; h++) {
             const Vector<float> a = x[2 * h];
             const Vector<float> c = x[2 * h + 1];
-            const Vector<float> sum = vector_math::sum_to_all_lanes(a * a + c * c);
-            const Vector<float> inverse = vector_math::precise_reciprocal_square_root(sum + 1e-6f) * scale;
+            const Vector<float> sum = vector::sum_to_all_lanes(a * a + c * c);
+            const Vector<float> inverse = vector::precise_reciprocal_square_root(sum + 1e-6f) * scale;
             x[2 * h] = a * inverse;
             x[2 * h + 1] = c * inverse;
         }
     }
 
-    auto * decay = hvx::vectors(b.decay.get() + static_cast<size_t>(t) * kHidden);
-    const auto * bias = hvx::vectors(job->decay_bias);
+    auto * decay = vector::vectors(b.decay.get() + static_cast<size_t>(t) * kHidden);
+    const auto * bias = vector::vectors(job->decay_bias);
     for (int c = 0; c < kVectors; c++) {
         const float rate = job->decay_rates[c / 2];  // two vectors per head
         decay[c] = exponential(softplus(decay[c] + bias[c]) * -rate);
@@ -127,13 +129,13 @@ struct OutputJob {
 void output_token(void * context, int t, int) {
     const auto * job = static_cast<const OutputJob *>(context);
     const Buffers & b = *job->buffers;
-    const auto * o = hvx::vectors(b.o.get() + static_cast<size_t>(t) * kHidden);
-    const auto * gate = hvx::vectors(b.gate.get() + static_cast<size_t>(t) * kHidden);
-    const auto * gamma = hvx::vectors(job->norm_gamma);
-    auto * out = hvx::vectors(b.output.get() + static_cast<size_t>(t) * kHidden);
+    const auto * o = vector::vectors(b.o.get() + static_cast<size_t>(t) * kHidden);
+    const auto * gate = vector::vectors(b.gate.get() + static_cast<size_t>(t) * kHidden);
+    const auto * gamma = vector::vectors(job->norm_gamma);
+    auto * out = vector::vectors(b.output.get() + static_cast<size_t>(t) * kHidden);
     for (int h = 0; h < kHeads; h++) {
         Vector<float> y[2];
-        vector_math::rms_norm_row<2>(o + 2 * h, y, gamma, 1e-5f);
+        tile::rms_norm_row<2>(o + 2 * h, y, gamma, 1e-5f);
         out[h] = to_float16(y[0] * sigmoid(gate[2 * h]), y[1] * sigmoid(gate[2 * h + 1]));
     }
 }
@@ -145,9 +147,9 @@ struct LowRankJob {
 // Row t's f_proj.0 and g_proj.0 outputs as fp16 (the second GEMMs' input rows).
 void convert_low_rank(void * context, int t, int) {
     const Buffers & b = *static_cast<const LowRankJob *>(context)->buffers;
-    const auto * row = hvx::vectors(b.low_rank.get() + static_cast<size_t>(t) * kLowRankColumns);
-    hvx::vectors(b.low_rank_f16[0].get() + static_cast<size_t>(t) * kLowRank)[0] = to_float16(row[0], row[1]);
-    hvx::vectors(b.low_rank_f16[1].get() + static_cast<size_t>(t) * kLowRank)[0] = to_float16(row[2], row[3]);
+    const auto * row = vector::vectors(b.low_rank.get() + static_cast<size_t>(t) * kLowRankColumns);
+    vector::vectors(b.low_rank_f16[0].get() + static_cast<size_t>(t) * kLowRank)[0] = to_float16(row[0], row[1]);
+    vector::vectors(b.low_rank_f16[1].get() + static_cast<size_t>(t) * kLowRank)[0] = to_float16(row[2], row[3]);
 }
 
 struct NormJob {
@@ -158,7 +160,7 @@ struct NormJob {
     _Float16 * out;
 };
 
-// LayerNorm (two passes, as vector_math/layer_norm.h) of a quad of the chunk's rows into fp16 (a short last quad
+// LayerNorm (two passes, as tile/layer_norm.h) of a quad of the chunk's rows into fp16 (a short last quad
 // repeats its last row).
 void normalize_quad(void * context, int quad, int) {
     const auto * job = static_cast<const NormJob *>(context);
@@ -166,11 +168,11 @@ void normalize_quad(void * context, int quad, int) {
     Vector<_Float16> * outputs[4];
     for (int r = 0; r < 4; r++) {
         const int row = 4 * quad + r < job->rows ? 4 * quad + r : job->rows - 1;
-        inputs[r] = hvx::vectors(job->x + static_cast<size_t>(row) * kHidden);
-        outputs[r] = hvx::vectors(job->out + static_cast<size_t>(row) * kHidden);
+        inputs[r] = vector::vectors(job->x + static_cast<size_t>(row) * kHidden);
+        outputs[r] = vector::vectors(job->out + static_cast<size_t>(row) * kHidden);
     }
-    vector_math::layer_norm_quad<kHidden / 32>(inputs, hvx::vectors(job->gamma), hvx::vectors(job->beta), 1e-5f,
-                                               outputs);
+    tile::layer_norm_quad<kHidden / 32>(inputs, vector::vectors(job->gamma), vector::vectors(job->beta), 1e-5f,
+                                        outputs);
 }
 
 // An fp16 GEMM (kernels/convolution_fp16.h, 1 x 1) of `rows` rows of kK into f32 rows of kN.

@@ -1,13 +1,13 @@
-#include "dsp/vector_math/gelu_table.h"
+#include "dsp/vector/gelu_table.h"
 
 #include <array>
 #include <cstdint>
 
-namespace benzene::vector_math {
+namespace benzene::vector {
 namespace {
 
-// vector_math/functions.h's exp2_softmax, reciprocal, gelu_tanh and gelu_erf on one lane: the same f32 operations in
-// the same order, each rounded to nearest even on its own as on HVX (hvx/vector.h); absolute, minus_absolute, the
+// vector/math.h's exp2_softmax, reciprocal, gelu_tanh and gelu_erf on one lane: the same f32 operations in
+// the same order, each rounded to nearest even on its own as on HVX (vector/vector.h); absolute, minus_absolute, the
 // sign test and the exponent add on the bits.
 namespace lane {
 
@@ -75,9 +75,9 @@ alignas(128) constexpr GeluValues kTanhValues = gelu_values(GeluForm::kTanh);
 }  // namespace
 
 void place_gelu_table(void * destination, GeluForm form) {
-    const Vector<_Float16> * values = hvx::vectors((form == GeluForm::kTanh ? kTanhValues : kErfValues).data());
+    const Vector<_Float16> * values = vectors((form == GeluForm::kTanh ? kTanhValues : kErfValues).data());
     auto * table = static_cast<Vector<_Float16> *>(destination);
     for (int v = 0; v < kGeluTableVectors; v++) table[v] = values[v];
 }
 
-}  // namespace benzene::vector_math
+}  // namespace benzene::vector

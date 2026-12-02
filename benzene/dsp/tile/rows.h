@@ -3,35 +3,35 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/vector.h"
-#include "dsp/tiles/fp16.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/vector.h"
 
 // fp16 rows of kChannels values (a multiple of 32) to and from f32 vectors and the lines of fp16 tiles. Rows of a
 // multiple of 64 values are at 128-byte boundaries; the others at 64-byte boundaries, their last 32 values read as a
 // whole vector (64 bytes past a row must be readable).
-namespace benzene::tiles::rows {
+namespace benzene::tile::rows {
 
 using fp16::kVectors;
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
 
 template <int kChannels>
 constexpr bool kAligned = kChannels % 64 == 0;
 
 template <int kChannels>
-[[gnu::always_inline]] inline Vector<_Float16> load_vector(const _Float16 * row, int vector) {
-    if constexpr (kAligned<kChannels>) return hvx::load(row + 64 * vector);
-    return hvx::load_unaligned(row + 64 * vector);
+[[gnu::always_inline]] inline Vector<_Float16> load_vector(const _Float16 * row, int index) {
+    if constexpr (kAligned<kChannels>) return vector::load(row + 64 * index);
+    return vector::load_unaligned(row + 64 * index);
 }
 
 template <int kChannels>
-[[gnu::always_inline]] inline void store_vector(_Float16 * row, int vector, Vector<_Float16> values) {
+[[gnu::always_inline]] inline void store_vector(_Float16 * row, int index, Vector<_Float16> values) {
     if constexpr (kAligned<kChannels>) {
-        hvx::store(row + 64 * vector, values);
+        vector::store(row + 64 * index, values);
     } else {
-        hvx::store_unaligned(row + 64 * vector, values);
+        vector::store_unaligned(row + 64 * index, values);
     }
 }
 
@@ -53,7 +53,7 @@ template <int kChannels>
         x[2 * v + 1] = values.high();
     }
     if constexpr (kChannels % 64 != 0)
-        x[kChannels / 32 - 1] = to_float32(hvx::load_unaligned(row + kChannels - 32)).low();
+        x[kChannels / 32 - 1] = to_float32(vector::load_unaligned(row + kChannels - 32)).low();
 }
 
 template <int kChannels>
@@ -116,7 +116,8 @@ template <int kChannels>
     }
     if constexpr (kChannels % 64 != 0) {
         tiles[(kChannels / 32 - 1) * kVectors + line] =
-            fp16::lines_of_rows(hvx::load_unaligned(even + kChannels - 32), hvx::load_unaligned(odd + kChannels - 32))
+            fp16::lines_of_rows(vector::load_unaligned(even + kChannels - 32),
+                                vector::load_unaligned(odd + kChannels - 32))
                 .low();
     }
 }
@@ -176,4 +177,4 @@ template <int kChannels>
     return row % 2 != 0 ? pair.high() : pair.low();
 }
 
-}  // namespace benzene::tiles::rows
+}  // namespace benzene::tile::rows

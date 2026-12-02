@@ -18,16 +18,15 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/hvx/reductions.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_fp16.h"
 #include "dsp/models/abot_recon/abot_recon.h"
 #include "dsp/models/abot_recon/state.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/vector_math/functions.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::abot_recon {
@@ -40,11 +39,11 @@ namespace temporal_part = protocol::abot_recon::temporal_part;
 namespace head_part = protocol::abot_recon::head_part;
 namespace head_stat = protocol::abot_recon::head_stat;
 namespace conv = kernels::convolution_fp16;
-using hvx::Vector;
 using protocol::abot_recon::kBlockReferences;
 using protocol::abot_recon::kHeadBlocks;
 using protocol::abot_recon::kPatchSize;
 using protocol::abot_recon::kPointChannels;
+using vector::Vector;
 
 constexpr int kDescriptor = 512;        // the pose head's hidden width
 constexpr int kPair = 4 * kDescriptor;  // (previous, current, difference, product)
@@ -86,8 +85,8 @@ runtime::Status run_head_decoder(runtime::Session & session, State & state, cons
 
     runtime::StageTimer output_timer(statistics);
     for (int token = 0; token < state.tokens; token++) {
-        const auto * x = hvx::vectors(w.x.get() + static_cast<size_t>(token) * kHidden);
-        auto * row = hvx::vectors(state.head_rows.get() + static_cast<size_t>(token) * kHidden);
+        const auto * x = vector::vectors(w.x.get() + static_cast<size_t>(token) * kHidden);
+        auto * row = vector::vectors(state.head_rows.get() + static_cast<size_t>(token) * kHidden);
         for (int k = 0; k < kHidden / 64; k++) row[k] = to_float16(x[2 * k], x[2 * k + 1]);
     }
     const conv::Pixels rows{state.head_rows.get(), 1, state.tokens, kHidden};
@@ -174,11 +173,11 @@ constexpr int kLinearRowsPerItem = 16;
 
 void linear_rows(void * context, int item, int) {
     const auto * job = static_cast<const LinearJob *>(context);
-    const auto * x = hvx::vectors(job->x);
+    const auto * x = vector::vectors(job->x);
     const int vectors = job->in / 32;
     const int end = (item + 1) * kLinearRowsPerItem < job->out ? (item + 1) * kLinearRowsPerItem : job->out;
     for (int o = item * kLinearRowsPerItem; o < end; o++) {
-        const auto * row = hvx::vectors(job->weights + static_cast<size_t>(o) * job->in);
+        const auto * row = vector::vectors(job->weights + static_cast<size_t>(o) * job->in);
         Vector<float> first = Vector<float>::zero();
         Vector<float> second = Vector<float>::zero();
         for (int k = 0; k + 1 < vectors; k += 2) {
@@ -186,7 +185,7 @@ void linear_rows(void * context, int item, int) {
             second = second + row[k + 1] * x[k + 1];
         }
         if (vectors % 2 != 0) first = first + row[vectors - 1] * x[vectors - 1];
-        const float a = hvx::horizontal_sum(first + second) + job->bias[o];
+        const float a = vector::horizontal_sum(first + second) + job->bias[o];
         job->y[o] = job->relu && a < 0.0f ? 0.0f : a;
     }
 }
@@ -202,8 +201,8 @@ runtime::Status linear(runtime::Session & session, const float * weights, const 
 
 // LayerNorm (epsilon 1e-5) of x [n] (a multiple of 32) into y.
 void layer_norm(const float * x, const float * gamma, const float * beta, int n, float * y) {
-    vector_math::layer_norm_row(hvx::vectors(x), hvx::vectors(y), hvx::vectors(gamma), hvx::vectors(beta), 1e-5f,
-                                n / 32);
+    tile::layer_norm_row(vector::vectors(x), vector::vectors(y), vector::vectors(gamma), vector::vectors(beta), 1e-5f,
+                         n / 32);
 }
 
 // (a, b, b - a, b * a)
@@ -249,16 +248,18 @@ void refiner_scores(void * context, int item, int) {
     const int end = (item + 1) * kScoreTokensPerItem < tokens ? (item + 1) * kScoreTokensPerItem : tokens;
     for (int j = item * kScoreTokensPerItem; j < end; j++) {
         const int role = j < job->patches ? 0 : 1;
-        const auto * t = hvx::vectors(job->tokens[role] + static_cast<size_t>(j - role * job->patches) * kDescriptor);
+        const auto * t =
+            vector::vectors(job->tokens[role] + static_cast<size_t>(j - role * job->patches) * kDescriptor);
         for (int h = 0; h < kRefinerHeads; h++) {
-            const auto * u = hvx::vectors(job->key_queries + h * kDescriptor);
+            const auto * u = vector::vectors(job->key_queries + h * kDescriptor);
             Vector<float> first = Vector<float>::zero();
             Vector<float> second = Vector<float>::zero();
             for (int k = 0; k < kDescriptor / 32; k += 2) {
                 first = first + u[k] * t[k];
                 second = second + u[k + 1] * t[k + 1];
             }
-            job->scores[h * tokens + j] = (hvx::horizontal_sum(first + second) + job->constants[2 * h + role]) * 0.125f;
+            job->scores[h * tokens + j] =
+                (vector::horizontal_sum(first + second) + job->constants[2 * h + role]) * 0.125f;
         }
     }
 }
@@ -277,12 +278,12 @@ void refiner_sums(void * context, int item, int) {
         const float * weights = p + role * job->patches;
         int j = 0;
         for (; j + 1 < job->patches; j += 2) {
-            first = first + hvx::load(t + static_cast<size_t>(j) * kDescriptor) * weights[j];
-            second = second + hvx::load(t + static_cast<size_t>(j + 1) * kDescriptor) * weights[j + 1];
+            first = first + vector::load(t + static_cast<size_t>(j) * kDescriptor) * weights[j];
+            second = second + vector::load(t + static_cast<size_t>(j + 1) * kDescriptor) * weights[j + 1];
         }
-        if (j < job->patches) first = first + hvx::load(t + static_cast<size_t>(j) * kDescriptor) * weights[j];
+        if (j < job->patches) first = first + vector::load(t + static_cast<size_t>(j) * kDescriptor) * weights[j];
     }
-    hvx::store(job->sums + h * kDescriptor + 32 * v, first + second);
+    vector::store(job->sums + h * kDescriptor + 32 * v, first + second);
 }
 
 // The mean of the patch tokens [patches][kCameraWidth] (f32 sums), 32 channels per item.
@@ -299,11 +300,11 @@ void token_mean(void * context, int item, int) {
     const float * column = job->tokens + 32 * item;
     int j = 0;
     for (; j + 1 < job->patches; j += 2) {
-        first = first + hvx::load(column + static_cast<size_t>(j) * kCameraWidth);
-        second = second + hvx::load(column + static_cast<size_t>(j + 1) * kCameraWidth);
+        first = first + vector::load(column + static_cast<size_t>(j) * kCameraWidth);
+        second = second + vector::load(column + static_cast<size_t>(j + 1) * kCameraWidth);
     }
-    if (j < job->patches) first = first + hvx::load(column + static_cast<size_t>(j) * kCameraWidth);
-    hvx::store(job->mean + 32 * item, (first + second) * (1.0f / static_cast<float>(job->patches)));
+    if (j < job->patches) first = first + vector::load(column + static_cast<size_t>(j) * kCameraWidth);
+    vector::store(job->mean + 32 * item, (first + second) * (1.0f / static_cast<float>(job->patches)));
 }
 
 // R [3][3] of the rotation vector r (the checkout's _rotvec_to_mat).
@@ -366,11 +367,11 @@ runtime::Status refiner_residual(runtime::Session & session, State & state, cons
     const float * keys = refiner.part<float>(refiner_part::kAttentionKeys);
     const float * key_bias = refiner.part<float>(refiner_part::kAttentionKeyBias);
     for (int h = 0; h < kRefinerHeads; h++) {
-        auto * u = hvx::vectors(key_queries + h * kDescriptor);
+        auto * u = vector::vectors(key_queries + h * kDescriptor);
         for (int k = 0; k < kDescriptor / 32; k++) u[k] = Vector<float>::zero();
         for (int d = 0; d < kRefinerHeadDimensions; d++) {
             const int row = h * kRefinerHeadDimensions + d;
-            const auto * key_row = hvx::vectors(keys + static_cast<size_t>(row) * kDescriptor);
+            const auto * key_row = vector::vectors(keys + static_cast<size_t>(row) * kDescriptor);
             for (int k = 0; k < kDescriptor / 32; k++) u[k] = u[k] + key_row[k] * q[row];
         }
         for (int role = 0; role < 2; role++) {
@@ -419,13 +420,13 @@ runtime::Status refiner_residual(runtime::Session & session, State & state, cons
     const float * values = refiner.part<float>(refiner_part::kAttentionValues);
     const float * value_bias = refiner.part<float>(refiner_part::kAttentionValueBias);
     for (int h = 0; h < kRefinerHeads; h++) {
-        const auto * sum = hvx::vectors(sums + h * kDescriptor);
+        const auto * sum = vector::vectors(sums + h * kDescriptor);
         for (int d = 0; d < kRefinerHeadDimensions; d++) {
             const int row = h * kRefinerHeadDimensions + d;
-            const auto * value_row = hvx::vectors(values + static_cast<size_t>(row) * kDescriptor);
+            const auto * value_row = vector::vectors(values + static_cast<size_t>(row) * kDescriptor);
             Vector<float> a = Vector<float>::zero();
             for (int k = 0; k < kDescriptor / 32; k++) a = a + value_row[k] * sum[k];
-            heads_out[row] = hvx::horizontal_sum(a) + role_weights[h][0] * value_bias[row] +
+            heads_out[row] = vector::horizontal_sum(a) + role_weights[h][0] * value_bias[row] +
                              role_weights[h][1] * value_bias[kDescriptor + row];
         }
     }
@@ -530,9 +531,9 @@ runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArgu
     CameraState & camera = state->camera;
     const size_t token_values = static_cast<size_t>(state->tokens) * kCameraWidth;
     for (size_t i = 0; i < token_values; i += 64) {
-        const hvx::VectorPair<float> values = to_float32(hvx::load(state->head_output.get() + i));
-        hvx::store(state->camera_tokens.get() + i, values.low());
-        hvx::store(state->camera_tokens.get() + i + 32, values.high());
+        const vector::VectorPair<float> values = to_float32(vector::load(state->head_output.get() + i));
+        vector::store(state->camera_tokens.get() + i, values.low());
+        vector::store(state->camera_tokens.get() + i + 32, values.high());
     }
     const float * current_tokens = state->camera_tokens.get() + static_cast<size_t>(kRegisterTokens) * kCameraWidth;
 

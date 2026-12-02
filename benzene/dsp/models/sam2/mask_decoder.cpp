@@ -3,10 +3,6 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/reductions.h"
-#include "dsp/hvx/transpose.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
@@ -18,10 +14,15 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
-#include "dsp/tiles/rows.h"
-#include "dsp/vector_math/functions.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/attention.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/tile/rows.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/transpose.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::sam2 {
@@ -29,17 +30,17 @@ namespace {
 
 namespace attention = primitives::attention;
 namespace decoder_part = protocol::sam2::mask_decoder_part;
-namespace fp16 = tiles::fp16;
+namespace fp16 = tile::fp16;
 namespace gemm_fp16 = primitives::gemm_fp16;
 namespace head_part = protocol::sam2::mask_head_part;
-namespace rows = tiles::rows;
+namespace rows = tile::rows;
 namespace layer_part = protocol::sam2::decoder_layer_part;
 namespace stat = protocol::sam2::mask_decoder_stat;
 using fp16::kVectors;
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
-using Words = hvx::transpose_network::Words;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
+using Words = vector::transpose_network::Words;
 using protocol::sam2::DecoderPrompt;
 using protocol::sam2::kDecoderLayers;
 using protocol::sam2::kFeatS0Channels;
@@ -129,15 +130,15 @@ void multiply_rows(void * context, int item, int) {
     const float * weights = job->matrix + column;
     if (item + runtime::kHvxThreads < groups) {  // the first row's: the thread's likely next column strip into L2
         const int next = (item + runtime::kHvxThreads) * 32;
-        hvx::prefetch_to_l2(job->matrix + next, 128, static_cast<uint32_t>(job->out) * 4,
-                            static_cast<uint32_t>(job->in + 1));
+        vector::prefetch_to_l2(job->matrix + next, 128, static_cast<uint32_t>(job->out) * 4,
+                               static_cast<uint32_t>(job->in + 1));
     }
-    Vector<float> sum = hvx::load(job->matrix + static_cast<size_t>(job->in) * job->out + column);
+    Vector<float> sum = vector::load(job->matrix + static_cast<size_t>(job->in) * job->out + column);
     for (int i = 0; i < job->in; i++) {
-        sum = sum + Vector<float>::splat(x[i]) * hvx::load(weights + static_cast<size_t>(i) * job->out);
+        sum = sum + Vector<float>::splat(x[i]) * vector::load(weights + static_cast<size_t>(i) * job->out);
     }
     if (job->relu) sum = max(sum, Vector<float>::zero());
-    Vector<float> & y = hvx::vector_at<float>(job->y + static_cast<size_t>(row) * job->y_stride + column);
+    Vector<float> & y = vector::vector_at<float>(job->y + static_cast<size_t>(row) * job->y_stride + column);
     y = job->accumulate ? y + sum : sum;
 }
 
@@ -159,8 +160,8 @@ void add_rows(const float * a, const float * b, float * out, int rows) {
 // auto-vectorizer (Hexagon Tools 21.0.04, -mhvx-ieee-fp) lowers float -> _Float16 loops with vcvt's operands reversed,
 // which swaps the 32-lane halves of every output vector.
 void to_f16_rows(const float * x, _Float16 * out, int values) {
-    const Vector<float> * in = hvx::vectors(x);
-    Vector<_Float16> * rows = hvx::vectors(out);
+    const Vector<float> * in = vector::vectors(x);
+    Vector<_Float16> * rows = vector::vectors(out);
     for (int v = 0; v < values / 64; v++) rows[v] = to_float16(in[2 * v], in[2 * v + 1]);
 }
 
@@ -205,11 +206,11 @@ int make_tokens(const LayerWeights & decoder, const float * points, const int32_
 
 // ---- the mask prompt (fp32): SAM2Base.mask_downsample and the prompt encoder's mask_downscaling
 
-// LayerNorm2d (vector_math/layer_norm.h) then GELU (vector_math::gelu_erf) of 32 pixels' channel vectors.
+// LayerNorm2d (tile/layer_norm.h) then GELU (vector::gelu_erf) of 32 pixels' channel vectors.
 template <int kChannels>
 void normalize_and_activate(Vector<float> (&x)[kChannels], const float * norm) {
-    vector_math::layer_norm_lanes(x, norm, norm + kChannels, kNorm2dEpsilon);
-    for (int c = 0; c < kChannels; c++) x[c] = vector_math::gelu_erf(x[c]);
+    tile::layer_norm_lanes(x, norm, norm + kChannels, kNorm2dEpsilon);
+    for (int c = 0; c < kChannels; c++) x[c] = vector::gelu_erf(x[c]);
 }
 
 struct MaskPromptJob {
@@ -238,7 +239,7 @@ void downsample_mask(void * context, int y, int) {
 void taps_2x2(const float * row, size_t stride, int x, Vector<float> (&taps)[4]) {
     for (int r = 0; r < 2; r++) {
         const float * at = row + r * stride + 2 * x;
-        const VectorPair<float> columns = deinterleave(hvx::load(at + 32), hvx::load(at));
+        const VectorPair<float> columns = deinterleave(vector::load(at + 32), vector::load(at));
         taps[2 * r] = columns.low();
         taps[2 * r + 1] = columns.high();
     }
@@ -258,7 +259,8 @@ void scale_mask1(void * context, int y, int) {  // conv 2x2 stride 2, 1 -> 4, La
             for (int k = 0; k < 4; k++) out[c] = out[c] + taps[k] * w[c * 4 + k];
         }
         normalize_and_activate(out, norm);
-        for (int c = 0; c < 4; c++) hvx::store(job->scaled1 + (static_cast<size_t>(c) * kOut + y) * kOut + x, out[c]);
+        for (int c = 0; c < 4; c++)
+            vector::store(job->scaled1 + (static_cast<size_t>(c) * kOut + y) * kOut + x, out[c]);
     }
 }
 
@@ -291,7 +293,7 @@ void scale_mask2(void * context, int y, int) {  // conv 2x2 stride 2, 4 -> 16, L
             }
             for (int v = 0; v < 16; v++) out[v] = shuffled[v];
         }
-        Vector<float> * rows = hvx::vectors(job->scaled2 + (static_cast<size_t>(y) * kGrid + x) * 16);
+        Vector<float> * rows = vector::vectors(job->scaled2 + (static_cast<size_t>(y) * kGrid + x) * 16);
         for (int v = 0; v < 16; v++) rows[v] = out[v];
     }
 }
@@ -368,12 +370,12 @@ void make_source(void * context, int item, int) {
     const auto * job = static_cast<const SourceJob *>(context);
     for (int row = item * kRowsPerItem; row < (item + 1) * kRowsPerItem; row++) {
         const size_t offset = static_cast<size_t>(row) * kHidden;
-        const Vector<float> * image = hvx::vectors(job->image + offset);
-        const Vector<float> * dense = hvx::vectors(job->dense + (job->dense_rows ? offset : 0));
-        const Vector<float> * positions = hvx::vectors(job->positions + offset);
-        Vector<float> * keys = hvx::vectors(job->keys + offset);
-        Vector<_Float16> * keys16 = hvx::vectors(job->keys16 + offset);
-        Vector<_Float16> * keys_pe16 = hvx::vectors(job->keys_pe16 + offset);
+        const Vector<float> * image = vector::vectors(job->image + offset);
+        const Vector<float> * dense = vector::vectors(job->dense + (job->dense_rows ? offset : 0));
+        const Vector<float> * positions = vector::vectors(job->positions + offset);
+        Vector<float> * keys = vector::vectors(job->keys + offset);
+        Vector<_Float16> * keys16 = vector::vectors(job->keys16 + offset);
+        Vector<_Float16> * keys_pe16 = vector::vectors(job->keys_pe16 + offset);
         for (int i = 0; i < kHidden / 64; i++) {
             const Vector<float> low = image[2 * i] + dense[2 * i];
             const Vector<float> high = image[2 * i + 1] + dense[2 * i + 1];
@@ -396,10 +398,10 @@ struct MaskJob {
 void make_mask(void * context, int item, int) {
     const auto * job = static_cast<const MaskJob *>(context);
     if (item + runtime::kHvxThreads < kLowResPixels / 128) {  // the item the thread likely takes next into L2
-        hvx::prefetch_to_l2(hvx::vectors(job->upscaled) + static_cast<size_t>(item + runtime::kHvxThreads) * 64, 8192,
-                            8192, 1);
+        vector::prefetch_to_l2(vector::vectors(job->upscaled) + static_cast<size_t>(item + runtime::kHvxThreads) * 64,
+                               8192, 8192, 1);
     }
-    const Vector<float> hyper = hvx::load(job->hyper);
+    const Vector<float> hyper = vector::load(job->hyper);
     const Mask last_lane = Mask::first_bytes(124);
     alignas(128) float values[32];
     for (int group = item * 4; group < (item + 1) * 4; group++) {  // 32 pixels: 16 vectors of 2
@@ -409,12 +411,12 @@ void make_mask(void * context, int item, int) {
         }
         Vector<float> sums = Vector<float>::zero();
         for (int v = 0; v < 16; v++) {
-            const VectorPair<float> pixels = to_float32(hvx::vectors(job->upscaled)[group * 16 + v]);
+            const VectorPair<float> pixels = to_float32(vector::vectors(job->upscaled)[group * 16 + v]);
             // pixel 2 v's sum, then 2 v + 1's, shift in at lane 31: after the 32 pixels lane p holds pixel p
-            sums = select(last_lane, rotate_right_bytes(sums, 4), vector_math::sum_to_all_lanes(pixels.low() * hyper));
-            sums = select(last_lane, rotate_right_bytes(sums, 4), vector_math::sum_to_all_lanes(pixels.high() * hyper));
+            sums = select(last_lane, rotate_right_bytes(sums, 4), vector::sum_to_all_lanes(pixels.low() * hyper));
+            sums = select(last_lane, rotate_right_bytes(sums, 4), vector::sum_to_all_lanes(pixels.high() * hyper));
         }
-        hvx::store(values, sums);
+        vector::store(values, sums);
         for (int p = 0; p < 32; p++) job->out[group * 32 + p] = values[p];
     }
 }
@@ -508,9 +510,9 @@ struct ArrangeImage {
                 for (int which = 0; which < 2; which++) {
                     const int head = 2 * pair + which;
                     Vector<_Float16> * queries =
-                        hvx::vectors(a.queries) + (static_cast<size_t>(head) * kKeyBlocks + block) * 2 * kVectors;
+                        vector::vectors(a.queries) + (static_cast<size_t>(head) * kKeyBlocks + block) * 2 * kVectors;
                     head_rows(transposed, which, queries);
-                    attention::write_score_block(queries + kVectors, kHeadDimensions);
+                    tile::attention::write_score_block(queries + kVectors, kHeadDimensions);
                 }
             }
         }
@@ -545,8 +547,8 @@ inline void token_rows(const _Float16 * values, int count, int head, Words (&row
     const Mask kept = Mask::first_bytes(2 * kDimensions);
     for (int r = 0; r < 32; r++) {
         rows[r] = r < count
-                      ? hvx::reinterpret<uint32_t>(select(
-                            kept, hvx::load_unaligned(values + static_cast<size_t>(r) * kWidth + kDimensions * head),
+                      ? vector::reinterpret<uint32_t>(select(
+                            kept, vector::load_unaligned(values + static_cast<size_t>(r) * kWidth + kDimensions * head),
                             Vector<_Float16>::zero()))
                       : Words::zero();
     }
@@ -583,7 +585,7 @@ struct TokenQueries {
         Words rows[32];
         token_rows<kDimensions, kWidth>(a.queries, a.count, unit.index, rows);
         fp16::transpose_rows(rows, queries.data, nullptr);
-        attention::write_score_block(queries.data + kVectors, kDimensions);
+        tile::attention::write_score_block(queries.data + kVectors, kDimensions);
     }
 };
 
@@ -601,7 +603,7 @@ struct TokenOutputs {
             const int offset = static_cast<int>(address & 127);
             const Mask bytes = Mask::first_bytes_up_to_128(offset + 2 * kDimensions) & !Mask::first_bytes(offset);
             store_masked(reinterpret_cast<void *>(address & ~uintptr_t{127}), bytes,
-                         rotate_right_bytes(hvx::reinterpret<_Float16>(rows[r]), (128 - offset) & 127));
+                         rotate_right_bytes(vector::reinterpret<_Float16>(rows[r]), (128 - offset) & 127));
         }
     }
 };
@@ -648,7 +650,7 @@ struct CopyHeadQueries {
     static void run(const ImageToTokenArguments & a, schedule::Unit unit, schedule::Out<HeadQueries> queries) {
         for (int head = 0; head < kHeads; head++) {
             const Vector<_Float16> * source =
-                hvx::vectors(a.queries) + (static_cast<size_t>(head) * kKeyBlocks + unit.index) * 2 * kVectors;
+                vector::vectors(a.queries) + (static_cast<size_t>(head) * kKeyBlocks + unit.index) * 2 * kVectors;
             for (int i = 0; i < 2 * kVectors; i++) queries.data[head * 2 * kVectors + i] = source[i];
         }
     }
@@ -659,10 +661,10 @@ struct HeadScoresOf {
 
     static void run(schedule::In<HeadQueries> queries, schedule::Held<TokenKeys> keys,
                     schedule::Out<HeadScores> scores) {
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         for (int head = 0; head < kHeads; head++) {
-            attention::multiply_keys(keys.data + head * kVectors, queries.data + head * 2 * kVectors, 1, 1,
-                                     scores.data + head * kVectors);
+            tile::attention::multiply_keys(keys.data + head * kVectors, queries.data + head * 2 * kVectors, 1, 1,
+                                           scores.data + head * kVectors);
         }
     }
 };
@@ -673,7 +675,7 @@ struct HeadSoftmax {
     static void run(const ImageToTokenArguments & a, schedule::In<HeadScores> scores,
                     schedule::Out<HeadProbabilities> probabilities) {
         for (int head = 0; head < kHeads; head++) {
-            attention::softmax(scores.data + head * kVectors, a.keys, probabilities.data + head * 2 * kVectors);
+            tile::attention::softmax(scores.data + head * kVectors, a.keys, probabilities.data + head * 2 * kVectors);
         }
     }
 };
@@ -683,10 +685,11 @@ struct HeadValues {
 
     static void run(schedule::In<HeadProbabilities> probabilities, schedule::Held<TokenValues> values,
                     schedule::Out<HeadOutputs> outputs) {
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         for (int head = 0; head < kHeads; head++) {
-            attention::multiply_values(values.data + head * kVectors, kVectors,
-                                       probabilities.data + head * 2 * kVectors, 1, 1, outputs.data + head * kVectors);
+            tile::attention::multiply_values(values.data + head * kVectors, kVectors,
+                                             probabilities.data + head * 2 * kVectors, 1, 1,
+                                             outputs.data + head * kVectors);
         }
     }
 };
@@ -711,20 +714,20 @@ struct AccumulateNorm4 {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const ImageToTokenArguments & a, schedule::Unit unit, schedule::In<ImageOutputTiles> tiles) {
-        const auto * gamma = hvx::vectors(a.gamma);
-        const auto * beta = hvx::vectors(a.beta);
+        const auto * gamma = vector::vectors(a.gamma);
+        const auto * beta = vector::vectors(a.beta);
         for (int line = 0; line < 16; line++) {
             Vector<float> x[2][kHidden / 32];
             rows::tile_rows_f32<kHidden>(tiles.data, line, x[0], x[1]);
             const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line;
             for (int p = 0; p < 2; p++) {
-                const Vector<float> * keys = hvx::vectors(a.keys32 + (row + p) * kHidden);
+                const Vector<float> * keys = vector::vectors(a.keys32 + (row + p) * kHidden);
                 for (int i = 0; i < kHidden / 32; i++) x[p][i] = x[p][i] + keys[i];
             }
-            vector_math::layer_norm<2, kHidden / 32>(x, gamma, beta, kNormEpsilon);
+            tile::layer_norm<2, kHidden / 32>(x, gamma, beta, kNormEpsilon);
             for (int p = 0; p < 2; p++) {
-                Vector<float> * keys = hvx::vectors(a.keys32 + (row + p) * kHidden);
-                const Vector<float> * positions = hvx::vectors(a.positions + (row + p) * kHidden);
+                Vector<float> * keys = vector::vectors(a.keys32 + (row + p) * kHidden);
+                const Vector<float> * positions = vector::vectors(a.positions + (row + p) * kHidden);
                 for (int i = 0; i < kHidden / 32; i++) keys[i] = x[p][i];
                 rows::store<kHidden>(a.keys16 + (row + p) * kHidden, x[p]);
                 for (int i = 0; i < kHidden / 32; i++) x[p][i] = x[p][i] + positions[i];
@@ -797,8 +800,8 @@ struct WriteUpscaled {
 
     static void run(const UpscalingArguments & a, schedule::Unit unit,
                     schedule::In<UpscalingOutput<4 * kChannels, kRowBlocks>> tiles) {
-        const auto * gamma = hvx::vectors(a.gamma);
-        const auto * beta = hvx::vectors(a.beta);
+        const auto * gamma = vector::vectors(a.gamma);
+        const auto * beta = vector::vectors(a.beta);
         for (int block = 0; block < kRowBlocks; block++) {
             const int first = (unit.index * kRowBlocks + block) * 32;
             const Vector<_Float16> * block_tiles = tiles.data + static_cast<size_t>(block) * 4 * kTiles * kVectors;
@@ -814,14 +817,14 @@ struct WriteUpscaled {
                             pixels[k] = pixel(first + 2 * line + p, 2 * half);
                             const VectorPair<float> values = to_float32(p != 0 ? pair.high() : pair.low());
                             const VectorPair<float> features =
-                                to_float32(hvx::load(a.features + pixels[k] * kChannels));
+                                to_float32(vector::load(a.features + pixels[k] * kChannels));
                             x[2 * k] = values.low() + features.low();
                             x[2 * k + 1] = values.high() + features.high();
                         }
                     }
-                    vector_math::gelu_erf_batch<8>(x);
+                    vector::gelu_erf_batch<8>(x);
                     for (int k = 0; k < 4; k++)
-                        hvx::store(a.output + pixels[k] * kChannels, to_float16(x[2 * k], x[2 * k + 1]));
+                        vector::store(a.output + pixels[k] * kChannels, to_float16(x[2 * k], x[2 * k + 1]));
                 } else {
                     for (int taps = 0; taps < 4; taps += 2) {
                         Vector<float> x[4][kTiles];
@@ -845,14 +848,14 @@ struct WriteUpscaled {
                                     pair[0][i] = x[k][i];
                                     pair[1][i] = x[k + 1][i];
                                 }
-                                vector_math::layer_norm<2, kTiles>(pair, gamma, beta, kNorm2dEpsilon);
+                                tile::layer_norm<2, kTiles>(pair, gamma, beta, kNorm2dEpsilon);
                                 for (int i = 0; i < kTiles; i++) {
                                     x[k][i] = pair[0][i];
                                     x[k + 1][i] = pair[1][i];
                                 }
                             }
                         }
-                        vector_math::gelu_erf_batch<4 * kTiles>(&x[0][0]);
+                        vector::gelu_erf_batch<4 * kTiles>(&x[0][0]);
                         for (int k = 0; k < 4; k++) rows::store<kChannels>(a.output + pixels[k] * kChannels, x[k]);
                     }
                 }
@@ -904,9 +907,9 @@ void normalize_tokens(DecoderRun & run, const float * gamma, const float * beta)
     Tokens & t = run.t;
     for (int r = 0; r < t.count; r++) {
         Vector<float> x[1][kHidden / 32];
-        Vector<float> * row = hvx::vectors(t.queries + r * kHidden);
+        Vector<float> * row = vector::vectors(t.queries + r * kHidden);
         for (int i = 0; i < kHidden / 32; i++) x[0][i] = row[i];
-        vector_math::layer_norm<1, kHidden / 32>(x, hvx::vectors(gamma), hvx::vectors(beta), kNormEpsilon);
+        tile::layer_norm<1, kHidden / 32>(x, vector::vectors(gamma), vector::vectors(beta), kNormEpsilon);
         for (int i = 0; i < kHidden / 32; i++) row[i] = x[0][i];
     }
 }
@@ -919,15 +922,15 @@ void token_keys(const DecoderRun & run, const _Float16 * keys, const _Float16 * 
         Vector<_Float16> * key = run.frame.get<TokenKeys>() + head * kVectors;
         token_rows<kDimensions, kWidth>(keys, count, head, rows);
         for (int line = 0; line < 16; line++) {
-            key[line] = fp16::lines_of_rows(hvx::reinterpret<_Float16>(rows[2 * line]),
-                                            hvx::reinterpret<_Float16>(rows[2 * line + 1]))
+            key[line] = fp16::lines_of_rows(vector::reinterpret<_Float16>(rows[2 * line]),
+                                            vector::reinterpret<_Float16>(rows[2 * line + 1]))
                             .low();
         }
         token_rows<kDimensions, kWidth>(values, count, head, rows);
         Vector<_Float16> tile[16];
         for (int line = 0; line < 16; line++) {
-            tile[line] = fp16::lines_of_rows(hvx::reinterpret<_Float16>(rows[2 * line]),
-                                             hvx::reinterpret<_Float16>(rows[2 * line + 1]))
+            tile[line] = fp16::lines_of_rows(vector::reinterpret<_Float16>(rows[2 * line]),
+                                             vector::reinterpret<_Float16>(rows[2 * line + 1]))
                              .low();
         }
         fp16::transpose_tile(tile, run.frame.get<TokenValues>() + head * kVectors);

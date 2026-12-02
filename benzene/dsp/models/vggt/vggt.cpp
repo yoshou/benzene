@@ -5,9 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/camera_head.h"
 #include "dsp/models/modules/dpt_head.h"
@@ -17,7 +14,9 @@
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/vector_math/functions.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::vggt {
@@ -26,10 +25,10 @@ namespace {
 namespace tail_part = protocol::vggt::tail_part;
 namespace dpt_stat = protocol::dpt_head::stat;
 namespace transformer_stat = protocol::vggt::transformer_stat;
-using hvx::Vector;
 using protocol::vggt::kPatchSize;
 using protocol::vggt::kSpecialTokens;
 using protocol::vision_transformer::BlockKind;
+using vector::Vector;
 using vision_transformer::kHidden;
 using vision_transformer::kMaximumFrames;
 
@@ -92,10 +91,10 @@ void replace_special_token(void * context, int token, int) {
     if (index >= kSpecialTokens) return;
 
     const int set = frame > 0;
-    auto * x = hvx::vectors(w->x.get() + static_cast<size_t>(token) * kHidden);
+    auto * x = vector::vectors(w->x.get() + static_cast<size_t>(token) * kHidden);
     const auto * source =
-        hvx::vectors(index == 0 ? job->camera_tokens + static_cast<size_t>(set) * kHidden
-                                : job->register_tokens + (static_cast<size_t>(set) * 4 + index - 1) * kHidden);
+        vector::vectors(index == 0 ? job->camera_tokens + static_cast<size_t>(set) * kHidden
+                                   : job->register_tokens + (static_cast<size_t>(set) * 4 + index - 1) * kHidden);
     for (int k = 0; k < kHidden / 32; k++) x[k] = source[k];
 }
 
@@ -111,9 +110,9 @@ void keep_rows(void * context, int item, int) {
     const int first = item * kKeepItemRows;
 
     for (int row = first; row < first + kKeepItemRows && row < w->tokens; row++) {
-        const auto * x = hvx::vectors(w->x.get() + static_cast<size_t>(row) * kHidden);
-        auto * out = hvx::vectors(job->workspace->kept[job->k].get() + static_cast<size_t>(row) * 2 * kHidden +
-                                  static_cast<size_t>(job->half) * kHidden);
+        const auto * x = vector::vectors(w->x.get() + static_cast<size_t>(row) * kHidden);
+        auto * out = vector::vectors(job->workspace->kept[job->k].get() + static_cast<size_t>(row) * 2 * kHidden +
+                                     static_cast<size_t>(job->half) * kHidden);
         for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(x[2 * k], x[2 * k + 1]);
     }
 }

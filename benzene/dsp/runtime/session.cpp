@@ -176,4 +176,12 @@ Status Session::unmap_model(int slot) {
     return {};
 }
 
+void Session::lock_hmx() const {
+    HAP_compute_res_hmx_lock(compute_resource_);
+}
+
+void Session::unlock_hmx() const {
+    HAP_compute_res_hmx_unlock(compute_resource_);
+}
+
 }  // namespace benzene::runtime

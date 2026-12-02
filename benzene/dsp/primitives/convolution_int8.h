@@ -3,16 +3,16 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hmx/instructions.h"
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/transpose.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/int8.h"
-#include "dsp/vector_math/functions.h"
+#include "dsp/tile/accumulator.h"
+#include "dsp/tile/int8.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/quantization.h"
+#include "dsp/vector/transpose.h"
+#include "dsp/vector/vector.h"
 
 // 3x3 (pad 1) and 1x1 convolutions of uint8 NHWC maps on HMX. The workers write im2col activation tiles (64 rows x 32
 // depth positions of uint8 codes: byte (r / 4) * 128 + k * 4 + r % 4), HMX multiplies them by the layer's weight
@@ -31,15 +31,15 @@
 // codes as a vector of channels 128 g .., or the zero point everywhere).
 namespace benzene::primitives::convolution_int8 {
 
-using hvx::Mask;
-using hvx::Vector;
-using hvx::VectorPair;
-using tiles::int8::codes_of_rows;
-using tiles::int8::kBytes;
-using tiles::int8::kVectors;
-using tiles::int8::quad_sums;
+using tile::int8::codes_of_rows;
+using tile::int8::kBytes;
+using tile::int8::kVectors;
+using tile::int8::quad_sums;
+using vector::Mask;
+using vector::Vector;
+using vector::VectorPair;
 
-constexpr int kSeluConstantCount = static_cast<int>(sizeof(vector_math::SeluConstants) / sizeof(Vector<float>));
+constexpr int kSeluConstantCount = static_cast<int>(sizeof(vector::SeluConstants) / sizeof(Vector<float>));
 
 template <int kChannels>
 inline constexpr bool kPairChannels = kChannels == 64 || kChannels % 128 == 0;
@@ -63,6 +63,50 @@ struct Shape {
     static_assert(kStripRows == 0 ||
                   (kTaps == 9 && kStride == 1 && kPairChannels<kChannels> && kStripRows % (kPool ? 2 : 1) == 0));
 };
+
+// After every map: convolutions write whole output groups past a map's end, and vector reads run past it.
+constexpr size_t kSlack = 64 * 1024;
+
+// Standard single-map NHWC layers: 3 x 3 padded with the input's zero point, or 1 x 1, into uint8 maps (`codes_stride`
+// apart, the stream's m and b) or fp32 rows (`rows_columns` of each row, `rows_stride` apart; the stream's S and B).
+struct MapArguments {
+    const uint8_t * input;
+    int height;
+    int width;
+    const uint8_t * stream;
+    int zero_point;
+    uint8_t * codes;
+    int codes_stride;
+    float * rows;
+    int rows_stride;
+    int rows_columns;
+};
+
+template <int kChannels, int kTaps, int kColumns, int kRowBlocks>
+struct MapLayer : Shape<kChannels, kTaps, 1, kColumns, false, kRowBlocks> {
+    using Arguments = MapArguments;
+    static const uint8_t * input(const Arguments & a) { return a.input; }
+    static int height(const Arguments & a) { return a.height; }
+    static int width(const Arguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const Arguments & a, int) {
+        return Vector<uint8_t>::splat(static_cast<uint8_t>(a.zero_point));
+    }
+    static const uint8_t * stream(const Arguments & a) { return a.stream; }
+    static uint8_t * maps(const Arguments & a, int cb) { return a.codes + 32 * cb; }
+    static int map_stride(const Arguments & a) { return a.codes_stride; }
+    static float * out(const Arguments & a) { return a.rows; }
+    static int out_stride(const Arguments & a) { return a.rows_stride; }
+    static int out_columns(const Arguments & a) { return a.rows_columns; }
+};
+
+// The row blocks of a unit: its activation tiles within a quarter of VTCM's working room.
+template <int kChannels, int kTaps>
+constexpr int kRowBlocks = kChannels * kTaps / 32 >= 144  ? 1
+                           : kChannels * kTaps / 32 >= 64 ? 2
+                                                          : 4;
+
+template <int kChannels, int kTaps, int kColumns>
+using MapLayerOf = MapLayer<kChannels, kTaps, kColumns, kRowBlocks<kChannels, kTaps>>;
 
 // 1x1 layers whose input comes into VTCM by DMA (StagedIm2col), a row block's pixels per slot of the thread's lane:
 // 256 channels or more (smaller row blocks go faster through L2, their transfers' fixed costs exceeding its misses).
@@ -89,8 +133,8 @@ struct Flat {
     static constexpr bool kStrips = false;
     static constexpr int kOutputTiles = L::kRowBlocks;
     static constexpr int kTileStride = L::kKTiles;  // activation tiles from one output tile's k tiles to the next's
-    struct Activations : tiles::int8::Buffer<kOutputTiles * L::kKTiles> {};
-    struct Sums : tiles::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
+    struct Activations : tile::int8::Buffer<kOutputTiles * L::kKTiles> {};
+    struct Sums : tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
 
     static int units(const typename L::Arguments & a) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
@@ -118,8 +162,8 @@ struct Strips {
     static constexpr int kOutputTiles = L::kStripRows;
     static constexpr int kRowTiles = 3 * L::kChannels / 32;  // per input row
     static constexpr int kTileStride = kRowTiles;
-    struct Activations : tiles::int8::Buffer<(kOutputTiles + 2) * kRowTiles> {};
-    struct Sums : tiles::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
+    struct Activations : tile::int8::Buffer<(kOutputTiles + 2) * kRowTiles> {};
+    struct Sums : tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
 
     // 128-byte aligned rows at least 64 pixels wide, whole quads (and 2x2 blocks).
     static bool usable(const typename L::Arguments & a) {
@@ -189,7 +233,7 @@ inline bool single_channel_row(const typename L::Arguments & a, int block, Vecto
     const int n = width - x;  // the tile's pixels in row y, the rest (n < 64) in row y + 1
     if (first + 64 > total || (n < 64 && width < 64)) return false;
     const Vector<uint8_t> padding = L::padding(a, 0);
-    const auto lane = [](int i) { return hvx::and_not(Mask::first_bytes_up_to_128(i + 1), Mask::first_bytes(i)); };
+    const auto lane = [](int i) { return vector::and_not(Mask::first_bytes_up_to_128(i + 1), Mask::first_bytes(i)); };
     constexpr int kRowOfTap[9] = {0, 8, 4, 12, 2, 10, 6, 14, 1};
     Vector<uint8_t> rows[16];
 #pragma clang loop unroll(full)
@@ -204,7 +248,7 @@ inline bool single_channel_row(const typename L::Arguments & a, int block, Vecto
         for (int dx = 0; dx < 3; dx++) {
             const long start = static_cast<long>(upper) * width + x + dx - 1;
             if (start < 0 || start + 256 > total) return false;  // an unaligned load reads up to 256 bytes from it
-            Vector<uint8_t> taps = hvx::load_unaligned<uint8_t>(L::input(a) + start);
+            Vector<uint8_t> taps = vector::load_unaligned<uint8_t>(L::input(a) + start);
             if (!upper_inside) taps = select(Mask::first_bytes(n), padding, taps);
             if (n < 64 && !lower_inside) taps = select(Mask::first_bytes(n), taps, padding);
             if (dx == 0) {
@@ -261,13 +305,13 @@ template <int kChannels>
 [[gnu::always_inline]] inline Pairs<kChannels> load_pairs(const uint8_t * __restrict row, int s) {
     Pairs<kChannels> pairs;
     if constexpr (kChannels == 64) {
-        pairs.v[0] = interleave_halves(hvx::load<uint8_t>(row + static_cast<size_t>(s) * 64));
+        pairs.v[0] = interleave_halves(vector::load<uint8_t>(row + static_cast<size_t>(s) * 64));
     } else {
 #pragma clang loop unroll(full)
         for (int h = 0; h < kChannels / 128; h++) {
             const VectorPair<uint8_t> both =
-                interleave(hvx::load<uint8_t>(row + static_cast<size_t>(s + 1) * kChannels + 128 * h),
-                           hvx::load<uint8_t>(row + static_cast<size_t>(s) * kChannels + 128 * h));
+                interleave(vector::load<uint8_t>(row + static_cast<size_t>(s + 1) * kChannels + 128 * h),
+                           vector::load<uint8_t>(row + static_cast<size_t>(s) * kChannels + 128 * h));
             pairs.v[2 * h] = both.low();
             pairs.v[2 * h + 1] = both.high();
         }
@@ -371,8 +415,8 @@ inline void row_taps(const uint8_t * __restrict row, int width, int x, int quads
 // The three column taps of one input row of 32 channels for `quads` quads of grid pixels from column x (stride 1).
 inline void row_taps32(const uint8_t * __restrict row, int width, int x, int quads, Vector<uint8_t> padding,
                        Vector<uint8_t> * __restrict tap_tiles, int quad) {
-    Vector<uint8_t> previous = x >= 4 ? hvx::load<uint8_t>(row + static_cast<size_t>(x - 4) * 32) : padding;
-    Vector<uint8_t> current = hvx::load<uint8_t>(row + static_cast<size_t>(x) * 32);
+    Vector<uint8_t> previous = x >= 4 ? vector::load<uint8_t>(row + static_cast<size_t>(x - 4) * 32) : padding;
+    Vector<uint8_t> current = vector::load<uint8_t>(row + static_cast<size_t>(x) * 32);
     const auto quad_taps = [&](int i, Vector<uint8_t> next) __attribute__((always_inline)) {
         tap_tiles[quad + i] = line_of_pixels(slide_down(current, previous, 96));
         tap_tiles[kVectors + quad + i] = line_of_pixels(current);
@@ -380,20 +424,21 @@ inline void row_taps32(const uint8_t * __restrict row, int width, int x, int qua
         previous = current;
         current = next;
     };
-    for (int i = 0; i + 1 < quads; i++) quad_taps(i, hvx::load<uint8_t>(row + static_cast<size_t>(x + 4 * i + 4) * 32));
+    for (int i = 0; i + 1 < quads; i++)
+        quad_taps(i, vector::load<uint8_t>(row + static_cast<size_t>(x + 4 * i + 4) * 32));
     const int s = x + 4 * (quads - 1);
-    quad_taps(quads - 1, s + 4 < width ? hvx::load<uint8_t>(row + static_cast<size_t>(s + 4) * 32) : padding);
+    quad_taps(quads - 1, s + 4 < width ? vector::load<uint8_t>(row + static_cast<size_t>(s + 4) * 32) : padding);
 }
 
 // Stride 2, 32 channels: output quad x reads input pixels 2 x - 1 .. 2 x + 7; the even and odd ones of the 8 from
 // 2 x by one deal.
 inline void row_taps32_stride2(const uint8_t * __restrict row, int x, int quads, Vector<uint8_t> padding,
                                Vector<uint8_t> * __restrict tap_tiles, int quad) {
-    Vector<uint8_t> previous = x > 0 ? hvx::load<uint8_t>(row + static_cast<size_t>(2 * x - 4) * 32) : padding;
+    Vector<uint8_t> previous = x > 0 ? vector::load<uint8_t>(row + static_cast<size_t>(2 * x - 4) * 32) : padding;
     for (int i = 0; i < quads; i++) {
         const size_t s = static_cast<size_t>(2 * (x + 4 * i));
         const VectorPair<uint8_t> dealt =
-            deinterleave_chunks<32>(hvx::load<uint8_t>(row + (s + 4) * 32), hvx::load<uint8_t>(row + s * 32));
+            deinterleave_chunks<32>(vector::load<uint8_t>(row + (s + 4) * 32), vector::load<uint8_t>(row + s * 32));
         tap_tiles[quad + i] = line_of_pixels(slide_down(dealt.high(), previous, 96));
         tap_tiles[kVectors + quad + i] = line_of_pixels(dealt.low());
         tap_tiles[2 * kVectors + quad + i] = line_of_pixels(dealt.high());
@@ -408,7 +453,7 @@ inline void row_taps64_stride2(const uint8_t * __restrict row, int x, int quads,
     using P = Pairs<64>;
     constexpr size_t kTapVectors = 2 * kVectors;
     const auto pixel_pairs = [&](size_t k) __attribute__((always_inline)) {  // pixels 2 k, 2 k + 1
-        return hvx::load<uint8_t>(row + k * 128);
+        return vector::load<uint8_t>(row + k * 128);
     };
     P odd = padding;  // pixels 2 x - 3, 2 x - 1
     if (x > 0) {
@@ -481,11 +526,11 @@ struct Im2col {
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
         if (end_row <= first_row) return;
         if (row_bytes > 0xFFFF) {  // beyond the box's 16-bit stride: the rows whole
-            hvx::prefetch_bytes(L::input(a) + static_cast<size_t>(first_row) * row_bytes,
-                                (end_row - first_row) * row_bytes);
+            vector::prefetch_bytes(L::input(a) + static_cast<size_t>(first_row) * row_bytes,
+                                   (end_row - first_row) * row_bytes);
             return;
         }
-        hvx::prefetch_to_l2(
+        vector::prefetch_to_l2(
             L::input(a) + static_cast<size_t>(first_row) * row_bytes + static_cast<size_t>(first_column) * L::kChannels,
             static_cast<uint32_t>(end_column - first_column) * L::kChannels, static_cast<uint32_t>(row_bytes),
             static_cast<uint32_t>(end_row - first_row));
@@ -572,7 +617,7 @@ struct Im2col {
         for (int quad = 0; quad < quads; quad++) {
             const int s = first + 4 * quad - origin;
             if constexpr (L::kChannels == 32) {
-                tiles[quad] = line_of_pixels(hvx::load<uint8_t>(source + static_cast<size_t>(s) * 32));
+                tiles[quad] = line_of_pixels(vector::load<uint8_t>(source + static_cast<size_t>(s) * 32));
             } else {
                 store_tap_lines<L::kChannels>(load_pairs<L::kChannels>(source, s),
                                               load_pairs<L::kChannels>(source, s + 2), tiles, quad);
@@ -735,8 +780,8 @@ struct Im2col {
         const int last =
             (first + L::kRowBlocks * L::kTilePixels < pixels ? first + L::kRowBlocks * L::kTilePixels : pixels) - 1;
         if constexpr (L::kTaps == 1 && L::kStride == 1 && !L::kPool) {
-            hvx::prefetch_bytes(L::input(a) + static_cast<size_t>(first) * L::kChannels,
-                                static_cast<size_t>(last + 1 - first) * L::kChannels);
+            vector::prefetch_bytes(L::input(a) + static_cast<size_t>(first) * L::kChannels,
+                                   static_cast<size_t>(last + 1 - first) * L::kChannels);
             return;
         }
         const int scale = L::kPool ? 2 : L::kStride;
@@ -746,18 +791,19 @@ struct Im2col {
         if (end_row > L::height(a)) end_row = L::height(a);
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
         if (row_bytes > 0xFFFF || end_row - first_row > 0xFF) {
-            hvx::prefetch_bytes(L::input(a) + static_cast<size_t>(first_row) * row_bytes,
-                                (end_row - first_row) * row_bytes);
+            vector::prefetch_bytes(L::input(a) + static_cast<size_t>(first_row) * row_bytes,
+                                   (end_row - first_row) * row_bytes);
             return;
         }
-        hvx::prefetch_to_l2(L::input(a) + static_cast<size_t>(first_row) * row_bytes, static_cast<uint32_t>(row_bytes),
-                            static_cast<uint32_t>(row_bytes), static_cast<uint32_t>(end_row - first_row));
+        vector::prefetch_to_l2(L::input(a) + static_cast<size_t>(first_row) * row_bytes,
+                               static_cast<uint32_t>(row_bytes), static_cast<uint32_t>(row_bytes),
+                               static_cast<uint32_t>(end_row - first_row));
     }
 
     // Any layout of the 64 pixels: their taps byte by byte.
     static void single_channel_pixels(const typename L::Arguments & a, int block, Vector<uint8_t> * tile) {
         alignas(128) uint8_t bytes[2048] = {};
-        const auto padding = static_cast<uint8_t>(hvx::extract_word(L::padding(a, 0), 0) & 0xFF);
+        const auto padding = static_cast<uint8_t>(vector::extract_word(L::padding(a, 0), 0) & 0xFF);
         for (int row = 0; row < 64; row++) {
             int y;
             int x;
@@ -767,7 +813,7 @@ struct Im2col {
                 bytes[(row / 4) * 128 + tap * 4 + row % 4] = source != nullptr ? *source : padding;
             }
         }
-        for (int line = 0; line < 16; line++) tile[line] = hvx::load<uint8_t>(bytes + 128 * line);
+        for (int line = 0; line < 16; line++) tile[line] = vector::load<uint8_t>(bytes + 128 * line);
     }
 
     // The quad's 4 pixels' channels of group g at tap pixels p[0 .. 3] (contiguous runs: p[1] = p[0] + C and p[3] =
@@ -777,13 +823,13 @@ struct Im2col {
     [[gnu::always_inline]] static void load_quad(const uint8_t * const (&p)[4], int g, Vector<uint8_t> (&v)[4]) {
         if constexpr (kAligned) {
 #pragma clang loop unroll(full)
-            for (int r = 0; r < 4; r++) v[r] = hvx::load<uint8_t>(p[r] + 128 * g);
+            for (int r = 0; r < 4; r++) v[r] = vector::load<uint8_t>(p[r] + 128 * g);
         } else if constexpr (L::kChannels >= 128 || L::kStride == 2) {
 #pragma clang loop unroll(full)
-            for (int r = 0; r < 4; r++) v[r] = hvx::load_unaligned<uint8_t>(p[r] + 128 * g);
+            for (int r = 0; r < 4; r++) v[r] = vector::load_unaligned<uint8_t>(p[r] + 128 * g);
         } else {
-            v[0] = hvx::load_unaligned<uint8_t>(p[0]);
-            v[2] = hvx::load_unaligned<uint8_t>(p[2]);
+            v[0] = vector::load_unaligned<uint8_t>(p[0]);
+            v[2] = vector::load_unaligned<uint8_t>(p[2]);
             v[1] = rotate_right_bytes(v[0], L::kChannels);
             v[3] = rotate_right_bytes(v[2], L::kChannels);
         }
@@ -863,16 +909,16 @@ struct Im2col {
                         if constexpr (kAligned) {
 #pragma clang loop unroll(full)
                             for (int i = 0; i < 6; i++)
-                                pixels[i] = hvx::load<uint8_t>(left + i * L::kChannels + 128 * g);
+                                pixels[i] = vector::load<uint8_t>(left + i * L::kChannels + 128 * g);
                         } else if constexpr (L::kChannels >= 128) {
 #pragma clang loop unroll(full)
                             for (int i = 0; i < 6; i++) {
-                                pixels[i] = hvx::load_unaligned<uint8_t>(left + i * L::kChannels + 128 * g);
+                                pixels[i] = vector::load_unaligned<uint8_t>(left + i * L::kChannels + 128 * g);
                             }
                         } else {  // a load's first pixel in its low half (the next in its high one)
 #pragma clang loop unroll(full)
                             for (int i = 0; i < 6; i += 2) {
-                                pixels[i] = hvx::load_unaligned<uint8_t>(left + i * L::kChannels);
+                                pixels[i] = vector::load_unaligned<uint8_t>(left + i * L::kChannels);
                                 pixels[i + 1] = rotate_right_bytes(pixels[i], L::kChannels);
                             }
                         }
@@ -926,7 +972,7 @@ struct Im2col {
             for (int g = 0; g < kGroups; g++) {
                 Vector<uint8_t> v[4];
                 for (int r = 0; r < 4; r++) {
-                    v[r] = sources[r] != nullptr ? hvx::load_unaligned<uint8_t>(sources[r] + 128 * g) : padding[g];
+                    v[r] = sources[r] != nullptr ? vector::load_unaligned<uint8_t>(sources[r] + 128 * g) : padding[g];
                 }
                 store_lines(v, tiles, tap, g, quad);
             }
@@ -958,8 +1004,8 @@ struct Multiply {
     static void run(const typename L::Arguments & a, schedule::Unit unit,
                     schedule::In<typename G::Activations> activations, schedule::Resident<Weights<L>> weights,
                     schedule::Out<typename G::Sums> sums) {
-        hmx::clear_integer_accumulator();
-        const int per_load = hmx::tiles_per_load(L::kKTiles);
+        tile::clear_integer_accumulator();
+        const int per_load = tile::tiles_per_load(L::kKTiles);
         const int output_tiles = G::output_tiles(a, unit.index);
         for (int t = 0; t < output_tiles; t++) {
             const auto * tiles =
@@ -968,13 +1014,14 @@ struct Multiply {
                 const uint8_t * column = weights.data + static_cast<size_t>(cb) * L::kColumnBlockBytes;
                 for (int first = 0; first < L::kKTiles; first += per_load) {
                     const int count = L::kKTiles - first < per_load ? L::kKTiles - first : per_load;
-                    hmx::multiply_uint8_int8_deep_weights(tiles + static_cast<size_t>(first) * kBytes,
-                                                          column + static_cast<size_t>(first) * kBytes,
-                                                          static_cast<uint32_t>(count) * kBytes - 1);
+                    tile::multiply_uint8_int8_deep_weights(tiles + static_cast<size_t>(first) * kBytes,
+                                                           column + static_cast<size_t>(first) * kBytes,
+                                                           static_cast<uint32_t>(count) * kBytes - 1);
                 }
-                hmx::store_int32_as_uint8_slices(reinterpret_cast<uint8_t *>(sums.data) +
-                                                     (static_cast<size_t>(t) * L::kColumnBlocks + cb) * 4 * kBytes,
-                                                 column + static_cast<size_t>(L::kKTiles) * kBytes);
+                tile::int8::store_int32_as_uint8_slices(
+                    reinterpret_cast<uint8_t *>(sums.data) +
+                        (static_cast<size_t>(t) * L::kColumnBlocks + cb) * 4 * kBytes,
+                    column + static_cast<size_t>(L::kKTiles) * kBytes);
             }
         }
     }
@@ -983,7 +1030,7 @@ struct Multiply {
 // The stream's uint8 output constants of a column block (m, then b: 4 vectors each with lane i of vector k for column
 // 8 k + i / 4) in column order.
 [[gnu::always_inline]] inline Vector<float> column_order(const float * line) {
-    const Vector<float> * v = hvx::vectors(line);
+    const Vector<float> * v = vector::vectors(line);
     return deinterleave(deinterleave(v[3], v[2]).low(), deinterleave(v[1], v[0]).low()).low();
 }
 
@@ -1022,11 +1069,11 @@ template <int kColumnBlocks, StoreLayout kLayout>
 [[gnu::always_inline]] inline void store_pixels(const Vector<uint8_t> (&codes)[kColumnBlocks], uint8_t * const * maps,
                                                 int stride, size_t pixel) {
     if constexpr (kLayout == StoreLayout::kWhole && kColumnBlocks == 1) {
-        hvx::store(maps[0] + pixel * 32, codes[0]);
+        vector::store(maps[0] + pixel * 32, codes[0]);
     } else if constexpr (kLayout == StoreLayout::kWhole && kColumnBlocks == 2) {
         const VectorPair<uint8_t> pixels = interleave_chunks<32>(codes[1], codes[0]);
-        hvx::store(maps[0] + pixel * 64, pixels.low());
-        hvx::store(maps[0] + pixel * 64 + 128, pixels.high());
+        vector::store(maps[0] + pixel * 64, pixels.low());
+        vector::store(maps[0] + pixel * 64 + 128, pixels.high());
     } else if constexpr (kLayout == StoreLayout::kWhole) {
 #pragma clang loop unroll(full)
         for (int g = 0; g < kColumnBlocks; g += 4) {
@@ -1034,10 +1081,10 @@ template <int kColumnBlocks, StoreLayout kLayout>
             const VectorPair<uint8_t> b = interleave_chunks<32>(codes[g + 3], codes[g + 2]);
             const VectorPair<uint8_t> first = interleave_chunks<64>(b.low(), a.low());
             const VectorPair<uint8_t> second = interleave_chunks<64>(b.high(), a.high());
-            hvx::store(maps[g] + pixel * stride, first.low());
-            hvx::store(maps[g] + (pixel + 1) * stride, first.high());
-            hvx::store(maps[g] + (pixel + 2) * stride, second.low());
-            hvx::store(maps[g] + (pixel + 3) * stride, second.high());
+            vector::store(maps[g] + pixel * stride, first.low());
+            vector::store(maps[g] + (pixel + 1) * stride, first.high());
+            vector::store(maps[g] + (pixel + 2) * stride, second.low());
+            vector::store(maps[g] + (pixel + 3) * stride, second.high());
         }
     } else if constexpr (kLayout == StoreLayout::kHalves) {
         const VectorPair<uint8_t> doubled = interleave_chunks<32>(codes[0], codes[0]);
@@ -1168,8 +1215,8 @@ struct WriteCodes {
             if constexpr (kIncreasing) {
                 Vector<int32_t> top[4];
                 Vector<int32_t> bottom[4];
-                hmx::load_int32_row_quad(slices[0], quads[h], top);
-                hmx::load_int32_row_quad(slices[1], quads[h], bottom);
+                tile::int8::load_int32_row_quad(slices[0], quads[h], top);
+                tile::int8::load_int32_row_quad(slices[1], quads[h], bottom);
                 rows[2 * h] = to_float(max(max(top[0], top[1]), max(bottom[0], bottom[1])));
                 rows[2 * h + 1] = to_float(max(max(top[2], top[3]), max(bottom[2], bottom[3])));
             } else {
@@ -1256,7 +1303,7 @@ struct WriteCodes {
                         for (int j = 0; j < 4; j++) {
                             if constexpr (kIncreasing) {
                                 Vector<int32_t> block[4];
-                                hmx::load_int32_row_quad(slices, 4 * in_tile + j, block);
+                                tile::int8::load_int32_row_quad(slices, 4 * in_tile + j, block);
                                 rows[j] = to_float(max(max(block[0], block[1]), max(block[2], block[3])));
                             } else {
                                 Vector<float> block[4];
@@ -1298,7 +1345,7 @@ struct LinearCodes {
     }
     static bool increasing(const Constants & c) {
         alignas(128) float m[32];
-        hvx::store(m, c.m);
+        vector::store(m, c.m);
         for (int i = 0; i < 32; i++) {
             if (!(m[i] > 0.0f)) return false;
         }
@@ -1310,23 +1357,23 @@ struct LinearCodes {
 template <class L>
 struct OverriddenCodes : LinearCodes<L> {
     static void prepare(const typename L::Arguments & a, int cb, typename LinearCodes<L>::Constants & c) {
-        c.m = hvx::load(L::multipliers(a) + 32 * cb);
-        c.b = hvx::load(L::biases(a) + 32 * cb);
+        c.m = vector::load(L::multipliers(a) + 32 * cb);
+        c.b = vector::load(L::biases(a) + 32 * cb);
     }
 };
 
-// vector_math::selu_requantize with the layer's constants (L::selu(a): [10][kColumns], column order).
+// vector::selu_requantize with the layer's constants (L::selu(a): [10][kColumns], column order).
 template <class L>
 struct SeluCodes {
-    using Constants = vector_math::SeluConstants;
+    using Constants = vector::SeluConstants;
     static void prepare(const typename L::Arguments & a, int cb, Constants & c) {
         const float * selu = L::selu(a) + 32 * cb;
         Vector<float> * fields = &c.positive_scale;
-        for (int k = 0; k < 10; k++) fields[k] = hvx::load(selu + static_cast<size_t>(k) * L::kColumns);
+        for (int k = 0; k < 10; k++) fields[k] = vector::load(selu + static_cast<size_t>(k) * L::kColumns);
     }
     [[gnu::always_inline]] static void codes(const Constants & c, Vector<float> (&rows)[4]) {
 #pragma clang loop unroll(full)
-        for (int r = 0; r < 4; r++) rows[r] = vector_math::selu_requantize(rows[r], c);
+        for (int r = 0; r < 4; r++) rows[r] = vector::selu_requantize(rows[r], c);
     }
     static bool increasing(const Constants &) { return false; }  // the exponent's polynomial need not be
 };
@@ -1348,7 +1395,7 @@ struct WriteRows {
         Vector<float> biases[kColumnBlocks];
         Mask kept[kColumnBlocks];
         for (int cb = 0; cb < kColumnBlocks; cb++) {
-            const Vector<float> * constants = hvx::vectors(stream_constants<L>(L::stream(a), cb));
+            const Vector<float> * constants = vector::vectors(stream_constants<L>(L::stream(a), cb));
             scales[cb] = constants[0];
             biases[cb] = constants[1];
             const int count = columns - 32 * cb;
@@ -1372,7 +1419,7 @@ struct WriteRows {
                 const Vector<float> quad = interleave_chunks<64>(high, low).low();
                 float * at = out + static_cast<size_t>(first + 4 * step) * 8;
                 if (step + 1 < steps || last_rows == 4) {
-                    hvx::store(at, quad);
+                    vector::store(at, quad);
                 } else {
                     store_masked(at, Mask::first_bytes(32 * last_rows), quad);
                 }
@@ -1394,7 +1441,7 @@ struct WriteRows {
                         float * row = pixel_rows + static_cast<size_t>(r) * stride + 32 * cb;
                         if (r >= count) continue;
                         if constexpr (kWhole) {
-                            hvx::store(row, rows[r] * scales[cb] + biases[cb]);
+                            vector::store(row, rows[r] * scales[cb] + biases[cb]);
                         } else {
                             store_masked(row, kept[cb], rows[r] * scales[cb] + biases[cb]);
                         }

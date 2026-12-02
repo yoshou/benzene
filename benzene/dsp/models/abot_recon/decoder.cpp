@@ -21,7 +21,7 @@
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/vector_math/constexpr_math.h"
+#include "dsp/scalar/constexpr_math.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::abot_recon {
@@ -81,19 +81,18 @@ constexpr int kRopePositions = kRegisterTokens + 126;
 using RopeTable = std::array<float, kRopePositions * 128>;
 
 consteval RopeTable rope_table(int axis) {
-    namespace math = vector_math::constexpr_math;
     RopeTable table{};
     for (int half = 0; half < 2; half++) {
         for (int lane = 0; lane < 16; lane++) {
             const PairAxis pair = pair_axis(16 * half + lane);
-            const double divisor = pair.axis == axis ? math::pow(10000.0, 2.0 * pair.index / pair.dimensions) : 0.0;
+            const double divisor = pair.axis == axis ? scalar::pow(10000.0, 2.0 * pair.index / pair.dimensions) : 0.0;
             for (int position = 0; position < kRopePositions; position++) {
                 float * cosines = table.data() + static_cast<size_t>(position) * 128 + 64 * half;
                 float * sines = cosines + 32;
                 float c = 1.0f;  // cos 0 and sin 0: the other axes' lanes
                 float s = 0.0f;
                 if (pair.axis == axis) {
-                    const math::SineCosine rotation = math::sine_cosine(position / divisor);
+                    const scalar::SineCosine rotation = scalar::sine_cosine(position / divisor);
                     c = static_cast<float>(rotation.cosine);
                     s = static_cast<float>(rotation.sine);
                 }
@@ -165,8 +164,8 @@ struct KeepJob {
 void keep_rows(void * context, int token, int) {
     const auto * job = static_cast<const KeepJob *>(context);
     State & state = *job->state;
-    const auto * x = hvx::vectors(state.blocks.x.get() + static_cast<size_t>(token) * kHidden);
-    auto * out = hvx::vectors(state.output.get() + static_cast<size_t>(token) * kOutputWidth + job->half * kHidden);
+    const auto * x = vector::vectors(state.blocks.x.get() + static_cast<size_t>(token) * kHidden);
+    auto * out = vector::vectors(state.output.get() + static_cast<size_t>(token) * kOutputWidth + job->half * kHidden);
     for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(x[2 * k], x[2 * k + 1]);
 }
 

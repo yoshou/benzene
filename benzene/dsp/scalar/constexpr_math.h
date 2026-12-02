@@ -6,7 +6,7 @@
 // <cmath> functions are not constexpr in C++23). fdlibm's methods: the argument reduced by exact multiples of ln 2 or
 // pi / 2 (constants split so that the products are exact), then Taylor series; a few ulps from the exact values.
 // consteval: none of it runs on the DSP.
-namespace benzene::vector_math::constexpr_math {
+namespace benzene::scalar {
 
 consteval double magnitude(double x) {
     return x < 0.0 ? -x : x;
@@ -88,4 +88,4 @@ consteval SineCosine sine_cosine(double x) {
     }
 }
 
-}  // namespace benzene::vector_math::constexpr_math
+}  // namespace benzene::scalar

@@ -1,8 +1,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/kernels/convolution_fp16.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/dpt_head.h"
@@ -15,9 +13,13 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
-#include "dsp/vector_math/functions.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/tile/attention.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::romav2 {
@@ -30,10 +32,10 @@ namespace block_stat = protocol::block_stat;
 namespace prediction_part = protocol::dpt_head::prediction_part;
 namespace convolution = protocol::dpt_head::convolution;
 namespace attention = primitives::attention;
-namespace fp16 = tiles::fp16;
+namespace fp16 = tile::fp16;
 namespace conv = kernels::convolution_fp16;
-using hvx::Vector;
-using hvx::VectorPair;
+using vector::Vector;
+using vector::VectorPair;
 using vision_transformer::kNarrowWidth;
 
 constexpr float kMatcherEpsilon = 1e-6f;           // the ViT-B's LayerNorms
@@ -82,12 +84,12 @@ struct FinalNormJob {
 
 void final_norm_row(void * context, int token, int) {
     const auto * job = static_cast<const FinalNormJob *>(context);
-    const auto * x = hvx::vectors(job->x + static_cast<size_t>(token) * kNarrowWidth);
-    hvx::prefetch_to_l2(x + kNarrowWidth / 32, kNarrowWidth * 4, kNarrowWidth * 4, 1);
+    const auto * x = vector::vectors(job->x + static_cast<size_t>(token) * kNarrowWidth);
+    vector::prefetch_to_l2(x + kNarrowWidth / 32, kNarrowWidth * 4, kNarrowWidth * 4, 1);
     Vector<float> y[kNarrowWidth / 32];
-    vector_math::layer_norm_row<kNarrowWidth / 32>(x, y, hvx::vectors(job->gamma), hvx::vectors(job->beta),
-                                                   kMatcherEpsilon);
-    auto * out = hvx::vectors(job->rows + static_cast<size_t>(token) * kNarrowWidth);
+    tile::layer_norm_row<kNarrowWidth / 32>(x, y, vector::vectors(job->gamma), vector::vectors(job->beta),
+                                            kMatcherEpsilon);
+    auto * out = vector::vectors(job->rows + static_cast<size_t>(token) * kNarrowWidth);
     for (int k = 0; k < kNarrowWidth / 64; k++) out[k] = to_float16(y[2 * k], y[2 * k + 1]);
 }
 
@@ -113,17 +115,17 @@ void block_tiles(void * context, int block, int thread) {
     _Float16 * rows = job->scratch + static_cast<size_t>(thread) * 32 * rv::kMatchWidth;
     for (int r = 0; r < 32; r++) {
         const int row = 32 * block + r;
-        auto * out = hvx::vectors(rows + static_cast<size_t>(r) * rv::kMatchWidth);
+        auto * out = vector::vectors(rows + static_cast<size_t>(r) * rv::kMatchWidth);
         if (row >= job->count) {
             for (int k = 0; k < rv::kMatchWidth / 64; k++) out[k] = Vector<_Float16>::zero();
             continue;
         }
-        const auto * in = hvx::vectors(job->rows + static_cast<size_t>(row) * rv::kMatchWidth);
+        const auto * in = vector::vectors(job->rows + static_cast<size_t>(row) * rv::kMatchWidth);
         Vector<float> scale = Vector<float>::splat(job->factor);
         if (job->normalize) {
             Vector<float> squares = Vector<float>::zero();
             for (int k = 0; k < rv::kMatchWidth / 32; k++) squares = squares + in[k] * in[k];
-            scale = scale * vector_math::precise_reciprocal_square_root(vector_math::sum_to_all_lanes(squares));
+            scale = scale * vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(squares));
         }
         for (int k = 0; k < rv::kMatchWidth / 64; k++) out[k] = to_float16(in[2 * k] * scale, in[2 * k + 1] * scale);
     }
@@ -131,21 +133,21 @@ void block_tiles(void * context, int block, int thread) {
         const _Float16 * chunk_rows = rows + 64 * chunk;
         if (job->kind == TileKind::kKeys) {
             auto * tiles =
-                hvx::vectors(job->tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
+                vector::vectors(job->tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
             for (int line = 0; line < 16; line++) {
                 const VectorPair<_Float16> lines = fp16::lines_of_rows(
-                    hvx::vectors(chunk_rows + static_cast<size_t>(2 * line) * rv::kMatchWidth)[0],
-                    hvx::vectors(chunk_rows + static_cast<size_t>(2 * line + 1) * rv::kMatchWidth)[0]);
+                    vector::vectors(chunk_rows + static_cast<size_t>(2 * line) * rv::kMatchWidth)[0],
+                    vector::vectors(chunk_rows + static_cast<size_t>(2 * line + 1) * rv::kMatchWidth)[0]);
                 tiles[line] = lines.low();
                 tiles[fp16::kVectors + line] = lines.high();
             }
         } else if (job->kind == TileKind::kQueries) {
             auto * first =
-                hvx::vectors(job->tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
+                vector::vectors(job->tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
             fp16::transpose_row_block(chunk_rows, rv::kMatchWidth, first, first + fp16::kVectors);
         } else {
             auto * first =
-                hvx::vectors(job->tiles + (static_cast<size_t>(2 * chunk) * job->blocks + block) * fp16::kHalfwords);
+                vector::vectors(job->tiles + (static_cast<size_t>(2 * chunk) * job->blocks + block) * fp16::kHalfwords);
             fp16::transpose_row_block(chunk_rows, rv::kMatchWidth, first,
                                       first + static_cast<size_t>(job->blocks) * fp16::kVectors);
         }
@@ -222,7 +224,8 @@ struct MatchQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const MatchAttentionArguments & a, schedule::Unit unit, schedule::Out<MatchLayout::Queries> out) {
-        const auto * tiles = hvx::vectors(a.queries + static_cast<size_t>(unit.index) * kMatchTiles * fp16::kHalfwords);
+        const auto * tiles =
+            vector::vectors(a.queries + static_cast<size_t>(unit.index) * kMatchTiles * fp16::kHalfwords);
         for (int v = 0; v < kMatchTiles * fp16::kVectors; v++) out.data[v] = tiles[v];
         fp16::write_output_block(out.data + kMatchTiles * fp16::kVectors, Vector<float>::splat(a.score_scale));
     }
@@ -235,21 +238,22 @@ struct MatchSoftmax {
                     schedule::Out<MatchLayout::Probabilities> out) {
         const attention::KeyRange range = MatchLayout::keys(a, unit.index);
         if (a.passes == 1) {
-            attention::softmax(in.data, range.keys, out.data);
+            tile::attention::softmax(in.data, range.keys, out.data);
             return;
         }
         Vector<float> statistics[2];
-        attention::softmax(in.data, range.keys, out.data, statistics);
+        tile::attention::softmax(in.data, range.keys, out.data, statistics);
         float * s = block_statistics(a, unit.index);
-        hvx::store(s, statistics[0]);
-        hvx::store(s + 32, statistics[1]);
+        vector::store(s, statistics[0]);
+        vector::store(s + 32, statistics[1]);
     }
 };
 
 // Per thread: a d-tile pair's 32 rows of 64 halfwords.
 struct RowScratch : schedule::Scratch<Vector<_Float16>, 32> {};
 
-// The block's rows: one pass written as f32 rows, passes merged in f32 (attention::merge_weights), the last written.
+// The block's rows: one pass written as f32 rows, passes merged in f32 (tile::attention::merge_weights), the last
+// written.
 struct MatchRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -260,25 +264,25 @@ struct MatchRows {
         const bool first_pass = a.pass == 0;
         const bool last_pass = a.pass + 1 == a.passes;
         alignas(128) float weights[2][32];
-        if (a.passes > 1) attention::merge_weights(first_pass, block_statistics(a, block), weights);
+        if (a.passes > 1) tile::attention::merge_weights(first_pass, block_statistics(a, block), weights);
         auto * rows = reinterpret_cast<_Float16 *>(scratch.data);
         for (int chunk = 0; chunk < rv::kMatchWidth / 64; chunk++) {
             fp16::untranspose_row_block(in.data + 2 * chunk * fp16::kVectors,
                                         in.data + (2 * chunk + 1) * fp16::kVectors, rows, 64);
             for (int r = 0; r < valid; r++) {
-                const Vector<_Float16> row = hvx::vectors(rows + 64 * r)[0];
+                const Vector<_Float16> row = vector::vectors(rows + 64 * r)[0];
                 const size_t at = static_cast<size_t>(32 * block + r) * rv::kMatchWidth + 64 * chunk;
                 if (a.passes == 1) {
                     const VectorPair<float> values = to_float32(row);
-                    auto * out = hvx::vectors(a.outputs + at);
+                    auto * out = vector::vectors(a.outputs + at);
                     out[0] = values.low();
                     out[1] = values.high();
                     continue;
                 }
                 const VectorPair<float> merged =
-                    attention::merge_row(row, weights, r, first_pass, hvx::vectors(a.state + at));
+                    tile::attention::merge_row(row, weights, r, first_pass, vector::vectors(a.state + at));
                 if (last_pass) {
-                    auto * out = hvx::vectors(a.outputs + at);
+                    auto * out = vector::vectors(a.outputs + at);
                     out[0] = merged.low();
                     out[1] = merged.high();
                 }
@@ -345,11 +349,11 @@ struct DptTokensJob {
 
 void dpt_tokens(void * context, int patch, int) {
     const auto * job = static_cast<const DptTokensJob *>(context);
-    const auto * features = hvx::vectors(job->features + static_cast<size_t>(patch) * rv::kFeatureWidth);
-    const auto * m = hvx::vectors(job->m_A + static_cast<size_t>(patch) * rv::kMatchWidth);
-    const auto * e = hvx::vectors(job->embedding + static_cast<size_t>(patch) * rv::kMatchWidth);
-    auto * first = hvx::vectors(job->first + static_cast<size_t>(patch) * rv::kDinov3Hidden);
-    auto * second = hvx::vectors(job->second + static_cast<size_t>(patch) * rv::kDinov3Hidden);
+    const auto * features = vector::vectors(job->features + static_cast<size_t>(patch) * rv::kFeatureWidth);
+    const auto * m = vector::vectors(job->m_A + static_cast<size_t>(patch) * rv::kMatchWidth);
+    const auto * e = vector::vectors(job->embedding + static_cast<size_t>(patch) * rv::kMatchWidth);
+    auto * first = vector::vectors(job->first + static_cast<size_t>(patch) * rv::kDinov3Hidden);
+    auto * second = vector::vectors(job->second + static_cast<size_t>(patch) * rv::kDinov3Hidden);
     for (int k = 0; k < rv::kDinov3Hidden / 64; k++) {
         first[k] = features[k];
         const VectorPair<float> f = to_float32(features[rv::kDinov3Hidden / 64 + k]);
@@ -374,7 +378,7 @@ template <int kBytes = 4, int kCount = 32>
     } else {
 #pragma clang loop unroll(full)
         for (int k = 0; k < kCount / 2; k++) {
-            const VectorPair<float> pair = hvx::interleave_chunks<kBytes>(v[2 * k + 1], v[2 * k]);
+            const VectorPair<float> pair = vector::interleave_chunks<kBytes>(v[2 * k + 1], v[2 * k]);
             v[k] = pair.low() + pair.high();
         }
         return lane_sums<2 * kBytes, kCount / 2>(v);
@@ -385,14 +389,14 @@ void last_convolution(void * context, int item, int) {
     const auto * job = static_cast<const LastConvolutionJob *>(context);
     const int first = 32 * item;
     const int pixels = job->pixels - first < 32 ? job->pixels - first : 32;
-    const auto * hidden = hvx::vectors(job->hidden_rows + static_cast<size_t>(first) * 32);
+    const auto * hidden = vector::vectors(job->hidden_rows + static_cast<size_t>(first) * 32);
     alignas(128) float values[rv::kCoarseChannels][32];
     for (int o = 0; o < rv::kCoarseChannels; o++) {
-        const Vector<float> weights = hvx::load(job->weights + 32 * o);
+        const Vector<float> weights = vector::load(job->weights + 32 * o);
         Vector<float> products[32];
 #pragma clang loop unroll(full)
         for (int p = 0; p < 32; p++) products[p] = hidden[p < pixels ? p : 0] * weights;
-        hvx::store(values[o], lane_sums(products) + job->bias[o]);
+        vector::store(values[o], lane_sums(products) + job->bias[o]);
     }
     float * out = job->out + static_cast<size_t>(first) * rv::kCoarseChannels;
     for (int p = 0; p < pixels; p++) {
@@ -407,8 +411,8 @@ struct HalfRowsJob {
 
 void half_row(void * context, int row, int) {
     const auto * job = static_cast<const HalfRowsJob *>(context);
-    const auto * in = hvx::vectors(job->rows + static_cast<size_t>(row) * rv::kMatchWidth);
-    auto * out = hvx::vectors(job->out + static_cast<size_t>(row) * rv::kMatchWidth);
+    const auto * in = vector::vectors(job->rows + static_cast<size_t>(row) * rv::kMatchWidth);
+    auto * out = vector::vectors(job->out + static_cast<size_t>(row) * rv::kMatchWidth);
     for (int k = 0; k < rv::kMatchWidth / 64; k++) out[k] = to_float16(in[2 * k], in[2 * k + 1]);
 }
 

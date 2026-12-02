@@ -1,8 +1,8 @@
-#include "dsp/vector_math/bilinear.h"
+#include "dsp/scalar/bilinear.h"
 
 #include <cmath>
 
-namespace benzene::vector_math {
+namespace benzene::scalar {
 
 // One fp32 operation per statement (no fused multiply-add), rounded as in device_model.bilinear_taps.
 void bilinear_taps(int inputs, int outputs, BilinearTap * taps) {
@@ -22,4 +22,4 @@ void bilinear_taps(int inputs, int outputs, BilinearTap * taps) {
     }
 }
 
-}  // namespace benzene::vector_math
+}  // namespace benzene::scalar

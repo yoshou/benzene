@@ -32,12 +32,11 @@ Every fp32 operation is rounded on its own (the device never fuses a multiply an
                  c0 = trunc(src), l1 = src - c0, l0 = 1 - l1; rows first: H(x) = f32(f32(l0 T[c0]) + f32(l1 T[c1])),
                  then columns: V(y) = f32(f32(m0 H[r0]) + f32(m1 H[r1]))); s = ((U_1 + V_2) + V_3) + V_4, SELU
                  codes; the 3x3 layers' codes; the logit's sigmoid = reciprocal(1 + exp2(logit * -log2 e)) with the
-                 device's vector_math::exp2 (degree-7 Taylor) and vector_math::reciprocal (bit trick + 3 Newton
-                 steps)
+                 device's vector::exp2 (degree-7 Taylor) and vector::reciprocal (bit trick + 3 Newton steps)
   feature map    per pixel: agg1's dequantized codes f32(f32(q - z) s) and agg2..4's dequantized codes upsampled as
                  above (128 channels), normalized by the device's 1 / ||x||: the 128 squares summed as 4 x 32 lanes
                  (lane-wise in channel order, then the lanes in a rotate-and-add tree, lane 0), 1 / sqrt by the bit
-                 trick and 3 Newton steps (vector_math::precise_reciprocal_square_root), min(., 1e12), times x
+                 trick and 3 Newton steps (vector::precise_reciprocal_square_root), min(., 1e12), times x
   keypoints      DKD: NMS (radius 2), the border, the threshold, by descending score (ties in raster order), at most
                  K; the soft-argmax over the 5x5 window: e_k = exp2_f32(f32(f32(s_k - max) 10 log2 e)), sums in window
                  order, residual = f32(sum dx e / sum e) (IEEE division); the score as grid_sample (align_corners True)
@@ -53,7 +52,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from benzene.vector_math import exp2_f32, f32, reciprocal_f32
+from benzene.vector import exp2_f32, f32, reciprocal_f32
 
 from .recipes import DEVICE_LAYERS
 from .runner import DETECTION_THRESHOLD, MAX_KPTS, NMS_RADIUS

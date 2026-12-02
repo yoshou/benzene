@@ -23,7 +23,6 @@
 #include <memory>
 #include <new>
 
-#include "dsp/hvx/vector.h"
 #include "dsp/models/horizonstream/horizonstream.h"
 #include "dsp/models/horizonstream/state.h"
 #include "dsp/models/modules/segment_attention.h"
@@ -32,9 +31,10 @@
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/tiles/fp16.h"
-#include "dsp/vector_math/constexpr_math.h"
-#include "dsp/vector_math/layer_norm.h"
+#include "dsp/scalar/constexpr_math.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/layer_norm.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::horizonstream {
@@ -45,11 +45,11 @@ namespace block_stat = protocol::block_stat;
 namespace frames_stat = protocol::horizonstream::frames_stat;
 namespace tail_part = protocol::horizonstream::tail_part;
 namespace vt_part = protocol::vision_transformer::block_part;
-namespace fp16 = tiles::fp16;
-using hvx::Vector;
+namespace fp16 = tile::fp16;
 using protocol::horizonstream::kBlockReferences;
 using protocol::horizonstream::kKdaReferences;
 using protocol::vision_transformer::BlockKind;
+using vector::Vector;
 
 constexpr int kDinov2Blocks = 24;
 constexpr int kDinov2Special = protocol::horizonstream::kDinov2SpecialTokens;
@@ -110,22 +110,22 @@ static_assert(2 * protocol::horizonstream::kTemporalPeriod <= kRopePositions);
 using RopeTable = std::array<float, kRopePositions * 128>;
 
 consteval RopeTable rope_table(int axis) {
-    namespace math = vector_math::constexpr_math;
     RopeTable table{};
     for (int half = 0; half < 2; half++) {
         for (int pair = 0; pair < 16; pair++) {
             const LanePair lanes = kLanePairs[half][pair];
             const float frequency =
-                lanes.axis == axis ? 1.0f / static_cast<float>(math::pow(100.0, static_cast<float>(2 * lanes.index) /
-                                                                                    static_cast<float>(kRotated[axis])))
-                                   : 0.0f;
+                lanes.axis == axis
+                    ? 1.0f / static_cast<float>(scalar::pow(
+                                 100.0, static_cast<float>(2 * lanes.index) / static_cast<float>(kRotated[axis])))
+                    : 0.0f;
             for (int p = 0; p < kRopePositions; p++) {
                 float * cosines = table.data() + static_cast<size_t>(p) * 128 + 64 * half;
                 float * sines = cosines + 32;
                 float c = 1.0f;
                 float s = 0.0f;
                 if (lanes.axis == axis) {
-                    const math::SineCosine rotation = math::sine_cosine(static_cast<float>(p) * frequency);
+                    const scalar::SineCosine rotation = scalar::sine_cosine(static_cast<float>(p) * frequency);
                     c = static_cast<float>(rotation.cosine);
                     s = static_cast<float>(rotation.sine);
                 }
@@ -308,7 +308,7 @@ void plan_gate_parts(Workspace * w, bool shared) {
     }
 }
 
-// A part's sum of norm1(x) over its tokens (LayerNorm as vector_math/layer_norm.h).
+// A part's sum of norm1(x) over its tokens (LayerNorm as tile/layer_norm.h).
 void sum_gate_part(void * context, int part, int thread) {
     const auto * job = static_cast<const GateJob *>(context);
     Workspace * w = job->workspace;
@@ -317,17 +317,17 @@ void sum_gate_part(void * context, int part, int thread) {
     const int first = w->gate_first[segment] + (part - w->gate_part_first[segment]) * kGatePartTokens;
     const int end_of_segment = w->gate_first[segment] + w->gate_count[segment];
     const int end = first + kGatePartTokens < end_of_segment ? first + kGatePartTokens : end_of_segment;
-    const auto * gamma = hvx::vectors(job->gamma);
-    const auto * beta = hvx::vectors(job->beta);
-    auto * normalized = hvx::vectors(w->gate_rows.get() + static_cast<size_t>(thread) * kHidden);
+    const auto * gamma = vector::vectors(job->gamma);
+    const auto * beta = vector::vectors(job->beta);
+    auto * normalized = vector::vectors(w->gate_rows.get() + static_cast<size_t>(thread) * kHidden);
     Vector<float> sum[kVectors];
     for (int c = 0; c < kVectors; c++) sum[c] = Vector<float>::zero();
     for (int token = first; token < end; token++) {
-        vector_math::layer_norm_row<kVectors>(hvx::vectors(w->blocks.x.get() + static_cast<size_t>(token) * kHidden),
-                                              normalized, gamma, beta, 1e-5f);
+        tile::layer_norm_row<kVectors>(vector::vectors(w->blocks.x.get() + static_cast<size_t>(token) * kHidden),
+                                       normalized, gamma, beta, 1e-5f);
         for (int c = 0; c < kVectors; c++) sum[c] = sum[c] + normalized[c];
     }
-    auto * out = hvx::vectors(w->gate_sums.get() + static_cast<size_t>(part) * kHidden);
+    auto * out = vector::vectors(w->gate_sums.get() + static_cast<size_t>(part) * kHidden);
     for (int c = 0; c < kVectors; c++) out[c] = sum[c];
 }
 
@@ -340,11 +340,11 @@ void finish_gate(void * context, int segment, int) {
     Vector<float> sum[kVectors];
     for (int c = 0; c < kVectors; c++) sum[c] = Vector<float>::zero();
     for (int part = w->gate_part_first[segment]; part < w->gate_part_first[segment + 1]; part++) {
-        const auto * partial = hvx::vectors(w->gate_sums.get() + static_cast<size_t>(part) * kHidden);
+        const auto * partial = vector::vectors(w->gate_sums.get() + static_cast<size_t>(part) * kHidden);
         for (int c = 0; c < kVectors; c++) sum[c] = sum[c] + partial[c];
     }
     alignas(128) float means[kHidden];
-    auto * mean_vectors = hvx::vectors(means);
+    auto * mean_vectors = vector::vectors(means);
     for (int c = 0; c < kVectors; c++) mean_vectors[c] = sum[c] * (1.0f / w->gate_count[segment]);
     for (int h = 0; h < kHeads; h++) {
         const float * row = job->weights + static_cast<size_t>(h) * kHidden;
@@ -422,10 +422,10 @@ void keep_frame(void * context, int f, int) {
     State & state = *job->state;
     for (int token = 0; token < state.patch_tokens; token++) {
         const auto * x =
-            hvx::vectors(w->blocks.x.get() + static_cast<size_t>(f * state.frame_tokens + token) * kHidden);
+            vector::vectors(w->blocks.x.get() + static_cast<size_t>(f * state.frame_tokens + token) * kHidden);
         auto * out =
-            hvx::vectors(state.kept[job->kept].get() +
-                         (static_cast<size_t>(f) * state.patch_tokens + token) * kKeptWidth + job->half * kHidden);
+            vector::vectors(state.kept[job->kept].get() +
+                            (static_cast<size_t>(f) * state.patch_tokens + token) * kKeptWidth + job->half * kHidden);
         for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(x[2 * k], x[2 * k + 1]);
     }
     if (job->kept != kKeptOutputs - 1) return;

@@ -3,245 +3,23 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hmx/instructions.h"
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
-#include "dsp/vector_math/functions.h"
-#include "dsp/vector_math/softmax.h"
+#include "dsp/tile/attention.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/accumulator.h"
+#include "dsp/vector/vector.h"
 
-// softmax(Q K^T / sqrt(d)) V of one head and one block of 32 queries, in transposed form so that the queries are the
-// columns of the HMX outputs, where an output block's per-column scale applies the per-query factors:
-//   scores    S^T = K Q^T       K tiles (per key block its d tiles) as activations, Q^T tiles as weights, stored with
-//                               scale log2(e) / sqrt(d)
-//   softmax   P^T = 2^(S^T - I) on HVX, I an integer above each query's maximum, l = sum P (f32)
-//   values    O^T = V^T P^T     V^T tiles (per d tile its key blocks) as activations, stored with scale 1 / l
-// Q^T: a query block's d tiles followed by the scores' output block; P^T: the key blocks followed by the values' output
-// block (each a weight stream column block).
+// Attention pipeline primitives (tile/attention.h): one head and one block of 32 queries per unit.
 namespace benzene::primitives::attention {
 
-namespace fp16 = tiles::fp16;
+namespace fp16 = tile::fp16;
 using fp16::kVectors;
-using hvx::Vector;
-using hvx::VectorPair;
-
-// The scores' output block for heads of `dimensions` dimensions.
-[[gnu::always_inline]] inline void write_score_block(Vector<_Float16> * block, int dimensions) {
-    fp16::write_output_block(
-        block, Vector<float>::splat(1.4426950408889634f / __builtin_sqrtf(static_cast<float>(dimensions))));
-}
-
-// HMX: S^T tiles of `blocks` key blocks (keys: per block d_tiles tiles) against one query block.
-[[gnu::always_inline]] inline void multiply_keys(const Vector<_Float16> * keys, const Vector<_Float16> * queries,
-                                                 int d_tiles, int blocks, Vector<_Float16> * out) {
-    for (int block = 0; block < blocks; block++) {
-        fp16::multiply(keys + static_cast<size_t>(block) * d_tiles * kVectors, queries, d_tiles,
-                       out + static_cast<size_t>(block) * kVectors);
-    }
-}
-
-// HMX: O^T tiles; values: per d tile its key blocks, `stride` vectors from one d tile's to the next.
-[[gnu::always_inline]] inline void multiply_values(const Vector<_Float16> * values, size_t stride,
-                                                   const Vector<_Float16> * probabilities, int d_tiles, int blocks,
-                                                   Vector<_Float16> * out) {
-    for (int tile = 0; tile < d_tiles; tile++) {
-        fp16::multiply(values + tile * stride, probabilities, blocks, out + static_cast<size_t>(tile) * kVectors);
-    }
-}
-
-// Line i of a score tile holds keys 2i (even lanes) and 2i + 1 (odd lanes) of the 32 queries; the keys from `valid`
-// on become -65504, which the exponent turns into an exact 0.
-[[gnu::always_inline]] inline Vector<_Float16> mask_line(Vector<_Float16> line, int i, int valid) {
-    if (2 * i + 1 < valid) return line;
-    const Vector<_Float16> masked = Vector<_Float16>::splat_bits(0xFBFF);
-    if (2 * i >= valid) return masked;
-    return hvx::reinterpret<_Float16>((hvx::reinterpret<uint32_t>(line) & Vector<uint32_t>::splat(0x0000FFFFu)) |
-                                      (hvx::reinterpret<uint32_t>(masked) & Vector<uint32_t>::splat(0xFFFF0000u)));
-}
-
-// The causal mask of a score tile of the queries' own block (keys and queries at the same positions): line i's keys
-// 2 i and 2 i + 1 (lanes 2 q, 2 q + 1) after query q become -65504.
-[[gnu::always_inline]] inline Vector<_Float16> causal_line(Vector<_Float16> line, int i) {
-    alignas(128) static constexpr int16_t kLast[64] = {// per lane the last line keeping it: floor((q - lane % 2) / 2)
-                                                       0,  -1, 0,  0,  1,  0,  1,  1,  2,  1,  2,  2,  3,  2,  3,  3,
-                                                       4,  3,  4,  4,  5,  4,  5,  5,  6,  5,  6,  6,  7,  6,  7,  7,
-                                                       8,  7,  8,  8,  9,  8,  9,  9,  10, 9,  10, 10, 11, 10, 11, 11,
-                                                       12, 11, 12, 12, 13, 12, 13, 13, 14, 13, 14, 14, 15, 14, 15, 15};
-    const hvx::Mask masked = Vector<int16_t>::splat(static_cast<int16_t>(i)) > hvx::load(kLast);
-    return select(masked, Vector<_Float16>::splat_bits(0xFBFF), line);
-}
-
-// A run of key blocks among a query block's scores: its first block, its blocks, its valid keys (the last block's
-// beyond them masked); with `causal` its last block is the queries' own (causal_line).
-struct ScoreRun {
-    int first;
-    int blocks;
-    int keys;
-    bool causal;
-};
-
-// HVX: P^T and the values' output block (P^T / l times `scale`) of one query block from its scores over the runs' key
-// blocks (in order, `blocks` in all); a run's partial last block is masked into its place among the probabilities.
-// With `statistics`, per query (lane) its offset I and its sum l, as softmax gives them.
-inline void softmax_runs(const Vector<_Float16> * scores, const ScoreRun * runs, int count, int blocks, float scale,
-                         Vector<_Float16> * probabilities, Vector<float> * statistics = nullptr) {
-    const Vector<_Float16> lowest = Vector<_Float16>::splat_bits(0xFBFF);
-    Vector<_Float16> maxima[4] = {lowest, lowest, lowest, lowest};
-    for (int r = 0; r < count; r++) {
-        const int full = runs[r].keys / 32 - (runs[r].causal ? 1 : 0);
-        const int valid = runs[r].keys - 32 * full;
-        for (int block = runs[r].first; block < runs[r].first + full; block++) {
-            const Vector<_Float16> * tile = scores + static_cast<size_t>(block) * kVectors;
-#pragma clang loop unroll(full)
-            for (int line = 0; line < 16; line++) maxima[line % 4] = max(maxima[line % 4], tile[line]);
-        }
-        if (runs[r].causal) {
-            const Vector<_Float16> * tile = scores + static_cast<size_t>(runs[r].first + full) * kVectors;
-            Vector<_Float16> * last = probabilities + static_cast<size_t>(runs[r].first + full) * kVectors;
-            for (int line = 0; line < 16; line++) {
-                last[line] = causal_line(tile[line], line);
-                maxima[line % 4] = max(maxima[line % 4], last[line]);
-            }
-        } else if (valid != 0) {
-            const Vector<_Float16> * tile = scores + static_cast<size_t>(runs[r].first + full) * kVectors;
-            Vector<_Float16> * last = probabilities + static_cast<size_t>(runs[r].first + full) * kVectors;
-            for (int line = 0; line < 16; line++) {
-                last[line] = mask_line(tile[line], line, valid);
-                maxima[line % 4] = max(maxima[line % 4], last[line]);
-            }
-        }
-    }
-
-    // both lanes of a query: the larger of its two, rounded, plus one
-    Vector<_Float16> maximum = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
-    const Vector<uint32_t> words = hvx::reinterpret<uint32_t>(maximum);
-    maximum = max(maximum, hvx::reinterpret<_Float16>((words >> 16) | (words << 16)));
-    const Vector<int16_t> offset = round_to_int16(maximum) + Vector<int16_t>::splat(1);
-    const Vector<_Float16> low_clamp = to_float16(offset - Vector<int16_t>::splat(26));
-    const Vector<int16_t> exponent_bias = offset - Vector<int16_t>::splat(12);
-
-    Vector<float> sums[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
-                             Vector<float>::zero()};
-    for (int r = 0; r < count; r++) {
-        const int full = runs[r].keys / 32 - (runs[r].causal ? 1 : 0);
-        const size_t first = static_cast<size_t>(runs[r].first) * kVectors;
-        vector_math::softmax_exp2(scores + first, probabilities + first, full, low_clamp, exponent_bias, sums);
-        if (runs[r].causal || runs[r].keys - 32 * full != 0) {
-            Vector<_Float16> * last = probabilities + first + static_cast<size_t>(full) * kVectors;
-            vector_math::softmax_exp2(last, last, 1, low_clamp, exponent_bias, sums);
-        }
-    }
-    const Vector<float> sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
-    fp16::write_output_block(probabilities + static_cast<size_t>(blocks) * kVectors,
-                             vector_math::reciprocal(sum) * Vector<float>::splat(scale));
-    if (statistics != nullptr) {
-        statistics[0] = to_float((hvx::reinterpret<int32_t>(offset) << 16) >> 16);
-        statistics[1] = sum;
-    }
-}
-
-// HVX: P^T and the values' output block of one query block from its scores over `keys` keys (blocks of 32); with
-// `statistics`, per query (lane) its offset I and its sum l (P = 2^(S - I) / l).
-inline void softmax(const Vector<_Float16> * scores, int keys, Vector<_Float16> * probabilities,
-                    Vector<float> * statistics = nullptr) {
-    const int full = keys / 32;
-    const int valid = keys - 32 * full;
-    const int blocks = full + (valid != 0 ? 1 : 0);
-    Vector<_Float16> * last = probabilities + static_cast<size_t>(full) * kVectors;
-
-    const Vector<_Float16> lowest = Vector<_Float16>::splat_bits(0xFBFF);
-    Vector<_Float16> maxima[4] = {lowest, lowest, lowest, lowest};
-    for (int block = 0; block < full; block++) {
-        const Vector<_Float16> * tile = scores + static_cast<size_t>(block) * kVectors;
-#pragma clang loop unroll(full)
-        for (int line = 0; line < 16; line++) maxima[line % 4] = max(maxima[line % 4], tile[line]);
-    }
-    if (valid != 0) {  // the partial block, masked, in its place among the probabilities
-        const Vector<_Float16> * tile = scores + static_cast<size_t>(full) * kVectors;
-        for (int line = 0; line < 16; line++) {
-            last[line] = mask_line(tile[line], line, valid);
-            maxima[line % 4] = max(maxima[line % 4], last[line]);
-        }
-    }
-
-    // both lanes of a query: the larger of its two, rounded, plus one
-    Vector<_Float16> maximum = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
-    const Vector<uint32_t> words = hvx::reinterpret<uint32_t>(maximum);
-    maximum = max(maximum, hvx::reinterpret<_Float16>((words >> 16) | (words << 16)));
-    const Vector<int16_t> offset = round_to_int16(maximum) + Vector<int16_t>::splat(1);
-    const Vector<_Float16> low_clamp = to_float16(offset - Vector<int16_t>::splat(26));
-    const Vector<int16_t> exponent_bias = offset - Vector<int16_t>::splat(12);
-
-    Vector<float> sums[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
-                             Vector<float>::zero()};
-    vector_math::softmax_exp2(scores, probabilities, full, low_clamp, exponent_bias, sums);
-    if (valid != 0) vector_math::softmax_exp2(last, last, 1, low_clamp, exponent_bias, sums);
-    const Vector<float> sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
-    fp16::write_output_block(probabilities + static_cast<size_t>(blocks) * kVectors, vector_math::reciprocal(sum));
-    if (statistics != nullptr) {
-        statistics[0] = to_float((hvx::reinterpret<int32_t>(offset) << 16) >> 16);
-        statistics[1] = sum;
-    }
-}
-
-// ---- key passes of one query block: each pass's output O_p = P_p V / l_p from its own softmax (offset I_p, sum l_p),
-// merged in f32 into a running output and running statistics (offset I, sum l): with M = max(I, I_p), the weights
-// l 2^(I - M) and l_p 2^(I_p - M), each over their total (which becomes l, M becomes I).
-
-// ldexpf(1, e) without its library call: infinity above the normal range, subnormals, then zero below it.
-[[gnu::always_inline]] inline float power_of_two(int e) {
-    if (e > 127) return __builtin_inff();
-    if (e >= -126) return __builtin_bit_cast(float, static_cast<uint32_t>(e + 127) << 23);
-    if (e >= -149) return __builtin_bit_cast(float, uint32_t{1} << (e + 149));
-    return 0.0f;
-}
-
-// One query's merge: a part's offset and sum (I_p, l_p) and the running ones (I, l) into the weights of each, the
-// running ones taking the merged.
-[[gnu::always_inline]] inline void merge_part(float offset, float sum, float & running, float & total,
-                                              float & kept_weight, float & added_weight) {
-    const float maximum = offset > running ? offset : running;
-    const float kept = total * power_of_two(static_cast<int>(running - maximum));
-    const float added = sum * power_of_two(static_cast<int>(offset - maximum));
-    total = kept + added;
-    kept_weight = kept / total;
-    added_weight = added / total;
-    running = maximum;
-}
-
-// The weights of the running output (weights[0]) and of the pass's (weights[1]) per query from statistics s: the pass's
-// offsets [32] and sums [32], then the running offsets [32] and sums [32], which take the merged ones (the first pass's
-// own).
-inline void merge_weights(bool first_pass, float * s, float (&weights)[2][32]) {
-    for (int q = 0; q < 32; q++) {
-        if (first_pass) {
-            weights[0][q] = 0.0f;
-            weights[1][q] = 1.0f;
-            s[64 + q] = s[q];
-            s[96 + q] = s[32 + q];
-            continue;
-        }
-        merge_part(s[q], s[32 + q], s[64 + q], s[96 + q], weights[0][q], weights[1][q]);
-    }
-}
-
-// Query row q's merged output (64 values) from the pass's row and its running output `state` (f32): into `state`, and
-// returned.
-[[gnu::always_inline]] inline VectorPair<float> merge_row(Vector<_Float16> row, const float (&weights)[2][32], int q,
-                                                          bool first_pass, Vector<float> * state) {
-    const VectorPair<float> values = to_float32(row);
-    Vector<float> merged[2] = {values.low(), values.high()};
-    if (!first_pass) {
-        const Vector<float> keep = Vector<float>::splat(weights[0][q]);
-        const Vector<float> add = Vector<float>::splat(weights[1][q]);
-        merged[0] = state[0] * keep + merged[0] * add;
-        merged[1] = state[1] * keep + merged[1] * add;
-    }
-    state[0] = merged[0];
-    state[1] = merged[1];
-    return hvx::make_pair(merged[1], merged[0]);
-}
+using tile::attention::multiply_keys;
+using tile::attention::multiply_values;
+using tile::attention::ScoreRun;
+using tile::attention::softmax;
+using tile::attention::softmax_runs;
+using vector::Vector;
 
 // The unit's keys within the run's resident K and V^T streams: `blocks` key blocks, the first `keys` keys valid, from
 // tile key_tile of the K stream and tile value_tile (d tile 0) of the V^T stream.
@@ -263,7 +41,7 @@ struct ResidentScores {
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
                     schedule::Resident<typename L::KeyTiles> key_tiles, schedule::Out<typename L::Scores> scores) {
         const KeyRange range = L::keys(a, unit.index);
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         multiply_keys(reinterpret_cast<const Vector<_Float16> *>(key_tiles.data) + range.key_tile * kVectors,
                       queries.data, L::kDTiles, range.blocks, scores.data);
     }
@@ -278,7 +56,7 @@ struct HeldScores {
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
                     schedule::Held<typename L::KeyTiles> key_tiles, schedule::Out<typename L::Scores> scores) {
         const KeyRange range = L::keys(a, unit.index);
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         multiply_keys(key_tiles.data + range.key_tile * kVectors, queries.data, L::kDTiles, range.blocks, scores.data);
     }
 };
@@ -291,7 +69,7 @@ struct HeldValues {
                     schedule::In<typename L::Probabilities> probabilities,
                     schedule::Held<typename L::ValueTiles> value_tiles, schedule::Out<typename L::Outputs> outputs) {
         const KeyRange range = L::keys(a, unit.index);
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         multiply_values(value_tiles.data + range.value_tile * kVectors,
                         static_cast<size_t>(L::value_stride(a)) * kVectors, probabilities.data, L::kDTiles,
                         range.blocks, outputs.data);
@@ -307,7 +85,7 @@ struct StreamedScores {
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
                     schedule::Streamed<typename L::KeyValues> key_values, schedule::Out<typename L::Scores> scores) {
         const KeyRange range = L::keys(a, unit.index);
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         multiply_keys(reinterpret_cast<const Vector<_Float16> *>(key_values.data) + range.key_tile * kVectors,
                       queries.data, L::kDTiles, range.blocks, scores.data);
     }
@@ -321,7 +99,7 @@ struct StreamedValues {
                     schedule::In<typename L::Probabilities> probabilities,
                     schedule::Streamed<typename L::KeyValues> key_values, schedule::Out<typename L::Outputs> outputs) {
         const KeyRange range = L::keys(a, unit.index);
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         multiply_values(reinterpret_cast<const Vector<_Float16> *>(key_values.data) + L::value_offset(a) +
                             range.value_tile * kVectors,
                         static_cast<size_t>(L::value_stride(a)) * kVectors, probabilities.data, L::kDTiles,
@@ -371,7 +149,7 @@ struct RunScores {
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
                     schedule::Streamed<typename L::KeyValues> key_values, schedule::Out<typename L::Scores> scores) {
         const KeyRuns runs = L::runs(a, unit.index, key_values.data);
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         int first = 0;
         for (int r = 0; r < runs.count; r++) {
             multiply_keys(runs.runs[r].key_tiles, queries.data, L::kDTiles, runs.runs[r].blocks,
@@ -399,8 +177,8 @@ struct RunSoftmax {
         softmax_runs(scores.data, scored, runs.count, blocks, runs.scale, probabilities.data,
                      kept != nullptr ? statistics : nullptr);
         if (kept != nullptr) {
-            hvx::store(kept, statistics[0]);
-            hvx::store(kept + 32, statistics[1]);
+            vector::store(kept, statistics[0]);
+            vector::store(kept + 32, statistics[1]);
         }
     }
 };
@@ -414,26 +192,26 @@ struct RunValues {
                     schedule::In<typename L::Probabilities> probabilities,
                     schedule::Streamed<typename L::KeyValues> key_values, schedule::Out<typename L::Outputs> outputs) {
         const KeyRuns runs = L::runs(a, unit.index, key_values.data);
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         int blocks = 0;
 #pragma clang loop vectorize(disable)  // the driver executes no HVX
         for (int r = 0; r < runs.count; r++) blocks += runs.runs[r].blocks;
-        for (int tile = 0; tile < L::kDTiles; tile++) {
+        for (int d = 0; d < L::kDTiles; d++) {
             int first = 0;
             for (int r = 0; r < runs.count; r++) {
                 const KeyRun & run = runs.runs[r];
-                const Vector<_Float16> * values = run.value_tiles + static_cast<size_t>(tile) * run.stride * kVectors;
-                const int per_load = hmx::tiles_per_load(run.blocks);
+                const Vector<_Float16> * values = run.value_tiles + static_cast<size_t>(d) * run.stride * kVectors;
+                const int per_load = tile::tiles_per_load(run.blocks);
                 for (int done = 0; done < run.blocks; done += per_load) {
                     const int count = run.blocks - done < per_load ? run.blocks - done : per_load;
-                    hmx::multiply_fp16(values + static_cast<size_t>(done) * kVectors,
-                                       probabilities.data + static_cast<size_t>(first + done) * kVectors,
-                                       static_cast<uint32_t>(count) * fp16::kBytes - 1);
+                    tile::multiply_fp16(values + static_cast<size_t>(done) * kVectors,
+                                        probabilities.data + static_cast<size_t>(first + done) * kVectors,
+                                        static_cast<uint32_t>(count) * fp16::kBytes - 1);
                 }
                 first += run.blocks;
             }
-            hmx::load_output_block(probabilities.data + static_cast<size_t>(blocks) * kVectors);
-            hmx::store_fp16(outputs.data + static_cast<size_t>(tile) * kVectors);
+            tile::load_output_block(probabilities.data + static_cast<size_t>(blocks) * kVectors);
+            tile::store_fp16(outputs.data + static_cast<size_t>(d) * kVectors);
         }
     }
 };
@@ -447,7 +225,7 @@ struct ResidentValues {
                     schedule::Resident<typename L::ValueTiles> value_tiles,
                     schedule::Out<typename L::Outputs> outputs) {
         const KeyRange range = L::keys(a, unit.index);
-        hmx::clear_fp16_accumulator();
+        tile::clear_fp16_accumulator();
         multiply_values(reinterpret_cast<const Vector<_Float16> *>(value_tiles.data) + range.value_tile * kVectors,
                         static_cast<size_t>(L::value_stride(a)) * kVectors, probabilities.data, L::kDTiles,
                         range.blocks, outputs.data);

@@ -1,13 +1,29 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/reductions.h"
-#include "dsp/hvx/vector.h"
+#include "dsp/vector/lane_movement.h"
+#include "dsp/vector/math.h"
+#include "dsp/vector/reductions.h"
+#include "dsp/vector/vector.h"
 
-namespace benzene::hvx {
+namespace benzene::vector {
+
+// The int8 scale of a row whose largest magnitude is the fp16 value amax: inverse = 127 / amax rounded to fp16
+// (inverse_bits), scale = 1 / inverse exactly; both 0 for amax 0. Codes are 128 + round(x * inverse).
+struct Int8Scale {
+    float scale;
+    uint16_t inverse_bits;
+    uint16_t padding;
+};
+
+constexpr int kInt8ScaleEntries = 32768;  // the non-negative fp16 magnitudes
+
+// The scales of all of them, computed at compile time (quantization.cpp): entry amax_bits (the bits of a
+// non-negative fp16 magnitude: < 0x8000) is its scale.
+extern const std::array<Int8Scale, kInt8ScaleEntries> kInt8Scales;
 
 constexpr int kActivationTileBytes = 2048;  // 64 rows x 32 depth positions
 
@@ -111,4 +127,46 @@ static inline void store_int8_line_pair(Vector<_Float16> z0, Vector<_Float16> z1
     }
 }
 
-}  // namespace benzene::hvx
+// The constants of a SELU requantization, per lane (output channel) of a layer with pre-activation v = a S + B and
+// output codes x = s (q - z):
+//   positive_scale   = S lambda / s
+//   positive_offset  = B lambda / s + z + 0.5
+//   exponent_scale   = S log2 e
+//   exponent_offset  = B log2 e
+//   negative_offset  = z + 0.5 - A
+//   exponential[i]   = A c_i
+// with A = lambda alpha / s and c_i the degree-4 fit of 2^f on [-0.5, 0.5] (max relative error 2.7e-6).
+struct SeluConstants {
+    Vector<float> positive_scale;
+    Vector<float> positive_offset;
+    Vector<float> exponent_scale;
+    Vector<float> exponent_offset;
+    Vector<float> negative_offset;
+    Vector<float> exponential[5];
+};
+
+// SELU(v) / s + z + 0.5 of the f32 accumulators a, clamped to [0, 255.5] (truncated, it is the output code). With
+// t = v log2 e clamped to [-30, 0], the negative branch is A 2^n p(f) + negative_offset, n = round(t), f = t - n.
+BENZENE_VECTOR_FUNCTION Vector<float> selu_requantize(Vector<float> a, const SeluConstants & constants) {
+    constexpr float kRounding = 12582912.0f;  // 1.5 * 2^23: adding it rounds |t| < 2^22 to an integer
+    const Vector<float> rounding = Vector<float>::splat(kRounding);
+
+    const Vector<float> positive_branch = a * constants.positive_scale + constants.positive_offset;
+
+    const Vector<float> t = a * constants.exponent_scale + constants.exponent_offset;
+    const Vector<float> clamped = min(max(t, -30.0f), Vector<float>::zero());
+    const Vector<float> rounded = clamped + rounding;  // n in the low mantissa bits
+    const Vector<float> fraction = clamped - (rounded - rounding);
+
+    Vector<float> power = fraction * constants.exponential[4] + constants.exponential[3];
+    power = power * fraction + constants.exponential[2];
+    power = power * fraction + constants.exponential[1];
+    power = power * fraction + constants.exponential[0];
+    const Vector<float> negative_branch =
+        add_to_exponent(power, reinterpret<int32_t>(rounded)) + constants.negative_offset;
+
+    const Vector<float> y = select(positive(t), positive_branch, negative_branch);
+    return min(max(y, Vector<float>::zero()), 255.5f);
+}
+
+}  // namespace benzene::vector

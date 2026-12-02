@@ -3,11 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hmx/instructions.h"
-#include "dsp/hvx/prefetch.h"
-#include "dsp/hvx/vector.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tiles/fp16.h"
+#include "dsp/tile/fp16.h"
+#include "dsp/tile/accumulator.h"
+#include "dsp/vector/prefetch.h"
+#include "dsp/vector/vector.h"
 
 // fp16 convolutions (kernels of odd sizes, padded by half their size) as HMX GEMMs. On strips, per unit kRows output
 // rows of a 32-pixel column segment: the unit's input rows become activation tiles once per kernel column (its 32
@@ -20,9 +20,9 @@
 // 32 for a last odd column block) columns from `column`, fp16.
 namespace benzene::primitives::convolution_fp16 {
 
-namespace fp16 = tiles::fp16;
-using hvx::Vector;
-using hvx::VectorPair;
+namespace fp16 = tile::fp16;
+using vector::Vector;
+using vector::VectorPair;
 
 constexpr size_t kVtcmBudget = size_t{7} << 20;  // a run's weights and buffers
 constexpr int kMaximumChannels = 2048;
@@ -146,8 +146,8 @@ struct Im2col {
             end = end < pixels ? end : pixels;
             if (first >= end) return;
             if constexpr (S::kTaps == 1 && S::kStride == 1) {
-                hvx::prefetch_to_l2(r.input.data + static_cast<size_t>(first) * r.input.stride, pixel_bytes,
-                                    pixel_bytes, static_cast<uint32_t>(end - first));
+                vector::prefetch_to_l2(r.input.data + static_cast<size_t>(first) * r.input.stride, pixel_bytes,
+                                       pixel_bytes, static_cast<uint32_t>(end - first));
                 return;
             }
             const int row = first / r.output_width;
@@ -168,9 +168,9 @@ struct Im2col {
         x = x > 0 ? x : 0;
         end_x = end_x < r.input.width ? end_x : r.input.width;
         if (end_y <= y || end_x <= x) return;
-        hvx::prefetch_to_l2(r.input.data + (static_cast<size_t>(y) * r.input.width + x) * r.input.stride,
-                            static_cast<uint32_t>(end_x - x) * pixel_bytes,
-                            static_cast<uint32_t>(r.input.width) * pixel_bytes, static_cast<uint32_t>(end_y - y));
+        vector::prefetch_to_l2(r.input.data + (static_cast<size_t>(y) * r.input.width + x) * r.input.stride,
+                               static_cast<uint32_t>(end_x - x) * pixel_bytes,
+                               static_cast<uint32_t>(r.input.width) * pixel_bytes, static_cast<uint32_t>(end_y - y));
     }
 
     // A tile set from 32 pixels kStride pixels apart from `first` (rows of kChannels channels).
@@ -194,9 +194,9 @@ struct Im2col {
 
     // The input pixel (y, x) of a valid output pixel, or the zero pixel.
     [[gnu::always_inline]] static const Vector<_Float16> * source(const Run<S, Writer> & r, bool valid, int y, int x) {
-        return hvx::vectors(valid && y >= 0 && y < r.input.height && x >= 0 && x < r.input.width
-                                ? r.input.data + (static_cast<size_t>(y) * r.input.width + x) * r.input.stride
-                                : kZeroPixel);
+        return vector::vectors(valid && y >= 0 && y < r.input.height && x >= 0 && x < r.input.width
+                                   ? r.input.data + (static_cast<size_t>(y) * r.input.width + x) * r.input.stride
+                                   : kZeroPixel);
     }
 
     template <int kParts>
@@ -227,7 +227,7 @@ struct Im2col {
                     activations.data + static_cast<size_t>(set) * S::kChannelTiles * fp16::kVectors;
                 if (y >= 0 && y < r.input.height && x >= 0 && x + 31 * S::kStride < r.input.width &&
                     origin.x + 32 <= r.output_width) {  // the 32 pixels inside: kStride pixels apart
-                    lines(hvx::vectors(r.input.data + (static_cast<size_t>(y) * r.input.width + x) * S::kChannels),
+                    lines(vector::vectors(r.input.data + (static_cast<size_t>(y) * r.input.width + x) * S::kChannels),
                           out);
                     continue;
                 }
@@ -277,8 +277,8 @@ struct Multiply {
 
     static void run(const Run<S, Writer> & r, schedule::Unit unit, schedule::In<Activations<S>> activations,
                     schedule::Resident<RunWeights<S, Writer>> weights, schedule::Out<Outputs<S>> outputs) {
-        hmx::clear_fp16_accumulator();
-        constexpr int kPerLoad = hmx::tiles_per_load(S::kChannelTiles);
+        tile::clear_fp16_accumulator();
+        constexpr int kPerLoad = tile::tiles_per_load(S::kChannelTiles);
         const int blocks = r.blocks;
         const bool placing = unit.index == 0;
         int rows = S::kRows;  // those with output pixels
@@ -300,14 +300,14 @@ struct Multiply {
                                  : (row * S::kStride + tap / S::kTapColumns) * S::kTapColumns + tap % S::kTapColumns;
                     for (int first = 0; first < S::kChannelTiles; first += kPerLoad) {
                         const int count = S::kChannelTiles - first < kPerLoad ? S::kChannelTiles - first : kPerLoad;
-                        hmx::multiply_fp16(
+                        tile::multiply_fp16(
                             activations.data + (static_cast<size_t>(set) * S::kChannelTiles + first) * fp16::kVectors,
                             block + (static_cast<size_t>(tap) * S::kChannelTiles + first) * fp16::kBytes,
                             static_cast<uint32_t>(count) * fp16::kBytes - 1);
                     }
                 }
-                hmx::load_output_block(block + static_cast<size_t>(S::kTaps) * S::kChannelTiles * fp16::kBytes);
-                hmx::store_fp16(outputs.data + (static_cast<size_t>(row) * S::kRunBlocks + column) * fp16::kVectors);
+                tile::load_output_block(block + static_cast<size_t>(S::kTaps) * S::kChannelTiles * fp16::kBytes);
+                tile::store_fp16(outputs.data + (static_cast<size_t>(row) * S::kRunBlocks + column) * fp16::kVectors);
             }
         }
     }
@@ -382,7 +382,7 @@ struct ToRows {
     static constexpr bool kAligned = kColumns % 64 == 0;
 
     [[gnu::always_inline]] static Vector<_Float16> load(const _Float16 * at) {
-        return kAligned ? hvx::load(at) : hvx::load_unaligned(at);
+        return kAligned ? vector::load(at) : vector::load_unaligned(at);
     }
 
     [[gnu::always_inline]] static void write(const Arguments & a, const Position & position, int column,
@@ -395,9 +395,9 @@ struct ToRows {
         if (a.second != nullptr) row = row + load(a.second + at);
         if constexpr (kRelu) row = max(row, Vector<_Float16>::zero());
         if constexpr (kAligned) {
-            hvx::store(a.out + at, row);
+            vector::store(a.out + at, row);
         } else if (columns == 64) {
-            hvx::store_unaligned(a.out + at, row);
+            vector::store_unaligned(a.out + at, row);
         } else {
             store_first_bytes(a.out + at, row, 2 * columns);
         }
@@ -419,8 +419,8 @@ struct ToTransposed {
         const int tap = column / kChannels;
         const int y = position.y * kKernel + tap / kKernel;
         const int x = position.x * kKernel + tap % kKernel;
-        hvx::store(a.out + (static_cast<size_t>(y) * a.input_width * kKernel + x) * kChannels + column % kChannels,
-                   row);
+        vector::store(a.out + (static_cast<size_t>(y) * a.input_width * kKernel + x) * kChannels + column % kChannels,
+                      row);
     }
 };
 
@@ -435,8 +435,8 @@ struct ToF32Rows {
                                              Vector<_Float16> row, int columns) {
         const VectorPair<float> values = to_float32(row);
         float * out = a.out + static_cast<size_t>(position.pixel) * kColumns + column;
-        hvx::store(out, values.low());
-        if (columns == 64) hvx::store(out + 32, values.high());
+        vector::store(out, values.low());
+        if (columns == 64) vector::store(out + 32, values.high());
     }
 };
 
@@ -448,7 +448,8 @@ struct ToF32Relu {
 
     [[gnu::always_inline]] static void write(const Arguments & a, const Position & position, int, Vector<_Float16> row,
                                              int) {
-        hvx::store(a.out + static_cast<size_t>(position.pixel) * 32, max(to_float32(row).low(), Vector<float>::zero()));
+        vector::store(a.out + static_cast<size_t>(position.pixel) * 32,
+                      max(to_float32(row).low(), Vector<float>::zero()));
     }
 };
 

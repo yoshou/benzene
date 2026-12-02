@@ -2,19 +2,19 @@
 
 #include <cstddef>
 
-#include "dsp/hvx/vector.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/vector_math/gelu_table.h"
+#include "dsp/vector/gelu_table.h"
+#include "dsp/vector/vector.h"
 
 // Activations of fp16 values on HVX, vector by vector from a buffer into another: GELU by the table in VTCM
-// (vector_math/gelu_table.h), ReLU.
+// (vector/gelu_table.h), ReLU.
 namespace benzene::primitives::activations {
 
-using hvx::Vector;
+using vector::Vector;
 
 // The GELU table in VTCM for the primitives that apply it: a frame's region (schedule::Frame), filled by
-// vector_math::place_gelu_table.
-struct GeluTable : schedule::Region<_Float16, vector_math::kGeluTableEntries> {};
+// vector::place_gelu_table.
+struct GeluTable : schedule::Region<_Float16, vector::kGeluTableEntries> {};
 
 template <class Input, class Output>
 struct Gelu {
@@ -22,7 +22,7 @@ struct Gelu {
 
     static void run(schedule::In<Input> input, schedule::Held<GeluTable> table, schedule::Out<Output> output) {
         for (size_t i = 0; i < Input::kCount; i++) {
-            vector_math::gelu_from_table(table.data, input.data[i], output.data + i);
+            vector::gelu_from_table(table.data, input.data[i], output.data + i);
         }
     }
 };

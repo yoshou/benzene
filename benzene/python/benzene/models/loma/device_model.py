@@ -20,7 +20,7 @@ v = f32(f32(acc) S) + B. Every fp32 operation is rounded on its own (the device 
                  floor(src), t = f32(src - i0), PyTorch's four coefficients in fp32 from t, taps i0 - 1 .. i0 + 2
                  clamped to the map; columns first, the four products summed in tap order, then rows
   logits         L = bicubic(... bicubic(L8) + L4 ...) + L1 (each fp32 add on its own)
-  keypoints      e = exp2_f32(f32(f32(L - max L) log2 e)) (vector_math::exp2); NMS: e equal to its 3x3
+  keypoints      e = exp2_f32(f32(f32(L - max L) log2 e)) (vector::exp2); NMS: e equal to its 3x3
                  neighbourhood's maximum (pixels outside ignored), others 0; the `keypoints` largest values, ties in
                  raster order; the total: per row 32 lane sums (lane l: the row's pixels 32 v + l in order) reduced
                  by the rotate-and-add tree (lanes + lanes 16 up, 8, 4, 2, 1), the row totals added in float64 in row
@@ -40,7 +40,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from benzene.vector_math import exp2_f32, f32
+from benzene.vector import exp2_f32, f32
 
 LOG2E = 1.4426950408889634
 CUBIC_A = -0.75

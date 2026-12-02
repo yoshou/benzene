@@ -2,12 +2,9 @@
 
 #include <cstdint>
 
-#include "dsp/hvx/lane_movement.h"
-#include "dsp/hvx/vector.h"
+#include "dsp/vector/vector.h"
 
-namespace benzene::vector_math {
-
-using hvx::Vector;
+namespace benzene::vector {
 
 // x 2^n: n << 23 added to the bits of x (no range check).
 BENZENE_VECTOR_FUNCTION Vector<float> add_to_exponent(Vector<float> x, Vector<int32_t> n) {
@@ -196,33 +193,6 @@ BENZENE_VECTOR_FUNCTION void gelu_erf_batch(Vector<float> * x) {
     }
 }
 
-// The sum, the max and the bitwise or of all lanes, in every lane.
-template <class Lane>
-BENZENE_VECTOR_FUNCTION Vector<Lane> sum_to_all_lanes(Vector<Lane> v) {
-    for (int bytes = 64; bytes >= static_cast<int>(sizeof(Lane)); bytes >>= 1) v = v + rotate_right_bytes(v, bytes);
-    return v;
-}
-template <class Lane>
-BENZENE_VECTOR_FUNCTION Vector<Lane> max_to_all_lanes(Vector<Lane> v) {
-    for (int bytes = 64; bytes >= static_cast<int>(sizeof(Lane)); bytes >>= 1) v = max(v, rotate_right_bytes(v, bytes));
-    return v;
-}
-template <class Lane>
-BENZENE_VECTOR_FUNCTION Vector<Lane> or_to_all_lanes(Vector<Lane> v) {
-    for (int bytes = 64; bytes >= static_cast<int>(sizeof(Lane)); bytes >>= 1) v = v | rotate_right_bytes(v, bytes);
-    return v;
-}
-
-// sum_to_all_lanes of values[0 .. Count) in place, step by step over the vectors.
-template <int Count, class Lane>
-BENZENE_VECTOR_FUNCTION void sum_to_all_lanes_batch(Vector<Lane> * values) {
-#pragma clang loop unroll(full)
-    for (int bytes = 64; bytes >= static_cast<int>(sizeof(Lane)); bytes >>= 1) {
-#pragma clang loop unroll(full)
-        for (int k = 0; k < Count; k++) values[k] = values[k] + rotate_right_bytes(values[k], bytes);
-    }
-}
-
 // 1 / sqrt(x) for normal x > 0 in every lane to about f32 precision: bit-trick seed 0x5f3759df and 3 Newton steps.
 BENZENE_VECTOR_FUNCTION Vector<float> precise_reciprocal_square_root(Vector<float> x) {
     Vector<float> y = reinterpret<float>(Vector<uint32_t>::splat(0x5f3759dfu) - (reinterpret<uint32_t>(x) >> 1));
@@ -255,46 +225,4 @@ BENZENE_VECTOR_FUNCTION void precise_reciprocal_square_root_batch(Vector<float> 
     }
 }
 
-// The constants of a SELU requantization, per lane (output channel) of a layer with pre-activation v = a S + B and
-// output codes x = s (q - z):
-//   positive_scale   = S lambda / s
-//   positive_offset  = B lambda / s + z + 0.5
-//   exponent_scale   = S log2 e
-//   exponent_offset  = B log2 e
-//   negative_offset  = z + 0.5 - A
-//   exponential[i]   = A c_i
-// with A = lambda alpha / s and c_i the degree-4 fit of 2^f on [-0.5, 0.5] (max relative error 2.7e-6).
-struct SeluConstants {
-    Vector<float> positive_scale;
-    Vector<float> positive_offset;
-    Vector<float> exponent_scale;
-    Vector<float> exponent_offset;
-    Vector<float> negative_offset;
-    Vector<float> exponential[5];
-};
-
-// SELU(v) / s + z + 0.5 of the f32 accumulators a, clamped to [0, 255.5] (truncated, it is the output code). With
-// t = v log2 e clamped to [-30, 0], the negative branch is A 2^n p(f) + negative_offset, n = round(t), f = t - n.
-BENZENE_VECTOR_FUNCTION Vector<float> selu_requantize(Vector<float> a, const SeluConstants & constants) {
-    constexpr float kRounding = 12582912.0f;  // 1.5 * 2^23: adding it rounds |t| < 2^22 to an integer
-    const Vector<float> rounding = Vector<float>::splat(kRounding);
-
-    const Vector<float> positive_branch = a * constants.positive_scale + constants.positive_offset;
-
-    const Vector<float> t = a * constants.exponent_scale + constants.exponent_offset;
-    const Vector<float> clamped = min(max(t, -30.0f), Vector<float>::zero());
-    const Vector<float> rounded = clamped + rounding;  // n in the low mantissa bits
-    const Vector<float> fraction = clamped - (rounded - rounding);
-
-    Vector<float> power = fraction * constants.exponential[4] + constants.exponential[3];
-    power = power * fraction + constants.exponential[2];
-    power = power * fraction + constants.exponential[1];
-    power = power * fraction + constants.exponential[0];
-    const Vector<float> negative_branch =
-        add_to_exponent(power, reinterpret<int32_t>(rounded)) + constants.negative_offset;
-
-    const Vector<float> y = select(positive(t), positive_branch, negative_branch);
-    return min(max(y, Vector<float>::zero()), 255.5f);
-}
-
-}  // namespace benzene::vector_math
+}  // namespace benzene::vector

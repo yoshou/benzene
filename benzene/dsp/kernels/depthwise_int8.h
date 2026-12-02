@@ -3,12 +3,13 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/vector.h"
 #include "dsp/primitives/depthwise_int8.h"
+#include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/vector/vector.h"
 
 // 5x5 depthwise convolutions of uint8 NHWC maps on HVX (primitives/depthwise_int8.h): a band of output rows per lane.
 namespace benzene::kernels::depthwise_int8 {
@@ -28,11 +29,11 @@ using Schedule = schedule::Pipeline<
 template <int kC>
 runtime::Status run(runtime::Session & session, const Layer & layer, const uint8_t * input, int height, int width,
                     int input_stride, uint8_t * out, Prepared<kC> * prepared) {
-    using hvx::Vector;
     using primitives::depthwise_int8::Arguments;
     using primitives::depthwise_int8::band_memory;
     using primitives::depthwise_int8::prepare;
     using primitives::depthwise_int8::PreparedRegion;
+    using vector::Vector;
     static_assert(kC == 32 || kC == 64 || kC % 128 == 0);
     if (kC < 128 && input_stride != kC) return std::unexpected(runtime::Error::kBadParameter);
     const size_t slot_bytes = (band_memory<kC>(width).bytes() + 3 * 128 - 1) / (3 * 128) * 128;
@@ -50,6 +51,15 @@ runtime::Status run(runtime::Session & session, const Layer & layer, const uint8
     for (size_t v = 0; v < kPreparedBytes / 128; v++) to[v] = from[v];
     const Arguments<kC> a{input, height, width, input_stride, out, slot_bytes, bands};
     return Schedule<kC>::run(frame, a, bands);
+}
+
+// The same, allocating the prepared weights' buffer for the call.
+template <int kC>
+runtime::Status run(runtime::Session & session, const Layer & layer, const uint8_t * input, int height, int width,
+                    int input_stride, uint8_t * out) {
+    const runtime::HeapObject<Prepared<kC>> prepared = runtime::allocate_object<Prepared<kC>>(128);
+    if (!prepared) return std::unexpected(runtime::Error::kNoMemory);
+    return run<kC>(session, layer, input, height, width, input_stride, out, prepared.get());
 }
 
 }  // namespace benzene::kernels::depthwise_int8

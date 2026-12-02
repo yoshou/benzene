@@ -3,15 +3,15 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/hvx/vector.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/vector/vector.h"
 
 // The gated delta rule (Kimi Delta Attention's recurrence) on HVX in f32. Per head its state S [64 keys][64 values],
 // per token t: S <- Diag(decay_t) S (a factor per key dimension), then S <- S + beta_t k_t (v_t - S^T k_t)^T, and
 // o_t = S^T q_t. A unit per head, its tokens in order; the state of row d is S[d] as two vectors of values.
 namespace benzene::primitives::gated_delta_rule {
 
-using hvx::Vector;
+using vector::Vector;
 
 constexpr int kDimensions = 64;
 
@@ -35,7 +35,7 @@ struct Recurrence {
 
     static void run(const Arguments & a, schedule::Unit unit, schedule::Local<State> scratch) {
         Vector<float> * s = scratch.data;
-        Vector<float> * state = hvx::vectors(a.state + static_cast<size_t>(unit.index) * kDimensions * kDimensions);
+        Vector<float> * state = vector::vectors(a.state + static_cast<size_t>(unit.index) * kDimensions * kDimensions);
         for (int i = 0; i < 2 * kDimensions; i++) s[i] = state[i];
 
         for (int t = 0; t < a.tokens; t++) {
@@ -55,8 +55,8 @@ struct Recurrence {
                 }
             }
             const Vector<float> beta = Vector<float>::splat(a.beta[static_cast<size_t>(t) * a.heads + unit.index]);
-            const Vector<float> delta[2] = {(hvx::load(a.v + row) - projected[0]) * beta,
-                                            (hvx::load(a.v + row + 32) - projected[1]) * beta};
+            const Vector<float> delta[2] = {(vector::load(a.v + row) - projected[0]) * beta,
+                                            (vector::load(a.v + row + 32) - projected[1]) * beta};
             // the update and S^T q
             Vector<float> out[2] = {Vector<float>::zero(), Vector<float>::zero()};
             for (int d = 0; d < kDimensions; d++) {
@@ -68,8 +68,8 @@ struct Recurrence {
                     out[h] = out[h] + s[2 * d + h] * query;
                 }
             }
-            hvx::store(a.o + row, out[0]);
-            hvx::store(a.o + row + 32, out[1]);
+            vector::store(a.o + row, out[0]);
+            vector::store(a.o + row + 32, out[1]);
         }
 
         for (int i = 0; i < 2 * kDimensions; i++) state[i] = s[i];
