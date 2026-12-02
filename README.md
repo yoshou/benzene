@@ -69,8 +69,8 @@ pairs and metrics, the device input bundles, the model file's LightGlue tensors 
 (`benzene.models.vggt`; on the DSP `dsp/models/vggt` and `dsp/models/modules/dpt_head`), HorizonStream on its weight
 layouts and on VGGT's DSP parts in `dsp/models/modules` (the vision transformer blocks, the camera and DPT heads),
 ABot-Recon on the weight layouts and the vision transformer blocks, RoMa v2 on the vision transformer blocks, the DPT
-head and the int8 convolution and pooling kernels (`dsp/kernels/convolution_int8`, `dsp/kernels/depthwise_int8`,
-`dsp/kernels/max_pool_int8`). The host-side Python is the
+head, LoMa's int8 map layer (`dsp/models/modules/int8_maps`) and the int8 convolution and pooling kernels
+(`dsp/kernels/convolution_int8`, `dsp/kernels/depthwise_int8`, `dsp/kernels/max_pool_int8`). The host-side Python is the
 package `benzene` in `benzene/python`: per model (`benzene.models.<model>`) the quantization recipes and their accuracy
 evaluation (`calibrate`, `evaluate`; `prepare_data` in `vggt`, `anysplat`, `horizonstream`, `abot_recon`, `sam2`,
 `cosmos3_edge` and, for the matchers, `lightglue`), the export to the device model file (`export_hexmodel`), device

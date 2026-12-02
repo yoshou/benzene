@@ -6,6 +6,7 @@
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/kernels/depthwise_int8.h"
 #include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
 #include "dsp/runtime/heap.h"
@@ -27,10 +28,13 @@ namespace refine_stat = protocol::romav2::refine_stat;
 namespace convolution_part = protocol::romav2::convolution_part;
 namespace depthwise_part = protocol::romav2::depthwise_part;
 namespace refiner_part = protocol::romav2::refiner_part;
-namespace convolution_int8 = kernels::convolution_int8;
 namespace depthwise_int8 = kernels::depthwise_int8;
+namespace convolution_int8 = kernels::convolution_int8;
 using convolution_int8::allocate_with_slack;
 using convolution_int8::kSlack;
+using int8_maps::codes;
+using int8_maps::float_rows;
+using int8_maps::Layer;
 using scalar::BilinearTap;
 using vector::Mask;
 using vector::Vector;
@@ -691,11 +695,11 @@ runtime::Status run_convolutions(runtime::Session & session, const Refiner & r, 
     const int height = H / kScales[kIndex];
     const int width = W / kScales[kIndex];
     runtime::StageTimer timer(statistics);
-    runtime::Status status = convolution_int8::run_rows<kFine, 1, kColumns>(session, r.proj, fine_a, height, width,
-                                                                            m->projected[0].get(), kColumns, kColumns);
+    runtime::Status status = float_rows<Layer<kFine, 1, kColumns>>(session, r.proj, fine_a, height, width,
+                                                                   m->projected[0].get(), kColumns, kColumns);
     if (!status) return status;
-    status = convolution_int8::run_rows<kFine, 1, kColumns>(session, r.proj, fine_b, height, width,
-                                                            m->projected[1].get(), kColumns, kColumns);
+    status = float_rows<Layer<kFine, 1, kColumns>>(session, r.proj, fine_b, height, width, m->projected[1].get(),
+                                                   kColumns, kColumns);
     if (!status) return status;
     timer.lap(refine_stat::kProjectionMicroseconds);
 
@@ -731,8 +735,7 @@ runtime::Status run_convolutions(runtime::Session & session, const Refiner & r, 
         status = depthwise_int8::run<kHidden>(session, r.depthwise[block], x, height, width, kHidden, middle);
         if (!status) return status;
         depthwise_timer.lap(refine_stat::kDepthwiseMicroseconds);
-        status = convolution_int8::run_codes<kHidden, 1, kHidden>(session, r.pointwise[block], middle, height, width, 0,
-                                                                  y, kHidden);
+        status = codes<Layer<kHidden, 1, kHidden>>(session, r.pointwise[block], middle, height, width, 0, y, kHidden);
         if (!status) return status;
         uint8_t * swap = x;
         x = y;
@@ -740,8 +743,8 @@ runtime::Status run_convolutions(runtime::Session & session, const Refiner & r, 
     }
     timer.lap(refine_stat::kBlocksMicroseconds);
 
-    status = convolution_int8::run_rows<kHidden, 1, rv::kHeadColumns>(session, r.head, x, height, width, m->head.get(),
-                                                                      rv::kHeadColumns, rv::kHeadColumns);
+    status = float_rows<Layer<kHidden, 1, rv::kHeadColumns>>(session, r.head, x, height, width, m->head.get(),
+                                                             rv::kHeadColumns, rv::kHeadColumns);
     if (!status) return status;
     timer.lap(refine_stat::kHeadMicroseconds);
     UpdateJob update{m->head.get(), states, width, 1.0f / (kRefineInit * static_cast<float>(width)),

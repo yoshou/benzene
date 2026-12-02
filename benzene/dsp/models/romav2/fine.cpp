@@ -4,6 +4,7 @@
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/kernels/max_pool_int8.h"
 #include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
 #include "dsp/runtime/heap.h"
@@ -20,23 +21,23 @@ namespace rv = protocol::romav2;
 namespace fine_stat = protocol::romav2::fine_stat;
 namespace convolution_part = protocol::romav2::convolution_part;
 namespace image_part = protocol::romav2::image_part;
-namespace convolution_int8 = kernels::convolution_int8;
 namespace max_pool_int8 = kernels::max_pool_int8;
+namespace convolution_int8 = kernels::convolution_int8;
 using convolution_int8::allocate_with_slack;
 using convolution_int8::kSlack;
+using int8_maps::codes;
+using int8_maps::ConvolutionArguments;
+using int8_maps::Layer;
 
 // The first convolution: the image's codes (kImageChannels per pixel) padded with their own zero point per channel.
-struct ImageArguments : convolution_int8::MapArguments {
+struct ImageArguments : ConvolutionArguments {
     const uint8_t * padding_codes;  // a vector, the channels' codes in its first lanes
 };
 
-template <int kRowBlocks>
-struct ImageLayer : convolution_int8::MapLayer<rv::kImageChannels, 9, rv::kFineChannels[0], kRowBlocks> {
+struct ImageLayer : Layer<rv::kImageChannels, 9, rv::kFineChannels[0]> {
     using Arguments = ImageArguments;
     static vector::Vector<uint8_t> padding(const ImageArguments & a, int) { return vector::load(a.padding_codes); }
 };
-
-using FirstLayer = ImageLayer<convolution_int8::kRowBlocks<rv::kImageChannels, 9>>;
 
 size_t map_bytes(int pixels, int scale_index) {
     const int scale = 1 << scale_index;
@@ -126,34 +127,34 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
         arguments.input = a.image;
         arguments.height = H;
         arguments.width = W;
-        arguments.stream = weights[0];
-        arguments.codes = first;
-        arguments.codes_stride = rv::kFineChannels[0];
+        arguments.weights = weights[0];
+        arguments.output = first;
+        arguments.output_channels = rv::kFineChannels[0];
         arguments.padding_codes = image->part<uint8_t>(image_part::kPadding);
-        status = convolution_int8::run_codes<FirstLayer, convolution_int8::LinearCodes<FirstLayer>>(session, arguments);
+        status = convolution_int8::run_codes<ImageLayer, convolution_int8::LinearCodes<ImageLayer>>(session, arguments);
         if (!status) return status;
     }
-    status = convolution_int8::run_codes<64, 9, 64>(session, weights[1], first, H, W, 0, map1, 64);
+    status = codes<Layer<64, 9, 64>>(session, weights[1], first, H, W, 0, map1, 64);
     if (!status) return status;
     timer.lap(fine_stat::kConvolutionsMicroseconds);
     status = max_pool_int8::run(session, map1, H, W, 64, 64, pooled);
     if (!status) return status;
     timer.lap(fine_stat::kPoolsMicroseconds);
-    status = convolution_int8::run_codes<64, 9, 128>(session, weights[2], pooled, H / 2, W / 2, 0, second, 128);
+    status = codes<Layer<64, 9, 128>>(session, weights[2], pooled, H / 2, W / 2, 0, second, 128);
     if (!status) return status;
-    status = convolution_int8::run_codes<128, 9, 128>(session, weights[3], second, H / 2, W / 2, 0, map2, 128);
+    status = codes<Layer<128, 9, 128>>(session, weights[3], second, H / 2, W / 2, 0, map2, 128);
     if (!status) return status;
     timer.lap(fine_stat::kConvolutionsMicroseconds);
     status = max_pool_int8::run(session, map2, H / 2, W / 2, 128, 128, pooled);
     if (!status) return status;
     timer.lap(fine_stat::kPoolsMicroseconds);
-    status = convolution_int8::run_codes<128, 9, 256>(session, weights[4], pooled, H / 4, W / 4, 0, second, 256);
+    status = codes<Layer<128, 9, 256>>(session, weights[4], pooled, H / 4, W / 4, 0, second, 256);
     if (!status) return status;
-    status = convolution_int8::run_codes<256, 9, 256>(session, weights[5], second, H / 4, W / 4, 0, third, 256);
+    status = codes<Layer<256, 9, 256>>(session, weights[5], second, H / 4, W / 4, 0, third, 256);
     if (!status) return status;
-    status = convolution_int8::run_codes<256, 9, 256>(session, weights[6], third, H / 4, W / 4, 0, second, 256);
+    status = codes<Layer<256, 9, 256>>(session, weights[6], third, H / 4, W / 4, 0, second, 256);
     if (!status) return status;
-    status = convolution_int8::run_codes<256, 9, 256>(session, weights[7], second, H / 4, W / 4, 0, map4, 256);
+    status = codes<Layer<256, 9, 256>>(session, weights[7], second, H / 4, W / 4, 0, map4, 256);
     if (!status) return status;
     timer.lap(fine_stat::kConvolutionsMicroseconds);
     state->fine_ready[a.slot] = true;

@@ -11,6 +11,7 @@
 #include "dsp/kernels/max_pool_int8.h"
 #include "dsp/models/feature_slots.h"
 #include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
@@ -41,6 +42,9 @@ namespace depthwise_int8 = kernels::depthwise_int8;
 namespace max_pool_int8 = kernels::max_pool_int8;
 using convolution_int8::allocate_with_slack;
 using convolution_int8::kSlack;
+using int8_maps::codes;
+using int8_maps::float_rows;
+using int8_maps::Layer;
 using scalar::bilinear_taps;
 using scalar::BilinearTap;
 using vector::Mask;
@@ -560,16 +564,15 @@ runtime::Status concatenate(runtime::Session & session, const uint8_t * first, i
 template <int kChannels, int kColumns>
 runtime::Status pointwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input, int height,
                           int width, uint8_t * output, int output_channels) {
-    return convolution_int8::run_codes<kChannels, 1, kColumns>(
-        session, weights.part<uint8_t>(convolution_part::kWeights), input, height, width, 0, output, output_channels);
+    return codes<Layer<kChannels, 1, kColumns>>(session, weights.part<uint8_t>(convolution_part::kWeights), input,
+                                                height, width, 0, output, output_channels);
 }
 
 template <int kChannels, int kColumns>
 runtime::Status pointwise_rows(runtime::Session & session, const LayerWeights & weights, const uint8_t * input,
                                int height, int width, float * rows, int row_columns) {
-    return convolution_int8::run_rows<kChannels, 1, kColumns>(session,
-                                                              weights.part<uint8_t>(convolution_part::kWeights), input,
-                                                              height, width, rows, row_columns, row_columns);
+    return float_rows<Layer<kChannels, 1, kColumns>>(session, weights.part<uint8_t>(convolution_part::kWeights), input,
+                                                     height, width, rows, row_columns, row_columns);
 }
 
 template <int kChannels>
@@ -648,9 +651,9 @@ runtime::Status run_refiner(runtime::Session & session, const RefinerArguments &
         weights = tensor(session, arguments.references, refiner_part::deltas(arguments.hidden_blocks, kContext > 0));
         if (!weights) return std::unexpected(weights.error());
         const int columns = kLogit ? 8 : kDeltas;
-        status = convolution_int8::run_rows<kBoth, 1, kDeltas>(
-            session, weights->part<uint8_t>(convolution_part::kWeights), b.x_and_x0, height, width,
-            arguments.delta_rows, columns, columns);
+        status =
+            float_rows<Layer<kBoth, 1, kDeltas>>(session, weights->part<uint8_t>(convolution_part::kWeights),
+                                                 b.x_and_x0, height, width, arguments.delta_rows, columns, columns);
         if (!status) return status;
     }
     timer.lap(2);
@@ -729,9 +732,8 @@ runtime::Status encoder_convolution(runtime::Session & session, const int32_t * 
                                     int output_channels) {
     const runtime::Result<LayerWeights> weights = tensor(session, references, tensor_index);
     if (!weights) return std::unexpected(weights.error());
-    return convolution_int8::run_codes<kChannels, 9, kColumns>(
-        session, weights->part<uint8_t>(convolution_part::kWeights), input, height, width, zero_point, output,
-        output_channels);
+    return codes<Layer<kChannels, 9, kColumns>>(session, weights->part<uint8_t>(convolution_part::kWeights), input,
+                                                height, width, zero_point, output, output_channels);
 }
 
 runtime::Status run_detector(runtime::Session & session, const int32_t * references, const uint8_t * gray, int height,
@@ -1449,12 +1451,12 @@ runtime::Status sparse_deltas(runtime::Session & session, const DescriptorWorksp
 
     const uint8_t * stream = weights->part<uint8_t>(convolution_part::kWeights);
     if (channels == 128) {
-        return convolution_int8::run_rows<128, 1, kDimensions>(session, stream, workspace.gathered.get(), items,
-                                                               kGatherWidth, rows, kDimensions, kDimensions);
+        return float_rows<Layer<128, 1, kDimensions>>(session, stream, workspace.gathered.get(), items, kGatherWidth,
+                                                      rows, kDimensions, kDimensions);
     }
     if (channels == 64) {
-        return convolution_int8::run_rows<64, 1, kDimensions>(session, stream, workspace.gathered.get(), items,
-                                                              kGatherWidth, rows, kDimensions, kDimensions);
+        return float_rows<Layer<64, 1, kDimensions>>(session, stream, workspace.gathered.get(), items, kGatherWidth,
+                                                     rows, kDimensions, kDimensions);
     }
     return std::unexpected(runtime::Error::kBadParameter);
 }

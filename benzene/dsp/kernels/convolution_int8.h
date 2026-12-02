@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cstdint>
+#include <cstddef>
 #include <type_traits>
 
 #include "dsp/primitives/convolution_int8.h"
@@ -18,9 +18,6 @@ using primitives::convolution_int8::kRowBlocks;
 using primitives::convolution_int8::kSeluConstantCount;
 using primitives::convolution_int8::kSlack;
 using primitives::convolution_int8::LinearCodes;
-using primitives::convolution_int8::MapArguments;
-using primitives::convolution_int8::MapLayer;
-using primitives::convolution_int8::MapLayerOf;
 using primitives::convolution_int8::OverriddenCodes;
 using primitives::convolution_int8::SeluCodes;
 using primitives::convolution_int8::Shape;
@@ -67,30 +64,12 @@ runtime::Status run_codes(runtime::Session & session, const typename L::Argument
     return run_units<L, Flat<L>, WriteCodes<L, Flat<L>, R>>(session, a);
 }
 
-// Standard single-map NHWC layer into uint8 codes.
-template <int kChannels, int kTaps, int kColumns>
-runtime::Status run_codes(runtime::Session & session, const uint8_t * stream, const uint8_t * input, int height,
-                          int width, int zero_point, uint8_t * out, int out_stride) {
-    using L = MapLayerOf<kChannels, kTaps, kColumns>;
-    const MapArguments a{input, height, width, stream, zero_point, out, out_stride, nullptr, 0, 0};
-    return run_codes<L, LinearCodes<L>>(session, a);
-}
-
 // fp32 rows (primitives::convolution_int8::WriteRows).
 template <class L>
 runtime::Status run_rows(runtime::Session & session, const typename L::Arguments & a) {
     using primitives::convolution_int8::Flat;
     using primitives::convolution_int8::WriteRows;
     return run_units<L, Flat<L>, WriteRows<L, Flat<L>>>(session, a);
-}
-
-// Standard single-map NHWC layer into fp32 rows.
-template <int kChannels, int kTaps, int kColumns>
-runtime::Status run_rows(runtime::Session & session, const uint8_t * stream, const uint8_t * input, int height,
-                         int width, float * out, int out_stride, int out_columns) {
-    using L = MapLayerOf<kChannels, kTaps, kColumns>;
-    const MapArguments a{input, height, width, stream, 0, nullptr, 0, out, out_stride, out_columns};
-    return run_rows<L>(session, a);
 }
 
 }  // namespace benzene::kernels::convolution_int8

@@ -67,46 +67,11 @@ struct Shape {
 // After every map: convolutions write whole output groups past a map's end, and vector reads run past it.
 constexpr size_t kSlack = 64 * 1024;
 
-// Standard single-map NHWC layers: 3 x 3 padded with the input's zero point, or 1 x 1, into uint8 maps (`codes_stride`
-// apart, the stream's m and b) or fp32 rows (`rows_columns` of each row, `rows_stride` apart; the stream's S and B).
-struct MapArguments {
-    const uint8_t * input;
-    int height;
-    int width;
-    const uint8_t * stream;
-    int zero_point;
-    uint8_t * codes;
-    int codes_stride;
-    float * rows;
-    int rows_stride;
-    int rows_columns;
-};
-
-template <int kChannels, int kTaps, int kColumns, int kRowBlocks>
-struct MapLayer : Shape<kChannels, kTaps, 1, kColumns, false, kRowBlocks> {
-    using Arguments = MapArguments;
-    static const uint8_t * input(const Arguments & a) { return a.input; }
-    static int height(const Arguments & a) { return a.height; }
-    static int width(const Arguments & a) { return a.width; }
-    static Vector<uint8_t> padding(const Arguments & a, int) {
-        return Vector<uint8_t>::splat(static_cast<uint8_t>(a.zero_point));
-    }
-    static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static uint8_t * maps(const Arguments & a, int cb) { return a.codes + 32 * cb; }
-    static int map_stride(const Arguments & a) { return a.codes_stride; }
-    static float * out(const Arguments & a) { return a.rows; }
-    static int out_stride(const Arguments & a) { return a.rows_stride; }
-    static int out_columns(const Arguments & a) { return a.rows_columns; }
-};
-
 // The row blocks of a unit: its activation tiles within a quarter of VTCM's working room.
 template <int kChannels, int kTaps>
 constexpr int kRowBlocks = kChannels * kTaps / 32 >= 144  ? 1
                            : kChannels * kTaps / 32 >= 64 ? 2
                                                           : 4;
-
-template <int kChannels, int kTaps, int kColumns>
-using MapLayerOf = MapLayer<kChannels, kTaps, kColumns, kRowBlocks<kChannels, kTaps>>;
 
 // 1x1 layers whose input comes into VTCM by DMA (StagedIm2col), a row block's pixels per slot of the thread's lane:
 // 256 channels or more (smaller row blocks go faster through L2, their transfers' fixed costs exceeding its misses).
