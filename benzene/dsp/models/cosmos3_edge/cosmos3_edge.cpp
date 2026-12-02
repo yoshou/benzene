@@ -331,12 +331,12 @@ struct WriteHidden {
 
     // GELU: by `table` (VTCM).
     template <int kParts>
-    static void write(const gemm_w8a8::StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
+    static void write(const gemm_w8a8::StreamArguments<L> & args, schedule::Unit unit, schedule::Part<kParts> part,
                       schedule::In<gemm_w8a8::StreamSums<L>> in, const _Float16 * table) {
-        const typename L::Arguments & a = *r.arguments;
+        const typename L::Arguments & a = *args.arguments;
         const Handover & h = a.handover;
-        const int block = gemm_w8a8::stream_row_block(r, unit.index);
-        const int column_block = gemm_w8a8::stream_column_block(r, unit.index);
+        const int block = gemm_w8a8::stream_row_block(args, unit.index);
+        const int column_block = gemm_w8a8::stream_column_block(args, unit.index);
         const int column = 32 * column_block;
         uint16_t * maxima = h.maxima + static_cast<size_t>(column_block / L::kGroup) * h.rows + 64 * block;
         const int first_quad = 16 * part.index / kParts;
@@ -452,9 +452,9 @@ using Assign = gemm_w8a8::StreamWriteRows<L, false>;
 template <class L>
 struct ReluSquared : WriteHidden<L, Activation::kReluSquared> {
     template <int kParts>
-    static void run(const gemm_w8a8::StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const gemm_w8a8::StreamArguments<L> & args, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<gemm_w8a8::StreamSums<L>> in) {
-        WriteHidden<L, Activation::kReluSquared>::write(r, unit, part, in, nullptr);
+        WriteHidden<L, Activation::kReluSquared>::write(args, unit, part, in, nullptr);
     }
 };
 
@@ -462,9 +462,9 @@ struct ReluSquared : WriteHidden<L, Activation::kReluSquared> {
 template <class L>
 struct Gelu : WriteHidden<L, Activation::kGelu> {
     template <int kParts>
-    static void run(const gemm_w8a8::StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const gemm_w8a8::StreamArguments<L> & args, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<gemm_w8a8::StreamSums<L>> in, schedule::Held<activations::GeluTable> table) {
-        WriteHidden<L, Activation::kGelu>::write(r, unit, part, in, table.data);
+        WriteHidden<L, Activation::kGelu>::write(args, unit, part, in, table.data);
     }
 };
 
@@ -502,8 +502,8 @@ struct WriteQkv {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const gemm_w8a8::StreamRun<QkvLayout> & r, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<gemm_w8a8::StreamSums<QkvLayout>> sums);
+    static void run(const gemm_w8a8::StreamArguments<QkvLayout> & args, schedule::Unit unit,
+                    schedule::Part<kParts> part, schedule::In<gemm_w8a8::StreamSums<QkvLayout>> sums);
 };
 
 struct QkvLayout {
@@ -528,14 +528,14 @@ inline void row_pair_lines(const Words (&rows)[32], Vector<_Float16> * first, Ve
 }
 
 template <int kParts>
-void WriteQkv::run(const gemm_w8a8::StreamRun<QkvLayout> & r, schedule::Unit unit, schedule::Part<kParts> part,
+void WriteQkv::run(const gemm_w8a8::StreamArguments<QkvLayout> & args, schedule::Unit unit, schedule::Part<kParts> part,
                    schedule::In<gemm_w8a8::StreamSums<QkvLayout>> sums) {
     static_assert(kParts == 4);
-    const QkvArguments & a = *r.arguments;
-    const int block = 2 * gemm_w8a8::stream_row_block(r, unit.index) + part.index / 2;
+    const QkvArguments & a = *args.arguments;
+    const int block = 2 * gemm_w8a8::stream_row_block(args, unit.index) + part.index / 2;
     if (block >= a.blocks) return;
     const int pair = part.index % 2;
-    const int column_block = gemm_w8a8::stream_column_block(r, unit.index);
+    const int column_block = gemm_w8a8::stream_column_block(args, unit.index);
     const int section = column_block < kQueryWidth / 32 ? 0 : column_block < (kQueryWidth + kKvWidth) / 32 ? 1 : 2;
     const int head =
         (section == 0 ? column_block : column_block - kQueryWidth / 32 - (section - 1) * kKvWidth / 32) / kHeadTiles;
@@ -1376,8 +1376,8 @@ struct WriteVisionQkv {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const gemm_w8a8::StreamRun<VisionQkvLayout> & r, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<gemm_w8a8::StreamSums<VisionQkvLayout>> sums);
+    static void run(const gemm_w8a8::StreamArguments<VisionQkvLayout> & args, schedule::Unit unit,
+                    schedule::Part<kParts> part, schedule::In<gemm_w8a8::StreamSums<VisionQkvLayout>> sums);
 };
 
 struct VisionQkvLayout {
@@ -1392,14 +1392,14 @@ struct VisionQkvLayout {
 };
 
 template <int kParts>
-void WriteVisionQkv::run(const gemm_w8a8::StreamRun<VisionQkvLayout> & r, schedule::Unit unit,
+void WriteVisionQkv::run(const gemm_w8a8::StreamArguments<VisionQkvLayout> & args, schedule::Unit unit,
                          schedule::Part<kParts> part, schedule::In<gemm_w8a8::StreamSums<VisionQkvLayout>> sums) {
     static_assert(kParts == 4 && kVisionHeads == 16);
-    const VisionQkvArguments & a = *r.arguments;
+    const VisionQkvArguments & a = *args.arguments;
     const VisionWorkspace & w = *a.w;
     const int blocks = w.layout_rows / 32;
-    const int row_block = gemm_w8a8::stream_row_block(r, unit.index);
-    const int column_block = gemm_w8a8::stream_column_block(r, unit.index);
+    const int row_block = gemm_w8a8::stream_row_block(args, unit.index);
+    const int column_block = gemm_w8a8::stream_column_block(args, unit.index);
     const int section = column_block / (kVisionHidden / 32);
     const int group = column_block % (kVisionHidden / 32) / 4;
     const auto values = [&](int b, int block, int quad, Vector<float>(&v)[4]) {

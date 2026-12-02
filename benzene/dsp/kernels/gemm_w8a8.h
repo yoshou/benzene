@@ -11,21 +11,31 @@
 // ChunkTiles (per row block kK / 32 tiles), a status).
 namespace benzene::kernels::gemm_w8a8 {
 
+constexpr size_t kRunBytes = size_t{6} << 20;  // a run's resident column blocks
+
+// L with kRunBlocks: the column blocks of a run, as many as fit kRunBytes, a multiple of kGroup.
+template <class L>
+struct Runs : L {
+    static constexpr int kRunBlocks =
+        static_cast<int>(kRunBytes / primitives::gemm_w8a8::column_block_bytes<L::kK>()) / L::kGroup * L::kGroup;
+};
+
 template <class L>
 using GroupSchedule = schedule::Pipeline<
-    primitives::gemm_w8a8::GroupRun<L>,
-    schedule::Chain<schedule::Stage<primitives::gemm_w8a8::GroupMultiply<L>, schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<primitives::gemm_w8a8::GroupWrite<L>, schedule::OnWorkers<0>>>>;
+    primitives::gemm_w8a8::GroupArguments<Runs<L>>,
+    schedule::Chain<
+        schedule::Stage<primitives::gemm_w8a8::GroupMultiply<Runs<L>>, schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<primitives::gemm_w8a8::GroupWrite<Runs<L>>, schedule::OnWorkers<0>>>>;
 
 // The layer in runs of kRunBlocks column blocks (its activation tiles in DDR, coherent: the DMA bypasses L2).
 template <class L>
 runtime::Status run_groups(runtime::Session & session, const typename L::Arguments & a) {
-    using primitives::gemm_w8a8::GroupRun;
-    using primitives::gemm_w8a8::kRunBlocks;
-    static_assert(L::kN % (32 * L::kGroup) == 0 && kRunBlocks<L> > 0);
-    for (int first = 0; first < L::kN / 32; first += kRunBlocks<L>) {
-        const GroupRun<L> r{&a, first, L::kN / 32 - first < kRunBlocks<L> ? L::kN / 32 - first : kRunBlocks<L>};
-        if (const runtime::Status status = GroupSchedule<L>::run(session, r, r.blocks / L::kGroup); !status) {
+    using R = Runs<L>;
+    static_assert(L::kN % (32 * L::kGroup) == 0 && R::kRunBlocks > 0);
+    for (int first = 0; first < L::kN / 32; first += R::kRunBlocks) {
+        const primitives::gemm_w8a8::GroupArguments<R> args{
+            &a, first, L::kN / 32 - first < R::kRunBlocks ? L::kN / 32 - first : R::kRunBlocks};
+        if (const runtime::Status status = GroupSchedule<L>::run(session, args, args.blocks / L::kGroup); !status) {
             return status;
         }
     }
@@ -56,7 +66,7 @@ inline int stream_segments(int row_blocks) {
 
 template <class L>
 using StreamSchedule = schedule::Pipeline<
-    primitives::gemm_w8a8::StreamRun<L>,
+    primitives::gemm_w8a8::StreamArguments<L>,
     schedule::Chain<schedule::Stage<primitives::gemm_w8a8::StreamMultiply<L>, schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<typename L::Write, schedule::OnWorkers<0>, schedule::Split<4>>>>;
 
@@ -66,8 +76,8 @@ runtime::Status run_chunk(F & frame, const typename L::Arguments & a, int chunk,
     using primitives::gemm_w8a8::kStreamBlocks;
     using primitives::gemm_w8a8::kStreamRuns;
     static_assert(kStreamBlocks<L> % L::kGroup == 0 && L::kRunBlocks % L::kGroup == 0);
-    const primitives::gemm_w8a8::StreamRun<L> r{&a, first_row_block, row_blocks, chunk * kStreamRuns<L>};
-    return StreamSchedule<L>::run(frame, r, row_blocks * (kStreamBlocks<L> / L::kGroup));
+    const primitives::gemm_w8a8::StreamArguments<L> args{&a, first_row_block, row_blocks, chunk * kStreamRuns<L>};
+    return StreamSchedule<L>::run(frame, args, row_blocks * (kStreamBlocks<L> / L::kGroup));
 }
 
 // The layer chunk by chunk, each chunk's tiles loaded (L::load), then every run of column blocks.

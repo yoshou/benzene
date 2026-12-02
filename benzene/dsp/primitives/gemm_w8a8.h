@@ -23,42 +23,38 @@ using tile::int8::multiply_deep;
 using tile::int8::quad_values;
 using vector::Vector;
 
-// ---- few rows (at most 64 kRowBlocks) against a large weight stream: the stream in runs of the column blocks that fit
-// VTCM, each run's blocks and the rows' activation tiles resident (DMA); per unit a group of kGroup column blocks times
-// the rows on HMX, then the f32 values of its columns. The layout L gives: Arguments; kK, kN, kGroup, kRowBlocks;
+// ---- few rows (at most 64 kRowBlocks) against a large weight stream: the arguments' column blocks of the stream and
+// the rows' activation tiles resident (DMA); per unit a group of kGroup column blocks times the rows on HMX, then the
+// f32 values of its columns. The layout L gives: Arguments; kK, kN, kGroup, kRowBlocks, kRunBlocks (the most column
+// blocks of one GroupArguments, a multiple of kGroup; kernels/gemm_w8a8.h adds it);
 // stream(a), tiles(a) (per row block its kK / 32 activation tiles, tile::int8::quantize_rows), row_scales(a), rows(a),
 // column_scales(a), bias(a) (nullptr: none); write(a, row, column, values) of 32 columns' values
 // sum * row scale * column scale + bias.
 
-// A run: the column blocks [first_block, first_block + blocks) of the call's arguments.
+// The column blocks [first_block, first_block + blocks) of the layout's arguments.
 template <class L>
-struct GroupRun {
+struct GroupArguments {
     const typename L::Arguments * arguments;
     int first_block;
     int blocks;
 };
 
-constexpr size_t kRunBytes = size_t{6} << 20;  // a run's resident column blocks
-
-template <class L>
-constexpr int kRunBlocks = static_cast<int>(kRunBytes / column_block_bytes<L::kK>()) / L::kGroup * L::kGroup;
-
 template <class L>
 struct RowTiles : schedule::Weights<static_cast<size_t>(L::kRowBlocks) * (L::kK / 32) * kBytes> {
-    static const uint8_t * source(const GroupRun<L> & r) { return L::tiles(*r.arguments); }
-    static uint32_t bytes(const GroupRun<L> & r) {
-        return static_cast<uint32_t>((L::rows(*r.arguments) + 63) / 64 * (L::kK / 32) * kBytes);
+    static const uint8_t * source(const GroupArguments<L> & args) { return L::tiles(*args.arguments); }
+    static uint32_t bytes(const GroupArguments<L> & args) {
+        return static_cast<uint32_t>((L::rows(*args.arguments) + 63) / 64 * (L::kK / 32) * kBytes);
     }
 };
 
-// The run's column blocks of the weight stream.
+// The arguments' column blocks of the weight stream.
 template <class L>
-struct RunWeights : schedule::Weights<static_cast<size_t>(kRunBlocks<L>) * column_block_bytes<L::kK>()> {
-    static const uint8_t * source(const GroupRun<L> & r) {
-        return L::stream(*r.arguments) + static_cast<size_t>(r.first_block) * column_block_bytes<L::kK>();
+struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * column_block_bytes<L::kK>()> {
+    static const uint8_t * source(const GroupArguments<L> & args) {
+        return L::stream(*args.arguments) + static_cast<size_t>(args.first_block) * column_block_bytes<L::kK>();
     }
-    static uint32_t bytes(const GroupRun<L> & r) {
-        return static_cast<uint32_t>(static_cast<size_t>(r.blocks) * column_block_bytes<L::kK>());
+    static uint32_t bytes(const GroupArguments<L> & args) {
+        return static_cast<uint32_t>(static_cast<size_t>(args.blocks) * column_block_bytes<L::kK>());
     }
 };
 
@@ -69,10 +65,10 @@ template <class L>
 struct GroupMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const GroupRun<L> & r, schedule::Unit unit, schedule::Resident<RowTiles<L>> tiles,
-                    schedule::Resident<RunWeights<L>> weights, schedule::Out<GroupSums<L>> sums) {
+    static void run(const GroupArguments<L> & args, schedule::Unit unit, schedule::Resident<RowTiles<L>> tiles,
+                    schedule::Resident<ColumnWeights<L>> weights, schedule::Out<GroupSums<L>> sums) {
         tile::clear_integer_accumulator();
-        const int row_blocks = (L::rows(*r.arguments) + 63) / 64;
+        const int row_blocks = (L::rows(*args.arguments) + 63) / 64;
         const uint8_t * group =
             weights.data + static_cast<size_t>(unit.index) * L::kGroup * column_block_bytes<L::kK>();
         for (int rb = 0; rb < row_blocks; rb++) {
@@ -87,11 +83,11 @@ template <class L>
 struct GroupWrite {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const GroupRun<L> & r, schedule::Unit unit, schedule::In<GroupSums<L>> sums) {
-        const typename L::Arguments & a = *r.arguments;
+    static void run(const GroupArguments<L> & args, schedule::Unit unit, schedule::In<GroupSums<L>> sums) {
+        const typename L::Arguments & a = *args.arguments;
         const int rows = L::rows(a);
         for (int block = 0; block < L::kGroup; block++) {
-            const int column = 32 * (r.first_block + unit.index * L::kGroup + block);
+            const int column = 32 * (args.first_block + unit.index * L::kGroup + block);
             const Vector<float> scale = vector::load(L::column_scales(a) + column);
             const Vector<float> bias =
                 L::bias(a) != nullptr ? vector::load(L::bias(a) + column) : Vector<float>::zero();
@@ -112,7 +108,7 @@ struct GroupWrite {
 // of kGroup column blocks, multiplied on HMX, then written by the layout's writer. The layout L gives:
 //   Arguments; kK; kN (a multiple of 32 kGroup); kGroup; kRunBlocks (column blocks per run, a multiple of kGroup);
 //   kChunkBlocks (the most row blocks per chunk); stream(a); Write: the writer, a split HVX primitive of
-//   (const StreamRun<L> &, Unit, Part, In<StreamSums<L>>, ...).
+//   (const StreamArguments<L> &, Unit, Part, In<StreamSums<L>>, ...).
 
 template <class L>
 constexpr int kStreamBlocks = L::kN / 32;
@@ -129,10 +125,10 @@ template <class L>
 struct ChunkTiles : schedule::Region<Vector<uint8_t>, static_cast<size_t>(L::kChunkBlocks) * (L::kK / 32) * kVectors> {
 };
 
-// A chunk of a streamed GEMM: row blocks [first_row_block, + row_blocks) of the call's arguments, its runs' segments
-// from first_segment.
+// A chunk of a streamed GEMM: row blocks [first_row_block, + row_blocks) of the layout's arguments, its runs'
+// segments from first_segment.
 template <class L>
-struct StreamRun {
+struct StreamArguments {
     const typename L::Arguments * arguments;
     int first_row_block;
     int row_blocks;
@@ -150,7 +146,7 @@ struct RunStream : schedule::Stream {
         return deep_transfer<L::kK>(
             L::stream(a) + static_cast<size_t>(run) * L::kRunBlocks * column_block_bytes<L::kK>(), block);
     }
-    static int segment(const StreamRun<L> & r, int unit);
+    static int segment(const StreamArguments<L> & args, int unit);
 };
 
 template <class L>
@@ -165,39 +161,39 @@ struct StreamUnit {
 };
 
 template <class L>
-inline StreamUnit stream_unit(const StreamRun<L> & r, int unit) {
-    const int per_run = r.row_blocks * (L::kRunBlocks / L::kGroup);
+inline StreamUnit stream_unit(const StreamArguments<L> & args, int unit) {
+    const int per_run = args.row_blocks * (L::kRunBlocks / L::kGroup);
     const int run = unit / per_run;
     const int local = unit - run * per_run;
     const int groups = run_blocks<L>(run) / L::kGroup;
-    return {run, r.first_row_block + local / groups, run * L::kRunBlocks + local % groups * L::kGroup};
+    return {run, args.first_row_block + local / groups, run * L::kRunBlocks + local % groups * L::kGroup};
 }
 
 template <class L>
-int RunStream<L>::segment(const StreamRun<L> & r, int unit) {
-    return kStreamRuns<L> > 1 ? r.first_segment + stream_unit(r, unit).run : 0;
+int RunStream<L>::segment(const StreamArguments<L> & args, int unit) {
+    return kStreamRuns<L> > 1 ? args.first_segment + stream_unit(args, unit).run : 0;
 }
 
 template <class L>
-inline int stream_row_block(const StreamRun<L> & r, int unit) {
-    return stream_unit(r, unit).row_block;
+inline int stream_row_block(const StreamArguments<L> & args, int unit) {
+    return stream_unit(args, unit).row_block;
 }
 template <class L>
-inline int stream_column_block(const StreamRun<L> & r, int unit) {
-    return stream_unit(r, unit).column_block;
+inline int stream_column_block(const StreamArguments<L> & args, int unit) {
+    return stream_unit(args, unit).column_block;
 }
 
 template <class L>
 struct StreamMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const StreamRun<L> & r, schedule::Unit unit, schedule::Held<ChunkTiles<L>> tiles,
+    static void run(const StreamArguments<L> & args, schedule::Unit unit, schedule::Held<ChunkTiles<L>> tiles,
                     schedule::Streamed<RunStream<L>> weights, schedule::Out<StreamSums<L>> sums) {
-        const StreamUnit u = stream_unit(r, unit.index);
+        const StreamUnit u = stream_unit(args, unit.index);
         tile::clear_integer_accumulator();
         multiply_deep<L::kK>(
-            tiles.data + static_cast<size_t>(u.row_block - r.first_row_block) * (L::kK / 32) * kVectors, weights.data,
-            u.column_block - u.run * L::kRunBlocks, L::kGroup, sums.data);
+            tiles.data + static_cast<size_t>(u.row_block - args.first_row_block) * (L::kK / 32) * kVectors,
+            weights.data, u.column_block - u.run * L::kRunBlocks, L::kGroup, sums.data);
     }
 };
 
@@ -209,11 +205,11 @@ struct StreamWriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const StreamRun<L> & r, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const StreamArguments<L> & args, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<StreamSums<L>> sums) {
-        const typename L::Arguments & a = *r.arguments;
-        const int block = stream_row_block(r, unit.index);
-        const int column = 32 * stream_column_block(r, unit.index);
+        const typename L::Arguments & a = *args.arguments;
+        const int block = stream_row_block(args, unit.index);
+        const int column = 32 * stream_column_block(args, unit.index);
         const int first_quad = 16 * part.index / kParts;
         const int end_quad = 16 * (part.index + 1) / kParts;
         if (kAccumulate) {  // the part's rows of the group's columns
