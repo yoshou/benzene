@@ -53,9 +53,6 @@ constexpr size_t kDeformableTableBytes = 32 * 96 * 4;
 constexpr int kDescriptorScratchVectors = 64 * 4;
 constexpr int kSortSlices = 4;
 
-// protocol::aliked::tensor::kBlock1Conv1 (3x3, 1 -> 16 channels, input zero point 0), in this order:
-// - words [16 channels][9 taps] holding the int16 weight in both halfwords (the vmpy operand of even and odd pixels);
-// - the SELU constants [16 channels][convolution_int8::kSeluConstantCount].
 struct Block1Conv1Tensor {
     static constexpr int kChannels = 16;
     static constexpr size_t kWeightBytes = scalar::round_up<size_t>(kChannels * 9 * 4, vector::kVectorBytes);
@@ -66,14 +63,6 @@ struct Block1Conv1Tensor {
           constants(reinterpret_cast<const float *>(tensor + kWeightBytes)) {}
 };
 
-// A score head 3x3 layer (protocol::aliked::tensor::kScoreHead2 / 4 / 6), its input channels in groups of 4 (score1: 2
-// groups, score2 / score3: 1). In this order:
-// - the int8 weights: words [output channel][9 taps][groups] (the group's 4 input channels' weights, the vrmpy
-//   operand);
-// - per output channel the int32 correction sum(w z) over all taps and input channels (the sums are taken over the
-//   raw codes; padding pixels read z);
-// - the output constants: [output channel][10] SELU constants (score_head.2, .4), or S, B (score_head.6: the logit =
-//   f32(f32(acc) S) + B).
 struct ScoreHeadTensor {
     const int32_t * weights = nullptr;
     const int32_t * corrections = nullptr;
@@ -90,15 +79,6 @@ struct ScoreHeadTensor {
     }
 };
 
-// protocol::aliked::tensor::kStageConstants: fp32 vectors of 32 lanes (128 bytes each), in this order:
-// 1. pool K, Z per pooled tensor: x1.pool (2 x 2 of x1: channels 0 .. 31, the 16 beyond 15 give 0), x2.pool (4 x 4
-//    of x2), x3.pool (4 x 4 of x3: 2 vectors each). q = trunc(f32(f32(sum) K) + Z).
-// 2. aggregation scale, zero per agg1 .. agg4 (32 channels): x = f32(f32(q - z) s).
-// 3. score1 SELU, 10 vectors: the constants of score1's 8 channels tiled 4 times (lane = 8 p + c).
-// 4. score zero points, 3 vectors: score1's 8 zero points tiled 4 times, score2's / score3's 4 tiled 8 times (as fp32
-//    values).
-// 5. patch R, Z: desc.patch's quantizer (128 channels, 4 vectors each), q = trunc(f32(f32(x R) + Z)).
-// 6. samples R, Z: desc.samples' quantizer.
 struct StageConstants {
     const float * x1_pool_k;
     const float * x1_pool_z;
@@ -137,9 +117,6 @@ struct StageConstants {
 };
 static_assert(StageConstants::kVectors * 32 == 1440);
 
-// The taps of an align_corners resampling from `source` to `target` samples. Per target index i:
-// src = f32(f32(source - 1) / f32(target - 1)) i, first = trunc(src), second = min(first + 1, source - 1),
-// second_weight = src - first, first_weight = 1 - second_weight.
 struct UpsampleTaps {
     int * first;
     int * second;
@@ -147,7 +124,6 @@ struct UpsampleTaps {
     float * second_weight;
 };
 
-// A sample's nw corner pixel and the weights of its corners nw, ne, sw, se.
 struct SamplePosition {
     int y;
     int x;
@@ -182,24 +158,16 @@ inline Vector<int32_t> selu_codes(Vector<int32_t> accumulators, const SeluVector
     return truncate_to_int32(y);
 }
 
-// For fp32 pre-activations: the constants of S = 1, B = 0.
 inline Vector<int32_t> selu_codes_of_values(Vector<float> values, const SeluVectors & constants) {
     return truncate_to_int32(vector::selu_requantize(values, constants));
 }
 
-// bytes [32 k, 32 k + 32) = vector k's lanes, saturated to 0 .. 255.
 inline Vector<uint8_t> pack_codes(Vector<int32_t> v0, Vector<int32_t> v1, Vector<int32_t> v2, Vector<int32_t> v3) {
     return pack_to_uint8_saturating(pack_to_int16_saturating(v3, v2), pack_to_int16_saturating(v1, v0));
 }
 
 constexpr int kChannels = Block1Conv1Tensor::kChannels;
 
-// - image: the gray image with a zero row above and below and zero bytes left (128) and right of each row. Pixel
-//   (y, x) is at image + y * row_bytes + x for y = -1 .. height and x = -128 .. W + 127, W the width rounded up to a
-//   multiple of 128.
-// - output: [height][width][32] codes, channels 16 .. 31 zero.
-// - tensor: a Block1Conv1Tensor.
-// Width a multiple of 4, height >= 1.
 struct Block1Conv1Arguments {
     const uint8_t * image;
     size_t row_bytes;
@@ -219,7 +187,6 @@ struct ChannelConstants {
     alignas(128) SeluVectors channels[kChannels];
 };
 
-// 32 pixels' 16 channel codes (four word vectors, one per channel quad) -> 4 vectors of 8 pixels x 16 bytes.
 inline void interleave_pixel_words(const Vector<uint8_t> words[4], Vector<uint8_t> out[4]) {
     const VectorPair<uint8_t> quads01 = interleave_chunks<4>(words[1], words[0]);
     const VectorPair<uint8_t> quads23 = interleave_chunks<4>(words[3], words[2]);
@@ -256,7 +223,7 @@ void block1_conv1_row(void * context, int y, int) {
             Vector<uint8_t> even_words[4];
             Vector<uint8_t> odd_words[4];
             for (int quad = 0; quad < 4; quad++) {
-                Vector<int32_t> even[4];  // lane i: pixel first_pixel + 2 i (odd: + 2 i + 1)
+                Vector<int32_t> even[4];
                 Vector<int32_t> odd[4];
 #pragma clang loop unroll(full)
                 for (int c = 0; c < 4; c++) {
@@ -311,19 +278,14 @@ runtime::Status run_block1_conv1(runtime::Session & session, const Block1Conv1Ar
 
 constexpr int kMaximumPooledWidth = 2048 / 32;
 
-// input [height][width][channels] -> output [height / window][width / window][channels], per channel
-// q = clamp(trunc(f32(f32(f32(sum) K) + Z)), 0, 255) of the window's sum, with
-// - 32 channels: window 2 or 4, output widths multiples of 4;
-// - 64 channels: window 4, output width at most 64.
-// upper_half (optional, 32 channels only): the same codes again as channels 32 .. 63 of a map of 64 channels.
 struct PoolingArguments {
     const uint8_t * input;
     int height;
     int width;
     int channels;
     int window;
-    const float * multipliers;  // K [channels]
-    const float * offsets;      // Z [channels]
+    const float * multipliers;
+    const float * offsets;
     uint8_t * output;
     uint8_t * upper_half;
 };
@@ -345,7 +307,6 @@ inline VectorPair<int16_t> row_sum(const uint8_t * first, size_t row_bytes, int 
     return sum;
 }
 
-// A halfword vector holds two pixels of 32 channels: lanes i + 32 added onto lanes i.
 inline Vector<int16_t> add_upper_pixel(Vector<int16_t> halfwords) {
     return halfwords + rotate_right_bytes(halfwords, 64);
 }
@@ -356,7 +317,6 @@ void pool32_row(const PoolingArguments * a, const uint8_t * rows, size_t row_byt
     const int output_width = a->width / Window;
     uint8_t * output = a->output + static_cast<size_t>(y) * output_width * 32;
     uint8_t * upper = a->upper_half != nullptr ? a->upper_half + static_cast<size_t>(y) * output_width * 64 : nullptr;
-    // bytes 32 .. 63 and 96 .. 127
     const Mask upper_halves = and_not(Mask::first_bytes(64), Mask::first_bytes(32)) | !Mask::first_bytes(96);
 
     for (int x = 0; x < output_width; x += 4) {
@@ -396,7 +356,6 @@ void pool_row(void * context, int y, int) {
     const Vector<float> k0 = vector::load_unaligned(a->multipliers);
     const Vector<float> z0 = vector::load_unaligned(a->offsets);
 
-    // 64 channels: the row is assembled in an aligned buffer, as rows of odd output widths are not 128-byte aligned.
     if (a->channels == 64) {
         const Vector<float> k1 = vector::load_unaligned(a->multipliers + 32);
         const Vector<float> z1 = vector::load_unaligned(a->offsets + 32);
@@ -436,18 +395,8 @@ runtime::Status run_average_pool(runtime::Session & session, const PoolingArgume
 
 constexpr int kDequantizeItemPixels = 64;
 constexpr int kItemPixels = 32;
-// A pixel's table row: tap k's four corner weights at words 8k .. 8k + 3, their pixel indices at 8k + 4 .. 8k + 7;
-// padded to 3 blocks of 32 words.
 constexpr int kPixelRowWords = 96;
 
-// The columns of a 3x3 torchvision deform_conv2d (DCNv1): the input sampled at the offset positions, as codes.
-// - input: [height][width][channels] codes (channels 32, 64 or 128) with per-channel zero points `zero` (fp32
-//   values).
-// - offsets: fp32 rows [height * width][32] (channel 2k: dy of tap k = 3 ky + kx, 2k + 1: dx), clamped here to
-//   +-max(height, width) / 4.
-// - columns: [height * width][column_stride] codes, tap-major (bytes [tap * channels, + channels)). With residual
-//   (optional), the residual map's residual_channels codes per pixel follow the 9 taps. The rest of each row up to
-//   column_stride is zero.
 struct DeformableArguments {
     const uint8_t * input;
     int height;
@@ -455,8 +404,8 @@ struct DeformableArguments {
     int channels;
     const float * zero;
     const float * offsets;
-    float * dequantized;  // workspace: [height * width + 1][channels] fp32
-    uint8_t * tables;     // workspace: per thread kDeformableLaneTableBytes, then per 32 pixels kDeformableTableBytes
+    float * dequantized;
+    uint8_t * tables;
     const uint8_t * residual;
     int residual_channels;
     uint8_t * columns;
@@ -492,13 +441,11 @@ void dequantize_pixels(void * context, int item, int) {
     }
 }
 
-// A tap's four corner weights and pixel indices of 32 pixels, lane = pixel.
 struct TapTable {
     Vector<float> weights[4];
     Vector<int32_t> corners[4];
 };
 
-// deform_conv2d's bilinear sampling, operation for operation; floor(v) = trunc(v) - 1 where v < trunc(v).
 void position_table(const DeformableArguments & a, const float * offsets, HVX_Vector rows, HVX_Vector columns,
                     TapTable * table) {
     Vector<uint32_t> offset_columns[32];
@@ -517,7 +464,6 @@ void position_table(const DeformableArguments & a, const float * offsets, HVX_Ve
     const Vector<int32_t> last_row = Vector<int32_t>::splat(a.height - 1);
     const Vector<int32_t> last_column = Vector<int32_t>::splat(a.width - 1);
     const Vector<int32_t> minus_one_int = Vector<int32_t>::splat(-1);
-    // in both halfwords: multiply_by_halfwords multiplies even words by the low one, odd words by the high one
     const int width_halfwords = (a.width << 16) | a.width;
 
 #pragma clang loop unroll(full)
@@ -562,7 +508,6 @@ void position_table(const DeformableArguments & a, const float * offsets, HVX_Ve
     }
 }
 
-// Summed in deform_conv2d's order: nw, ne, sw, se.
 inline Vector<int32_t> sample_chunk(const Vector<float> * const corners[4], const Vector<float> weights[4], int chunk,
                                     Vector<float> rounding) {
     Vector<float> value = weights[0] * corners[0][chunk];
@@ -706,7 +651,6 @@ runtime::Status run_deformable_sampling(runtime::Session & session, const Deform
     }
 
     const int pixels = arguments.height * arguments.width;
-    // the map's pixels and the zero pixel after them
     runtime::Status status = runtime::parallel_for(session, runtime::kHvxThreads, pixels / kDequantizeItemPixels + 1,
                                                    dequantize_pixels, &job);
     if (!status) return status;
@@ -720,8 +664,6 @@ runtime::Status run_deformable_sampling(runtime::Session & session, const Deform
 constexpr int kPadPixels = 32;
 constexpr int kHalo = 3;
 
-// The ring rows of one thread: 3 rows of score1 (two planes of 4 channels), score2 and score3 (one plane each), each
-// plane row (width + 64) pixels of 4 bytes.
 constexpr int score_band_buffer_bytes(int width) {
     return 12 * (width + 64) * 4;
 }
@@ -735,27 +677,21 @@ constexpr size_t thread_vtcm_bytes(int width) {
 
 constexpr int kFactors[4] = {1, 2, 8, 32};
 
-// - parts[k]: score_head.0's 1x1 over agg_{k+1}, fp32 rows [height / f][width / f][8], f = 1, 2, 8, 32.
-// - column_taps[k] / row_taps[k]: the upsampling taps of part k (k = 1 .. 3; [0] unused).
-// - layer_tensors: score_head.2 / .4 / .6, ScoreHeadTensor layouts.
-// - score_map: [height][width] fp32.
-// - vtcm: score_head_vtcm_bytes(width) of VTCM.
 struct ScoreHeadArguments {
     int height;
     int width;
     const float * parts[4];
     UpsampleTaps column_taps[4];
-    const float * column_weight_lanes[4];  // compute_column_weight_lanes of column_taps[k]
+    const float * column_weight_lanes[4];
     UpsampleTaps row_taps[4];
     const uint8_t * layer_tensors[3];
-    const float * score1_selu;    // [10][32]: 8 channels tiled 4 times
-    const float * score_zero[3];  // score1 (8 x 4), score2 (4 x 8), score3 (4 x 8) as fp32
+    const float * score1_selu;
+    const float * score_zero[3];
     float * score_map;
     uint8_t * vtcm;
     int32_t * statistics;
 };
 
-// 32 bytes of each of four sources at bytes [32 j, 32 j + 32) of one vector.
 inline Vector<float> gather_four_pixels(const float * a, const float * b, const float * c, const float * d) {
     const Vector<float> v0 = vector::load_unaligned(a);
     const Vector<float> v1 = rotate_right_bytes(vector::load_unaligned(b), 96);
@@ -766,7 +702,6 @@ inline Vector<float> gather_four_pixels(const float * a, const float * b, const 
     return select(Mask::first_bytes(64), low, high);
 }
 
-// horizontal[k][r & 1] holds row r of part k upsampled horizontally: an output row's two source rows are adjacent.
 struct ThreadRows {
     uint8_t * rings;
     float * horizontal[4][2];
@@ -786,8 +721,6 @@ struct ScoreJob {
     int bands;
 };
 
-// A plane row: pixel x's word (the codes of 4 channels) at word 32 + x. The 32 pixels on either side, and the rows
-// outside the image, hold the zero points.
 struct PlaneRows {
     uint8_t * base;
     int row_bytes;
@@ -868,10 +801,8 @@ void score1_row(const ScoreJob * job, ThreadRows & thread, int y, uint8_t * plan
 
     for (int x = 0; x < W; x += 32) {
         const Vector<uint8_t> low = sixteen_pixels(x / 4);
-        // A compiler barrier: the two halves' chains interleaved would spill.
         asm volatile("" ::: "memory");
         const Vector<uint8_t> high = sixteen_pixels(x / 4 + 4);
-        // 8 bytes per pixel: the even words (channels 0 .. 3) to plane 0, the odd ones (4 .. 7) to plane 1
         const VectorPair<uint8_t> planes = deinterleave_chunks<4>(high, low);
         out0[x / 32] = planes.low();
         out1[x / 32] = planes.high();
@@ -1004,7 +935,6 @@ void score_band(void * context, int band, int thread) {
     const auto score2_row = [&](int y) { return level2_rows + static_cast<size_t>(ring(y)) * row_bytes; };
     const auto score3_row = [&](int y) { return level3_rows + static_cast<size_t>(ring(y)) * row_bytes; };
 
-    // The padding pixels once: the rows inside the image write only their pixels.
     for (int r = 0; r < 3; r++) {
         fill_pad_row(level1.row(r, 0), a.width, job->pads[0]);
         fill_pad_row(level1.row(r, 1), a.width, job->pads[1]);
@@ -1146,26 +1076,24 @@ runtime::Status run_score_head(runtime::Session & session, const ScoreHeadArgume
 }
 
 constexpr int kRadius = 2;
-constexpr float kSoftArgmaxScale = 14.426950408889634f;  // 1 / temperature (0.1) * log2 e
+constexpr float kSoftArgmaxScale = 14.426950408889634f;
 constexpr int kItemKeypoints = 8;
 
-// alignas(8): the workers load adjacent fields in pairs (memd).
 struct alignas(8) DetectionArguments {
-    const float * score_map;   // [height][width] (width a multiple of 32)
-    const float * nms_scores;  // the same values (e.g. a copy in VTCM), read by the NMS and the candidate scan
+    const float * score_map;
+    const float * nms_scores;
     int height;
     int width;
     float threshold;
     int max_keypoints;
-    float * maps[4];           // workspace: four [height][width] fp32 maps
-    float * candidate_scores;  // workspace: height * width / 4 entries each
+    float * maps[4];
+    float * candidate_scores;
     int32_t * candidate_positions;
-    float * sort_scores;  // workspace for the sort, the same sizes
+    float * sort_scores;
     int32_t * sort_positions;
-    // outputs
-    float * keypoints;   // [k][2] pixel coordinates (x, y)
-    float * normalized;  // [k][2] in [-1, 1]
-    float * scores;      // [k]: the score map's bilinear samples at the keypoints
+    float * keypoints;
+    float * normalized;
+    float * scores;
     int * keypoint_count;
     int32_t * statistics;
 };
@@ -1177,7 +1105,6 @@ inline Vector<float> next_lanes(Vector<float> current, Vector<float> next, int l
     return slide_down(next, current, 4 * lanes);
 }
 
-// The max pools pad with zeros: max_pool2d's -inf padding, as the scores and masks are >= 0.
 void horizontal_max_row(const float * input, float * output, int width) {
     const auto * row = vector::vectors(input);
     auto * out = vector::vectors(output);
@@ -1231,13 +1158,13 @@ void row_pass(void * context, int y, int) {
         case kHorizontalMax:
             horizontal_max_row(pass->horizontal_input + offset, a.maps[0] + offset, W);
             return;
-        case kInitialMask:  // max_mask = S == maxpool(S)
+        case kInitialMask:
             for (int v = 0; v < W / 32; v++) {
                 const Vector<float> m = vertical_max(a.maps[0], W, a.height, y, v);
                 mask[v] = select(reinterpret<int32_t>(scores[v]) == reinterpret<int32_t>(m), one, zero);
             }
             return;
-        case kSuppression:  // supp = maxpool(max_mask) > 0, S' = supp ? 0 : S
+        case kSuppression:
             for (int v = 0; v < W / 32; v++) {
                 const Vector<float> m = vertical_max(a.maps[0], W, a.height, y, v);
                 const Mask s = m > zero;
@@ -1245,7 +1172,7 @@ void row_pass(void * context, int y, int) {
                 suppressed[v] = select(s, zero, scores[v]);
             }
             return;
-        default:  // kMaskUpdate: max_mask |= (S' == maxpool(S')) & !supp
+        default:
             for (int v = 0; v < W / 32; v++) {
                 const Vector<float> m = vertical_max(a.maps[0], W, a.height, y, v);
                 const Mask is_new = reinterpret<int32_t>(suppressed[v]) == reinterpret<int32_t>(m);
@@ -1316,7 +1243,6 @@ struct RefinementJob {
     int count;
 };
 
-// grid_sample (align_corners True) of the score map at normalized (nx, ny).
 float bilinear_score(const DetectionArguments & a, float nx, float ny) {
     const float width_scale = static_cast<float>(a.width - 1);
     const float height_scale = static_cast<float>(a.height - 1);
@@ -1352,7 +1278,6 @@ float bilinear_score(const DetectionArguments & a, float nx, float ny) {
     return value;
 }
 
-// One fp32 operation per statement here and in bilinear_score: no FMA contraction, as in the reference.
 void refine_keypoints(void * context, int item, int) {
     const auto * job = static_cast<const RefinementJob *>(context);
     const DetectionArguments & a = *job->a;
@@ -1402,7 +1327,6 @@ void refine_keypoints(void * context, int item, int) {
         a.normalized[2 * k + 1] = ny;
         a.scores[k] = bilinear_score(a, nx, ny);
 
-        // the pixel coordinates from the normalized ones, as the reference (the round trip rounds)
         const float shifted_x = nx + 1.0f;
         const float scaled_x = width_scale * shifted_x;
         a.keypoints[2 * k] = scaled_x / 2.0f;
@@ -1477,17 +1401,10 @@ constexpr int kSamples = 16;
 constexpr int kPatchBytes = 9 * 128;
 constexpr int kSortRowsStride = kMaximumDescriptorHeight + 2;
 constexpr int kItemPatches = 4;
-constexpr int kItemSamples = 8;       // x 4 corners <= 32: one normalize_batch
-constexpr int kItemDescriptors = 32;  // <= 32: one normalize_batch
+constexpr int kItemSamples = 8;
+constexpr int kItemDescriptors = 32;
 constexpr int kPrefetchItems = 8;
 
-// - height: at most kMaximumDescriptorHeight.
-// - aggregations[k]: agg_{k+1}'s codes [height / f][width / f][32], f = 1, 2, 8, 32.
-// - column_taps / row_taps: [4], the upsampling taps of parts 1 .. 3 ([0] unused).
-// - workspace for up to `capacity` keypoints (a multiple of 64), each with room for 8 more rows: patches
-//   [capacity][1152], hidden [capacity][32], offsets [capacity][32] fp32, samples / features [16 capacity][128],
-//   descriptors_f32 [capacity][128].
-// alignas(8): the workers load adjacent fields in pairs (memd).
 struct alignas(8) DescriptorArguments {
     int32_t * statistics;
     int height;
@@ -1502,7 +1419,7 @@ struct alignas(8) DescriptorArguments {
     const uint8_t * features_weights;
     const uint8_t * features_aux;
     const uint8_t * aggregation_weights;
-    const float * keypoints;  // normalized [count][2]
+    const float * keypoints;
     int count;
     int capacity;
     uint8_t * patches;
@@ -1511,12 +1428,12 @@ struct alignas(8) DescriptorArguments {
     uint8_t * samples;
     uint8_t * features;
     float * descriptors_f32;
-    _Float16 * descriptors;           // output: [count][128], normalized
-    vector::Vector<float> * scratch;  // per thread kDescriptorScratchVectors
-    float * small_maps;               // workspace: [(h / 8)(w / 8) + (h / 32)(w / 32)][32] fp32
-    SamplePosition * positions;       // workspace: [16 capacity]
-    int * sample_order;               // workspace: [16 capacity]
-    int * row_counts;                 // workspace: [kSortSlices][kMaximumDescriptorHeight + 2]
+    _Float16 * descriptors;
+    vector::Vector<float> * scratch;
+    float * small_maps;
+    SamplePosition * positions;
+    int * sample_order;
+    int * row_counts;
 };
 
 inline Vector<int32_t> codes_as_words(const uint8_t * codes) {
@@ -1596,8 +1513,6 @@ inline void upsampled_block(const Map & map, const UpsampleTaps & row_taps, cons
     }
 }
 
-// The feature map's unnormalized values: out[4 (Columns i + j) + k] holds channels 32 k .. 32 k + 31 of pixel
-// (y + i, x + j), clamped into the map.
 template <int Rows, int Columns>
 inline void feature_block(const FeatureMaps & maps, int y, int x, Vector<float> * __restrict out) {
     int rows[Rows];
@@ -1617,8 +1532,6 @@ inline void feature_block(const FeatureMaps & maps, int y, int x, Vector<float> 
     upsampled_block<Rows, Columns>(maps.agg4, maps.row_taps[3], maps.column_taps[3], rows, columns, out + 3);
 }
 
-// The 2 x 2 corners from 3 x 3 sources: adjacent pixels' taps are equal or chained (compute_upsample_taps), so pixel
-// row 1 takes source rows 0, 1 or 1, 2 (columns likewise).
 template <class Map>
 inline void upsampled_corners(const Map & map, const UpsampleTaps & row_taps, const UpsampleTaps & column_taps,
                               const int rows[2], const int columns[2], Vector<float> * __restrict out) {
@@ -1661,7 +1574,6 @@ inline void upsampled_corners(const Map & map, const UpsampleTaps & row_taps, co
     }
 }
 
-// feature_block<2, 2>'s values, from shared sources.
 inline void corner_feature_vectors(const FeatureMaps & maps, int y, int x, Vector<float> * __restrict out) {
     const int rows[2] = {clamp_index(y, maps.height), clamp_index(y + 1, maps.height)};
     const int columns[2] = {clamp_index(x, maps.width), clamp_index(x + 1, maps.width)};
@@ -1675,7 +1587,6 @@ inline void corner_feature_vectors(const FeatureMaps & maps, int y, int x, Vecto
     for (int corner = 0; corner < 4; corner++) out[4 * corner] = agg1[corner];
 }
 
-// As device_model.lane_sum_of_squares: lane-wise in channel order, then the rotate-and-add tree; lane 0 is the sum.
 inline Vector<float> squares_tree(const Vector<float> v[4]) {
     Vector<float> lanes = v[0] * v[0] + v[1] * v[1];
     lanes = lanes + v[2] * v[2];
@@ -1683,14 +1594,13 @@ inline Vector<float> squares_tree(const Vector<float> v[4]) {
     return vector::sum_to_all_lanes(lanes);
 }
 
-// Normalizes `count` (<= 32) vectors of 128 lanes (vectors[4 i .. 4 i + 3]) in place, as device_model.normalized.
 void normalize_batch(Vector<float> * vectors, int count) {
     Vector<float> sums = Vector<float>::zero();
     for (int i = 0; i < count; i++) {
         const Vector<float> lanes = squares_tree(vectors + 4 * i);
         sums = slide_down(lanes, sums, 4);
     }
-    if (count < 32) sums = slide_down(Vector<float>::zero(), sums, 4 * (32 - count));  // lane i: vector i
+    if (count < 32) sums = slide_down(Vector<float>::zero(), sums, 4 * (32 - count));
 
     const Vector<float> reciprocal = vector::l2_normalization_scale(sums);
     alignas(128) float scales[32];
@@ -1758,7 +1668,6 @@ void patch_codes(void * context, int item, int thread) {
     for (int n = first; n < first + kItemPatches && n < a.count; n++) {
         const KeypointGeometry k =
             keypoint_pixels(a.keypoints, n, static_cast<float>(a.width - 1), static_cast<float>(a.height - 1));
-        // LightGlue's get_patches (patch size 3)
         int corner_x = static_cast<int>(static_cast<float>(static_cast<int>(k.x)) - 0.5f);
         int corner_y = static_cast<int>(static_cast<float>(static_cast<int>(k.y)) - 0.5f);
         corner_x = corner_x < 0 ? 0 : corner_x > a.width - 4 ? a.width - 4 : corner_x;
@@ -1787,8 +1696,6 @@ inline int sort_row(int y, int height) {
     return clamped + 1;
 }
 
-// As SDDH and grid_sample: the positions normalized and unnormalized again (the round trip rounds), one fp32
-// operation per statement (no FMA contraction).
 void plan_positions(void * context, int slice, int) {
     const auto * f = static_cast<const FeatureContext *>(context);
     const DescriptorArguments & a = *f->a;
@@ -1817,7 +1724,7 @@ void plan_positions(void * context, int slice, int) {
             const float ny = ratio_y - 1.0f;
 
             const float shifted_x = nx + 1.0f;
-            const float halved_x = shifted_x * 0.5f;  // exact: / 2
+            const float halved_x = shifted_x * 0.5f;
             const float ix = halved_x * width_scale;
             const float shifted_y = ny + 1.0f;
             const float halved_y = shifted_y * 0.5f;
@@ -1942,16 +1849,13 @@ void normalize_descriptors(void * context, int item, int thread) {
 
     for (int i = 0; i < count; i++) {
         _Float16 * out = a.descriptors + static_cast<size_t>(first + i) * 128;
-        for (int half = 0; half < 2; half++) {  // two fp32 vectors -> one fp16 vector in lane order
+        for (int half = 0; half < 2; half++) {
             const VectorPair<float> dealt = deinterleave(v[4 * i + 2 * half + 1], v[4 * i + 2 * half]);
             store_unaligned(out + 64 * half, to_float16_interleaved(dealt.low(), dealt.high()));
         }
     }
 }
 
-// A convolution call: the input map (`padding`: its padding pixel's codes, 3x3 only), the weight stream, the SELU
-// constants ([kSeluConstantCount][N], column order) with the codes' map of output_channels channels, or the fp32 rows
-// (row_stride floats, the first row_columns of them).
 struct ConvolutionArguments {
     const uint8_t * input;
     int height;
@@ -1987,7 +1891,6 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRo
     static int out_columns(const Arguments & a) { return a.row_columns; }
 };
 
-// SELU codes of a layer whose aux tensor holds its SELU constants, then (3x3) its padding pixel.
 template <class L>
 runtime::Status selu_codes(runtime::Session & session, const uint8_t * input, int height, int width,
                            const uint8_t * weights, const uint8_t * aux, uint8_t * output, int output_channels) {
@@ -2007,7 +1910,6 @@ runtime::Status selu_codes(runtime::Session & session, const uint8_t * input, in
     return convolution_int8::run_codes<L, convolution_int8::SeluCodes<L>>(session, a);
 }
 
-// fp32 rows (padding: the 3x3 padding pixel).
 template <class L>
 runtime::Status float_rows(runtime::Session & session, const uint8_t * input, int height, int width,
                            const uint8_t * weights, const uint8_t * padding, float * rows, int row_stride,
@@ -2110,13 +2012,12 @@ runtime::Status run_descriptors(runtime::Session & session, const DescriptorArgu
 struct Workspace {
     int height;
     int width;
-    // padded as Block1Conv1Arguments::image; the padding is zeroed once, at the allocation
     runtime::HeapArray<uint8_t> image;
     size_t image_row_bytes;
     runtime::HeapArray<uint8_t> block1_mid;
     runtime::HeapArray<uint8_t> x1;
     runtime::HeapArray<uint8_t> x1_pool;
-    runtime::HeapArray<uint8_t> block2_concatenated;  // [block2.mid | x1.pool]
+    runtime::HeapArray<uint8_t> block2_concatenated;
     runtime::HeapArray<uint8_t> x2;
     runtime::HeapArray<uint8_t> x2_pool;
     runtime::HeapArray<uint8_t> block3_mid;
@@ -2274,7 +2175,6 @@ runtime::Status allocate_keypoint_buffers(Workspace & workspace, int max_keypoin
     return {};
 }
 
-// A deformable layer: the 3x3 offsets (fp32 rows of 32) of its input, the sampled columns, then the 1x1 SELU layer.
 template <int kChannels, int kColumnStride, int kN>
 runtime::Status run_deformable(runtime::Session & session, const Workspace & workspace, const LayerWeights & model,
                                int offset_tensor, int layer_tensor, const uint8_t * input, int height, int width,
@@ -2313,7 +2213,6 @@ runtime::Status run_deformable(runtime::Session & session, const Workspace & wor
                                                       model.part<uint8_t>(layer_tensor + 1), output, kN);
 }
 
-// Score part k: the first 8 of 32 columns as fp32 rows of 8.
 template <int kRowBlocks>
 runtime::Status run_score_part(runtime::Session & session, const Workspace & workspace, const LayerWeights & model,
                                int k, int height, int width) {
@@ -2343,12 +2242,11 @@ void copy_image_rows(void * job_pointer, int thread) {
     }
 }
 
-// One call at a time: the calls share the session's state.
 struct CallGuard {
     std::atomic<int> in_use;
 };
 
-}  // namespace
+}
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const int height = arguments.height;
@@ -2593,4 +2491,4 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     return {};
 }
 
-}  // namespace benzene::models::aliked
+}

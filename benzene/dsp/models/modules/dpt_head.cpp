@@ -26,7 +26,6 @@ using vector::VectorPair;
 constexpr int kProjectChannels[4] = {256, 512, 1024, 1024};
 constexpr int kMaximumImageColumns = 4096;
 
-// The session's workspace (Session::state's key).
 struct SessionWorkspace {
     Workspace workspace;
 };
@@ -39,7 +38,6 @@ struct NormJob {
     int first_row;
 };
 
-// LayerNorm (tile/layer_norm.h) of a row of kWidth fp16 values, in f32.
 template <int kWidth>
 void normalize_token(void * context, int row, int) {
     const auto * job = static_cast<const NormJob *>(context);
@@ -57,14 +55,13 @@ struct ResampleJob {
     int output_rows;
     int output_columns;
     int channels;
-    const float * column_positions;  // final resampling: + position embedding (channels < 64 by column, >= 64 by row)
+    const float * column_positions;
     const float * row_positions;
-    bool accumulate;                 // + the destination's values (before the position embedding)
-    const int * column_sources;      // per output column x0, x1
-    const float * column_fractions;  // per output column lx
+    bool accumulate;
+    const int * column_sources;
+    const float * column_fractions;
 };
 
-// Bilinear, align_corners=True.
 void resample_row(void * context, int oy, int) {
     const auto * job = static_cast<const ResampleJob *>(context);
     const float fy = job->output_rows > 1 ? static_cast<float>(oy) * static_cast<float>(job->input_rows - 1) /
@@ -74,11 +71,10 @@ void resample_row(void * context, int oy, int) {
     const int y1 = y0 + 1 < job->input_rows ? y0 + 1 : y0;
     const float ly = fy - static_cast<float>(y0);
     const int vectors = job->channels / 64;
-    if (job->accumulate) {  // the row's destination, read back (pixels as the box's rows: a row passes 64 KB)
+    if (job->accumulate) {
         vector::prefetch_to_l2(job->destination + static_cast<size_t>(oy) * job->output_columns * job->channels,
                                static_cast<uint32_t>(job->channels) * 2, static_cast<uint32_t>(job->channels) * 2,
                                static_cast<uint32_t>(job->output_columns));
-        // the source rows by the hardware prefetcher (a thread's next prefetch cancels a running one)
     } else {
         vector::prefetch_to_l2(job->source + static_cast<size_t>(y0) * job->input_columns * job->channels,
                                static_cast<uint32_t>(job->input_columns) * job->channels * 2,
@@ -128,7 +124,6 @@ void resample_row(void * context, int oy, int) {
     }
 }
 
-// The output columns' sources and fractions once per call (as resample_row's rows).
 struct ColumnTable {
     int sources[2 * kMaximumImageColumns];
     float fractions[kMaximumImageColumns];
@@ -153,7 +148,6 @@ runtime::Status resample(runtime::Session & session, const _Float16 * source, in
     return runtime::parallel_for(session, runtime::kHvxThreads, output_rows, resample_row, &job);
 }
 
-// Convolution `which` of the head with shape S and writer W on `input` (pixels of S::kChannels channels).
 template <class S, class W>
 runtime::Status convolve(runtime::Session & session, const HeadWeights & head, int which, const _Float16 * input,
                          int rows, int columns, int output_rows, int output_columns,
@@ -165,7 +159,6 @@ runtime::Status convolve(runtime::Session & session, const HeadWeights & head, i
 template <int kTaps, int kRows, bool kReluInput = false>
 using Features = conv::Shape<kFeatures, kTaps, kTaps, 1, kFeatures, kRows, kReluInput, true>;
 
-// conv2(relu(conv1(relu(x)))) + relu(x) [+ skip] on a grid: DPT's inplace ReLU also rectifies the residual.
 runtime::Status residual_conv_unit(runtime::Session & session, const HeadWeights & head, int conv1, const _Float16 * x,
                                    int rows, int columns, const _Float16 * skip, _Float16 * temporary, _Float16 * out) {
     const runtime::Status first = convolve<Features<3, 4, true>, conv::ToRows<kFeatures, false, true>>(
@@ -228,10 +221,6 @@ runtime::Status allocate_workspace(Workspace * w, int patch_rows, int patch_colu
             for (int x = 0; x < patch_columns; x++) {
                 _Float16 * destination =
                     w->project_positions[k].get() + (static_cast<size_t>(y) * patch_columns + x) * C;
-                // explicit conversions: the toolchain's auto-vectorizer (Hexagon Tools 21.0.04, -mhvx-ieee-fp) lowers
-                // float
-                // -> _Float16 loops with vcvt's operands reversed, which swaps the 32-lane halves of every output
-                // vector
                 const float * column = columns + static_cast<size_t>(x) * C / 2;
                 const float * row = rows + static_cast<size_t>(y) * C / 2;
                 for (int c = 0; c < C / 2; c += 64) {
@@ -258,8 +247,6 @@ struct LastConvolutionJob {
     int pixels;
 };
 
-// Lane p of the result: the sum of v[p]'s lanes (v overwritten), halving the vectors by adding their interleaved
-// halves.
 template <int kBytes = 4, int kCount = 32>
 [[gnu::always_inline]] inline Vector<float> lane_sums(Vector<float> (&v)[32]) {
     if constexpr (kCount == 1) {
@@ -274,8 +261,6 @@ template <int kBytes = 4, int kCount = 32>
     }
 }
 
-// 32 pixels: per output channel the dot products of their hidden rows (lane p: pixel p), the activations, then
-// out[pixel][channel].
 void last_convolution(void * context, int item, int) {
     const auto * job = static_cast<const LastConvolutionJob *>(context);
     const Vector<float> log2e = Vector<float>::splat(1.4426950408889634f);
@@ -294,10 +279,10 @@ void last_convolution(void * context, int item, int) {
 #pragma clang loop unroll(full)
         for (int p = 0; p < 32; p++) products[p] = hidden[p < pixels ? p : 0] * weights;
         Vector<float> y = lane_sums(products) + job->bias[o];
-        if (o == job->channels - 1 || job->channels == 2) {  // confidence: 1 + exp; depth: exp
+        if (o == job->channels - 1 || job->channels == 2) {
             const Vector<float> e = vector::exp2(y * log2e);
             y = o == job->channels - 1 ? e + one : e;
-        } else {  // points: inv_log = sign(y) (exp |y| - 1)
+        } else {
             const Vector<float> e = vector::exp2((y & magnitude_mask) * log2e) - one;
             y = e | (y & sign_bit);
         }
@@ -305,7 +290,7 @@ void last_convolution(void * context, int item, int) {
     }
 
     float * out = job->out + static_cast<size_t>(first_pixel) * job->channels;
-    if (pixels == 32) {  // the channels interleaved per pixel
+    if (pixels == 32) {
         const VectorPair<float> low = vector::interleave(results[1], results[0]);
         if (job->channels == 2) {
             vector::store_unaligned(out, low.low());
@@ -328,7 +313,6 @@ void last_convolution(void * context, int item, int) {
     }
 }
 
-// The prediction heads' own buffer: output_conv2.0's output, the last convolution's input [pixels][32] (fp32).
 struct PredictionWorkspace {
     size_t pixels;
     runtime::HeapArray<float> hidden_rows;
@@ -343,7 +327,7 @@ runtime::Status allocate_prediction_workspace(PredictionWorkspace * w, size_t pi
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status load_head(const runtime::Session & session, const int32_t * references, HeadWeights * head) {
     for (int i = 0; i <= convolution::kCount; i++) {
@@ -380,7 +364,6 @@ const uint8_t * convolution_weights(const HeadWeights & head, int which) {
 
 namespace {
 
-// The projects of the trunk on kept rows of kWidth.
 template <int kWidth>
 runtime::Status project_tokens(runtime::Session & session, const HeadWeights & head, Workspace * w,
                                const _Float16 * const kept[kKeptOutputs], int first_token, const float * norm_gamma,
@@ -416,7 +399,7 @@ runtime::Status project_tokens(runtime::Session & session, const HeadWeights & h
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run_trunk(runtime::Session & session, const HeadWeights & head, Workspace * w,
                           const _Float16 * const kept[kKeptOutputs], int first_token, const float * norm_gamma,
@@ -558,4 +541,4 @@ runtime::Status run_prediction(runtime::Session & session, const HeadWeights & h
     return {};
 }
 
-}  // namespace benzene::models::dpt_head
+}

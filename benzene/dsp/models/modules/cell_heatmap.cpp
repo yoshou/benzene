@@ -15,8 +15,6 @@ using vector::Mask;
 using vector::Vector;
 using vector::VectorPair;
 
-// The softmax of the 65 logits of `count` (1 or 2) cells from `cell`: probabilities[2c], [2c + 1] = cell + c's 64
-// pixels.
 inline void softmax_cells(const CellHeatmapJob * job, int cell, int count, Vector<float> * probabilities) {
     const auto * logits = vector::vectors(job->logits + static_cast<size_t>(cell) * 96);
     const Mask dustbin_lane = Mask::first_bytes(4);
@@ -53,7 +51,6 @@ inline void softmax_cells(const CellHeatmapJob * job, int cell, int count, Vecto
     sum[1] = vector::sum_to_all_lanes(sum[1]);
     if (count < 2) sum[1] = Vector<float>::splat(1.0f);
 
-    // 1 / sum: vector::reciprocal's steps
 #pragma clang loop unroll(full)
     for (int c = 0; c < 2; c++) {
         denominator[c] = sum[c];
@@ -84,10 +81,8 @@ void write_heatmap_cell(const CellHeatmapJob * job, int cell_y, int cell_x, cons
     }
 }
 
-}  // namespace
+}
 
-// Four cells at a time where cell_x is a multiple of 4: row r of their blocks is one heatmap vector, lanes 8 (r % 4) ..
-// of the four cells' p[r / 4] (a 4 x 4 transpose of 8-lane groups).
 void softmax_cell_row(void * context, int cell_y, int) {
     const auto * job = static_cast<const CellHeatmapJob *>(context);
     int cell_x = 0;
@@ -116,4 +111,4 @@ void softmax_cell_row(void * context, int cell_y, int) {
     }
 }
 
-}  // namespace benzene::models
+}

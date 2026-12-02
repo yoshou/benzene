@@ -4,7 +4,6 @@
 
 namespace benzene::scalar {
 
-// One fp32 operation per statement (no fused multiply-add), rounded as in device_model.bilinear_taps.
 void bilinear_taps(int inputs, int outputs, BilinearTap * taps) {
     const float scale = static_cast<float>(inputs) / static_cast<float>(outputs);
 
@@ -22,4 +21,4 @@ void bilinear_taps(int inputs, int outputs, BilinearTap * taps) {
     }
 }
 
-}  // namespace benzene::scalar
+}

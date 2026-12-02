@@ -27,8 +27,6 @@ using Words = fp16::Words;
 constexpr int kHeadTiles = kHeadDimensions / 32;
 constexpr int kMaximumPasses = 16;
 
-// The calls' units (Session::state), pass by pass: pass p's units pass_first[p] .. pass_first[p + 1] - 1, each a query
-// block of a segment with more than p passes; per segment its passes.
 struct Units {
     int capacity;
     int segment_capacity;
@@ -38,27 +36,22 @@ struct Units {
     int pass_first[kMaximumPasses + 1];
 };
 
-// Unit u of a run is the pass's entry u % head_units (the units' entry pass_unit + u % head_units) of head `head` +
-// u / head_units: the pass's units of a group of heads.
 struct Arguments {
     const vision_transformer::Workspace * w;
     const Segments * segments;
     const Units * units;
     int layout_rows;
-    int blocks[2];       // per source its blocks (the V^T tiles' stride)
-    size_t block_bytes;  // a head's K (V^T) tiles of the workspace (source 0)
-    size_t part_bytes;   // those and the cache's (source 1)
-    int group;           // heads per segment of the stream
-    int group_index;     // head / group: the segment of the run's units
+    int blocks[2];
+    size_t block_bytes;
+    size_t part_bytes;
+    int group;
+    int group_index;
     int head;
     int head_units;
     int pass;
     int pass_unit;
 };
 
-// Per group of heads (a segment of the call's stream) per head its K tiles, then its V^T tiles, each the workspace's
-// (QKV wrote them: through L2) and then the cache's first cache_blocks blocks when a range reads them (V^T's then
-// cache_blocks apart).
 struct GroupTiles {
     const vision_transformer::Workspace * w;
     const Cache * cache;
@@ -106,14 +99,13 @@ struct GroupKeyValues : schedule::Stream {
 
 struct UnitOf {
     int head;
-    int index;  // in the units' arrays
+    int index;
 };
 
 inline UnitOf unit_of(const Arguments & a, int unit) {
     return {a.head + unit / a.head_units, a.pass_unit + unit % a.head_units};
 }
 
-// Query block `block`'s statistics (tile::attention::merge_weights), after the running outputs [layout rows][64].
 inline float * pass_statistics(const Arguments & a, int block) {
     return a.w->attention_state.get() + static_cast<size_t>(a.layout_rows) * kHeadDimensions +
            static_cast<size_t>(block) * 4 * 32;
@@ -122,7 +114,6 @@ inline float * pass_statistics(const Arguments & a, int block) {
 struct Queries : fp16::Buffer<kHeadTiles + 1> {};
 struct Outputs : fp16::Buffer<kHeadTiles> {};
 
-// Passes of kPassBlocks key blocks.
 template <int kPassBlocks>
 struct Layout {
     using Arguments = segment_attention::Arguments;
@@ -134,8 +125,6 @@ struct Layout {
 
     using KeyValues = GroupKeyValues;
 
-    // The parts of the unit's segment's ranges (their key blocks in order) within the pass's kPassBlocks, in the
-    // group's slot.
     static attention::KeyRuns runs(const Arguments & a, int unit, const uint8_t * slot) {
         const Segments & s = *a.segments;
         const UnitOf u = unit_of(a, unit);
@@ -148,8 +137,8 @@ struct Layout {
         attention::KeyRuns k;
         k.count = 0;
         k.scale = s.scales != nullptr ? s.scales[segment * kHeads + u.head] : 1.0f;
-        int first = 0;                 // the range's first block among the segment's keys
-#pragma clang loop vectorize(disable)  // on the driver
+        int first = 0;
+#pragma clang loop vectorize(disable)
         for (int r = 0; r < s.range_count[segment]; r++) {
             const KeyRange & range = s.ranges[s.range_first[segment] + r];
             const int blocks = (range.keys + 31) / 32;
@@ -184,7 +173,7 @@ struct LoadQueries {
     static void run(const Arguments & a, schedule::Unit unit, schedule::Out<Queries> out) {
         const UnitOf u = unit_of(a, unit.index);
         const size_t head_block = static_cast<size_t>(u.head) * (a.layout_rows / 32) + a.units->blocks[u.index];
-        if (a.segments->gates != nullptr) {  // the block's gates (WriteRows') into L2
+        if (a.segments->gates != nullptr) {
             vector::prefetch_to_l2(a.segments->gates + head_block * 32 * kHeadDimensions, 32 * kHeadDimensions * 4,
                                    32 * kHeadDimensions * 4, 1);
         }
@@ -195,8 +184,6 @@ struct LoadQueries {
     }
 };
 
-// The query block's rows of its segment (padding rows left out) at the head's columns, times their gates; a segment's
-// passes merged in f32 (tile::attention::merge_weights), the last written.
 struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -232,7 +219,6 @@ struct WriteRows {
     }
 };
 
-// Rings of kScoreRing units' scores and probabilities: deep enough for every worker to run a softmax.
 template <int kPassBlocks, int kScoreRing>
 using Schedule = schedule::Pipeline<
     Arguments,
@@ -243,13 +229,11 @@ using Schedule = schedule::Pipeline<
         schedule::Stage<attention::RunValues<Layout<kPassBlocks>>, schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<WriteRows, schedule::OnWorkers<2>>>>;
 
-// The schedule's buffers (their rings).
 constexpr size_t schedule_bytes(int pass_blocks, int ring) {
     return (3 * Queries::kCount + static_cast<size_t>(ring) * (2 * pass_blocks + 1) * 16 + 3 * Outputs::kCount) *
            sizeof(Vector<_Float16>);
 }
 
-// The units of the segments in passes of `pass_blocks` key blocks, pass by pass; false when out of memory.
 bool plan_units(Units * units, const Segments & s, int count, int passes, int pass_blocks) {
     if (units->capacity < count) {
         units->capacity = 0;
@@ -284,8 +268,6 @@ bool plan_units(Units * units, const Segments & s, int count, int passes, int pa
     return true;
 }
 
-// The heads of a call in groups of `group` heads (a segment each of the frame's stream), `resident` groups in VTCM at
-// once (two: the next group's tiles arrive while one runs); per group its heads' units pass by pass, a run each.
 template <int kPassBlocks, int kScoreRing>
 runtime::Status run_heads(runtime::Session & session, Arguments a, const Units & units, int passes, int group,
                           int resident, const Cache & cache, int cache_blocks) {
@@ -319,19 +301,15 @@ runtime::Status run_heads(runtime::Session & session, Arguments a, const Units &
     return {};
 }
 
-}  // namespace
+}
 
-// The plan of a call: of the schedules (pass blocks, ring) and head groups whose K and V^T fit in VTCM beside the
-// schedule (two groups resident when they fit, else one), the least estimated cost (as measured: about 1.5 us per unit
-// and pass beyond the keys' work, 20 us per run's fill and drain, the DMA not overlapped with a run at 32 bytes per
-// ns), then the deepest ring.
 runtime::Status attend(runtime::Session & session, vision_transformer::Workspace * w, int layout_rows,
                        const Segments & s, const Cache & cache) {
     Units * units = session.state<Units>();
     if (units == nullptr) return std::unexpected(runtime::Error::kNoMemory);
 
     int most_keys = 0;
-    int cache_blocks = 0;  // the cache's blocks the ranges read: its first ones
+    int cache_blocks = 0;
     int query_blocks = 0;
     for (int segment = 0; segment < s.count; segment++) {
         int keys = 0;
@@ -351,7 +329,7 @@ runtime::Status attend(runtime::Session & session, vision_transformer::Workspace
     }
     if (cache_blocks > cache.blocks) return std::unexpected(runtime::Error::kBadParameter);
 
-    constexpr int kChoices[6][2] = {{128, 6}, {128, 5}, {176, 6}, {176, 5}, {192, 5}, {224, 5}};  // pass blocks, ring
+    constexpr int kChoices[6][2] = {{128, 6}, {128, 5}, {176, 6}, {176, 5}, {192, 5}, {224, 5}};
     const int blocks = layout_rows / 32;
     const size_t head_bytes = static_cast<size_t>(2) * (blocks + cache_blocks) * kHeadTiles * fp16::kBytes;
     const int pushes = cache_blocks > 0 ? 4 : 2;
@@ -371,8 +349,8 @@ runtime::Status attend(runtime::Session & session, vision_transformer::Workspace
                 }
                 const int64_t runs = static_cast<int64_t>(kHeads / g) * choice_passes;
                 const int64_t exposed = static_cast<int64_t>(r == 1 ? kHeads : g) * head_bytes;
-                const int64_t cost = static_cast<int64_t>(choice_passes) * kHeads * query_blocks * 1500 + runs * 20000 +
-                                     exposed / 32;  // ns
+                const int64_t cost =
+                    static_cast<int64_t>(choice_passes) * kHeads * query_blocks * 1500 + runs * 20000 + exposed / 32;
                 if (chosen < 0 || cost < best || (cost == best && kChoices[choice][1] > kChoices[chosen][1])) {
                     chosen = choice;
                     group = g;
@@ -412,4 +390,4 @@ runtime::Status attend(runtime::Session & session, vision_transformer::Workspace
     }
 }
 
-}  // namespace benzene::models::segment_attention
+}

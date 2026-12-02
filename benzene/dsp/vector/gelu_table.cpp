@@ -6,14 +6,11 @@
 namespace benzene::vector {
 namespace {
 
-// vector/math.h's exp2_softmax, reciprocal, gelu_tanh and gelu_erf on one lane: the same f32 operations in
-// the same order, each rounded to nearest even on its own as on HVX (vector/vector.h); absolute, minus_absolute, the
-// sign test and the exponent add on the bits.
 namespace lane {
 
 consteval float exp2_softmax(float y) {
     y = y > -26.0f ? y : -26.0f;
-    const auto integer_part = static_cast<int32_t>(y);  // toward zero
+    const auto integer_part = static_cast<int32_t>(y);
     const float fraction = y - static_cast<float>(integer_part);
     float power = fraction * 0.039662234485149384f + 0.23124286532402039f;
     power = power * fraction + 0.6916316747665405f;
@@ -54,13 +51,12 @@ consteval float gelu_erf(float x) {
     return x * (__builtin_bit_cast(int32_t, x) < 0 ? half_q : one_minus_half_q);
 }
 
-}  // namespace lane
+}
 
 using GeluValues = std::array<_Float16, kGeluTableEntries>;
 
-// values[b]: the fp16 magnitude with bits b negated, to f32, the form's GELU, to fp16; 0 from 16 on.
 consteval GeluValues gelu_values(GeluForm form) {
-    constexpr int kFirstMagnitudeOf16 = 0x4C00;  // fp16 bits of 16.0
+    constexpr int kFirstMagnitudeOf16 = 0x4C00;
     GeluValues values{};
     for (int bits = 0; bits < kFirstMagnitudeOf16; bits++) {
         const auto x = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<uint16_t>(bits | 0x8000)));
@@ -72,7 +68,7 @@ consteval GeluValues gelu_values(GeluForm form) {
 alignas(128) constexpr GeluValues kErfValues = gelu_values(GeluForm::kErf);
 alignas(128) constexpr GeluValues kTanhValues = gelu_values(GeluForm::kTanh);
 
-}  // namespace
+}
 
 void place_gelu_table(void * destination, GeluForm form) {
     const Vector<_Float16> * values = vectors((form == GeluForm::kTanh ? kTanhValues : kErfValues).data());
@@ -80,4 +76,4 @@ void place_gelu_table(void * destination, GeluForm form) {
     for (int v = 0; v < kGeluTableVectors; v++) table[v] = values[v];
 }
 
-}  // namespace benzene::vector
+}

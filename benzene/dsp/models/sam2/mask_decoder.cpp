@@ -55,20 +55,18 @@ using protocol::sam2::kNoObjectScore;
 using protocol::sam2::kTokens;
 
 constexpr int kHeads = 8;
-constexpr int kInternal = 128;  // the cross-attentions' width (downsample rate 2)
+constexpr int kInternal = 128;
 constexpr int kMlpHidden = 2048;
-constexpr int kOutputTokens = 2 + kMaskTokens;  // obj_score_token, iou_token, the mask tokens
+constexpr int kOutputTokens = 2 + kMaskTokens;
 constexpr int kMaximumTokens = kOutputTokens + kMaximumPoints + 1;
-constexpr int kUpscaledGrid = 2 * kGrid;  // 128: output_upscaling.0
+constexpr int kUpscaledGrid = 2 * kGrid;
 constexpr int kLowResPixels = kLowRes * kLowRes;
-constexpr float kNormEpsilon = 1e-5f;    // nn.LayerNorm
-constexpr float kNorm2dEpsilon = 1e-6f;  // LayerNorm2d
+constexpr float kNormEpsilon = 1e-5f;
+constexpr float kNorm2dEpsilon = 1e-6f;
 constexpr int kRowsPerItem = 16;
 constexpr int kLayerReferences = protocol::blob_references(layer_part::kCount);
 constexpr int kDecoderReferences = protocol::blob_references(decoder_part::kCount);
 
-// F.interpolate(mask * 20 - 10, 256 x 256, bilinear, antialias) of the 0 / 1 mask: per axis 1024 -> 256 with the
-// antialiasing triangle of support 4 (PyTorch's _compute_weights_aa), rows first.
 struct AntialiasWeights {
     bool ready;
     int first[kLowRes];
@@ -78,14 +76,14 @@ struct AntialiasWeights {
 
 struct Workspace {
     AntialiasWeights antialias;
-    runtime::HeapArray<float> keys;              // the image tokens [kTokens][256] fp32
-    runtime::HeapArray<_Float16> keys16;         // the same in fp16
-    runtime::HeapArray<_Float16> keys_pe16;      // keys + key_pe in fp16
-    runtime::HeapArray<_Float16> image_queries;  // image-to-token Q^T: per head and query block 2 tiles
-    runtime::HeapArray<_Float16> normalized1;    // [128 * 128][64]
-    runtime::HeapArray<_Float16> upscaled;       // [256 * 256][32]: the masks' features
-    runtime::HeapArray<float> dense;             // the dense prompt embedding [kTokens][256] (a mask prompt's)
-    runtime::HeapArray<float> mask_scratch;      // the mask prompt's convolutions
+    runtime::HeapArray<float> keys;
+    runtime::HeapArray<_Float16> keys16;
+    runtime::HeapArray<_Float16> keys_pe16;
+    runtime::HeapArray<_Float16> image_queries;
+    runtime::HeapArray<_Float16> normalized1;
+    runtime::HeapArray<_Float16> upscaled;
+    runtime::HeapArray<float> dense;
+    runtime::HeapArray<float> mask_scratch;
 };
 
 runtime::Status allocate_workspace(Workspace * w) {
@@ -106,9 +104,6 @@ runtime::Status allocate_workspace(Workspace * w) {
     return {};
 }
 
-// ---- the output tokens: rows of fp32 values on HVX
-
-// y[r] (+)= x[r] W + b for the rows: W fp32 [in][out] followed by b [out], out a multiple of 32; ReLU optional.
 struct MatrixJob {
     const float * x;
     int x_stride;
@@ -128,7 +123,7 @@ void multiply_rows(void * context, int item, int) {
     const int column = item % groups * 32;
     const float * x = job->x + static_cast<size_t>(row) * job->x_stride;
     const float * weights = job->matrix + column;
-    if (item + runtime::kHvxThreads < groups) {  // the first row's: the thread's likely next column strip into L2
+    if (item + runtime::kHvxThreads < groups) {
         const int next = (item + runtime::kHvxThreads) * 32;
         vector::prefetch_to_l2(job->matrix + next, 128, static_cast<uint32_t>(job->out) * 4,
                                static_cast<uint32_t>(job->in + 1));
@@ -146,7 +141,6 @@ runtime::Status multiply(runtime::Session & session, MatrixJob job, int rows) {
     return runtime::parallel_for(session, runtime::kHvxThreads, rows * (job.out / 32), multiply_rows, &job);
 }
 
-// A Linear on rows of 256 values into rows of `out` values.
 MatrixJob linear(const float * x, int in, const float * matrix, int out, float * y, bool accumulate = false,
                  bool relu = false) {
     return {x, in, matrix, in, out, y, out, accumulate, relu};
@@ -156,9 +150,6 @@ void add_rows(const float * a, const float * b, float * out, int rows) {
     for (int i = 0; i < rows * kHidden; i++) out[i] = a[i] + b[i];
 }
 
-// fp32 -> fp16 (values a multiple of 64, 128-byte aligned rows). Written with explicit conversions: the toolchain's
-// auto-vectorizer (Hexagon Tools 21.0.04, -mhvx-ieee-fp) lowers float -> _Float16 loops with vcvt's operands reversed,
-// which swaps the 32-lane halves of every output vector.
 void to_f16_rows(const float * x, _Float16 * out, int values) {
     const Vector<float> * in = vector::vectors(x);
     Vector<_Float16> * rows = vector::vectors(out);
@@ -169,8 +160,6 @@ void to_f32_rows(const _Float16 * x, float * out, int values) {
     for (int i = 0; i < values; i++) out[i] = static_cast<float>(x[i]);
 }
 
-// The point's random-Fourier position encoding (PositionEmbeddingRandom.forward_with_coords): (x, y) + 0.5 over the
-// image size, 2 c - 1, times the gaussian matrix [2][128], 2 pi, then sin | cos.
 void point_encoding(float x, float y, const float * gaussian, float * out) {
     const float cx = 2.0f * ((x + 0.5f) / static_cast<float>(kImageSize)) - 1.0f;
     const float cy = 2.0f * ((y + 0.5f) / static_cast<float>(kImageSize)) - 1.0f;
@@ -182,9 +171,6 @@ void point_encoding(float x, float y, const float * gaussian, float * out) {
     }
 }
 
-// The decoder's tokens: the output tokens, the sparse prompt (each point's encoding + its label's embedding; label -1
-// the not-a-point embedding), with no point a padding point, then the prompt encoder's padding point. Returns the
-// token count.
 int make_tokens(const LayerWeights & decoder, const float * points, const int32_t * labels, int count, float * tokens) {
     memcpy(tokens, decoder.part<float>(decoder_part::kTokens), sizeof(float) * kOutputTokens * kHidden);
     const float * not_a_point = decoder.part<float>(decoder_part::kNotAPoint);
@@ -204,9 +190,6 @@ int make_tokens(const LayerWeights & decoder, const float * points, const int32_
     return token;
 }
 
-// ---- the mask prompt (fp32): SAM2Base.mask_downsample and the prompt encoder's mask_downscaling
-
-// LayerNorm2d (tile/layer_norm.h) then GELU (vector::gelu_erf) of 32 pixels' channel vectors.
 template <int kChannels>
 void normalize_and_activate(Vector<float> (&x)[kChannels], const float * norm) {
     tile::layer_norm_lanes(x, norm, norm + kChannels, kNorm2dEpsilon);
@@ -214,11 +197,11 @@ void normalize_and_activate(Vector<float> (&x)[kChannels], const float * norm) {
 }
 
 struct MaskPromptJob {
-    const uint8_t * mask;  // [1024][1024]
+    const uint8_t * mask;
     const LayerWeights * decoder;
-    float * downsampled;  // [256 * 256]: mask_downsample
-    float * scaled1;      // [4][128 * 128]: a plane per channel
-    float * scaled2;      // [64 * 64][16]
+    float * downsampled;
+    float * scaled1;
+    float * scaled2;
 };
 
 void downsample_mask(void * context, int y, int) {
@@ -234,8 +217,6 @@ void downsample_mask(void * context, int y, int) {
     }
 }
 
-// The inputs of a 2x2 stride-2 convolution's 32 output pixels from column x on: of the input rows at `row` and
-// `stride` floats on, the even and the odd columns.
 void taps_2x2(const float * row, size_t stride, int x, Vector<float> (&taps)[4]) {
     for (int r = 0; r < 2; r++) {
         const float * at = row + r * stride + 2 * x;
@@ -245,7 +226,7 @@ void taps_2x2(const float * row, size_t stride, int x, Vector<float> (&taps)[4])
     }
 }
 
-void scale_mask1(void * context, int y, int) {  // conv 2x2 stride 2, 1 -> 4, LayerNorm2d, GELU
+void scale_mask1(void * context, int y, int) {
     const auto * job = static_cast<const MaskPromptJob *>(context);
     const float * w = job->decoder->part<float>(decoder_part::kMaskScaling1);
     const float * norm = job->decoder->part<float>(decoder_part::kMaskScaling1Norm);
@@ -264,7 +245,7 @@ void scale_mask1(void * context, int y, int) {  // conv 2x2 stride 2, 1 -> 4, La
     }
 }
 
-void scale_mask2(void * context, int y, int) {  // conv 2x2 stride 2, 4 -> 16, LayerNorm2d, GELU
+void scale_mask2(void * context, int y, int) {
     const auto * job = static_cast<const MaskPromptJob *>(context);
     const float * w = job->decoder->part<float>(decoder_part::kMaskScaling2);
     const float * norm = job->decoder->part<float>(decoder_part::kMaskScaling2Norm);
@@ -283,7 +264,6 @@ void scale_mask2(void * context, int y, int) {  // conv 2x2 stride 2, 4 -> 16, L
         }
         normalize_and_activate(out, norm);
 
-        // rows of 16: four perfect shuffles of the vectors' halves take lane q of out[c] to value c of pixel q
         for (int stage = 0; stage < 4; stage++) {
             Vector<float> shuffled[16];
             for (int v = 0; v < 8; v++) {
@@ -300,7 +280,7 @@ void scale_mask2(void * context, int y, int) {  // conv 2x2 stride 2, 4 -> 16, L
 
 void antialias_weights(AntialiasWeights * a) {
     const float scale = static_cast<float>(kImageSize) / static_cast<float>(kLowRes);
-    const float support = scale;  // the bilinear filter's support 1, times the scale
+    const float support = scale;
     const float inverse = 1.0f / scale;
     for (int i = 0; i < kLowRes; i++) {
         const float center = scale * (static_cast<float>(i) + 0.5f);
@@ -325,8 +305,8 @@ void antialias_weights(AntialiasWeights * a) {
 struct AntialiasJob {
     const uint8_t * mask;
     const AntialiasWeights * weights;
-    float * rows;  // [1024][256]: the horizontal pass
-    float * out;   // [256][256]
+    float * rows;
+    float * out;
 };
 
 void antialias_rows(void * context, int y, int) {
@@ -353,9 +333,6 @@ void antialias_columns(void * context, int y, int) {
     }
 }
 
-// ---- the image tokens
-
-// keys = image + dense (dense: a mask prompt's rows, or one vector for every row), and their fp16 copies.
 struct SourceJob {
     const float * image;
     const float * dense;
@@ -387,24 +364,23 @@ void make_source(void * context, int item, int) {
     }
 }
 
-// mask[p] = upscaled[p] . hyper (32 values; fp32 accumulation), then kNoObjectScore without an object.
 struct MaskJob {
     const _Float16 * upscaled;
-    const float * hyper;  // [32]
+    const float * hyper;
     bool absent;
     float * out;
 };
 
 void make_mask(void * context, int item, int) {
     const auto * job = static_cast<const MaskJob *>(context);
-    if (item + runtime::kHvxThreads < kLowResPixels / 128) {  // the item the thread likely takes next into L2
+    if (item + runtime::kHvxThreads < kLowResPixels / 128) {
         vector::prefetch_to_l2(vector::vectors(job->upscaled) + static_cast<size_t>(item + runtime::kHvxThreads) * 64,
                                8192, 8192, 1);
     }
     const Vector<float> hyper = vector::load(job->hyper);
     const Mask last_lane = Mask::first_bytes(124);
     alignas(128) float values[32];
-    for (int group = item * 4; group < (item + 1) * 4; group++) {  // 32 pixels: 16 vectors of 2
+    for (int group = item * 4; group < (item + 1) * 4; group++) {
         if (job->absent) {
             for (int p = 0; p < 32; p++) job->out[group * 32 + p] = kNoObjectScore;
             continue;
@@ -412,7 +388,6 @@ void make_mask(void * context, int item, int) {
         Vector<float> sums = Vector<float>::zero();
         for (int v = 0; v < 16; v++) {
             const VectorPair<float> pixels = to_float32(vector::vectors(job->upscaled)[group * 16 + v]);
-            // pixel 2 v's sum, then 2 v + 1's, shift in at lane 31: after the 32 pixels lane p holds pixel p
             sums = select(last_lane, rotate_right_bytes(sums, 4), vector::sum_to_all_lanes(pixels.low() * hyper));
             sums = select(last_lane, rotate_right_bytes(sums, 4), vector::sum_to_all_lanes(pixels.high() * hyper));
         }
@@ -421,10 +396,6 @@ void make_mask(void * context, int item, int) {
     }
 }
 
-// ---- the image tokens' pipelines
-
-// The token-to-image attention's keys and values (8 heads of 16 dimensions, a tile of 32 with zeros) per head and key
-// block, then the image-to-token attention's (per head the tokens' one key block): regions of the decoder's frame.
 constexpr int kHeadDimensions = kInternal / kHeads;
 constexpr int kKeyBlocks = kTokens / 32;
 constexpr size_t kImageKeyTiles = static_cast<size_t>(kHeads) * kKeyBlocks;
@@ -435,11 +406,11 @@ struct TokenValues : schedule::Region<Vector<_Float16>, kHeads * kVectors> {};
 using DecoderFrame = schedule::Frame<ImageKeys, ImageValues, TokenKeys, TokenValues>;
 
 struct ImageArguments {
-    const _Float16 * keys_pe16;  // [kTokens][256]
+    const _Float16 * keys_pe16;
     const _Float16 * keys16;
-    const uint8_t * key_weights;    // keys_pe16 -> the token-to-image keys | (layers) the image-to-token queries
-    const uint8_t * value_weights;  // keys16 -> the token-to-image values
-    _Float16 * queries;             // per head and query block: its Q^T tile and the scores' output block
+    const uint8_t * key_weights;
+    const uint8_t * value_weights;
+    _Float16 * queries;
 };
 
 struct ImageInputA : fp16::Buffer<kHidden / 32> {};
@@ -469,7 +440,6 @@ struct GatherImage {
     }
 };
 
-// Of a tile with two heads' 16 columns each, head `which`'s columns as a tile of its own (the others zero).
 inline void head_columns(const Vector<_Float16> * tile, int which, Vector<_Float16> * out) {
     for (int line = 0; line < 16; line++) {
         const Vector<_Float16> values = which != 0 ? rotate_right_bytes(tile[line], 64) : tile[line];
@@ -477,7 +447,6 @@ inline void head_columns(const Vector<_Float16> * tile, int which, Vector<_Float
     }
 }
 
-// Of a tile's transpose (rows: two heads' 16 dimensions each), head `which`'s rows as a tile of its own.
 inline void head_rows(const Vector<_Float16> * transposed, int which, Vector<_Float16> * out) {
     for (int line = 0; line < 8; line++) {
         out[line] = transposed[8 * which + line];
@@ -531,17 +500,14 @@ using ImageSchedule = schedule::Pipeline<
             schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<ArrangeImage<kQueries>, schedule::OnWorkers<1>>>>;
 
-// ---- the output tokens' attentions: one head per unit, the queries from the tokens' fp16 rows, the keys in VTCM
-
 struct TokenArguments {
-    const _Float16 * queries;  // the tokens' rows of `width` values: per head kDimensions values
+    const _Float16 * queries;
     _Float16 * outputs;
     int count;
     int keys;
-    int key_blocks;  // per head, in the regions of the keys and values (TokenLayout)
+    int key_blocks;
 };
 
-// Of the tokens' rows (`width` apart), the kDimensions values of `head` as 32 rows of words (zero past them).
 template <int kDimensions, int kWidth>
 inline void token_rows(const _Float16 * values, int count, int head, Words (&rows)[32]) {
     const Mask kept = Mask::first_bytes(2 * kDimensions);
@@ -562,7 +528,6 @@ struct TokenBuffers {
     struct Outputs : fp16::Buffer<1> {};
 };
 
-// The keys and values in the frame's regions Keys and Values.
 template <int kDimensions, int kWidth, class Keys, class Values>
 struct TokenLayout : TokenBuffers<kDimensions, kWidth> {
     using Arguments = TokenArguments;
@@ -620,13 +585,11 @@ using TokenSchedule = schedule::Pipeline<
                                     schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<TokenOutputs<kDimensions, kWidth>, schedule::OnWorkers<2>>>>;
 
-// ---- the image-to-token attention (all heads per query block) with the output projection, the residual and norm4
-
 struct ImageToTokenArguments {
-    const _Float16 * queries;  // per head and query block: its Q^T tile and the scores' output block
+    const _Float16 * queries;
     int keys;
     const uint8_t * output_weights;
-    float * keys32;  // the image tokens fp32 [kTokens][256]: += the projection, then norm4 in place
+    float * keys32;
     _Float16 * keys16;
     _Float16 * keys_pe16;
     const float * positions;
@@ -694,7 +657,6 @@ struct HeadValues {
     }
 };
 
-// Two heads' O^T (16 dimensions each) as one 32-dimension tile, transposed into the projection's activations.
 struct HeadOutputsToTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -748,13 +710,10 @@ using ImageToTokenSchedule = schedule::Pipeline<
                                     schedule::OnDriver<2>, schedule::Ring<3>>,
                     schedule::Stage<AccumulateNorm4, schedule::OnWorkers<3>>>>;
 
-// ---- the upscaling: the transposed 2x2 convolutions as GEMMs whose 4 column groups are the 4 output pixels of a
-// token; the first with the feat_s1 residual, LayerNorm2d and GELU, the second with feat_s0 and GELU
-
 struct UpscalingArguments {
     const _Float16 * input;
     const uint8_t * weights;
-    const _Float16 * features;  // feat_s1 / feat_s0
+    const _Float16 * features;
     _Float16 * output;
     const float * gamma;
     const float * beta;
@@ -786,8 +745,6 @@ struct GatherUpscaling {
     }
 };
 
-// Token r of the kGridSide grid, tap t: output pixel (2 y + t / 2, 2 x + t % 2) of the doubled grid. Taps 0, 1 (and
-// 2, 3) of a token are adjacent pixels: with 32 channels, their values are one vector of the doubled grid's rows.
 template <int kChannels, int kGridSide, int kRowBlocks, bool kNormalized>
 struct WriteUpscaled {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -875,11 +832,10 @@ using UpscalingSchedule = schedule::Pipeline<
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<WriteUpscaled<kOutputChannels, kGridSide, kRowBlocks, kNormalized>, schedule::OnWorkers<1>>>>;
 
-// The output tokens' state through the layers (fp32 rows unless noted).
 struct Tokens {
     int count;
     alignas(128) float queries[kMaximumTokens * kHidden];
-    alignas(128) float pe[kMaximumTokens * kHidden];  // query_pe: the initial tokens
+    alignas(128) float pe[kMaximumTokens * kHidden];
     alignas(128) float sum[kMaximumTokens * kHidden];
     alignas(128) float q[kMaximumTokens * kHidden];
     alignas(128) float k[kMaximumTokens * kHidden];
@@ -892,17 +848,15 @@ struct Tokens {
     alignas(128) _Float16 o16[32 * kHidden];
 };
 
-// The decoder's pipelines in its frame (the attentions' keys and values); its row products on the session.
 struct DecoderRun {
     DecoderFrame & frame;
     runtime::Session & session;
     Workspace & w;
     Tokens & t;
-    const float * positions;  // the dense position encoding
+    const float * positions;
     int32_t * statistics;
 };
 
-// The output tokens' LayerNorm in place (a few rows: on this thread).
 void normalize_tokens(DecoderRun & run, const float * gamma, const float * beta) {
     Tokens & t = run.t;
     for (int r = 0; r < t.count; r++) {
@@ -914,7 +868,6 @@ void normalize_tokens(DecoderRun & run, const float * gamma, const float * beta)
     }
 }
 
-// The tokens' keys and values (fp16 rows of `kWidth`, kDimensions per head) as one key block per head in VTCM.
 template <int kDimensions, int kWidth>
 void token_keys(const DecoderRun & run, const _Float16 * keys, const _Float16 * values, int count) {
     Words rows[32];
@@ -937,7 +890,6 @@ void token_keys(const DecoderRun & run, const _Float16 * keys, const _Float16 * 
     }
 }
 
-// The token-to-image attention of `layer`'s (or the final) query / output matrices on the image keys / values.
 runtime::Status token_to_image(DecoderRun & run, const float * query, const float * output) {
     Tokens & t = run.t;
     add_rows(t.queries, t.pe, t.sum, t.count);
@@ -964,7 +916,6 @@ runtime::Status run_layer(DecoderRun & run, const LayerWeights & layer, bool fir
     const auto matrix = [&](int part) { return layer.part<float>(part); };
     runtime::StageTimer timer(run.statistics);
 
-    // self-attention of the output tokens: the first layer without positions and without a residual
     const float * qk_input = t.queries;
     if (!first) {
         add_rows(t.queries, t.pe, t.sum, t.count);
@@ -994,7 +945,6 @@ runtime::Status run_layer(DecoderRun & run, const LayerWeights & layer, bool fir
     normalize_tokens(run, matrix(layer_part::kNorm1Gamma), matrix(layer_part::kNorm1Beta));
     timer.lap(stat::kTokenMicroseconds);
 
-    // the image tokens' projections (both cross-attentions read keys + key_pe; the token-to-image values read keys)
     status = run_image_projections(run, layer.part<uint8_t>(layer_part::kImageKeyQuery),
                                    layer.part<uint8_t>(layer_part::kImageValue), true);
     if (!status) return status;
@@ -1013,7 +963,6 @@ runtime::Status run_layer(DecoderRun & run, const LayerWeights & layer, bool fir
     normalize_tokens(run, matrix(layer_part::kNorm3Gamma), matrix(layer_part::kNorm3Beta));
     timer.lap(stat::kTokenMicroseconds);
 
-    // image-to-token attention: the image queries attend to the output tokens; the keys' residual and norm4
     add_rows(t.queries, t.pe, t.sum, t.count);
     status = multiply(session, linear(t.sum, kHidden, matrix(layer_part::kTokenKey), kInternal, t.k), t.count);
     if (status) {
@@ -1039,8 +988,6 @@ runtime::Status run_layer(DecoderRun & run, const LayerWeights & layer, bool fir
     return status;
 }
 
-// An MLP head on one token: layers of fp32 matrices (outputs padded to 32), ReLU between; out: the last layer's
-// outputs (32 values at least).
 runtime::Status run_head(runtime::Session & session, const LayerWeights & heads, int first_part, const int * widths,
                          const float * token, float * out) {
     alignas(128) float hidden[2][kHidden];
@@ -1056,7 +1003,7 @@ runtime::Status run_head(runtime::Session & session, const LayerWeights & heads,
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderArguments & a) {
     runtime::StageTimer call_timer(a.statistics);
@@ -1118,9 +1065,8 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
         status = runtime::parallel_for(session, runtime::kHvxThreads, kLowRes, downsample_mask, &mask_job);
         if (status) status = runtime::parallel_for(session, runtime::kHvxThreads, kLowRes / 2, scale_mask1, &mask_job);
         if (status) status = runtime::parallel_for(session, runtime::kHvxThreads, kGrid, scale_mask2, &mask_job);
-        // the 1x1 16 -> 256: rows of 16 values (the scaled2 rows, read after the dense rows are written: a copy)
         if (status) {
-            float * scaled2 = w->mask_scratch.get();  // (the downsampled mask is no longer needed)
+            float * scaled2 = w->mask_scratch.get();
             memcpy(scaled2, w->dense.get(), sizeof(float) * kTokens * 16);
             status = multiply(
                 session,
@@ -1154,7 +1100,6 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
                      decoder->part<float>(decoder_part::kFinalNormBeta));
     final_timer.lap(stat::kTokenMicroseconds);
 
-    // the heads: IoU estimates and object score; the chosen mask token; its object pointer
     static constexpr int kHyperWidths[3] = {kHidden, kHidden, 32};
     static constexpr int kIouWidths[3] = {kHidden, kHidden, kMaskTokens};
     static constexpr int kScoreWidths[3] = {kHidden, kHidden, 1};
@@ -1166,9 +1111,9 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
     status = run_head(session, *heads, head_part::kIouHead, kIouWidths, t->queries + kHidden, iou);
     if (status) status = run_head(session, *heads, head_part::kScoreHead, kScoreWidths, t->queries, score);
     if (!status) return status;
-    for (int m = 0; m < kMaskTokens; m++) iou[m] = 1.0f / (1.0f + expf(-iou[m]));  // iou_prediction_use_sigmoid
+    for (int m = 0; m < kMaskTokens; m++) iou[m] = 1.0f / (1.0f + expf(-iou[m]));
     int chosen = 0;
-    if (!mask_prompt && a.multimask) {  // the best of the multimask outputs (the first of equal estimates)
+    if (!mask_prompt && a.multimask) {
         chosen = 1;
         for (int m = 2; m < kMaskTokens; m++) chosen = iou[m] > iou[chosen] ? m : chosen;
     }
@@ -1177,12 +1122,12 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
     if (!status) return status;
 
     float object_score = score[0];
-    if (mask_prompt) {  // the mask as the output: its logits, the object present when any pixel is set
+    if (mask_prompt) {
         bool appearing = false;
         for (size_t i = 0; i < static_cast<size_t>(kImageSize) * kImageSize && !appearing; i++) appearing = a.mask[i];
         object_score = appearing ? 10.0f : -10.0f;
         if (!w->antialias.ready) antialias_weights(&w->antialias);
-        AntialiasJob job{a.mask, &w->antialias, w->dense.get(), decoded->low_res.get()};  // (dense: 1024 x 256 floats)
+        AntialiasJob job{a.mask, &w->antialias, w->dense.get(), decoded->low_res.get()};
         status = runtime::parallel_for(session, runtime::kHvxThreads, kImageSize, antialias_rows, &job);
         if (status) status = runtime::parallel_for(session, runtime::kHvxThreads, kLowRes, antialias_columns, &job);
         if (!status) return status;
@@ -1190,7 +1135,7 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
     }
     final_timer.lap(stat::kHeadsMicroseconds);
 
-    if (!mask_prompt) {  // upscaling, the chosen mask
+    if (!mask_prompt) {
         UpscalingArguments up{w->keys16.get(),
                               decoder->part<uint8_t>(decoder_part::kUpscaling1),
                               features->feat_s1.get(),
@@ -1217,7 +1162,6 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
         final_timer.lap(stat::kHeadsMicroseconds);
     }
 
-    // the object pointer: the projection with the object present (score > 0), else no_obj_ptr
     const float * no_object = heads->part<float>(head_part::kNoObjectPointer);
     const bool present = object_score > 0.0f;
     for (int i = 0; i < kHidden; i++) a.obj_ptr[i] = present ? pointer[i] : no_object[i];
@@ -1231,4 +1175,4 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
     return {};
 }
 
-}  // namespace benzene::models::sam2
+}

@@ -36,12 +36,9 @@ namespace int8 = tile::int8;
 
 constexpr int kCompactWidth = 64;
 
-// The compact cells' descriptors (fp32 rows of 256) in VTCM: a frame's region.
 struct CellDescriptors : schedule::Region<float> {};
 constexpr int kBorder = 4;
 
-// A convolution call: the input map, the weight stream, the codes' maps (column block cb's channels at
-// maps[32 cb / map_stride] + (32 cb) % map_stride) or the fp32 rows.
 struct ConvolutionArguments {
     const uint8_t * input;
     int height;
@@ -85,9 +82,6 @@ runtime::Status float_rows(runtime::Session & session, const uint8_t * input, in
     return kernels::convolution_int8::run_rows<L>(session, a);
 }
 
-// The heads in one schedule: detector and descriptor A (3x3, 128 -> 512 channels) with detector B (1x1, A's 256
-// detector channels -> 96 fp32 logits). A's writer puts its detector codes straight into B's activation tiles and its
-// descriptor codes into the descriptor map.
 struct HeadArguments {
     const uint8_t * input;
     int height;
@@ -183,7 +177,6 @@ struct KeypointCells {
     float weights[4];
 };
 
-// The heatmap's row stride (VTCM) for images `width` pixels wide.
 inline int heatmap_stride(int width) {
     return (width + 31) / 32 * 32;
 }
@@ -196,9 +189,9 @@ struct Workspace {
     runtime::HeapArray<uint8_t> descriptor_map;
     runtime::HeapArray<float> logits;
     runtime::HeapArray<uint8_t> compact_rows;
-    runtime::HeapArray<int> cell_rows;  // cell -> compact row (-1: not sampled), all -1 between calls
+    runtime::HeapArray<int> cell_rows;
     runtime::HeapArray<int> row_cells;
-    runtime::HeapArray<float> candidate_rows;  // per thread a heatmap row's copy (CandidateJob::rows)
+    runtime::HeapArray<float> candidate_rows;
     runtime::GrowingArray<KeypointCells> keypoint_cells;
     runtime::HeapArray<float> candidate_scores[runtime::kHvxThreads];
     runtime::HeapArray<int> candidate_indices[runtime::kHvxThreads];
@@ -250,10 +243,6 @@ runtime::Status allocate_workspace(Workspace & workspace, int height, int width)
     return {};
 }
 
-// simple_nms, pool = the max over the 9 x 9 window (zeros beyond the map: every map is >= 0):
-//   kInitialMaxima  maxima = (scores == pool(scores))
-//   kSuppression    pooled = pool(maxima); suppressed = pooled > 0 ? 0 : scores
-//   kNewMaxima      maxima |= (suppressed == pool(suppressed)) & !(pooled > 0)
 enum NmsPass : int { kInitialMaxima, kSuppression, kNewMaxima };
 
 struct NmsJob {
@@ -264,18 +253,15 @@ struct NmsJob {
     float * maxima;
     float * suppressed;
     float * pooled;
-    float * rings[runtime::kHvxThreads];  // per thread: kRingRows rows of ring_stride(stride), a zero row, a spare row
+    float * rings[runtime::kHvxThreads];
 };
 
 constexpr int kRingRows = 10;
 
-// The ring's row stride in floats: rows 512 B apart would share VTCM banks.
 constexpr int ring_stride(int stride) {
     return stride + 32;
 }
 
-// out[x] = max(a[x - 4 .. x + 4]) of two rows (zeros beyond) = max(b3[x - 4], a[x + 4]), where b1*, b2*, b3* are the
-// forward maxima of 2, 4 and 8 lanes.
 [[gnu::always_inline]] inline void horizontal_pool_step(Vector<float> * __restrict out0,
                                                         Vector<float> * __restrict out1, Vector<float> a4[2],
                                                         Vector<float> a0[2], Vector<float> a1[2], Vector<float> a2[2],
@@ -454,7 +440,7 @@ struct CandidateJob {
     int stride;
     int border;
     float threshold;
-    float * rows[runtime::kHvxThreads];  // per thread: a row copy in cached memory (scalar loads from VTCM are slow)
+    float * rows[runtime::kHvxThreads];
     Workspace * workspace;
 };
 
@@ -549,7 +535,6 @@ struct DescriptorJob {
     int compact_cells;
 };
 
-// As sample_descriptors (s = 8, align_corners): grid = ((k - s / 2 + 0.5) / (dim * s - s / 2 - 0.5)) * 2 - 1.
 void locate_keypoint_cells(void * context, int item, int) {
     const auto * job = static_cast<const DescriptorJob *>(context);
     const int first = kLocateItemKeypoints * item;
@@ -647,12 +632,11 @@ void sample_descriptors(void * context, int item, int) {
     }
 }
 
-// One call at a time: the calls share the session's state.
 struct CallGuard {
     std::atomic<int> in_use;
 };
 
-}  // namespace
+}
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const int height = arguments.height;
@@ -894,4 +878,4 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     return {};
 }
 
-}  // namespace benzene::models::superpoint
+}

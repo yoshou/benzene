@@ -14,21 +14,6 @@
 #include "dsp/vector/transpose.h"
 #include "dsp/vector/vector.h"
 
-// 3x3 (pad 1) and 1x1 convolutions of uint8 NHWC maps on HMX. The workers write im2col activation tiles (64 rows x 32
-// depth positions of uint8 codes: byte (r / 4) * 128 + k * 4 + r % 4), HMX multiplies them by the layer's weight
-// stream (python/benzene/kernels/convolution_int8.py: per 32-column block its k tiles of 1 KB int8 and 1 KB zeros, its
-// 4 accumulator slice blocks, its output constants) and stores the int32 sums as 4 uint8 slices, which the layer's
-// writer requantizes. Two geometries:
-//   Flat    a unit is kRowBlocks tiles of 64 output pixels (pooling: of 16 pooled pixels, a tile's row quad being one
-//           pooled pixel's 2x2 block), each with its own k tiles
-//   Strips  3x3 with stride 1 on maps at least 64 pixels wide: a unit is kStripRows grid rows of a 64-pixel column
-//           segment; each input row's three column taps are written once, an output row's k tiles being those of its
-//           three input rows one after the other (pooling in the writer)
-//
-// The layer L gives: Arguments; kChannels (1: the 9 taps as one k tile, else a multiple of 32), kTaps (9 or 1),
-// kStride (1, or 2 without pooling), kColumns (a multiple of 32), kPool, kRowBlocks, kStripRows (0: tiles only);
-// stream(a) (the weight stream), input(a), height(a), width(a) (the input map), padding(a, g) (the padding pixel's
-// codes as a vector of channels 128 g .., or the zero point everywhere).
 namespace benzene::primitives::convolution_int8 {
 
 using tile::int8::codes_of_rows;
@@ -57,24 +42,20 @@ struct Shape {
     static constexpr int kKTiles = kChannels == 1 ? 1 : kTaps * kChannels / 32;
     static constexpr int kColumnBlocks = kColumns / 32;
     static constexpr size_t kColumnBlockBytes = static_cast<size_t>(kKTiles + 1) * kBytes;
-    static constexpr int kTilePixels = kPool ? 16 : 64;  // output pixels of a tile
+    static constexpr int kTilePixels = kPool ? 16 : 64;
     static_assert(kChannels == 1 ? kTaps == 9 : kChannels % 32 == 0);
     static_assert(!kPool || kStride == 1);
     static_assert(kStripRows == 0 ||
                   (kTaps == 9 && kStride == 1 && kPairChannels<kChannels> && kStripRows % (kPool ? 2 : 1) == 0));
 };
 
-// After every map: convolutions write whole output groups past a map's end, and vector reads run past it.
 constexpr size_t kSlack = 64 * 1024;
 
-// The row blocks of a unit: its activation tiles within a quarter of VTCM's working room.
 template <int kChannels, int kTaps>
 constexpr int kRowBlocks = kChannels * kTaps / 32 >= 144  ? 1
                            : kChannels * kTaps / 32 >= 64 ? 2
                                                           : 4;
 
-// 1x1 layers whose input comes into VTCM by DMA (StagedIm2col), a row block's pixels per slot of the thread's lane:
-// 256 channels or more (smaller row blocks go faster through L2, their transfers' fixed costs exceeding its misses).
 template <class L>
 inline constexpr bool kStaged =
     L::kTaps == 1 && L::kStride == 1 && !L::kPool && L::kChannels >= 256 && kPairChannels<L::kChannels>;
@@ -92,12 +73,11 @@ template <class L>
     return L::width(a) / L::kStride / (L::kPool ? 2 : 1);
 }
 
-// Flat: unit u's tiles are the row blocks u kRowBlocks + rb.
 template <class L>
 struct Flat {
     static constexpr bool kStrips = false;
     static constexpr int kOutputTiles = L::kRowBlocks;
-    static constexpr int kTileStride = L::kKTiles;  // activation tiles from one output tile's k tiles to the next's
+    static constexpr int kTileStride = L::kKTiles;
     struct Activations : tile::int8::Buffer<kOutputTiles * L::kKTiles> {};
     struct Sums : tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
 
@@ -105,7 +85,6 @@ struct Flat {
         const int pixels = output_height<L>(a) * output_width<L>(a);
         return (pixels + L::kTilePixels * L::kRowBlocks - 1) / (L::kTilePixels * L::kRowBlocks);
     }
-    // The tiles of unit `unit` that hold output pixels.
     static int output_tiles(const typename L::Arguments & a, int unit) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
         const int tiles = (pixels - unit * L::kRowBlocks * L::kTilePixels + L::kTilePixels - 1) / L::kTilePixels;
@@ -113,24 +92,20 @@ struct Flat {
     }
 };
 
-// A pixel of the convolution grid.
 struct GridPixel {
     int y;
     int x;
 };
 
-// Strips: unit u is grid rows [y, y + kStripRows) of column segment c, u = g segments + c,
-// y = g kStripRows; segment c starts at column 64 c (the last one at width - 64, overlapping its neighbour).
 template <class L>
 struct Strips {
     static constexpr bool kStrips = true;
     static constexpr int kOutputTiles = L::kStripRows;
-    static constexpr int kRowTiles = 3 * L::kChannels / 32;  // per input row
+    static constexpr int kRowTiles = 3 * L::kChannels / 32;
     static constexpr int kTileStride = kRowTiles;
     struct Activations : tile::int8::Buffer<(kOutputTiles + 2) * kRowTiles> {};
     struct Sums : tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
 
-    // 128-byte aligned rows at least 64 pixels wide, whole quads (and 2x2 blocks).
     static bool usable(const typename L::Arguments & a) {
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
         return L::width(a) >= 64 && L::width(a) % 4 == 0 && (!L::kPool || L::height(a) % 2 == 0) &&
@@ -140,7 +115,6 @@ struct Strips {
     static int units(const typename L::Arguments & a) {
         return (L::height(a) + kOutputTiles - 1) / kOutputTiles * segments(a);
     }
-    // The unit's first grid pixel.
     static GridPixel origin(const typename L::Arguments & a, int unit) {
         const int count = segments(a);
         GridPixel pixel{unit / count * kOutputTiles, unit % count * 64};
@@ -153,7 +127,6 @@ struct Strips {
     }
 };
 
-// The convolution grid pixel (y, x) of tile row `row` of row block `block` (false: past the map).
 template <class L>
 [[gnu::always_inline]] inline bool tile_pixel(const typename L::Arguments & a, int block, int row, int & y, int & x) {
     const int width = output_width<L>(a);
@@ -168,7 +141,6 @@ template <class L>
     return true;
 }
 
-// The input pixel of tap t of grid pixel (y, x) (nullptr: padding).
 template <class L>
 [[gnu::always_inline]] inline const uint8_t * tap_pixel(const typename L::Arguments & a, int y, int x, int tap) {
     int row = L::kStride * y;
@@ -181,12 +153,6 @@ template <class L>
     return L::input(a) + (static_cast<size_t>(row) * L::width(a) + column) * L::kChannels;
 }
 
-// 64 output pixels, 1 channel: the 9 taps of a pixel as the first bytes of its tile row. With tap t's 64 pixels (16
-// words, pixels 4 w .. 4 w + 3 in word w) as row bitrev4(t) of 16, four shuffle stages transpose the rows' first 64
-// bytes, leaving lines 2 i and 2 i + 1 as the two halves of one vector. A tap's 64 pixels are one load of the map at
-// the first pixel's tap (rows are contiguous, also for a tile ending a row and starting the next), its lanes past the
-// row ends (columns -1 and width) or in a row outside the map set to the padding; false when the load would leave the
-// map (the caller's buffer may have no slack) or the tile spans more than two rows.
 template <class L>
 inline bool single_channel_row(const typename L::Arguments & a, int block, Vector<uint8_t> * tile) {
     const int width = L::width(a);
@@ -195,7 +161,7 @@ inline bool single_channel_row(const typename L::Arguments & a, int block, Vecto
     const int first = block * 64;
     const int y = first / width;
     const int x = first % width;
-    const int n = width - x;  // the tile's pixels in row y, the rest (n < 64) in row y + 1
+    const int n = width - x;
     if (first + 64 > total || (n < 64 && width < 64)) return false;
     const Vector<uint8_t> padding = L::padding(a, 0);
     const auto lane = [](int i) { return vector::and_not(Mask::first_bytes_up_to_128(i + 1), Mask::first_bytes(i)); };
@@ -205,14 +171,14 @@ inline bool single_channel_row(const typename L::Arguments & a, int block, Vecto
     for (int t = 0; t < 16; t++) rows[t] = padding;
 #pragma clang loop unroll(full)
     for (int dy = 0; dy < 3; dy++) {
-        const int upper = y + dy - 1;  // the row of lanes [0, n)
+        const int upper = y + dy - 1;
         const bool upper_inside = upper >= 0 && upper < height;
         const bool lower_inside = n < 64 && upper + 1 < height;
         if (!upper_inside && !lower_inside) continue;
 #pragma clang loop unroll(full)
         for (int dx = 0; dx < 3; dx++) {
             const long start = static_cast<long>(upper) * width + x + dx - 1;
-            if (start < 0 || start + 256 > total) return false;  // an unaligned load reads up to 256 bytes from it
+            if (start < 0 || start + 256 > total) return false;
             Vector<uint8_t> taps = vector::load_unaligned<uint8_t>(L::input(a) + start);
             if (!upper_inside) taps = select(Mask::first_bytes(n), padding, taps);
             if (n < 64 && !lower_inside) taps = select(Mask::first_bytes(n), taps, padding);
@@ -256,16 +222,12 @@ inline bool single_channel_row(const typename L::Arguments & a, int block, Vecto
     return true;
 }
 
-// The channel pairs of two pixels s, s + 1 of a row: per 64 channels a vector whose halfword c holds channel c of
-// both (pixel s in the low byte). A tile line of 4 pixels is the words of the pairs of its first two pixels and of its
-// last two (for a 2x2 block: of its upper and its lower row).
 template <int kChannels>
 struct Pairs {
     static constexpr int kCount = kChannels / 64;
     Vector<uint8_t> v[kCount > 0 ? kCount : 1];
 };
 
-// Pixels s, s + 1 of a 128-byte aligned row (s even with 64 channels).
 template <int kChannels>
 [[gnu::always_inline]] inline Pairs<kChannels> load_pairs(const uint8_t * __restrict row, int s) {
     Pairs<kChannels> pairs;
@@ -284,7 +246,6 @@ template <int kChannels>
     return pairs;
 }
 
-// Pixels s + 1, s + 2 from the pairs of s, s + 1 and s + 2, s + 3.
 template <int kChannels>
 [[gnu::always_inline]] inline Pairs<kChannels> middle_pairs(const Pairs<kChannels> & first,
                                                             const Pairs<kChannels> & second) {
@@ -296,7 +257,6 @@ template <int kChannels>
     return pairs;
 }
 
-// The padding pixel twice.
 template <class L>
 [[gnu::always_inline]] inline Pairs<L::kChannels> padding_pairs(const typename L::Arguments & a) {
     Pairs<L::kChannels> pairs;
@@ -314,7 +274,6 @@ template <class L>
     return pairs;
 }
 
-// Line `quad` of the C / 32 tiles of one tap from the pairs of the line's first and last two pixels.
 template <int kChannels>
 [[gnu::always_inline]] inline void store_tap_lines(const Pairs<kChannels> & first, const Pairs<kChannels> & last,
                                                    Vector<uint8_t> * __restrict tap_tiles, int quad) {
@@ -326,7 +285,6 @@ template <int kChannels>
     }
 }
 
-// Lines [quad, quad + quads) of `taps` taps from padding only.
 template <int kChannels>
 inline void padding_lines(const Pairs<kChannels> & padding, Vector<uint8_t> * __restrict tiles, int taps, int quad,
                           int quads) {
@@ -338,8 +296,6 @@ inline void padding_lines(const Pairs<kChannels> & padding, Vector<uint8_t> * __
     }
 }
 
-// The three column taps of one input row (128-byte aligned, `width` pixels) for `quads` quads of grid pixels from
-// column x (even): lines from `quad` of the tap tiles from tap_tiles on.
 template <int kChannels>
 inline void row_taps(const uint8_t * __restrict row, int width, int x, int quads, const Pairs<kChannels> & padding,
                      Vector<uint8_t> * __restrict tap_tiles, int quad) {
@@ -365,19 +321,15 @@ inline void row_taps(const uint8_t * __restrict row, int width, int x, int quads
               s + 4 < width ? load_pairs<kChannels>(row, s + 4) : padding);
 }
 
-// 32 channels: 4 consecutive pixels are one vector; byte 32 r + k -> 4 k + r is two byte shuffles (each rotates the
-// byte index's 7 bits by one).
 [[gnu::always_inline]] inline Vector<uint8_t> line_of_pixels(Vector<uint8_t> pixels) {
     return interleave_halves(interleave_halves(pixels));
 }
 
-// The padding pixel 4 times (32 channels).
 [[gnu::always_inline]] inline Vector<uint8_t> padding_quad(Vector<uint8_t> padding) {
     const Vector<uint8_t> doubled = interleave_chunks<32>(padding, padding).low();
     return interleave_chunks<64>(doubled, doubled).low();
 }
 
-// The three column taps of one input row of 32 channels for `quads` quads of grid pixels from column x (stride 1).
 inline void row_taps32(const uint8_t * __restrict row, int width, int x, int quads, Vector<uint8_t> padding,
                        Vector<uint8_t> * __restrict tap_tiles, int quad) {
     Vector<uint8_t> previous = x >= 4 ? vector::load<uint8_t>(row + static_cast<size_t>(x - 4) * 32) : padding;
@@ -395,8 +347,6 @@ inline void row_taps32(const uint8_t * __restrict row, int width, int x, int qua
     quad_taps(quads - 1, s + 4 < width ? vector::load<uint8_t>(row + static_cast<size_t>(s + 4) * 32) : padding);
 }
 
-// Stride 2, 32 channels: output quad x reads input pixels 2 x - 1 .. 2 x + 7; the even and odd ones of the 8 from
-// 2 x by one deal.
 inline void row_taps32_stride2(const uint8_t * __restrict row, int x, int quads, Vector<uint8_t> padding,
                                Vector<uint8_t> * __restrict tap_tiles, int quad) {
     Vector<uint8_t> previous = x > 0 ? vector::load<uint8_t>(row + static_cast<size_t>(2 * x - 4) * 32) : padding;
@@ -411,16 +361,13 @@ inline void row_taps32_stride2(const uint8_t * __restrict row, int x, int quads,
     }
 }
 
-// Stride 2, 64 channels: the even and odd pixels of 2 x .. 2 x + 7 by 64-byte interleaves of the pixel pairs, their
-// channel pairs, and the odd ones shifted by one pixel for the left tap.
 inline void row_taps64_stride2(const uint8_t * __restrict row, int x, int quads, const Pairs<64> & padding,
                                Vector<uint8_t> * __restrict tap_tiles, int quad) {
     using P = Pairs<64>;
     constexpr size_t kTapVectors = 2 * kVectors;
-    const auto pixel_pairs = [&](size_t k) __attribute__((always_inline)) {  // pixels 2 k, 2 k + 1
-        return vector::load<uint8_t>(row + k * 128);
-    };
-    P odd = padding;  // pixels 2 x - 3, 2 x - 1
+    const auto pixel_pairs = [&](size_t k)
+                                 __attribute__((always_inline)) { return vector::load<uint8_t>(row + k * 128); };
+    P odd = padding;
     if (x > 0) {
         odd.v[0] = interleave_halves(interleave_chunks<64>(pixel_pairs(x - 1), pixel_pairs(x - 2)).high());
     }
@@ -429,10 +376,10 @@ inline void row_taps64_stride2(const uint8_t * __restrict row, int x, int quads,
         const VectorPair<uint8_t> first = interleave_chunks<64>(pixel_pairs(k + 1), pixel_pairs(k));
         const VectorPair<uint8_t> second = interleave_chunks<64>(pixel_pairs(k + 3), pixel_pairs(k + 2));
         P even0, even1, odd0, odd1;
-        even0.v[0] = interleave_halves(first.low());   // 2 x, 2 x + 2
-        even1.v[0] = interleave_halves(second.low());  // 2 x + 4, 2 x + 6
-        odd0.v[0] = interleave_halves(first.high());   // 2 x + 1, 2 x + 3
-        odd1.v[0] = interleave_halves(second.high());  // 2 x + 5, 2 x + 7
+        even0.v[0] = interleave_halves(first.low());
+        even1.v[0] = interleave_halves(second.low());
+        odd0.v[0] = interleave_halves(first.high());
+        odd1.v[0] = interleave_halves(second.high());
         store_tap_lines<64>(middle_pairs(odd, odd0), middle_pairs(odd0, odd1), tap_tiles, quad + i);
         store_tap_lines<64>(even0, even1, tap_tiles + kTapVectors, quad + i);
         store_tap_lines<64>(odd0, odd1, tap_tiles + 2 * kTapVectors, quad + i);
@@ -444,7 +391,6 @@ template <int kChannels, int kStride>
 inline constexpr bool kGridRows = kStride == 1 ? (kChannels == 32 || kPairChannels<kChannels>)
                                                : (kStride == 2 && (kChannels == 32 || kChannels == 64));
 
-// The im2col of the unit's tiles (geometry G).
 template <class L, class G>
 struct Im2col {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -461,7 +407,6 @@ struct Im2col {
         }
     }
 
-    // The unit's kStripRows + 2 input rows, each one's three column taps for the 16 quads of the segment.
     static void strip(const typename L::Arguments & a, int unit, Vector<uint8_t> * __restrict activations) {
         prefetch_strip(a, unit + runtime::kHvxThreads);
         const auto [y, x] = G::origin(a, unit);
@@ -480,7 +425,6 @@ struct Im2col {
         }
     }
 
-    // The input box of a strip unit (the one the thread likely takes next) into L2.
     static void prefetch_strip(const typename L::Arguments & a, int unit) {
         if (unit >= G::units(a)) return;
         const auto [y, x] = G::origin(a, unit);
@@ -490,7 +434,7 @@ struct Im2col {
         const int end_column = x + 66 < L::width(a) ? x + 66 : L::width(a);
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
         if (end_row <= first_row) return;
-        if (row_bytes > 0xFFFF) {  // beyond the box's 16-bit stride: the rows whole
+        if (row_bytes > 0xFFFF) {
             vector::prefetch_bytes(L::input(a) + static_cast<size_t>(first_row) * row_bytes,
                                    (end_row - first_row) * row_bytes);
             return;
@@ -533,9 +477,6 @@ struct Im2col {
         }
     }
 
-    // 128-byte aligned rows of whole vectors, quads (or 2x2 blocks) of output pixels within rows; or with stride 1 and
-    // channel pairs, rows of an even width (each row's quads from an even column, a quad across a row's end by
-    // border_quad).
     static bool rows_aligned(const typename L::Arguments & a) {
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
         const int columns = output_width<L>(a);
@@ -546,8 +487,6 @@ struct Im2col {
         return reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0 && row_bytes % 128 == 0 && quads;
     }
 
-    // 1x1 from VTCM: the unit's row blocks (those with pixels) streamed in by the thread's lane (its ring and slots),
-    // kSlots - 1 ahead of the one transformed.
     static void staged_row_blocks(const typename L::Arguments & a, int unit, Vector<uint8_t> * activations,
                                   runtime::DmaRing & lane_ring, uint8_t * slots) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
@@ -571,8 +510,6 @@ struct Im2col {
         }
     }
 
-    // 1x1: a line's 4 pixels are consecutive in memory (rows of any width), pixel s at source + (s - origin) C; a last
-    // quad of fewer pixels by border_quad.
     static void pointwise(const typename L::Arguments & a, int block, Vector<uint8_t> * __restrict tiles,
                           const uint8_t * __restrict source, int origin) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
@@ -596,8 +533,6 @@ struct Im2col {
         }
     }
 
-    // 3x3 (stride 1 or 2): per run of quads within one output row, per input row its three column taps (rows_aligned);
-    // a quad across a row's end by border_quad.
     static void grid_rows(const typename L::Arguments & a, int block, Vector<uint8_t> * __restrict tiles) {
         const int height = L::height(a);
         const int width = L::width(a);
@@ -625,7 +560,7 @@ struct Im2col {
             const int y = pixel / columns;
             const int x = pixel - y * columns;
             const int quads = (columns - x) / 4 < 16 - quad ? (columns - x) / 4 : 16 - quad;
-            if (quads == 0) {  // the quad across the row's end
+            if (quads == 0) {
                 border_quad(a, block, quad++, tiles);
                 continue;
             }
@@ -659,8 +594,6 @@ struct Im2col {
         }
     }
 
-    // 3x3 with 2x2 pooling: a quad is a pooled pixel's 2x2 block; per run of them within one pooled row the nine taps
-    // from the four input rows 2 Y - 1 .. 2 Y + 2 (kRows: each of them inside the map).
     template <bool kRows>
     static void block_taps(const uint8_t * const (&rows)[4], int width, int x, int quads, const Pairs & padding,
                            Vector<uint8_t> * __restrict tiles, int quad) {
@@ -735,8 +668,6 @@ struct Im2col {
         }
     }
 
-    // The input of a unit (the one the thread likely takes next) into L2: a 1x1 layer's pixels, else whole rows (one
-    // 2D l2fetch where its 16-bit fields allow).
     static void prefetch(const typename L::Arguments & a, int unit) {
         const int output_columns = output_width<L>(a);
         const int pixels = output_height<L>(a) * output_columns;
@@ -765,7 +696,6 @@ struct Im2col {
                                static_cast<uint32_t>(end_row - first_row));
     }
 
-    // Any layout of the 64 pixels: their taps byte by byte.
     static void single_channel_pixels(const typename L::Arguments & a, int block, Vector<uint8_t> * tile) {
         alignas(128) uint8_t bytes[2048] = {};
         const auto padding = static_cast<uint8_t>(vector::extract_word(L::padding(a, 0), 0) & 0xFF);
@@ -781,9 +711,6 @@ struct Im2col {
         for (int line = 0; line < 16; line++) tile[line] = vector::load<uint8_t>(bytes + 128 * line);
     }
 
-    // The quad's 4 pixels' channels of group g at tap pixels p[0 .. 3] (contiguous runs: p[1] = p[0] + C and p[3] =
-    // p[2] + C unless the stride is 2), as v[r] with pixel r's channels 128 g .. in its first bytes.
-    // kAligned: 128 channels or more in 128-byte aligned rows, every pixel at a vector boundary.
     template <bool kAligned>
     [[gnu::always_inline]] static void load_quad(const uint8_t * const (&p)[4], int g, Vector<uint8_t> (&v)[4]) {
         if constexpr (kAligned) {
@@ -812,8 +739,6 @@ struct Im2col {
         }
     }
 
-    // Per row quad and tap, the 4 pixels' channel groups of 128 interleaved into the lines of 4 k tiles; a quad away
-    // from the borders reads its pixels as runs from one address per tap.
     static void gather(const typename L::Arguments & a, int block, Vector<uint8_t> * tiles) {
         if constexpr (L::kChannels >= 128) {
             const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
@@ -844,7 +769,6 @@ struct Im2col {
                 }
                 continue;
             }
-            // the quad's first grid pixel and its input center
             int y = pixel / output_columns;
             int x = pixel % output_columns;
             if constexpr (L::kPool) {
@@ -864,7 +788,6 @@ struct Im2col {
             const uint8_t * center = L::input(a) + static_cast<size_t>(center_row) * row_bytes +
                                      static_cast<size_t>(center_column) * L::kChannels;
             if constexpr (L::kTaps == 9 && L::kStride == 1 && !L::kPool) {
-                // per row its pixels x - 1 .. x + 4 once, the three column taps' quads from them
 #pragma clang loop unroll(full)
                 for (int dy = 0; dy < 3; dy++) {
                     const uint8_t * left = center + (dy - 1) * static_cast<ptrdiff_t>(row_bytes) - L::kChannels;
@@ -880,7 +803,7 @@ struct Im2col {
                             for (int i = 0; i < 6; i++) {
                                 pixels[i] = vector::load_unaligned<uint8_t>(left + i * L::kChannels + 128 * g);
                             }
-                        } else {  // a load's first pixel in its low half (the next in its high one)
+                        } else {
 #pragma clang loop unroll(full)
                             for (int i = 0; i < 6; i += 2) {
                                 pixels[i] = vector::load_unaligned<uint8_t>(left + i * L::kChannels);
@@ -922,7 +845,6 @@ struct Im2col {
         }
     }
 
-    // A quad at a border: per pixel and tap its pixel or the padding.
     static void border_quad(const typename L::Arguments & a, int block, int quad, Vector<uint8_t> * tiles) {
         constexpr int kGroups = (L::kChannels / 32 + 3) / 4;
         Vector<uint8_t> padding[kGroups];
@@ -945,7 +867,6 @@ struct Im2col {
     }
 };
 
-// The im2col of a staged 1x1 layer's row blocks, their pixels by the thread's lane.
 template <class L, class G>
 struct StagedIm2col : Im2col<L, G> {
     static void run(const typename L::Arguments & a, schedule::Unit unit,
@@ -955,13 +876,11 @@ struct StagedIm2col : Im2col<L, G> {
     }
 };
 
-// The layer's weight stream as resident weights.
 template <class L>
 struct Weights : schedule::Weights<static_cast<size_t>(L::kColumnBlocks) * L::kColumnBlockBytes> {
     static const uint8_t * source(const typename L::Arguments & a) { return L::stream(a); }
 };
 
-// HMX: per output tile (with rows of the map) and column block the int32 sums as 4 uint8 slices.
 template <class L, class G>
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -992,8 +911,6 @@ struct Multiply {
     }
 };
 
-// The stream's uint8 output constants of a column block (m, then b: 4 vectors each with lane i of vector k for column
-// 8 k + i / 4) in column order.
 [[gnu::always_inline]] inline Vector<float> column_order(const float * line) {
     const Vector<float> * v = vector::vectors(line);
     return deinterleave(deinterleave(v[3], v[2]).low(), deinterleave(v[1], v[0]).low()).low();
@@ -1005,9 +922,6 @@ template <class S>
                                            static_cast<size_t>(S::kKTiles) * kBytes + 1024);
 }
 
-// Where the codes of 4 consecutive pixels go: kWhole, each group of up to 4 column blocks of a pixel one 128-byte
-// aligned run (1 or 2 column blocks: the whole pixel); kHalves, one column block of pixels 64 bytes apart (128-byte
-// aligned); else byte masks per pixel.
 enum class StoreLayout : uint8_t { kWhole, kHalves, kMasked };
 
 template <int kColumnBlocks>
@@ -1028,8 +942,6 @@ StoreLayout store_layout(uint8_t * const (&maps)[kColumnBlocks], int stride) {
     return StoreLayout::kWhole;
 }
 
-// The codes of 4 consecutive pixels per column block (4 x 32 bytes) into maps of `stride` channels: column block cb at
-// maps[cb] + pixel * stride.
 template <int kColumnBlocks, StoreLayout kLayout>
 [[gnu::always_inline]] inline void store_pixels(const Vector<uint8_t> (&codes)[kColumnBlocks], uint8_t * const * maps,
                                                 int stride, size_t pixel) {
@@ -1069,7 +981,6 @@ template <int kColumnBlocks, StoreLayout kLayout>
     }
 }
 
-// The first `count` (< 4) of those pixels, each by its own masked store.
 template <int kColumnBlocks>
 [[gnu::always_inline]] inline void store_first_pixels(const Vector<uint8_t> (&codes)[kColumnBlocks],
                                                       uint8_t * const * maps, int stride, size_t pixel, int count) {
@@ -1084,10 +995,6 @@ template <int kColumnBlocks>
     }
 }
 
-// Requantized codes into the layer's maps: R::codes(constants, rows) the f32 codes (before the truncation) of a column
-// block's 4 rows; L::maps(a, cb) and L::map_stride(a) where its channels go. A pooled pixel's codes are the largest of
-// its 2x2 block's, taken before the truncation (which keeps the order), or on the sums when R::codes increases with
-// them in every column.
 template <class L, class G, class R>
 struct WriteCodes {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -1121,11 +1028,8 @@ struct WriteCodes {
         }
     }
 
-    // Per step the codes of 4 output pixels in a row (step_codes(step, cb, codes): from the sums, kGroup column blocks
-    // from cb), two steps at a time.
     static constexpr int kGroup = kColumnBlocks < 4 ? kColumnBlocks : 4;
 
-    // The last step's first `last` pixels only (the output's end).
     template <StoreLayout kLayout, class StepCodes, class StepPixel>
     [[gnu::always_inline]] static void steps(int count, int last, StepCodes step_codes, StepPixel step_pixel,
                                              uint8_t * const (&maps)[kColumnBlocks], int stride) {
@@ -1160,7 +1064,6 @@ struct WriteCodes {
         }
     }
 
-    // The codes of 4 consecutive pixels (rows of one tile's quad) of a column block.
     [[gnu::always_inline]] static Vector<uint8_t> quad_codes(const Vector<uint8_t> * __restrict slices, int quad,
                                                              const Constants & constants) {
         Vector<float> rows[4];
@@ -1169,8 +1072,6 @@ struct WriteCodes {
         return codes_of_rows(rows);
     }
 
-    // The pooled codes of 4 pooled pixels of a column block, pixel j's block being rows (top[j], bottom[j]) of quads
-    // (top_quads[j], bottom_quads[j]) for columns (first[j], first[j] + 1) of their 4.
     template <bool kIncreasing>
     [[gnu::always_inline]] static Vector<uint8_t> pooled_codes(const Vector<uint8_t> * __restrict (&slices)[2],
                                                                const int (&quads)[2], const Constants & constants) {
@@ -1211,7 +1112,6 @@ struct WriteCodes {
             const int rows = G::output_tiles(a, unit);
             const int width = L::width(a);
             if constexpr (L::kPool) {
-                // step: row pair p, quads 2 k and 2 k + 1 -> pooled pixels x / 2 + 4 k ..
                 const auto step_codes = [&](int step, int first_cb,
                                             Vector<uint8_t>(&codes)[kGroup]) __attribute__((always_inline)) {
                     const int p = step / 8;
@@ -1262,7 +1162,6 @@ struct WriteCodes {
                     const int cb = first_cb + i;
                     const Vector<uint8_t> * __restrict slices = tile_sums + cb * kBlockSums;
                     if constexpr (L::kPool) {
-                        // the quads of the 4 pooled pixels are their 2x2 blocks: rows (0, 1) over (2, 3)
                         Vector<float> rows[4];
 #pragma clang loop unroll(full)
                         for (int j = 0; j < 4; j++) {
@@ -1292,7 +1191,6 @@ struct WriteCodes {
     }
 };
 
-// q = trunc(clamp(sum m + b, 0, 255.5)) with the stream's m and b (L::stream(a): the weight stream in DDR).
 template <class L>
 struct LinearCodes {
     struct Constants {
@@ -1318,7 +1216,6 @@ struct LinearCodes {
     }
 };
 
-// The same with the layer's own m and b (L::multipliers(a), L::biases(a): column order, kColumns each).
 template <class L>
 struct OverriddenCodes : LinearCodes<L> {
     static void prepare(const typename L::Arguments & a, int cb, typename LinearCodes<L>::Constants & c) {
@@ -1327,7 +1224,6 @@ struct OverriddenCodes : LinearCodes<L> {
     }
 };
 
-// vector::selu_requantize with the layer's constants (L::selu(a): [10][kColumns], column order).
 template <class L>
 struct SeluCodes {
     using Constants = vector::SeluConstants;
@@ -1340,11 +1236,9 @@ struct SeluCodes {
 #pragma clang loop unroll(full)
         for (int r = 0; r < 4; r++) rows[r] = vector::selu_requantize(rows[r], c);
     }
-    static bool increasing(const Constants &) { return false; }  // the exponent's polynomial need not be
+    static bool increasing(const Constants &) { return false; }
 };
 
-// fp32 rows sum * scale + bias (the stream's: 32 scales, then 32 biases per column block) into L::out(a) + pixel *
-// L::out_stride(a) (128-byte aligned rows), the first L::out_columns(a) columns (at most kColumns).
 template <class L, class G>
 struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -1370,10 +1264,9 @@ struct WriteRows {
         const int first = unit.index * L::kRowBlocks * 64;
         int steps = (pixels - first + 3) / 4;
         steps = steps > L::kRowBlocks * 16 ? L::kRowBlocks * 16 : steps;
-        // the last step's pixels: fewer than 4 at the end of the output, whose rows end the buffer
         const int left = pixels - first - 4 * (steps - 1);
         const int last_rows = left < 4 ? left : 4;
-        if (stride == 8 && columns == 8) {  // rows of 8: a quad's in one vector
+        if (stride == 8 && columns == 8) {
             for (int step = 0; step < steps; step++) {
                 Vector<float> rows[4];
                 quad_sums(sums.data + static_cast<size_t>(step / 16) * kColumnBlocks * 4 * kVectors, step % 16, rows);
@@ -1391,7 +1284,6 @@ struct WriteRows {
             }
             return;
         }
-        // kWhole: whole column blocks at vector boundaries, stored as whole vectors; the step's first `count` rows.
         const auto step_rows = [&]<bool kWhole>(int step, int count) __attribute__((always_inline)) {
             const Vector<uint8_t> * __restrict tile_sums =
                 sums.data + static_cast<size_t>(step / 16) * kColumnBlocks * 4 * kVectors;
@@ -1432,4 +1324,4 @@ struct WriteRows {
     }
 };
 
-}  // namespace benzene::primitives::convolution_int8
+}

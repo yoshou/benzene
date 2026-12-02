@@ -1,18 +1,3 @@
-// HorizonStream's aggregator on the DSP: the stream (KV caches, KDA states) and the frames calls.
-//
-// A frames call's rows: per frame its tokens in stream order (the residual stream x: the readout token, the patches,
-// the pose tokens of window slot 0 .. window - 1), and the attention layout (frame_rows per frame: the patch tokens
-// padded to their tiles, then the pose tokens), in which a block's queries, keys and values are tiles. The attention
-// of a block (the checkout's HorizonStreamAggregator):
-//   frame block   each frame's patch tokens among themselves; the pose tokens of window slot w over the patch tokens
-//                 of the slot's frame and themselves (first chunk: frame w of the chunk; later: the frame kWindow - 1 -
-//                 w frames back, from the frame block's KV cache, or the frame itself)
-//   global block  later frames: every token over the patch tokens of its window (the KV cache's frames, itself) and the
-//                 frame's pose tokens; the first chunk: frame f's patch tokens and the pose tokens of slots <= f over
-//                 the patch tokens of frames <= f and those pose tokens, the later slots' pose tokens over themselves
-//                 alone
-// each attention output times its headwise gate: sigmoid(gate_proj(mean of norm1's output)) over the attending tokens
-// (frame block: a frame's patch tokens, a slot's pose tokens; global block: a frame's tokens, the first chunk's all).
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -56,13 +41,9 @@ constexpr int kDinov2Special = protocol::horizonstream::kDinov2SpecialTokens;
 constexpr int kRopeAxes = 3;
 constexpr int kMaximumSegments = kMaximumFrames * (1 + kWindow);
 constexpr int kMaximumRanges = kMaximumSegments * (kKvCacheFrames + 3);
-constexpr int kGatePartTokens = 128;  // a gate's tokens in parts of at most this many, summed in parallel
+constexpr int kGatePartTokens = 128;
 constexpr int kVectors = kHidden / 32;
 
-// The head's 3D RoPE lanes on the DSP: per half (lanes 0..31, 32..63) and lane pair (i, i + 16) its axis (0 time, 1
-// row, 2 column, -1 none) and frequency index j: 1 / 100^(2 j / kRotated[axis]). The checkout rotates the halves
-// (i, i + n / 2) of each part of 21 / 21 / 22 dims (n = 20 / 20 / 22, a part's last dim unrotated for the 21's); the
-// export permutes the q / k dims to these pairs (python benzene.models.horizonstream.device_layout ROPE_PAIRS).
 struct LanePair {
     int8_t axis;
     int8_t index;
@@ -101,10 +82,6 @@ constexpr LanePair kLanePairs[2][16] = {{{0, 0},
                                          {-1, 0}}};
 constexpr int kRotated[kRopeAxes] = {20, 20, 22};
 
-// The 3D RoPE tables (vision_transformer::Rope axes 3), computed at compile time: per axis (time, row, column) and
-// position p 128 values, lane pair (i, i + 16) of a half by kLanePairs: for the axis's pairs cos and sin of the angle
-// p / 100^(2 j / kRotated[axis]) (f32), cos 1 and sin 0 for the others. Positions below kRopePositions: time positions
-// below 2 kTemporalPeriod, rows and columns + 2 at most 128 (rope_positions).
 constexpr int kRopePositions = 128;
 static_assert(2 * protocol::horizonstream::kTemporalPeriod <= kRopePositions);
 using RopeTable = std::array<float, kRopePositions * 128>;
@@ -141,33 +118,29 @@ consteval RopeTable rope_table(int axis) {
 
 alignas(128) constexpr RopeTable kRopeTables[kRopeAxes] = {rope_table(0), rope_table(1), rope_table(2)};
 
-// A frames call's buffers.
 struct Workspace {
     int frames;
     int tokens;
     int layout_rows;
-    // x, the attention's Q^T / K / V^T tiles and output rows (attention layout), the MLP's buffers
     vision_transformer::Workspace blocks;
-    runtime::HeapArray<int> layout_tokens;       // layout row -> token (-1: padding)
-    runtime::HeapArray<int> token_rows;          // token -> layout row
-    runtime::HeapArray<int16_t> rope_positions;  // [layout_rows][3]
+    runtime::HeapArray<int> layout_tokens;
+    runtime::HeapArray<int> token_rows;
+    runtime::HeapArray<int16_t> rope_positions;
     int segments;
     int segment_first[kMaximumSegments];
     int segment_tokens[kMaximumSegments];
     int range_first[kMaximumSegments];
     int range_counts[kMaximumSegments];
     segment_attention::KeyRange ranges[kMaximumRanges];
-    int gate_first[kMaximumSegments];  // the gate's tokens [first, + count) of x per segment
+    int gate_first[kMaximumSegments];
     int gate_count[kMaximumSegments];
-    // segment s's gate tokens in parts gate_part_first[s] .. gate_part_first[s + 1] - 1 of kGatePartTokens tokens
     int gate_part_first[kMaximumSegments + 1];
-    runtime::HeapArray<float> gate_sums;  // [parts][kHidden]: per part the sum of norm1's output over its tokens
-    runtime::HeapArray<float> gate_rows;  // per thread a token's norm1 output
+    runtime::HeapArray<float> gate_sums;
+    runtime::HeapArray<float> gate_rows;
     alignas(128) float gates[kMaximumSegments * kHeads];
-    runtime::HeapArray<float> readout_frame;  // [frames][kKeptWidth]: the readout token after frame | global block 23
+    runtime::HeapArray<float> readout_frame;
 };
 
-// The Workspace's heap block, destroyed with its arrays (the DSP process has no operator new / delete).
 struct WorkspaceDeleter {
     void operator()(Workspace * w) const {
         w->~Workspace();
@@ -198,8 +171,6 @@ runtime::Status allocate_workspace(Workspace * w, const State & state, int frame
     return {};
 }
 
-// The layout maps and every layout row's 3D RoPE positions (t, row, column) + 1 (0 for the readout and pose tokens and
-// the padding).
 void set_layout(Workspace * w, const State & state, int chunk_frame, int rope_start) {
     const int pose_row = state.patch_tiles * 32;
     for (int f = 0; f < w->frames; f++) {
@@ -224,8 +195,6 @@ void set_layout(Workspace * w, const State & state, int chunk_frame, int rope_st
     }
 }
 
-// --- segments of a block's attention
-
 void add_segment(Workspace * w, int first_token, int tokens, int gate_first, int gate_count) {
     const int s = w->segments++;
     w->segment_first[s] = first_token;
@@ -241,7 +210,6 @@ void add_range(Workspace * w, int source, int first_token, int keys) {
     w->ranges[w->range_first[s] + w->range_counts[s]++] = {source, first_token, keys};
 }
 
-// The KV cache slot's first key row of stream frame n.
 int cache_row(const State & state, int n) {
     return n % kKvCacheFrames * state.patch_tiles * 32;
 }
@@ -272,7 +240,7 @@ void plan_frame_segments(Workspace * w, const State & state, bool first_chunk) {
 void plan_global_segments(Workspace * w, const State & state, bool first_chunk) {
     w->segments = 0;
     const int pose_row = state.patch_tiles * 32;
-    if (!first_chunk) {  // one frame
+    if (!first_chunk) {
         add_segment(w, 0, state.frame_rows, 0, state.frame_tokens);
         for (int back = kKvCacheFrames; back >= 1; back--) {
             add_range(w, 1, cache_row(state, state.frames_seen - back), state.patch_tokens);
@@ -288,18 +256,15 @@ void plan_global_segments(Workspace * w, const State & state, bool first_chunk) 
     }
 }
 
-// --- the headwise gates
-
 struct GateJob {
     Workspace * workspace;
-    const float * gamma;  // norm1's (smoothed: the gate weights are times the smoothing vector)
+    const float * gamma;
     const float * beta;
-    const float * weights;  // [kHeads][kHidden]
+    const float * weights;
     const float * bias;
-    bool shared;  // one gate for all segments (the first chunk's global block): segment 0's
+    bool shared;
 };
 
-// The parts of the segments' gate tokens (segment 0's alone when shared).
 void plan_gate_parts(Workspace * w, bool shared) {
     w->gate_part_first[0] = 0;
     for (int segment = 0; segment < w->segments; segment++) {
@@ -308,7 +273,6 @@ void plan_gate_parts(Workspace * w, bool shared) {
     }
 }
 
-// A part's sum of norm1(x) over its tokens (LayerNorm as tile/layer_norm.h).
 void sum_gate_part(void * context, int part, int thread) {
     const auto * job = static_cast<const GateJob *>(context);
     Workspace * w = job->workspace;
@@ -331,8 +295,6 @@ void sum_gate_part(void * context, int part, int thread) {
     for (int c = 0; c < kVectors; c++) out[c] = sum[c];
 }
 
-// The segment's gate: its parts' sums in order, their mean, then sigmoid(weights . mean + bias) per head (every
-// segment's when shared).
 void finish_gate(void * context, int segment, int) {
     const auto * job = static_cast<const GateJob *>(context);
     Workspace * w = job->workspace;
@@ -357,8 +319,6 @@ void finish_gate(void * context, int segment, int) {
     }
 }
 
-// The first chunk's later window slots in the global block: their pose tokens attend to themselves alone, their output
-// is their values (times the gate).
 struct SelfJob {
     Workspace * workspace;
     const State * state;
@@ -374,7 +334,7 @@ void copy_value_rows(void * context, int item, int) {
     const int first_row = f * job->state->frame_rows + job->state->patch_tiles * 32 + slot * kPoseTokens;
     const int tile = first_row / 32;
     for (int h = 0; h < kHeads; h++) {
-        const float gate = w->gates[h];  // the shared gate
+        const float gate = w->gates[h];
         for (int dt = 0; dt < 2; dt++) {
             const _Float16 * values =
                 w->blocks.value_tiles.get() + ((static_cast<size_t>(h) * 2 + dt) * stride + tile) * fp16::kHalfwords;
@@ -389,12 +349,10 @@ void copy_value_rows(void * context, int item, int) {
     }
 }
 
-// --- the new frames' K / V into the KV caches
-
 struct CacheJob {
     const Workspace * workspace;
     const State * state;
-    int layer;  // the cache's: frame layers, then global layers
+    int layer;
 };
 
 void copy_to_cache(void * context, int item, int) {
@@ -407,13 +365,11 @@ void copy_to_cache(void * context, int item, int) {
                                       (state.frames_seen + f) % kKvCacheFrames * state.patch_tiles);
 }
 
-// --- the kept outputs
-
 struct KeepJob {
     const Workspace * workspace;
     State * state;
     int kept;
-    int half;  // 0: frame block, 1: global block
+    int half;
 };
 
 void keep_frame(void * context, int f, int) {
@@ -437,8 +393,6 @@ void keep_frame(void * context, int f, int) {
     memcpy(w->readout_frame.get() + static_cast<size_t>(f) * kKeptWidth + job->half * kHidden,
            w->blocks.x.get() + static_cast<size_t>(f * state.frame_tokens) * kHidden, kHidden * sizeof(float));
 }
-
-// --- a frame / global block
 
 runtime::Status run_block(runtime::Session & session, State & state, Workspace * w, const LayerWeights & layer,
                           bool global, bool first_chunk, int cache_layer, int32_t * statistics) {
@@ -494,8 +448,6 @@ runtime::Status run_block(runtime::Session & session, State & state, Workspace *
     return vision_transformer::run_mlp(session, &w->blocks, vision_transformer::mlp_weights(layer), 1e-5f, statistics);
 }
 
-// --- the DINOv2 blocks, one frame at a time, into x
-
 runtime::Status run_dinov2(runtime::Session & session, State & state, Workspace * w, const FramesArguments & a,
                            const LayerWeights & tail) {
     vision_transformer::Workspace & d = state.dinov2;
@@ -522,7 +474,6 @@ runtime::Status run_dinov2(runtime::Session & session, State & state, Workspace 
         status = vision_transformer::normalize_patch_tokens(session, &d, tail.part<float>(tail_part::kDinov2NormGamma),
                                                             tail.part<float>(tail_part::kDinov2NormBeta));
         if (!status) return status;
-        // the readout token, the patch tokens, the window slots' pose tokens (pose_token[0] for the frame's own slot)
         float * x = w->blocks.x.get() + static_cast<size_t>(f) * state.frame_tokens * kHidden;
         memcpy(x, tail.part<float>(tail_part::kReadoutToken), kHidden * sizeof(float));
         memcpy(x + kHidden, d.x.get() + static_cast<size_t>(kDinov2Special) * kHidden,
@@ -538,8 +489,6 @@ runtime::Status run_dinov2(runtime::Session & session, State & state, Workspace 
     return {};
 }
 
-// The positions of each axis the stream's frames may take (run_frames keeps rope_start + chunk_frame + frames below
-// them): time positions up to rope_start + chunk frame + 1 <= 2 kTemporalPeriod - 1; rows and columns + 1.
 int rope_positions(const State & state) {
     int positions = 2 * protocol::horizonstream::kTemporalPeriod;
     if (state.patch_rows + 2 > positions) positions = state.patch_rows + 2;
@@ -547,7 +496,7 @@ int rope_positions(const State & state) {
     return positions;
 }
 
-}  // namespace
+}
 
 runtime::Status begin_stream(runtime::Session & session, const StreamArguments & a) {
     State * state = session.state<State>();
@@ -686,4 +635,4 @@ runtime::Status run_frames(runtime::Session & session, const FramesArguments & a
     return {};
 }
 
-}  // namespace benzene::models::horizonstream
+}

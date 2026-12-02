@@ -9,7 +9,6 @@
 #include "dsp/tile/accumulator.h"
 #include "dsp/vector/vector.h"
 
-// Attention pipeline primitives (tile/attention.h): one head and one block of 32 queries per unit.
 namespace benzene::primitives::attention {
 
 namespace fp16 = tile::fp16;
@@ -21,8 +20,6 @@ using tile::attention::softmax;
 using tile::attention::softmax_runs;
 using vector::Vector;
 
-// The unit's keys within the run's resident K and V^T streams: `blocks` key blocks, the first `keys` keys valid, from
-// tile key_tile of the K stream and tile value_tile (d tile 0) of the V^T stream.
 struct KeyRange {
     int blocks;
     int keys;
@@ -30,10 +27,6 @@ struct KeyRange {
     size_t value_tile;
 };
 
-// One head and query block per unit against the run's resident K and V^T streams. The layout L of a call gives:
-//   Arguments; kDTiles; Queries (kDTiles + 1 tiles), Scores (the most key blocks), Probabilities (one more), Outputs
-//   (kDTiles tiles); KeyTiles, ValueTiles (Weights of the streams); keys(arguments, unit) -> KeyRange;
-//   value_stride(arguments): tiles from one d tile's V^T tiles to the next.
 template <class L>
 struct ResidentScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -47,8 +40,6 @@ struct ResidentScores {
     }
 };
 
-// The same with the K and V^T tiles in regions of the frame the run is in (L::KeyTiles, L::ValueTiles: regions of
-// Vector<_Float16>), which an earlier run in it wrote.
 template <class L>
 struct HeldScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -76,8 +67,6 @@ struct HeldValues {
     }
 };
 
-// The same with the unit's K and V^T tiles in its segment of a frame's stream (L::KeyValues): the K tiles from the
-// slot's start, the V^T tiles L::value_offset(arguments) vectors on.
 template <class L>
 struct StreamedScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -117,31 +106,23 @@ struct Softmax {
     }
 };
 
-// ---- units whose keys come in runs within the unit's segment of a frame's stream (L::KeyValues): per run its K tiles
-// (per key block kDTiles tiles), its V^T tiles (per d tile its key blocks, `stride` tiles from one d tile's to the
-// next) and its valid keys. The layout L gives, besides the Queries / Scores / Probabilities / Outputs buffers and
-// kDTiles: runs(arguments, unit, slot) -> KeyRuns within the segment's slot (nullptr: the runs' lengths only), which
-// the driver calls (scalar code only); statistics(arguments, unit): where the softmax puts the unit's offsets and sums
-// (2 vectors), or nullptr.
-
 struct KeyRun {
-    const Vector<_Float16> * key_tiles;    // the run's first key block
-    const Vector<_Float16> * value_tiles;  // d tile 0 of the run's first key block
+    const Vector<_Float16> * key_tiles;
+    const Vector<_Float16> * value_tiles;
     int stride;
     int blocks;
-    int keys;     // valid
-    bool causal;  // its last block the queries' own (ScoreRun)
+    int keys;
+    bool causal;
 };
 
 constexpr int kMaximumRuns = 16;
 
 struct KeyRuns {
     int count;
-    float scale;  // the output's factor
+    float scale;
     KeyRun runs[kMaximumRuns];
 };
 
-// HMX: the S^T tiles of every run's key blocks, in order.
 template <class L>
 struct RunScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -183,7 +164,6 @@ struct RunSoftmax {
     }
 };
 
-// HMX: per d tile every run's V^T tiles times its probabilities, accumulated, then stored with the output block.
 template <class L>
 struct RunValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -194,7 +174,7 @@ struct RunValues {
         const KeyRuns runs = L::runs(a, unit.index, key_values.data);
         tile::clear_fp16_accumulator();
         int blocks = 0;
-#pragma clang loop vectorize(disable)  // the driver executes no HVX
+#pragma clang loop vectorize(disable)
         for (int r = 0; r < runs.count; r++) blocks += runs.runs[r].blocks;
         for (int d = 0; d < L::kDTiles; d++) {
             int first = 0;
@@ -232,4 +212,4 @@ struct ResidentValues {
     }
 };
 
-}  // namespace benzene::primitives::attention
+}

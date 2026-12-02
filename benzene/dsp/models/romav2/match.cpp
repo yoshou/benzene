@@ -38,17 +38,15 @@ using vector::Vector;
 using vector::VectorPair;
 using vision_transformer::kNarrowWidth;
 
-constexpr float kMatcherEpsilon = 1e-6f;           // the ViT-B's LayerNorms
-constexpr int kMatchTiles = rv::kMatchWidth / 32;  // the match attention's d tiles
-constexpr int kPassBlocks = 16;                    // key blocks per pass of the match attention
-constexpr int kStatisticValues = 128;              // per query block: pass offsets, sums, running offsets, sums
-constexpr int kCoarseScale = 4;                    // the coarse warp's grid: 4 times the patch grid
+constexpr float kMatcherEpsilon = 1e-6f;
+constexpr int kMatchTiles = rv::kMatchWidth / 32;
+constexpr int kPassBlocks = 16;
+constexpr int kStatisticValues = 128;
+constexpr int kCoarseScale = 4;
 
 int round_up(int value, int multiple) {
     return (value + multiple - 1) / multiple * multiple;
 }
-
-// ---- buffers
 
 runtime::Status allocate_match(State * state, int patches) {
     if (state->match_patches == patches && state->hidden_rows) return {};
@@ -73,8 +71,6 @@ runtime::Status allocate_match(State * state, int patches) {
     return {};
 }
 
-// ---- the ViT-B's final norm into fp16 rows (the output projector's input)
-
 struct FinalNormJob {
     const float * x;
     const float * gamma;
@@ -93,21 +89,17 @@ void final_norm_row(void * context, int token, int) {
     for (int k = 0; k < kNarrowWidth / 64; k++) out[k] = to_float16(y[2 * k], y[2 * k + 1]);
 }
 
-// ---- the match attention's tiles: per 32-row block its rows (L2-normalized, times `factor`; or as they are) in fp16,
-// then as Q^T (per block its 32 d tiles, transposed), K (per block its 32 d tiles of row lines) or V^T (per d tile its
-// blocks, transposed)
-
 enum class TileKind { kQueries, kKeys, kValues };
 
 struct TileJob {
-    const float * rows;  // [count][kMatchWidth]
+    const float * rows;
     int count;
     bool normalize;
     float factor;
     TileKind kind;
-    int blocks;  // V^T: the key blocks
+    int blocks;
     _Float16 * tiles;
-    _Float16 * scratch;  // per thread 32 rows
+    _Float16 * scratch;
 };
 
 void block_tiles(void * context, int block, int thread) {
@@ -154,14 +146,11 @@ void block_tiles(void * context, int block, int thread) {
     }
 }
 
-// ---- the match attention: per pass of kPassBlocks key blocks (a segment of the frame's stream: its K tiles, then its
-// V^T tiles, kPassBlocks tiles apart per d tile) every query block's scores, softmax and values; passes merged in f32
-
 struct MatchAttentionArguments {
-    const _Float16 * queries;  // Q^T [query blocks][kMatchTiles]
-    float * state;             // running outputs [query rows][kMatchWidth], then per query block its statistics
-    float * outputs;           // the match embedding [query_count][kMatchWidth]
-    float score_scale;         // log2 e / temperature (the queries and keys are of unit length)
+    const _Float16 * queries;
+    float * state;
+    float * outputs;
+    float score_scale;
     int query_count;
     int query_blocks;
     int key_count;
@@ -170,8 +159,8 @@ struct MatchAttentionArguments {
 };
 
 struct MatchTiles {
-    const _Float16 * keys;    // K [key blocks][kMatchTiles]
-    const _Float16 * values;  // V^T [kMatchTiles][key blocks]
+    const _Float16 * keys;
+    const _Float16 * values;
     int key_blocks;
 };
 
@@ -249,11 +238,8 @@ struct MatchSoftmax {
     }
 };
 
-// Per thread: a d-tile pair's 32 rows of 64 halfwords.
 struct RowScratch : schedule::Scratch<Vector<_Float16>, 32> {};
 
-// The block's rows: one pass written as f32 rows, passes merged in f32 (tile::attention::merge_weights), the last
-// written.
 struct MatchRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -299,7 +285,6 @@ using MatchSchedule = schedule::Pipeline<
                     schedule::Stage<attention::StreamedValues<MatchLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<MatchRows, schedule::OnWorkers<2>>>>;
 
-// softmax_B(cos(m_A, m_B) / temperature) times B's Fourier embedding -> state->embedding.
 runtime::Status match_embedding(runtime::Session & session, State * state, int patches, const float * fourier,
                                 float temperature) {
     const int blocks = round_up(patches, 32) / 32;
@@ -337,14 +322,12 @@ runtime::Status match_embedding(runtime::Session & session, State * state, int p
     return {};
 }
 
-// ---- the DPT head's inputs: A's block 11 features, and its block 17 features + m_A + the match embedding
-
 struct DptTokensJob {
-    const _Float16 * features;  // slot 0's [patches][kFeatureWidth]
+    const _Float16 * features;
     const float * m_A;
     const float * embedding;
-    _Float16 * first;   // [patches][1024]
-    _Float16 * second;  // [patches][1024]
+    _Float16 * first;
+    _Float16 * second;
 };
 
 void dpt_tokens(void * context, int patch, int) {
@@ -361,13 +344,11 @@ void dpt_tokens(void * context, int patch, int) {
     }
 }
 
-// output_conv2.2 (32 -> kCoarseChannels, no activation) on 32 pixels: per channel the dot products of their rows (lane
-// p: pixel p).
 struct LastConvolutionJob {
-    const float * hidden_rows;  // [pixels][32]
-    const float * weights;      // [kCoarseChannels][32]
+    const float * hidden_rows;
+    const float * weights;
     const float * bias;
-    float * out;  // [pixels][kCoarseChannels]
+    float * out;
     int pixels;
 };
 
@@ -405,7 +386,7 @@ void last_convolution(void * context, int item, int) {
 }
 
 struct HalfRowsJob {
-    const float * rows;  // [count][kMatchWidth]
+    const float * rows;
     _Float16 * out;
 };
 
@@ -416,7 +397,7 @@ void half_row(void * context, int row, int) {
     for (int k = 0; k < rv::kMatchWidth / 64; k++) out[k] = to_float16(in[2 * k], in[2 * k + 1]);
 }
 
-}  // namespace
+}
 
 runtime::Status run_match(runtime::Session & session, const MatchArguments & a) {
     runtime::StageTimer call_timer(a.statistics);
@@ -481,7 +462,7 @@ runtime::Status run_match(runtime::Session & session, const MatchArguments & a) 
 
     const vision_transformer::Rope rope{2, state->positions.get(), {a.rope_table}};
     for (int block = 0; block < rv::kMatcherBlocks; block++) {
-        const bool within = block % 2 == 1;  // within each image, with RoPE; even blocks over both images
+        const bool within = block % 2 == 1;
         runtime::StageTimer timer(a.statistics);
         status = vision_transformer::qkv(session, blocks[block], &w, within ? w.frame_rows.get() : w.global_rows.get(),
                                          within ? w.frame_layout_rows : w.global_layout_rows, nullptr,
@@ -565,7 +546,7 @@ runtime::Status run_match(runtime::Session & session, const MatchArguments & a) 
                                       static_cast<size_t>(16) * patches * rv::kCoarseChannels * sizeof(float));
         if (!status) return status;
     }
-    if (a.matched != nullptr) {  // m_A, m_B as fp16 rows (the check's view of the matcher)
+    if (a.matched != nullptr) {
         HalfRowsJob job{state->matched.get(), a.matched};
         status = runtime::parallel_for(session, runtime::kHvxThreads, 2 * patches, half_row, &job);
         if (!status) return status;
@@ -574,4 +555,4 @@ runtime::Status run_match(runtime::Session & session, const MatchArguments & a) 
     return {};
 }
 
-}  // namespace benzene::models::romav2
+}

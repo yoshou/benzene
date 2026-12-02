@@ -1,18 +1,3 @@
-// benzene abot_recon: ABot-Recon over a stream of frames (python/benzene/models/abot_recon).
-//
-// Per frame the frame call (DINOv2 and the decoder), the camera head (the adjacent pose: every frame, in order) and
-// the point head (the local point map and its confidence). The trajectory composes the adjacent poses as the
-// checkout's AdjacentPoseHead does (fp32): frame f's camera-to-world pose is frame f - 1's times its adjacent pose,
-// frame 0's the identity.
-//
-// The DSP's address space holds every weight and the KV caches (the global blocks' 11 frames) at once: buffers of at
-// most kBufferBytes, each within a 256 MiB IOVA window.
-//
-// The bundle (python benzene.models.abot_recon.prepare_bundle): meta.txt "frames height width", images.f32 the frames'
-// model input planes [frames][3][height][width] (the checkout's preprocessing, before ImageNet normalization).
-// Outputs in out_dir: points.f32 [frames][height][width][3] (x z, y z, z), confidence.f32 [frames][height][width],
-// poses.f32 [frames][4][4] (camera-to-world), relative.f32 [frames][4][4] (the adjacent poses), times.txt per frame
-// "frame frame_ms camera_ms point_ms"; with --output decoder.f16 [frames][tokens][kOutputWidth] (the decoder's output).
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -36,8 +21,8 @@ namespace block_part = protocol::vision_transformer::block_part;
 namespace frame_stat = protocol::abot_recon::frame_stat;
 namespace head_stat = protocol::abot_recon::head_stat;
 
-constexpr int kBlocks = 24 + ar::kLayers;        // 24 DINOv2 blocks, then the decoder blocks
-constexpr uint64_t kBufferBytes = 248ull << 20;  // per rpcmem buffer: within one 256 MiB IOVA window
+constexpr int kBlocks = 24 + ar::kLayers;
+constexpr uint64_t kBufferBytes = 248ull << 20;
 constexpr int kMaximumRanges = 10;
 constexpr const char * kHeads[3] = {"abot_recon.point", "abot_recon.confidence", "abot_recon.camera"};
 
@@ -45,18 +30,16 @@ struct Weights {
     std::vector<WeightRange> ranges;
     int32_t blocks[kBlocks * ar::kBlockReferences];
     int32_t tail[ar::kTailReferences];
-    int32_t heads[3][ar::kHeadReferences];  // point, confidence, camera decoders
+    int32_t heads[3][ar::kHeadReferences];
     int32_t pose[ar::kCameraReferences];
 };
 
-// A layer blob's references {slot, offset in the slot's range, parts}.
 void set_references(const TensorRecord & record, int slot, const WeightRange & range, int32_t * reference) {
     reference[0] = slot;
     reference[1] = static_cast<int32_t>(record.offset - range.offset);
     for (uint32_t i = 0; i < record.part_count; i++) reference[2 + i] = static_cast<int32_t>(record.parts[i]);
 }
 
-// Every blob in ranges of at most kBufferBytes, in model file order (as export_hexmodel writes them).
 bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
     std::vector<const TensorRecord *> records;
     std::vector<int32_t *> references;
@@ -107,8 +90,6 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
     return true;
 }
 
-// The KV caches: kv_cache_bytes per global block, as many blocks per rpcmem buffer as kBufferBytes holds, mapped into
-// the slots after the weights'.
 struct KvCaches {
     uint64_t layer_bytes = 0;
     int per_buffer = 0;
@@ -169,7 +150,6 @@ bool read_bundle(const char * directory, Bundle * bundle) {
     return true;
 }
 
-// c = a b for 4 x 4 row-major matrices (fp32, the checkout's torch.matmul order of sums)
 void multiply(const float * a, const float * b, float * c) {
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
@@ -194,7 +174,7 @@ void print_head(const char * name, const int32_t * s, double call_microseconds) 
     printf(" prediction %.1f\n", s[head_stat::kPredictionMicroseconds] / 1e3);
 }
 
-}  // namespace
+}
 
 int run_abot_recon(int argc, char ** argv) {
     bool keep_output = false;
@@ -217,7 +197,6 @@ int run_abot_recon(int argc, char ** argv) {
     Weights w;
     if (!plan_weights(table, model, &w)) return 1;
 
-    // the weights read on threads while DINOv2's inputs are made, then mapped
     const double load_start = now_microseconds();
     std::vector<std::thread> loaders;
     std::vector<char> loaded(w.ranges.size());
@@ -315,4 +294,4 @@ int run_abot_recon(int argc, char ** argv) {
     return written ? 0 : 1;
 }
 
-}  // namespace benzene::host
+}

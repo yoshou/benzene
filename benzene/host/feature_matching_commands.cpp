@@ -158,7 +158,7 @@ struct Extractor {
     const char * name;
     const char * output_extension;
     protocol::lightglue::Model model;
-    const char * const * tensors;  // the model file's tensors in the protocol's reference order
+    const char * const * tensors;
     int tensor_count;
     int statistics;
     int keypoints_statistic;
@@ -168,7 +168,7 @@ struct Extractor {
     float adaptive_width_confidence;
     ExtractCall extract;
     PrintStatistics print;
-    bool writes_normalization;  // the image normalization (xfeat::stat) into <pair>.<output_extension>n<image>
+    bool writes_normalization;
 };
 
 const Extractor kSuperPoint{
@@ -224,9 +224,8 @@ const Extractor kAliked{
 
 constexpr int kModelSlot = 0;
 constexpr int kMaximumKeypoints = 1024;
-constexpr float kMatchThreshold = 0.1f;  // LightGlue's filter_threshold
+constexpr float kMatchThreshold = 0.1f;
 
-// rpcmem buffers of the calls: the image, per feature slot its keypoints, scores and descriptors, the matches.
 struct Buffers {
     uint8_t * image;
     float * keypoints[protocol::kFeatureSlots];
@@ -236,7 +235,6 @@ struct Buffers {
     float * match_scores;
 };
 
-// The extractor's call on one image into feature slot `slot`, its line and features file; the keypoint count, or -1.
 int extract(const Extractor & extractor, const std::vector<int32_t> & references, const Buffers & buffers,
             int maximum_keypoints, float threshold, const uint8_t * image, int height, int width, int slot, int pair,
             const char * directory) {
@@ -351,7 +349,7 @@ int run_feature_matcher(const Extractor & extractor, int argc, char ** argv) {
     return 0;
 }
 
-}  // namespace
+}
 
 int run_superpoint_lightglue(int argc, char ** argv) {
     return run_feature_matcher(kSuperPoint, argc, argv);
@@ -365,4 +363,4 @@ int run_aliked_lightglue(int argc, char ** argv) {
     return run_feature_matcher(kAliked, argc, argv);
 }
 
-}  // namespace benzene::host
+}

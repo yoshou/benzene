@@ -9,27 +9,17 @@
 #include "dsp/vector/math.h"
 #include "dsp/vector/vector.h"
 
-// Attention's transposed fp16 tiles: softmax(Q K^T / sqrt(d)) V of one head and one block of 32 queries, where the
-// queries are the columns of the HMX outputs so that an output block's per-column scale applies the per-query factors:
-//   scores    S^T = K Q^T       K tiles (per key block its d tiles) as activations, Q^T tiles as weights, stored with
-//                               scale log2(e) / sqrt(d)
-//   softmax   P^T = 2^(S^T - I) on HVX, I an integer above each query's maximum, l = sum P (f32)
-//   values    O^T = V^T P^T     V^T tiles (per d tile its key blocks) as activations, stored with scale 1 / l
-// Q^T: a query block's d tiles followed by the scores' output block; P^T: the key blocks followed by the values' output
-// block (each a weight stream column block).
 namespace benzene::tile::attention {
 
 using fp16::kVectors;
 using vector::Vector;
 using vector::VectorPair;
 
-// The scores' output block for heads of `dimensions` dimensions.
 [[gnu::always_inline]] inline void write_score_block(Vector<_Float16> * block, int dimensions) {
     fp16::write_output_block(
         block, Vector<float>::splat(1.4426950408889634f / __builtin_sqrtf(static_cast<float>(dimensions))));
 }
 
-// HMX: S^T tiles of `blocks` key blocks (keys: per block d_tiles tiles) against one query block.
 [[gnu::always_inline]] inline void multiply_keys(const Vector<_Float16> * keys, const Vector<_Float16> * queries,
                                                  int d_tiles, int blocks, Vector<_Float16> * out) {
     for (int block = 0; block < blocks; block++) {
@@ -38,7 +28,6 @@ using vector::VectorPair;
     }
 }
 
-// HMX: O^T tiles; values: per d tile its key blocks, `stride` vectors from one d tile's to the next.
 [[gnu::always_inline]] inline void multiply_values(const Vector<_Float16> * values, size_t stride,
                                                    const Vector<_Float16> * probabilities, int d_tiles, int blocks,
                                                    Vector<_Float16> * out) {
@@ -47,21 +36,10 @@ using vector::VectorPair;
     }
 }
 
-// P = 2^(x - I) of `tiles` tiles of 16 fp16 vectors (64 scores each) from `scores` into `probabilities` (may be the
-// same).
-// - low_clamp = I - 26 as fp16 (the clamp of x).
-// - exponent_bias = I - 12 (int16 lanes; both lanes of a query hold its I).
-// - sums: four f32 accumulators of the unrounded results over the lane pairs (lane q = query q).
-// Per vector:
-// 1. n = rint(x), d = x - n in [-0.5, 0.5] exactly.
-// 2. 2^d by a cubic in fp16.
-// 3. exponent + n - I + 12 on the bits (the field stays >= 0).
-// 4. x 2^-12 by the fp16 product. It denormalizes correctly (results below 2^-14) and rounds the clamp value 2^-26 to
-//    an exact 0, so masked scores (-65504) need no zeroing afterwards.
 BENZENE_VECTOR_FUNCTION void softmax_exp2(const Vector<_Float16> * scores, Vector<_Float16> * probabilities, int tiles,
                                           Vector<_Float16> low_clamp, Vector<int16_t> exponent_bias,
                                           Vector<float> sums[4]) {
-    constexpr int kBatch = 8;  // vectors through each step together: covers the instruction latency
+    constexpr int kBatch = 8;
     const auto two_to_minus_12 = Vector<_Float16>::splat_bits(0x0C00);
     const auto coefficient0 = Vector<_Float16>::splat_bits(0x3C00);
     const auto coefficient1 = Vector<_Float16>::splat_bits(0x398C);
@@ -94,7 +72,6 @@ BENZENE_VECTOR_FUNCTION void softmax_exp2(const Vector<_Float16> * scores, Vecto
             for (int k = 0; k < kBatch; k++) q[k] = q[k] * d[k];
             for (int k = 0; k < kBatch; k++) q[k] = q[k] + coefficient0;
 
-            // the exponent field + n: the f16 bits plus n << 10
             for (int k = 0; k < kBatch; k++) {
                 q[k] = vector::reinterpret<_Float16>(add_shifted_left(vector::reinterpret<int16_t>(q[k]), n[k], 10));
             }
@@ -116,8 +93,6 @@ BENZENE_VECTOR_FUNCTION void softmax_exp2(const Vector<_Float16> * scores, Vecto
     sums[3] = sum3;
 }
 
-// Line i of a score tile holds keys 2i (even lanes) and 2i + 1 (odd lanes) of the 32 queries; the keys from `valid`
-// on become -65504, which the exponent turns into an exact 0.
 [[gnu::always_inline]] inline Vector<_Float16> mask_line(Vector<_Float16> line, int i, int valid) {
     if (2 * i + 1 < valid) return line;
     const Vector<_Float16> masked = Vector<_Float16>::splat_bits(0xFBFF);
@@ -127,11 +102,8 @@ BENZENE_VECTOR_FUNCTION void softmax_exp2(const Vector<_Float16> * scores, Vecto
         (vector::reinterpret<uint32_t>(masked) & Vector<uint32_t>::splat(0xFFFF0000u)));
 }
 
-// The causal mask of a score tile of the queries' own block (keys and queries at the same positions): line i's keys
-// 2 i and 2 i + 1 (lanes 2 q, 2 q + 1) after query q become -65504.
 [[gnu::always_inline]] inline Vector<_Float16> causal_line(Vector<_Float16> line, int i) {
-    alignas(128) static constexpr int16_t kLast[64] = {// per lane the last line keeping it: floor((q - lane % 2) / 2)
-                                                       0,  -1, 0,  0,  1,  0,  1,  1,  2,  1,  2,  2,  3,  2,  3,  3,
+    alignas(128) static constexpr int16_t kLast[64] = {0,  -1, 0,  0,  1,  0,  1,  1,  2,  1,  2,  2,  3,  2,  3,  3,
                                                        4,  3,  4,  4,  5,  4,  5,  5,  6,  5,  6,  6,  7,  6,  7,  7,
                                                        8,  7,  8,  8,  9,  8,  9,  9,  10, 9,  10, 10, 11, 10, 11, 11,
                                                        12, 11, 12, 12, 13, 12, 13, 13, 14, 13, 14, 14, 15, 14, 15, 15};
@@ -139,8 +111,6 @@ BENZENE_VECTOR_FUNCTION void softmax_exp2(const Vector<_Float16> * scores, Vecto
     return select(masked, Vector<_Float16>::splat_bits(0xFBFF), line);
 }
 
-// A run of key blocks among a query block's scores: its first block, its blocks, its valid keys (the last block's
-// beyond them masked); with `causal` its last block is the queries' own (causal_line).
 struct ScoreRun {
     int first;
     int blocks;
@@ -148,9 +118,6 @@ struct ScoreRun {
     bool causal;
 };
 
-// HVX: P^T and the values' output block (P^T / l times `scale`) of one query block from its scores over the runs' key
-// blocks (in order, `blocks` in all); a run's partial last block is masked into its place among the probabilities.
-// With `statistics`, per query (lane) its offset I and its sum l, as softmax gives them.
 inline void softmax_runs(const Vector<_Float16> * scores, const ScoreRun * runs, int count, int blocks, float scale,
                          Vector<_Float16> * probabilities, Vector<float> * statistics = nullptr) {
     const Vector<_Float16> lowest = Vector<_Float16>::splat_bits(0xFBFF);
@@ -180,7 +147,6 @@ inline void softmax_runs(const Vector<_Float16> * scores, const ScoreRun * runs,
         }
     }
 
-    // both lanes of a query: the larger of its two, rounded, plus one
     Vector<_Float16> maximum = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
     const Vector<uint32_t> words = vector::reinterpret<uint32_t>(maximum);
     maximum = max(maximum, vector::reinterpret<_Float16>((words >> 16) | (words << 16)));
@@ -208,8 +174,6 @@ inline void softmax_runs(const Vector<_Float16> * scores, const ScoreRun * runs,
     }
 }
 
-// HVX: P^T and the values' output block of one query block from its scores over `keys` keys (blocks of 32); with
-// `statistics`, per query (lane) its offset I and its sum l (P = 2^(S - I) / l).
 inline void softmax(const Vector<_Float16> * scores, int keys, Vector<_Float16> * probabilities,
                     Vector<float> * statistics = nullptr) {
     const int full = keys / 32;
@@ -224,7 +188,7 @@ inline void softmax(const Vector<_Float16> * scores, int keys, Vector<_Float16> 
 #pragma clang loop unroll(full)
         for (int line = 0; line < 16; line++) maxima[line % 4] = max(maxima[line % 4], tile[line]);
     }
-    if (valid != 0) {  // the partial block, masked, in its place among the probabilities
+    if (valid != 0) {
         const Vector<_Float16> * tile = scores + static_cast<size_t>(full) * kVectors;
         for (int line = 0; line < 16; line++) {
             last[line] = mask_line(tile[line], line, valid);
@@ -232,7 +196,6 @@ inline void softmax(const Vector<_Float16> * scores, int keys, Vector<_Float16> 
         }
     }
 
-    // both lanes of a query: the larger of its two, rounded, plus one
     Vector<_Float16> maximum = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
     const Vector<uint32_t> words = vector::reinterpret<uint32_t>(maximum);
     maximum = max(maximum, vector::reinterpret<_Float16>((words >> 16) | (words << 16)));
@@ -252,11 +215,6 @@ inline void softmax(const Vector<_Float16> * scores, int keys, Vector<_Float16> 
     }
 }
 
-// ---- key passes of one query block: each pass's output O_p = P_p V / l_p from its own softmax (offset I_p, sum l_p),
-// merged in f32 into a running output and running statistics (offset I, sum l): with M = max(I, I_p), the weights
-// l 2^(I - M) and l_p 2^(I_p - M), each over their total (which becomes l, M becomes I).
-
-// ldexpf(1, e) without its library call: infinity above the normal range, subnormals, then zero below it.
 [[gnu::always_inline]] inline float power_of_two(int e) {
     if (e > 127) return __builtin_inff();
     if (e >= -126) return __builtin_bit_cast(float, static_cast<uint32_t>(e + 127) << 23);
@@ -264,8 +222,6 @@ inline void softmax(const Vector<_Float16> * scores, int keys, Vector<_Float16> 
     return 0.0f;
 }
 
-// One query's merge: a part's offset and sum (I_p, l_p) and the running ones (I, l) into the weights of each, the
-// running ones taking the merged.
 [[gnu::always_inline]] inline void merge_part(float offset, float sum, float & running, float & total,
                                               float & kept_weight, float & added_weight) {
     const float maximum = offset > running ? offset : running;
@@ -277,9 +233,6 @@ inline void softmax(const Vector<_Float16> * scores, int keys, Vector<_Float16> 
     running = maximum;
 }
 
-// The weights of the running output (weights[0]) and of the pass's (weights[1]) per query from statistics s: the pass's
-// offsets [32] and sums [32], then the running offsets [32] and sums [32], which take the merged ones (the first pass's
-// own).
 inline void merge_weights(bool first_pass, float * s, float (&weights)[2][32]) {
     for (int q = 0; q < 32; q++) {
         if (first_pass) {
@@ -293,8 +246,6 @@ inline void merge_weights(bool first_pass, float * s, float (&weights)[2][32]) {
     }
 }
 
-// Query row q's merged output (64 values) from the pass's row and its running output `state` (f32): into `state`, and
-// returned.
 [[gnu::always_inline]] inline VectorPair<float> merge_row(Vector<_Float16> row, const float (&weights)[2][32], int q,
                                                           bool first_pass, Vector<float> * state) {
     const VectorPair<float> values = to_float32(row);
@@ -310,4 +261,4 @@ inline void merge_weights(bool first_pass, float * s, float (&weights)[2][32]) {
     return vector::make_pair(merged[1], merged[0]);
 }
 
-}  // namespace benzene::tile::attention
+}

@@ -25,10 +25,9 @@ using protocol::vggt::kSpecialTokens;
 using protocol::vision_transformer::BlockKind;
 
 constexpr int kDinov2Blocks = 24;
-constexpr uint64_t kGroupBytes = 240ull << 20;  // blocks per rpcmem buffer: within one 256 MiB IOVA window
+constexpr uint64_t kGroupBytes = 240ull << 20;
 constexpr int kMaximumRanges = 8;
 
-// The blocks in ranges of at most kGroupBytes, the tail with the last.
 bool plan_blocks(const ModelTable & table, const char * model, VggtWeights * weights) {
     std::vector<WeightRange> & ranges = weights->ranges;
     for (int block = 0; block < kVggtBlocks; block++) {
@@ -67,7 +66,7 @@ bool plan_blocks(const ModelTable & table, const char * model, VggtWeights * wei
     return true;
 }
 
-}  // namespace
+}
 
 bool read_vggt_bundle(const char * directory, VggtBundle * bundle) {
     const std::string meta_path = join_path(directory, "meta.txt");
@@ -178,4 +177,4 @@ bool run_vggt_dpt_head(const char * head, const int32_t * references, int channe
     return true;
 }
 
-}  // namespace benzene::host
+}

@@ -25,7 +25,7 @@ using protocol::loma::kDinov2Hidden;
 using protocol::loma::kPatchSize;
 
 constexpr int kModelSlot = 0;
-constexpr float kMatchThreshold = 0.1f;  // LoMa.Cfg.filter_threshold
+constexpr float kMatchThreshold = 0.1f;
 constexpr int kPositionGrid = 37;
 constexpr double kCubicA = -0.75;
 
@@ -101,7 +101,6 @@ bool plan_loma_references(const ModelTable & table, uint64_t base, std::vector<i
     return true;
 }
 
-// PyTorch's bicubic coefficients of the taps i0 - 1 .. i0 + 2 at fraction t.
 void cubic_coefficients(double t, double * c) {
     const auto near = [](double x) { return ((kCubicA + 2.0) * x - (kCubicA + 3.0)) * x * x + 1.0; };
     const auto far = [](double x) { return ((kCubicA * x - 5.0 * kCubicA) * x + 8.0 * kCubicA) * x - 4.0 * kCubicA; };
@@ -111,8 +110,6 @@ void cubic_coefficients(double t, double * c) {
     c[3] = far(2.0 - t);
 }
 
-// The taps (clamped to the grid) and coefficients of interpolate_pos_encoding's resize: its scale_factor is
-// (outputs + 0.1) / grid, and PyTorch maps the coordinates with 1 / scale_factor.
 void position_taps(int outputs, int * taps, double * coefficients) {
     const double scale = 1.0 / ((outputs + 0.1) / kPositionGrid);
     for (int o = 0; o < outputs; o++) {
@@ -127,8 +124,6 @@ void position_taps(int outputs, int * taps, double * coefficients) {
     }
 }
 
-// As network.DinoVisionTransformer.position_embedding: grid [37 * 37][1024] (without the class token's entry) resized
-// bicubically, without antialiasing, to out [rows * columns][1024].
 void dinov2_positions(const float * grid, int rows, int columns, float * out) {
     if (rows == kPositionGrid && columns == kPositionGrid) {
         memcpy(out, grid, sizeof(float) * kPositionGrid * kPositionGrid * kDinov2Hidden);
@@ -212,7 +207,6 @@ void print_loma(int pair, int image, const int * sizes, const int32_t * s, doubl
            ms(loma_stat::kDescriptorContextMicroseconds), ms(loma_stat::kSparseMicroseconds));
 }
 
-// rpcmem buffers of the calls.
 struct Buffers {
     uint8_t * detector_image;
     uint8_t * descriptor_image;
@@ -257,8 +251,6 @@ struct Detection {
     int keypoints;
 };
 
-// The features of one image into feature slot `slot`: the call, its lines and the features file; the keypoint count,
-// or -1.
 int describe(const std::vector<int32_t> & references, const Detection & detection, const Buffers & buffers,
              const PairBundle & bundle, int pair, int slot, const float * resized_positions, const char * directory) {
     const int * sizes = bundle.image_sizes(pair, slot);
@@ -293,7 +285,7 @@ int describe(const std::vector<int32_t> & references, const Detection & detectio
     return keypoints;
 }
 
-}  // namespace
+}
 
 int run_loma(int argc, char ** argv) {
     if (!parse_command_line(argc, argv, 3, nullptr, 0, "model.hexmodel bundle_dir out_dir")) return 1;
@@ -362,4 +354,4 @@ int run_loma(int argc, char ** argv) {
     return 0;
 }
 
-}  // namespace benzene::host
+}

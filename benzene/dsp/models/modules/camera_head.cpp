@@ -43,11 +43,10 @@ constexpr int kHeadTiles = kHeadDimensions / 32;
 constexpr int kTrunkBlocks = protocol::camera_head::kTrunkBlocks;
 constexpr int kTrunkBlockReferences = protocol::blob_references(block_part::kCount);
 constexpr int kBranchHidden = 1024;
-constexpr int kMaximumBlocks = kMaximumTokens / 32;  // the query / key blocks of a group
-constexpr size_t kGatherVectors = 8;                 // per thread, VTCM
+constexpr int kMaximumBlocks = kMaximumTokens / 32;
+constexpr size_t kGatherVectors = 8;
 struct GatherVectors : schedule::Region<Vector<_Float16>, kGatherVectors * runtime::kHvxThreads> {};
 
-// An attention unit: a head's queries [first, first + count) of a group against the group's first `keys` tokens.
 struct AttentionUnit {
     int16_t head;
     int16_t group;
@@ -60,23 +59,21 @@ struct Workspace {
     int tokens;
     int groups;
     int group_tokens;
-    int key_blocks;  // per group
+    int key_blocks;
     bool first_window_mask;
-    const _Float16 * gelu_table;        // VTCM
-    Vector<_Float16> * gather_vectors;  // VTCM, kGatherVectors per thread
+    const _Float16 * gelu_table;
+    Vector<_Float16> * gather_vectors;
     runtime::HeapArray<float> normalized_tokens;
     runtime::HeapArray<float> x;
-    runtime::HeapArray<float> values;      // a GEMM's f32 rows
-    runtime::HeapArray<_Float16> rows;     // fp16 rows: the attention's output, the hidden activations
-    runtime::HeapArray<_Float16> scratch;  // per thread a quad of fp16 rows
-    runtime::HeapArray<uint8_t> tiles;     // the next GEMM's activation tiles
+    runtime::HeapArray<float> values;
+    runtime::HeapArray<_Float16> rows;
+    runtime::HeapArray<_Float16> scratch;
+    runtime::HeapArray<uint8_t> tiles;
     runtime::HeapArray<float> row_scales;
-    runtime::HeapArray<_Float16> key_tiles;    // per head and group its key blocks' d tiles
-    runtime::HeapArray<_Float16> value_tiles;  // per head and group per d tile its key blocks
+    runtime::HeapArray<_Float16> key_tiles;
+    runtime::HeapArray<_Float16> value_tiles;
     runtime::HeapArray<AttentionUnit> units;
 };
-
-// ---- the GEMMs: few rows (the workspace's activation tiles) against a weight stream, into f32 rows
 
 struct GemmArguments {
     const uint8_t * stream;
@@ -109,29 +106,25 @@ struct Gemm {
     }
 };
 
-// y = the activation tiles times the stream (+= with `accumulate`), f32 rows kN apart.
 template <int kK, int kN, int kGroup>
 runtime::Status run_gemm(runtime::Session & session, Workspace * w, const uint8_t * stream, const float * column_scales,
                          const float * bias, float * y, bool accumulate) {
-    runtime::flush_data_cache();  // the resident tiles come by DMA from DDR
+    runtime::flush_data_cache();
     const GemmArguments a{stream, column_scales, bias, w->tiles.get(), w->row_scales.get(), w->tokens, y,
                           kN,     accumulate};
     return kernels::gemm_w8a8::run_groups<Gemm<kK, kN, kGroup>>(session, a);
 }
 
-// ---- the GEMMs' activation tiles, per quad of rows (padding rows: code 128, scale 0)
-
 struct TileJob {
     Workspace * w;
-    const float * x;       // f32 rows
-    const _Float16 * f16;  // or fp16 rows
-    const float * gamma;   // LayerNorm of the f32 rows (gamma nullptr: none)
+    const float * x;
+    const _Float16 * f16;
+    const float * gamma;
     const float * beta;
     float epsilon;
-    const float * scale;  // the fp16 rows times fp16(scale) per column (nullptr: none)
+    const float * scale;
 };
 
-// The quad's rows (valid ones first) as fp16 into the thread's scratch, then quantized into the tiles.
 template <int kK>
 void quantize_scratch(Workspace * w, int quad, int rows, Vector<_Float16> * scratch) {
     const Vector<_Float16> * quad_rows[4];
@@ -153,7 +146,6 @@ inline Vector<_Float16> * thread_scratch(const Workspace * w, int thread) {
     return vector::vectors(w->scratch.get() + static_cast<size_t>(thread) * 4 * kMlpHidden);
 }
 
-// LayerNorm (two passes, as tile/layer_norm.h) of kHidden-wide f32 rows into fp16.
 void norm_quad(void * context, int quad, int thread) {
     const auto * job = static_cast<const TileJob *>(context);
     Workspace * w = job->w;
@@ -170,7 +162,6 @@ void norm_quad(void * context, int quad, int thread) {
     quantize_scratch<kHidden>(w, quad, rows, scratch);
 }
 
-// kHidden-wide f32 rows into fp16.
 void convert_quad(void * context, int quad, int thread) {
     const auto * job = static_cast<const TileJob *>(context);
     Workspace * w = job->w;
@@ -183,7 +174,6 @@ void convert_quad(void * context, int quad, int thread) {
     quantize_scratch<kHidden>(w, quad, rows, scratch);
 }
 
-// kHidden-wide fp16 rows times fp16(scale).
 void scaled_quad(void * context, int quad, int thread) {
     const auto * job = static_cast<const TileJob *>(context);
     Workspace * w = job->w;
@@ -199,8 +189,6 @@ void scaled_quad(void * context, int quad, int thread) {
     quantize_scratch<kHidden>(w, quad, rows, scratch);
 }
 
-// GELU (the table) of kK-wide f32 rows into fp16, times fp16(scale) (nullptr: none): into the activation tiles
-// (`quantize`) or as fp16 rows (w->rows).
 template <int kK, bool kQuantize>
 void gelu_quad(void * context, int quad, int thread) {
     const auto * job = static_cast<const TileJob *>(context);
@@ -234,16 +222,11 @@ runtime::Status prepare(runtime::Session & session, const Workspace * w, runtime
     return runtime::parallel_for(session, runtime::kHvxThreads, (w->tokens + 3) / 4, quad, const_cast<TileJob *>(&job));
 }
 
-// ---- attention within the groups: per head its groups' K / V^T tiles (a segment of the frame's stream), per unit its
-// queries' Q^T, the scores, softmax and values (primitives/attention.h), the output rows (fp16)
-
 struct AttentionArguments {
     const Workspace * w;
-    const float * qkv;  // [tokens][3 kHidden]
+    const float * qkv;
 };
 
-// Per head its groups' K tiles [group][key block][2], then their V^T tiles [group][2][key block] (by DMA from DDR,
-// the caches flushed).
 struct HeadKeyValues : schedule::Stream {
     using Source = Workspace;
     static int transfers(const Source &, int) { return 2; }
@@ -279,7 +262,6 @@ struct AttentionLayout {
     static int value_stride(const Arguments & a) { return a.w->key_blocks; }
 };
 
-// The unit's queries (f32) as Q^T tiles, then the scores' output block (scale log2(e) / sqrt(d)).
 struct LoadQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -302,7 +284,6 @@ struct LoadQueries {
     }
 };
 
-// The unit's output rows (fp16) at their head's columns.
 struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -334,7 +315,6 @@ struct KeyValueJob {
     const float * qkv;
 };
 
-// Head `item / groups`, group `item % groups`: its keys as K tiles (rows), its values as V^T tiles, padding keys zero.
 void key_value_tiles(void * context, int item, int) {
     const auto * job = static_cast<const KeyValueJob *>(context);
     Workspace * w = job->w;
@@ -379,8 +359,6 @@ void key_value_tiles(void * context, int item, int) {
     }
 }
 
-// The units of heads [first_head, first_head + heads): per head and group its query blocks against the group, or with
-// the first window's mask a group's queries q <= g against its tokens 0 .. g and the later ones against token 0.
 int attention_units(Workspace * w, int first_head, int heads) {
     int count = 0;
     for (int head = first_head; head < first_head + heads; head++) {
@@ -406,13 +384,12 @@ int attention_units(Workspace * w, int first_head, int heads) {
     return count;
 }
 
-// The attention of the qkv rows into w->rows (fp16, head-major columns).
 runtime::Status attend(runtime::Session & session, Workspace * w, const float * qkv) {
     KeyValueJob job{w, qkv};
     runtime::Status status =
         runtime::parallel_for(session, runtime::kHvxThreads, kHeads * w->groups, key_value_tiles, &job);
     if (!status) return status;
-    runtime::flush_data_cache();  // the K / V^T tiles come by DMA from DDR
+    runtime::flush_data_cache();
 
     const size_t head_bytes = static_cast<size_t>(w->groups) * w->key_blocks * kHeadTiles * fp16::kBytes;
     schedule::Frame<HeadKeyValues> frame(session, schedule::Slots<HeadKeyValues>{2, 2 * head_bytes});
@@ -421,8 +398,6 @@ runtime::Status attend(runtime::Session & session, Workspace * w, const float * 
     const AttentionArguments a{w, qkv};
     return AttentionSchedule::run(frame, a, attention_units(w, 0, kHeads));
 }
-
-// ---- the head
 
 runtime::Status run_trunk_block(runtime::Session & session, const LayerWeights & layer, Workspace * w) {
     float * values = w->values.get();
@@ -509,7 +484,7 @@ runtime::Status run_head(runtime::Session & session, const LayerWeights blocks[k
                                                    head.part<float>(camera_part::kModulationBias), values, false);
         if (!status) return status;
 
-        for (int s = 0; s < count; s++) {  // x = gate * (LN(pt) * (1 + scale) + shift) + pt
+        for (int s = 0; s < count; s++) {
             const auto * m = vector::vectors(values + static_cast<size_t>(s) * 3 * kHidden);
             const auto * pt = vector::vectors(w.normalized_tokens.get() + static_cast<size_t>(s) * kHidden);
             auto * x = vector::vectors(w.x.get() + static_cast<size_t>(s) * kHidden);
@@ -552,13 +527,13 @@ runtime::Status run_head(runtime::Session & session, const LayerWeights blocks[k
             }
             float * out = pose + (static_cast<size_t>(iteration) * count + s) * kPoseValues;
             for (int k = 0; k < kPoseValues; k++)
-                out[k] = (k >= 7 && prediction[s][k] < 0.0f) ? 0.0f : prediction[s][k];  // FoV: relu
+                out[k] = (k >= 7 && prediction[s][k] < 0.0f) ? 0.0f : prediction[s][k];
         }
     }
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run(runtime::Session & session, const Arguments & a) {
     const int count = a.groups * a.group_tokens;
@@ -584,7 +559,6 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
     w.key_blocks = (a.group_tokens + 31) / 32;
     w.first_window_mask = a.first_window_mask;
 
-    // the GELU table and the threads' gather vectors in a frame, the pipelines below
     schedule::Frame<activations::GeluTable, GatherVectors> frame(session);
     if (const runtime::Status placed = frame.status(); !placed) return placed;
     vector::place_gelu_table(frame.get<activations::GeluTable>());
@@ -615,4 +589,4 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
     return {};
 }
 
-}  // namespace benzene::models::camera_head
+}

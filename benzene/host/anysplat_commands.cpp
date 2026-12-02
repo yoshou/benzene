@@ -24,11 +24,9 @@ namespace gaussian_stat = protocol::anysplat::gaussian_stat;
 using protocol::anysplat::kGaussianChannels;
 using protocol::anysplat::kGaussianOutputChannels;
 
-constexpr float kDefaultVoxelSize = 0.002f;  // AnySplat's voxel_size
-constexpr int kShDegree = 4;                 // AnySplat's (most PLY viewers read up to degree 3)
+constexpr float kDefaultVoxelSize = 0.002f;
+constexpr int kShDegree = 4;
 constexpr int kShBases = (kShDegree + 1) * (kShDegree + 1);
-// A pixel's raw channels (python/benzene/models/anysplat/network.py RAW_*): the opacity logit, the scales (3), the
-// rotation (4, quaternion x y z w), the SH [3][kShBases], the confidence; a voxel averages all but the confidence.
 constexpr int kRawOpacity = 0;
 constexpr int kRawScales = 1;
 constexpr int kRawRotation = 4;
@@ -36,11 +34,9 @@ constexpr int kRawHarmonics = 8;
 constexpr int kRawConfidence = kGaussianChannels - 1;
 constexpr int kAveraged = kRawConfidence;
 static_assert(kRawHarmonics + 3 * kShBases == kRawConfidence);
-constexpr int kPlyValues = 3 + 3 + 3 * kShBases + 1 + 3 + 4;  // x y z nx ny nz f_dc f_rest opacity scale rot
+constexpr int kPlyValues = 3 + 3 + 3 * kShBases + 1 + 3 + 4;
 constexpr int kThreads = 4;
 
-// A camera of the pose encoding [T (3), quaternion (x, y, z, w), fov_h, fov_w] as AnySplat decodes it (its copy of
-// vggt's pose_encoding_to_extri_intri): world-to-camera R, t; focal lengths (size / 2) / (tan(fov / 2) + 1e-3).
 struct Camera {
     float R[3][3];
     float t[3];
@@ -63,13 +59,10 @@ Camera decode_camera(const float * pose, int height, int width) {
     return camera;
 }
 
-// The pixels' world points (the depth map through the camera, pixel (u, v) at its integer index) and voxels
-// round(p / voxel_size) (half to even, as torch.round); `order` sorts the pixels by voxel, in the lexicographic order
-// of torch.unique (by keys packing 21 bits per axis when every voxel fits).
 struct Pixels {
-    std::vector<float> points;    // [P][3]
-    std::vector<int32_t> voxels;  // [P][3]
-    std::vector<uint64_t> keys;   // [P]
+    std::vector<float> points;
+    std::vector<int32_t> voxels;
+    std::vector<uint64_t> keys;
     std::vector<uint32_t> order;
 };
 
@@ -78,7 +71,7 @@ constexpr int32_t kPackedLimit = 1 << 20;
 void unproject_frames(const float * pose, const float * depth, int first, int end, int height, int width,
                       float voxel_size, Pixels * pixels, bool * packed) {
     const size_t frame_pixels = static_cast<size_t>(height) * width;
-    constexpr float kIntLimit = 2147483520.0f;  // the largest float below 2^31
+    constexpr float kIntLimit = 2147483520.0f;
     for (int s = first; s < end; s++) {
         const Camera camera =
             decode_camera(pose + static_cast<size_t>(s) * protocol::camera_head::kPoseValues, height, width);
@@ -89,11 +82,11 @@ void unproject_frames(const float * pose, const float * depth, int first, int en
                 const float cam[3] = {(static_cast<float>(u) - camera.cx) * d / camera.fx,
                                       (static_cast<float>(v) - camera.cy) * d / camera.fy, d};
                 uint64_t key = 0;
-                for (int c = 0; c < 3; c++) {  // R^T (cam - t)
+                for (int c = 0; c < 3; c++) {
                     const float world = camera.R[0][c] * (cam[0] - camera.t[0]) +
                                         camera.R[1][c] * (cam[1] - camera.t[1]) +
                                         camera.R[2][c] * (cam[2] - camera.t[2]);
-                    float voxel = nearbyintf(world / voxel_size);  // clamped to int32 (NaN: the lowest)
+                    float voxel = nearbyintf(world / voxel_size);
                     voxel = voxel >= -kIntLimit ? (voxel <= kIntLimit ? voxel : kIntLimit) : -kIntLimit;
                     const auto index = static_cast<int32_t>(voxel);
                     pixels->points[p * 3 + c] = world;
@@ -111,7 +104,6 @@ bool same_voxel(const Pixels & pixels, uint32_t a, uint32_t b) {
     return memcmp(&pixels.voxels[static_cast<size_t>(a) * 3], &pixels.voxels[static_cast<size_t>(b) * 3], 12) == 0;
 }
 
-// Sorts (key, pixel) pairs in kThreads parts on threads, then merges the parts.
 void sort_pairs(std::vector<std::pair<uint64_t, uint32_t>> * pairs) {
     const size_t count = pairs->size();
     size_t bounds[kThreads + 1];
@@ -153,21 +145,18 @@ void sort_by_voxel(Pixels * pixels, bool packed) {
 }
 
 float softplus(float x) {
-    return x > 20.0f ? x : log1pf(expf(x));  // torch's threshold 20
+    return x > 20.0f ? x : log1pf(expf(x));
 }
 
 struct Fusion {
     const Pixels * pixels;
-    const _Float16 * const * raw;  // per frame [H * W][kGaussianOutputChannels]
+    const _Float16 * const * raw;
     size_t frame_pixels;
-    const uint32_t * group_starts;  // voxel g: order[group_starts[g] .. group_starts[g + 1])
-    float * ply;                    // [voxels][kPlyValues]
+    const uint32_t * group_starts;
+    float * ply;
     float sh_mask[kShBases];
 };
 
-// AnySplat's voxelizaton_with_fusion and UnifiedGaussianAdapter for voxels [first, end): weights
-// exp(c - max) / (sum + 1e-6) over the voxel's pixels; the PLY record of the 3DGS layout (opacity as its logit, log
-// scales, quaternion w x y z, SH channel-major).
 void fuse_voxels(const Fusion * f, size_t first, size_t end) {
     std::vector<float> weights;
     std::vector<const _Float16 *> raws;
@@ -200,19 +189,19 @@ void fuse_voxels(const Fusion * f, size_t first, size_t end) {
         float * out = f->ply + g * kPlyValues;
         for (int c = 0; c < 3; c++) out[c] = point[c];
         out[3] = out[4] = out[5] = 0.0f;
-        const float * sh = features + kRawHarmonics;  // [3][kShBases]
+        const float * sh = features + kRawHarmonics;
         for (int c = 0; c < 3; c++) out[6 + c] = sh[c * kShBases] * f->sh_mask[0];
         for (int c = 0; c < 3; c++) {
             for (int k = 1; k < kShBases; k++)
                 out[9 + c * (kShBases - 1) + k - 1] = sh[c * kShBases + k] * f->sh_mask[k];
         }
         float * rest = out + 9 + 3 * (kShBases - 1);
-        rest[0] = features[kRawOpacity];  // the opacity's logit
+        rest[0] = features[kRawOpacity];
         for (int c = 0; c < 3; c++) {
             const float scale = 0.001f * softplus(features[kRawScales + c]);
             rest[1 + c] = logf(scale < 0.3f ? scale : 0.3f);
         }
-        const float * q = features + kRawRotation;  // x y z w
+        const float * q = features + kRawRotation;
         const float norm = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) + 1e-8f;
         rest[4] = q[3] / norm;
         rest[5] = q[0] / norm;
@@ -221,10 +210,8 @@ void fuse_voxels(const Fusion * f, size_t first, size_t end) {
     }
 }
 
-// <directory>/gaussians.ply: the 3DGS PLY of the records with the SH up to degree sh_degree (f_rest: per channel
-// (degree + 1)^2 - 1 values); the records are compacted in place when that drops SH. False and a message on failure.
 bool write_ply(const char * directory, float * ply, size_t count, int sh_degree) {
-    const int rest = (sh_degree + 1) * (sh_degree + 1) - 1;  // per channel
+    const int rest = (sh_degree + 1) * (sh_degree + 1) - 1;
     const int values = kPlyValues - 3 * (kShBases - 1 - rest);
     std::string header = "ply\nformat binary_little_endian 1.0\nelement vertex " + std::to_string(count) + "\n";
     std::vector<std::string> names = {"x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2"};
@@ -236,7 +223,7 @@ bool write_ply(const char * directory, float * ply, size_t count, int sh_degree)
     if (values != kPlyValues) {
         for (size_t g = 0; g < count; g++) {
             const float * source = ply + g * kPlyValues;
-            float * destination = ply + g * values;  // at or before the source
+            float * destination = ply + g * values;
             memmove(destination, source, 9 * sizeof(float));
             for (int c = 0; c < 3; c++) {
                 memmove(destination + 9 + c * rest, source + 9 + c * (kShBases - 1), rest * sizeof(float));
@@ -254,9 +241,6 @@ bool write_ply(const char * directory, float * ply, size_t count, int sh_degree)
     return true;
 }
 
-// The Gaussians of the predictions (pose: the camera head's last iteration [frames][kPoseValues]; depth
-// [frames][H][W][2]; raw per frame) into <directory>/gaussians.ply; prints the line of their times. False and a message
-// on failure.
 bool make_gaussians(const float * pose, const float * depth, const std::vector<_Float16 *> & raw, int frames,
                     int height, int width, float voxel_size, int sh_degree, const char * directory) {
     const double start = now_microseconds();
@@ -289,7 +273,6 @@ bool make_gaussians(const float * pose, const float * depth, const std::vector<_
     }
     const size_t voxels = group_starts.size();
     group_starts.push_back(static_cast<uint32_t>(count));
-    // Every value is written by the fusion threads (which also take the page faults of the fresh memory in parallel).
     const MallocBuffer<float> ply = allocate_buffer<float>(voxels * kPlyValues);
     if (!ply) {
         fprintf(stderr, "out of memory\n");
@@ -317,7 +300,7 @@ bool make_gaussians(const float * pose, const float * depth, const std::vector<_
     return true;
 }
 
-}  // namespace
+}
 
 int run_anysplat(int argc, char ** argv) {
     bool keep_raw = false;
@@ -335,7 +318,7 @@ int run_anysplat(int argc, char ** argv) {
     }
     float voxel_size = kDefaultVoxelSize;
     if (voxel_text != nullptr && !parse_float(voxel_text, "--voxel-size", 1e-6f, 1.0f, &voxel_size)) return 1;
-    int sh_degree = kShDegree;  // the PLY's
+    int sh_degree = kShDegree;
     if (degree_text != nullptr && !parse_integer(degree_text, "--sh-degree", 0, kShDegree, &sh_degree)) return 1;
     const char * model = argv[2];
     const char * output = argv[4];
@@ -387,7 +370,6 @@ int run_anysplat(int argc, char ** argv) {
     if (depth == nullptr || !run_vggt_dpt_head("depth", depth_references, 2, uv, depth, depth_values)) return 1;
     if (!write_file(output, "depth.f32", depth, depth_values * 4)) return 1;
 
-    // The Gaussian head, frame by frame (its output [H][W][kGaussianOutputChannels] per call).
     const size_t raw_values = frame_pixels * kGaussianOutputChannels;
     std::vector<_Float16 *> raw(static_cast<size_t>(frames));
     auto * image = static_cast<uint8_t *>(allocate_rpc_memory(frame_pixels * 3));
@@ -418,7 +400,7 @@ int run_anysplat(int argc, char ** argv) {
         totals[dpt_stat::kRefineNetsMicroseconds] / 1e3, totals[gaussian_stat::kMergerMicroseconds] / 1e3,
         totals[dpt_stat::kOutputConvolutionsMicroseconds] / 1e3, totals[dpt_stat::kElementwiseMicroseconds] / 1e3,
         totals[dpt_stat::kWorkspaceMicroseconds] / 1e3);
-    if (keep_raw) {  // the calls' outputs as they are: [frames][H][W][kGaussianOutputChannels]
+    if (keep_raw) {
         const std::string path = join_path(output, "gaussian_head.f16");
         const File file = open_file(path.c_str(), "wb");
         for (const _Float16 * frame_raw : raw) {
@@ -435,4 +417,4 @@ int run_anysplat(int argc, char ** argv) {
     return make_gaussians(last_pose, depth, raw, frames, height, width, voxel_size, sh_degree, output) ? 0 : 1;
 }
 
-}  // namespace benzene::host
+}

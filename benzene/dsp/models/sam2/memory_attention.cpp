@@ -46,33 +46,31 @@ using vector::Vector;
 using vector::VectorPair;
 using Words = vector::transpose_network::Words;
 
-constexpr float kNormEpsilon = 1e-5f;   // nn.LayerNorm's default
-constexpr float kPositionScale = 0.1f;  // pos_enc_at_input: curr + 0.1 * curr_pos
+constexpr float kNormEpsilon = 1e-5f;
+constexpr float kPositionScale = 0.1f;
 constexpr int kMlpHidden = 2048;
 constexpr int kHiddenTiles = kHidden / 32;
 constexpr int kMemoryTiles = kMemoryDimensions / 32;
 constexpr int kMlpTiles = kMlpHidden / 32;
-constexpr int kBlocks = kTokens / 32;  // query blocks; key blocks of a pass
+constexpr int kBlocks = kTokens / 32;
 constexpr int kPassKeys = kBlocks * 32;
 constexpr int kPointerValues = kMaximumPointers * kPointerTokens * kMemoryDimensions;
 constexpr int kMaximumMemoryTokens = kMaximumMemories * kTokens + kMaximumPointers * kPointerTokens;
 constexpr int kRowsPerItem = 16;
 constexpr int kLayerReferences = protocol::blob_references(layer_part::kCount);
-constexpr int kSineDimensions = kHidden / 2;  // get_1d_sine_pe: sin | cos of 128 frequencies
-// K and V^T tiles of the keys of an attention call or pass, in a layer's frame: K [key block][d tile], V^T
-// [d tile][key block].
+constexpr int kSineDimensions = kHidden / 2;
 constexpr size_t kKeyTiles = static_cast<size_t>(kBlocks) * kHiddenTiles;
 struct KeyTileRegion : schedule::Region<Vector<_Float16>, kKeyTiles * kVectors> {};
 struct ValueTileRegion : schedule::Region<Vector<_Float16>, kKeyTiles * kVectors> {};
 using LayerFrame = schedule::Frame<KeyTileRegion, ValueTileRegion>;
 
 struct Workspace {
-    runtime::HeapArray<float> x;              // the residual stream [kTokens][kHidden]
-    runtime::HeapArray<_Float16> queries;     // Q^T per query block: its tiles and the scores' output block
-    runtime::HeapArray<float> state;          // the cross-attention's running O rows [kTokens][kHidden]
-    runtime::HeapArray<float> statistics;     // per query block a pass's offsets and sums, then the running ones
-    runtime::HeapArray<_Float16> key_inputs;  // the memory tokens + their positions [memory tokens][64]
-    runtime::HeapArray<int> value_rows;       // per memory token: its bank row (the value projection's input)
+    runtime::HeapArray<float> x;
+    runtime::HeapArray<_Float16> queries;
+    runtime::HeapArray<float> state;
+    runtime::HeapArray<float> statistics;
+    runtime::HeapArray<_Float16> key_inputs;
+    runtime::HeapArray<int> value_rows;
 };
 
 runtime::Status allocate_workspace(Workspace * w) {
@@ -90,19 +88,16 @@ runtime::Status allocate_workspace(Workspace * w) {
     return {};
 }
 
-// The cross-attention's inputs per memory token: the key input (memory + its position, fp32 sum rounded to fp16) and
-// the value input's bank row. A spatial memory's position: memory position + maskmem_tpos_enc[6 - t_pos]; an object
-// pointer's 4 tokens (its 64-value quarters): its temporal position encoding.
 struct MemoryInputJob {
     const _Float16 * bank;
-    int pointer_slot;  // the bank slot holding the pointer tokens
-    int count;         // memory tokens
+    int pointer_slot;
+    int count;
     const int32_t * slots;
     const int32_t * times;
     int memories;
-    const float * memory_position;     // [kTokens][64]
-    const float * temporal_encodings;  // [kMemoryFrames][64]
-    const float * pointer_positions;   // [pointers][64]
+    const float * memory_position;
+    const float * temporal_encodings;
+    const float * pointer_positions;
     _Float16 * key_inputs;
     int * value_rows;
 };
@@ -138,7 +133,6 @@ void make_memory_inputs(void * context, int item, int) {
     }
 }
 
-// get_1d_sine_pe(distance / scale, 256) through obj_ptr_tpos_proj (fp32).
 void pointer_position(const float * weights, const float * bias, int distance, int scale, float * out) {
     const float t = static_cast<float>(distance) / static_cast<float>(scale);
     float encoding[kHidden];
@@ -156,7 +150,7 @@ void pointer_position(const float * weights, const float * bias, int distance, i
 
 struct AddJob {
     const float * embedding;
-    const float * vector;  // [kHidden]
+    const float * vector;
     float * out;
 };
 
@@ -170,19 +164,16 @@ void add_vector(void * context, int item, int) {
     }
 }
 
-// ---- the pipelines of a layer
-
 struct LayerArguments {
-    float * x;                // the residual stream
-    const float * embedding;  // layer 0: x = embedding + 0.1 positions
+    float * x;
+    const float * embedding;
     const float * positions;
-    const float * gamma;  // the pipeline's norm
+    const float * gamma;
     const float * beta;
-    const uint8_t * weights;   // its projection: q | k | v, q, the output, fc1 or the memory keys'
-    const uint8_t * weights2;  // the memory values', fc2
-    const float * rotations;   // [kTokens][4][2][32]: per position and group of 32 dimension pairs cos, then sin
-    _Float16 * queries;        // Q^T per query block
-    // a cross-attention pass: memory tokens [first_key, first_key + keys), the first `spatial` of all rotated
+    const uint8_t * weights;
+    const uint8_t * weights2;
+    const float * rotations;
+    _Float16 * queries;
     const _Float16 * key_inputs;
     const _Float16 * bank;
     const int * value_rows;
@@ -190,9 +181,9 @@ struct LayerArguments {
     int keys;
     int spatial;
     bool first_pass;
-    float * state;        // the running O rows
-    float * statistics;   // per query block: the pass's offsets and sums, the running ones
-    float * conditioned;  // the last layer: the final norm of x
+    float * state;
+    float * statistics;
+    float * conditioned;
     const float * final_gamma;
     const float * final_beta;
 };
@@ -225,8 +216,6 @@ using MemoryValueWeights = LayerWeights2Of<kMemoryTiles, kHiddenTiles>;
 using Fc1Weights = LayerWeightsOf<kHiddenTiles, kMlpTiles>;
 using Fc2Weights = LayerWeights2Of<kMlpTiles, kHiddenTiles>;
 
-// The axial RoPE of a 64-value group j of a row at `position`: pairs (2 i, 2 i + 1) as complex numbers times
-// cos + i sin of the table (fp32 arithmetic).
 [[gnu::always_inline]] inline Vector<_Float16> rotate(Vector<_Float16> values, const float * rotations, int position,
                                                       int group) {
     const Vector<float> * rotation = vector::vectors(rotations + static_cast<size_t>(position) * 4 * 64);
@@ -236,7 +225,6 @@ using Fc2Weights = LayerWeights2Of<kMlpTiles, kHiddenTiles>;
     return to_float16_interleaved(pairs.low() * c - pairs.high() * s, pairs.low() * s + pairs.high() * c);
 }
 
-// The norm of the unit's rows of x into activation tiles (layer 0's first: x = embedding + 0.1 positions first).
 template <bool kFirst>
 struct NormalizeX {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -266,7 +254,6 @@ struct NormalizeX {
     }
 };
 
-// Rotated q of a row block (output tiles) -> its Q^T tiles and the scores' output block.
 inline void write_queries(const Vector<_Float16> * q, const float * rotations, int block, Vector<_Float16> * queries) {
     for (int group = 0; group < kHiddenTiles / 2; group++) {
         Words rotated[32];
@@ -283,7 +270,6 @@ inline void write_queries(const Vector<_Float16> * q, const float * rotations, i
     tile::attention::write_score_block(queries + kHiddenTiles * kVectors, kHidden);
 }
 
-// Rotated (when `rotated`) k of a row block -> its K tiles; v -> its V^T tiles, in the VTCM region.
 inline void write_keys(const Vector<_Float16> * k, const Vector<_Float16> * v, const float * rotations, int position,
                        bool rotated, int block, Vector<_Float16> * keys, Vector<_Float16> * values) {
     Vector<_Float16> * key = keys + static_cast<size_t>(block) * kHiddenTiles * kVectors;
@@ -350,7 +336,6 @@ using CrossQuerySchedule = schedule::Pipeline<
                                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                                     schedule::Stage<QueryArrange, schedule::OnWorkers<1>>>>;
 
-// The attention of a query block against the keys in the VTCM region.
 struct AttentionLayout {
     using Arguments = LayerArguments;
     static constexpr int kDTiles = kHiddenTiles;
@@ -374,7 +359,6 @@ struct CopyQueries {
     }
 };
 
-// O^T -> the output projection's activation tiles.
 struct OutputsToTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -386,7 +370,6 @@ struct OutputsToTiles {
     }
 };
 
-// x += the projection (fp32).
 template <class Tiles>
 inline void accumulate_x(float * x, int block, const Vector<_Float16> * tiles) {
     for (int line = 0; line < 16; line++) {
@@ -418,9 +401,6 @@ using SelfAttentionSchedule = schedule::Pipeline<
                                     schedule::OnDriver<2>, schedule::Ring<2>>,
                     schedule::Stage<AccumulateProjection, schedule::OnWorkers<3>>>>;
 
-// ---- the cross-attention's passes over the memory tokens: their K / V into the VTCM region, then every query block
-// against them, merged into the running O rows
-
 struct GatherMemory {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -451,7 +431,7 @@ struct MemoryArrange {
     static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<MemoryKeyTiles> keys,
                     schedule::In<MemoryValueTiles> values, schedule::Held<KeyTileRegion> key_tiles,
                     schedule::Held<ValueTileRegion> value_tiles) {
-        const int first = a.first_key + 32 * unit.index;  // the spatial memories start at multiples of kTokens
+        const int first = a.first_key + 32 * unit.index;
         write_keys(keys.data, values.data, a.rotations, first % kTokens, first < a.spatial, unit.index, key_tiles.data,
                    value_tiles.data);
     }
@@ -466,7 +446,6 @@ using MemoryKvSchedule = schedule::Pipeline<
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<MemoryArrange, schedule::OnWorkers<1>>>>;
 
-// The pass's softmax, its offsets and sums per query into the unit's statistics.
 struct PassSoftmax {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -477,7 +456,6 @@ struct PassSoftmax {
     }
 };
 
-// O = (a O + b O_pass) / (a + b), a = l 2^(I - m), b = l_pass 2^(I_pass - m), m = max(I, I_pass), per query.
 struct MergePass {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -504,7 +482,6 @@ using PassSchedule = schedule::Pipeline<
                     schedule::Stage<attention::HeldValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
                     schedule::Stage<MergePass, schedule::OnWorkers<2>>>>;
 
-// The running O rows as the cross output projection's activation tiles.
 struct StateTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -529,8 +506,6 @@ using CrossProjectionSchedule = schedule::Pipeline<
                     schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<AccumulateProjection, schedule::OnWorkers<1>>>>;
-
-// ---- the MLP: norm3, fc1 with ReLU, fc2 into x (the last layer: then the final norm into the conditioned embedding)
 
 template <bool kLast>
 struct AccumulateMlp {
@@ -577,7 +552,7 @@ struct LayerRun {
     const _Float16 * bank;
     float * conditioned;
     int memory_tokens;
-    int memories;  // the spatial memories' key rows: frames of kTokens rows, then the pointer tokens'
+    int memories;
     int32_t * statistics;
 };
 
@@ -601,7 +576,6 @@ LayerArguments layer_arguments(LayerRun & run) {
     return a;
 }
 
-// A layer's attentions, in a frame of their K / V^T tiles (the MLP after them takes all of VTCM).
 runtime::Status attend_layer(LayerRun & run, const LayerWeights & layer, bool first, LayerArguments & a,
                              runtime::StageTimer & timer) {
     LayerFrame frame(run.session);
@@ -661,7 +635,7 @@ runtime::Status run_layer(LayerRun & run, const LayerWeights & layer, bool first
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status allocate_memory_bank(runtime::Session & session, int slots) {
     CallGuard * guard = session.state<CallGuard>();
@@ -672,7 +646,6 @@ runtime::Status allocate_memory_bank(runtime::Session & session, int slots) {
     bank->features.reset();
     bank->slots = 0;
     if (slots == 0) return {};
-    // the slots, then the pointer tokens' rows (a slot's size: the value projection maps rows within it)
     if (!runtime::allocate(bank->features, (static_cast<size_t>(slots) + 1) * kTokens * kMemoryDimensions)) {
         return std::unexpected(runtime::Error::kNoMemory);
     }
@@ -721,7 +694,7 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
         return std::unexpected(runtime::Error::kNoMemory);
     }
     runtime::Status status;
-    if (a.memories == 0) {  // an initial conditioning frame: the embedding + no_mem_embed
+    if (a.memories == 0) {
         AddJob job{features->embedding.get(), own->part<float>(attention_part::kNoMemoryEmbedding),
                    conditioned->embedding.get()};
         status = runtime::parallel_for(session, runtime::kHvxThreads, kTokens / kRowsPerItem, add_vector, &job);
@@ -729,11 +702,10 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
         status = allocate_workspace(w);
         if (!status) return status;
         runtime::StageTimer inputs_timer(a.statistics);
-        // the pointer tokens (a pointer's 64-value quarters) as fp16 rows in the bank's last slot, their positions
         _Float16 * pointer_rows = bank->features.get() + static_cast<size_t>(bank->slots) * kTokens * kMemoryDimensions;
         alignas(128) float pointer_positions[kMaximumPointers * kMemoryDimensions];
         for (int p = 0; p < a.pointer_count; p++) {
-            for (int v = 0; v < kHidden / 64; v++) {  // (explicit conversions: see to_f16_rows in mask_decoder.cpp)
+            for (int v = 0; v < kHidden / 64; v++) {
                 const float * values = a.pointers + p * kHidden + 64 * v;
                 vector::vectors(pointer_rows + p * kHidden)[v] =
                     to_float16(vector::load_unaligned(values), vector::load_unaligned(values + 32));
@@ -780,4 +752,4 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
     return {};
 }
 
-}  // namespace benzene::models::sam2
+}

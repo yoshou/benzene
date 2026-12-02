@@ -4,8 +4,6 @@
 #include "dsp/vector/reductions.h"
 #include "dsp/vector/vector.h"
 
-// LayerNorm of rows held as f32 vectors: y = (x - mean) / sqrt(variance + epsilon) * gamma + beta, the mean and the
-// variance over the row in f32, two passes. RMSNorm below.
 namespace benzene::tile {
 
 using vector::Vector;
@@ -43,7 +41,6 @@ template <int kRows, int kVectors>
     }
 }
 
-// The same for 32 rows of kCount values held lane-wise (value c of row q in lane q of x[c]), in place.
 template <int kCount>
 [[gnu::always_inline]] inline void layer_norm_lanes(Vector<float> (&x)[kCount], const float * gamma, const float * beta,
                                                     float epsilon) {
@@ -63,7 +60,6 @@ template <int kCount>
     for (int c = 0; c < kCount; c++) x[c] = x[c] * scale * gamma[c] + beta[c];
 }
 
-// The same for one row of `vectors` f32 vectors in memory into `out` (which may be `x`); gamma / beta nullptr: none.
 [[gnu::always_inline]] inline void layer_norm_row(const Vector<float> * x, Vector<float> * out,
                                                   const Vector<float> * gamma, const Vector<float> * beta,
                                                   float epsilon, int vectors) {
@@ -90,8 +86,6 @@ inline void layer_norm_row(const Vector<float> * x, Vector<float> * out, const V
     layer_norm_row(x, out, gamma, beta, epsilon, kVectors);
 }
 
-// The same for a row of fp16 values (kVectors f32 vectors: 2 kVectors halfword lanes each in memory, converted again in
-// each pass), into fp16.
 template <int kVectors>
 inline void layer_norm_f16_row(const Vector<_Float16> * x, Vector<_Float16> * out, const Vector<float> * gamma,
                                const Vector<float> * beta, float epsilon) {
@@ -122,8 +116,6 @@ inline void layer_norm_f16_row(const Vector<_Float16> * x, Vector<_Float16> * ou
     }
 }
 
-// 4 rows of kVectors f32 vectors into fp16: the mean, the variance of the centered values,
-// y = (x - mean) * rsqrt(variance + epsilon) * gamma + beta, all in vectors.
 template <int kVectors>
 [[gnu::always_inline]] inline void layer_norm_quad(const Vector<float> * const (&rows)[4], const Vector<float> * gamma,
                                                    const Vector<float> * beta, float epsilon,
@@ -171,9 +163,6 @@ template <int kVectors>
     }
 }
 
-// RMSNorm: y = x / sqrt(mean(x^2) + epsilon) * gamma, the mean of the squares over the row in f32.
-
-// The scale of one row of `vectors` f32 vectors, in every lane: y = x * scale * gamma.
 inline Vector<float> rms_scale(const Vector<float> * x, int vectors, float epsilon) {
     const float inverse_count = 1.0f / static_cast<float>(32 * vectors);
     Vector<float> squares = Vector<float>::zero();
@@ -186,14 +175,12 @@ inline Vector<float> rms_scale(const Vector<float> * x, float epsilon) {
     return rms_scale(x, kVectors, epsilon);
 }
 
-// One row of kVectors f32 vectors into `out` (which may be `x`).
 template <int kVectors>
 inline void rms_norm_row(const Vector<float> * x, Vector<float> * out, const Vector<float> * gamma, float epsilon) {
     const Vector<float> scale = rms_scale<kVectors>(x, epsilon);
     for (int i = 0; i < kVectors; i++) out[i] = x[i] * scale * gamma[i];
 }
 
-// 4 rows of kVectors f32 vectors into fp16.
 template <int kVectors>
 [[gnu::always_inline]] inline void rms_norm_quad(const Vector<float> * const (&rows)[4], const Vector<float> * gamma,
                                                  float epsilon, Vector<_Float16> * const (&out)[4]) {
@@ -221,4 +208,4 @@ template <int kVectors>
     }
 }
 
-}  // namespace benzene::tile
+}

@@ -15,7 +15,7 @@ namespace benzene::runtime {
 namespace {
 
 constexpr int kMaximumSpawnedThreads = 8;
-constexpr int kStackBytes = 65536;  // fused GEMM output stages spill HVX registers
+constexpr int kStackBytes = 65536;
 constexpr int kStackAlignment = 128;
 constexpr int kPersistentWorkers = kHvxThreads - 1;
 
@@ -37,7 +37,6 @@ Status create_thread(qurt_thread_t * thread, uint8_t * stack, const char * name,
     return {};
 }
 
-// Spins, then sleeps on the futex counted in `sleepers`: the publisher wakes the futex only when sleepers != 0.
 int wait_for_next_generation(std::atomic<int> & generation, std::atomic<int> & sleepers, int seen) {
     int spins = 0;
     while (true) {
@@ -46,7 +45,7 @@ int wait_for_next_generation(std::atomic<int> & generation, std::atomic<int> & s
 
         spins++;
         if (spins > kIdleSpinIterations) {
-            sleepers.fetch_add(1);  // before the futex's own check of generation: no lost wake
+            sleepers.fetch_add(1);
             qurt_futex_wait(&generation, seen);
             sleepers.fetch_sub(1);
             spins = 0;
@@ -79,7 +78,7 @@ Status run_on_spawned_threads(int thread_count, ThreadFunction worker, void * jo
         const Status created =
             thread.stack ? create_thread(&thread.handle, thread.stack.get(), "benzene", spawned_thread_main, &thread)
                          : std::unexpected(Error::kNoMemory);
-        if (!created) {  // the threads created so far keep running on their stacks: those are left allocated
+        if (!created) {
             for (int started = 1; started < index; started++) static_cast<void>(threads[started].stack.release());
             return std::unexpected(Error::kFailed);
         }
@@ -100,7 +99,6 @@ struct PoolWorker {
     int thread_index;
 };
 
-// Thread indices 1 .. 3 (the caller is 0); a job is published by incrementing `generation`.
 struct WorkerPool {
     qurt_thread_t threads[kPersistentWorkers];
     HeapArray<uint8_t> stacks[kPersistentWorkers];
@@ -256,7 +254,7 @@ void copy_chunk(void * context, int chunk, int) {
     if (bytes % 128 != 0) memcpy(copy->destination + tail_offset, copy->source + tail_offset, bytes % 128);
 }
 
-}  // namespace
+}
 
 Status run_parallel(Session & session, int thread_count, ThreadFunction worker, void * job) {
     if (thread_count < 1) thread_count = 1;
@@ -281,7 +279,7 @@ Status run_parallel(Session & session, int thread_count, ThreadFunction worker, 
     pool.job = job;
     pool.thread_count = thread_count;
     pool.finished.store(0);
-    pool.generation.fetch_add(1);  // publishes worker / job / thread_count (seq_cst)
+    pool.generation.fetch_add(1);
     if (pool.sleepers.load() != 0) qurt_futex_wake(&pool.generation, kPersistentWorkers);
 
     worker(job, 0);
@@ -306,7 +304,7 @@ Status run_parallel_with_driver(Session & session, int thread_count, ThreadFunct
     driver_thread.driver = driver;
     driver_thread.job = job;
     driver_thread.finished.store(0);
-    driver_thread.generation.fetch_add(1);  // publishes driver / job
+    driver_thread.generation.fetch_add(1);
     if (driver_thread.sleepers.load() != 0) qurt_futex_wake(&driver_thread.generation, 1);
 
     const Status status = run_parallel(session, thread_count, worker, job);
@@ -334,4 +332,4 @@ Status copy_memory_parallel(Session & session, void * destination, const void * 
     return parallel_for(session, kHvxThreads, chunks, copy_chunk, &copy);
 }
 
-}  // namespace benzene::runtime
+}

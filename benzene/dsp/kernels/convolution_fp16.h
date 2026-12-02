@@ -7,8 +7,6 @@
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/pipeline.h"
 
-// fp16 convolutions as HMX GEMMs (primitives/convolution_fp16.h): the weights' column blocks in runs that fit VTCM
-// (Runs), every unit per run, a pipeline run each; the output written back by the writer.
 namespace benzene::kernels::convolution_fp16 {
 
 using primitives::convolution_fp16::Pixels;
@@ -18,11 +16,9 @@ using primitives::convolution_fp16::ToF32Rows;
 using primitives::convolution_fp16::ToRows;
 using primitives::convolution_fp16::ToTransposed;
 
-constexpr size_t kVtcmBudget = size_t{7} << 20;  // a run's weights and buffers
-constexpr int kRing = 3;                         // the activations' and the outputs' slots
+constexpr size_t kVtcmBudget = size_t{7} << 20;
+constexpr int kRing = 3;
 
-// S with kRunBlocks, the column blocks of a run: all of them, or the most that fit kVtcmBudget beside the rings'
-// activation and output tiles, an even number (the writers take them in pairs).
 template <class S>
 struct Runs : S {
     static constexpr int kRunBlocks = [] {
@@ -42,8 +38,6 @@ using Schedule = schedule::Pipeline<
                                     schedule::Ring<kRing>>,
                     schedule::Stage<primitives::convolution_fp16::Write<Runs<S>, Writer>, schedule::OnWorkers<1>>>>;
 
-// The convolution of `input` into the output grid (output_height x output_width pixels): per run of column blocks
-// every strip.
 template <class S, class Writer>
 runtime::Status run(runtime::Session & session, const Pixels & input, int output_height, int output_width,
                     const uint8_t * stream, const typename Writer::Arguments & out) {
@@ -62,4 +56,4 @@ runtime::Status run(runtime::Session & session, const Pixels & input, int output
     return {};
 }
 
-}  // namespace benzene::kernels::convolution_fp16
+}

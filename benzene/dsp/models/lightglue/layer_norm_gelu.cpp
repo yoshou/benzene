@@ -9,10 +9,6 @@ namespace {
 using vector::Vector;
 using vector::VectorPair;
 
-// Exact GELU as vector::gelu_erf, of 4 f32 vectors, in stages for layer_norm_gelu_lines' software pipeline:
-//   gelu_z, gelu_r   z = |x| / sqrt 2, r = 1 / (1 + 0.3275911 z)
-//   gelu_power       e = 2^(-z^2 log2 e) as vector::exp2_softmax
-//   gelu_finish      Q / 2 = p e / 2 (p: Abramowitz-Stegun 7.1.26 in r), x (x < 0 ? Q / 2 : 1 - Q / 2)
 [[gnu::always_inline]] inline void gelu_z(const Vector<float> x[4], Vector<float> z[4]) {
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; k++) z[k] = absolute(x[k]) * 0.70710678118654752f;
@@ -25,7 +21,6 @@ using vector::VectorPair;
     vector::reciprocal_batch<4>(denominator, r);
 }
 
-// e = 2^y = 2^n p(y - n), y = -z^2 log2 e clamped at -26, n = trunc(y): 2^n added to the exponent bits
 [[gnu::always_inline]] inline void gelu_power(const Vector<float> z[4], Vector<float> power[4]) {
     const Vector<float> sign_bit = Vector<float>::splat_bits(0x80000000u);
     Vector<float> y[4];
@@ -52,8 +47,6 @@ using vector::VectorPair;
     return x * select(Vector<int32_t>::zero() > reinterpret<int32_t>(x), half_q, other);
 }
 
-// p / 2: the polynomial with halved coefficients, every step's value halved exactly (scaling by 2^-1 commutes with the
-// rounding, and no step comes near the subnormal range), so (p / 2) e = fl(fl(p e) / 2).
 [[gnu::always_inline]] inline void gelu_finish(Vector<float> x[4], const Vector<float> r[4],
                                                const Vector<float> power[4]) {
     const Vector<float> sign_bit = Vector<float>::splat_bits(0x80000000u);
@@ -72,7 +65,6 @@ using vector::VectorPair;
     for (int k = 0; k < 4; k++) x[k] = gelu_combine(x[k], p[k] * power[k], sign_bit);
 }
 
-// x: a line's 4 vectors of a tile pair; statistics: per line, the means and reciprocal deviations (even, odd lanes)
 [[gnu::always_inline]] inline void normalize(const Vector<float> x[4], const Vector<float> * statistics,
                                              const Vector<float> * gamma, const Vector<float> * beta, int line,
                                              int tile, Vector<float> v[4]) {
@@ -87,7 +79,7 @@ using vector::VectorPair;
     activations[16 * tile + 16 + line] = to_float16_interleaved(v[2], v[3]);
 }
 
-}  // namespace
+}
 
 template <int kLines>
 void layer_norm_gelu_lines(int pairs, const Vector<_Float16> * __restrict outputs,
@@ -154,7 +146,6 @@ void layer_norm_gelu_lines(int pairs, const Vector<_Float16> * __restrict output
     const int groups = pairs * valid_lines;
     if (!groups) return;
 
-    // software pipelined: a group's GELU finishes while the next group's starts
     Vector<float> previous[4];
     Vector<float> previous_r[4];
     Vector<float> previous_power[4];
@@ -166,7 +157,6 @@ void layer_norm_gelu_lines(int pairs, const Vector<_Float16> * __restrict output
         gelu_power(z, previous_power);
     }
 
-    // the group's line and first tile, counted rather than divided out of the group
     int line = 0;
     int tile = 0;
     for (int group = 1; group < groups; group++) {
@@ -208,4 +198,4 @@ template void layer_norm_gelu_lines<2>(int, const Vector<_Float16> *, Vector<_Fl
 template void layer_norm_gelu_lines<1>(int, const Vector<_Float16> *, Vector<_Float16> *, Vector<float> *,
                                        Vector<float> *, const Vector<float> *, int);
 
-}  // namespace benzene::models::lightglue
+}

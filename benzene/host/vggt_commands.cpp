@@ -69,4 +69,4 @@ int run_vggt(int argc, char ** argv) {
     return 0;
 }
 
-}  // namespace benzene::host
+}

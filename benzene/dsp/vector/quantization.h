@@ -11,24 +11,18 @@
 
 namespace benzene::vector {
 
-// The int8 scale of a row whose largest magnitude is the fp16 value amax: inverse = 127 / amax rounded to fp16
-// (inverse_bits), scale = 1 / inverse exactly; both 0 for amax 0. Codes are 128 + round(x * inverse).
 struct Int8Scale {
     float scale;
     uint16_t inverse_bits;
     uint16_t padding;
 };
 
-constexpr int kInt8ScaleEntries = 32768;  // the non-negative fp16 magnitudes
+constexpr int kInt8ScaleEntries = 32768;
 
-// The scales of all of them, computed at compile time (quantization.cpp): entry amax_bits (the bits of a
-// non-negative fp16 magnitude: < 0x8000) is its scale.
 extern const std::array<Int8Scale, kInt8ScaleEntries> kInt8Scales;
 
-constexpr int kActivationTileBytes = 2048;  // 64 rows x 32 depth positions
+constexpr int kActivationTileBytes = 2048;
 
-// Four scaled f32 rows of 32 columns -> one activation line of the GEMM: byte 4c + r = 128 + round(row_r[c]), rounded
-// to nearest even and saturated (+ 128 as an xor of the sign bits).
 static inline Vector<uint8_t> int8_activation_line(Vector<float> row0, Vector<float> row1, Vector<float> row2,
                                                    Vector<float> row3) {
     const Vector<int8_t> codes =
@@ -41,16 +35,13 @@ static inline Vector<float> scaled_f32_row(const Vector<float> * const rows[4], 
     return rows[row] != nullptr ? rows[row][k_tile] * inverse[row] : Vector<float>::zero();
 }
 
-// rows[0 .. 3] (K floats each, K a multiple of 32; nullptr = a padding row) quantized per row: scale = amax / 127,
-// code = 128 + round(y / scale) in [1, 255]. Word k of destination + kt * 2048 gets the codes of the four rows at depth
-// k of k tile kt (byte r = row r); scales[r] = the scale of row r.
 static inline void quantize_four_rows_f32(const Vector<float> * const rows[4], int K, uint8_t * destination,
                                           float * scales) {
     Vector<float> inverse[4];
     for (int row = 0; row < 4; row++) {
         float amax = 0.0f;
         if (rows[row] != nullptr) {
-            Vector<int32_t> maximum = Vector<int32_t>::zero();  // magnitudes compare as integers
+            Vector<int32_t> maximum = Vector<int32_t>::zero();
             for (int k = 0; k < K / 32; k++) maximum = max(maximum, reinterpret<int32_t>(absolute(rows[row][k])));
             amax = horizontal_max_nonnegative(reinterpret<float>(maximum));
         }
@@ -70,9 +61,6 @@ static inline Vector<_Float16> scaled_f16_row(const Vector<_Float16> * const row
     return rows[row] != nullptr ? rows[row][step] * inverse[row] : Vector<_Float16>::zero();
 }
 
-// The scaled fp16 rows z0 .. z3 of one step (64 depth positions) -> the activation lines of k tiles 2 step and
-// 2 step + 1. Rows (0, 2) and (1, 3) are converted together, so that the even / odd bytes of the two results are the
-// four rows of the even / odd depth positions.
 static inline void store_int8_line_pair(Vector<_Float16> z0, Vector<_Float16> z1, Vector<_Float16> z2,
                                         Vector<_Float16> z3, Vector<uint8_t> offset_128, uint8_t * destination,
                                         int step) {
@@ -85,9 +73,6 @@ static inline void store_int8_line_pair(Vector<_Float16> z0, Vector<_Float16> z1
         lines.high() ^ offset_128;
 }
 
-// fp16 rows rows[0 .. 3] (K / 64 vectors each, nullptr = a padding row) quantized with the fp16 inverse scales
-// inverse_bits[] into one line of the GEMM's activation tiles (destination + kt * 2048 for k tile kt). The codes are
-// 128 + round(y * inverse); |y| <= amax and inverse <= 127 / amax (1 + 2^-11) keep them in [1, 255].
 [[gnu::always_inline]] static inline void quantize_four_rows_f16(const Vector<_Float16> * const rows[4],
                                                                  const uint16_t inverse_bits[4], int K,
                                                                  uint8_t * destination) {
@@ -105,7 +90,7 @@ static inline void store_int8_line_pair(Vector<_Float16> z0, Vector<_Float16> z1
         return;
     }
 
-    for (int pair = 0; pair < steps / 2; pair++) {  // two steps interleaved: hides the product latency
+    for (int pair = 0; pair < steps / 2; pair++) {
         const int step = 2 * pair;
         const Vector<_Float16> a0 = rows[0][step] * inverse[0];
         const Vector<_Float16> a1 = rows[1][step] * inverse[1];
@@ -127,15 +112,6 @@ static inline void store_int8_line_pair(Vector<_Float16> z0, Vector<_Float16> z1
     }
 }
 
-// The constants of a SELU requantization, per lane (output channel) of a layer with pre-activation v = a S + B and
-// output codes x = s (q - z):
-//   positive_scale   = S lambda / s
-//   positive_offset  = B lambda / s + z + 0.5
-//   exponent_scale   = S log2 e
-//   exponent_offset  = B log2 e
-//   negative_offset  = z + 0.5 - A
-//   exponential[i]   = A c_i
-// with A = lambda alpha / s and c_i the degree-4 fit of 2^f on [-0.5, 0.5] (max relative error 2.7e-6).
 struct SeluConstants {
     Vector<float> positive_scale;
     Vector<float> positive_offset;
@@ -145,17 +121,15 @@ struct SeluConstants {
     Vector<float> exponential[5];
 };
 
-// SELU(v) / s + z + 0.5 of the f32 accumulators a, clamped to [0, 255.5] (truncated, it is the output code). With
-// t = v log2 e clamped to [-30, 0], the negative branch is A 2^n p(f) + negative_offset, n = round(t), f = t - n.
 BENZENE_VECTOR_FUNCTION Vector<float> selu_requantize(Vector<float> a, const SeluConstants & constants) {
-    constexpr float kRounding = 12582912.0f;  // 1.5 * 2^23: adding it rounds |t| < 2^22 to an integer
+    constexpr float kRounding = 12582912.0f;
     const Vector<float> rounding = Vector<float>::splat(kRounding);
 
     const Vector<float> positive_branch = a * constants.positive_scale + constants.positive_offset;
 
     const Vector<float> t = a * constants.exponent_scale + constants.exponent_offset;
     const Vector<float> clamped = min(max(t, -30.0f), Vector<float>::zero());
-    const Vector<float> rounded = clamped + rounding;  // n in the low mantissa bits
+    const Vector<float> rounded = clamped + rounding;
     const Vector<float> fraction = clamped - (rounded - rounding);
 
     Vector<float> power = fraction * constants.exponential[4] + constants.exponential[3];
@@ -169,4 +143,4 @@ BENZENE_VECTOR_FUNCTION Vector<float> selu_requantize(Vector<float> a, const Sel
     return min(max(y, Vector<float>::zero()), 255.5f);
 }
 
-}  // namespace benzene::vector
+}

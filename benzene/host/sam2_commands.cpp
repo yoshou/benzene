@@ -44,27 +44,22 @@ constexpr size_t kLowResValues = static_cast<size_t>(kLowRes) * kLowRes;
 constexpr size_t kEmbeddingValues = static_cast<size_t>(kTokens) * kHidden;
 constexpr size_t kFeatS0Values = static_cast<size_t>(kHieraPatchGrid) * kHieraPatchGrid * kFeatS0Channels;
 constexpr size_t kFeatS1Values = static_cast<size_t>(128 * 128) * kFeatS1Channels;
-constexpr int kTrackedSlots = kMemoryFrames - 1;  // per object, the previous frames' memories (a ring)
-// SAM 2.1's multimask rule (_use_multimask: multimask_output_in_sam, multimask_min_pt_num 0, multimask_max_pt_num 1,
-// multimask_output_for_tracking): multimask outputs for 0 or 1 points
+constexpr int kTrackedSlots = kMemoryFrames - 1;
 constexpr int kMultimaskMaximumPoints = 1;
 
-// A prompt of a bundle (python/benzene/models/sam2/prepare_bundle.py): a mask, or points in model coordinates.
 struct Prompt {
     int frame = 0;
     int object = 0;
-    const uint8_t * mask = nullptr;  // rpcmem [kImageSize][kImageSize] (0 / 1)
-    std::vector<float> points;       // [n][2]
+    const uint8_t * mask = nullptr;
+    std::vector<float> points;
     std::vector<int32_t> labels;
 };
 
-// A bundle: meta.txt "frames objects", frames.u8 the frames resized as the predictor resizes them
-// [frames][kImageSize][kImageSize][3] RGB, prompts.txt and masks.u8 the prompts.
 struct Bundle {
     int frames = 0;
     int objects = 0;
-    uint8_t * images = nullptr;  // rpcmem
-    uint8_t * masks = nullptr;   // rpcmem
+    uint8_t * images = nullptr;
+    uint8_t * masks = nullptr;
     std::vector<Prompt> prompts;
 };
 
@@ -108,7 +103,6 @@ bool read_prompts(const char * directory, Bundle * bundle) {
         } else {
             valid = false;
         }
-        // one prompt per frame and object (a second one would refine the first with its mask logits: not supported)
         for (const Prompt & earlier : bundle->prompts) {
             valid = valid && (earlier.frame != prompt.frame || earlier.object != prompt.object);
         }
@@ -140,7 +134,6 @@ bool read_bundle(const char * directory, Bundle * bundle) {
     return read_prompts(directory, bundle);
 }
 
-// The model's tensors in one weight range (slot 0) and the calls' references.
 struct Weights {
     WeightRange range;
     int32_t image_encoder[protocol::sam2::kImageEncoderReferences];
@@ -158,7 +151,6 @@ const TensorRecord * find_tensor(const ModelTable & table, const char * name, in
     return record;
 }
 
-// Appends {slot 0, the blob's offset in the range, its parts} at *reference; false when the tensor is missing.
 bool reference_tensor(const ModelTable & table, const char * name, int parts, uint64_t base, int32_t ** reference) {
     const TensorRecord * record = find_tensor(table, name, parts);
     if (record == nullptr) return false;
@@ -202,26 +194,22 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * weight
            reference_tensor(table, "sam2.memory_encoder", sam2::memory_encoder_part::kCount, begin, &memory);
 }
 
-// A frame's result for an object (as track_step leaves it).
 struct Decoded {
-    std::vector<float> low_res;  // [kLowRes][kLowRes]
+    std::vector<float> low_res;
     float ious[kMaskTokens];
     int32_t chosen;
     float object_score;
     float obj_ptr[kHidden];
 };
 
-// An object's frames: the conditioning (prompted) frames in prompt order with their bank slots, the tracked frames'
-// object pointers, the ring of slots of the previous frames' memories.
 struct ObjectState {
-    std::vector<int> conditioning;  // frames
+    std::vector<int> conditioning;
     std::map<int, int> conditioning_slots;
-    std::map<int, std::vector<float>> pointers;  // frame -> obj_ptr (conditioning and tracked frames)
+    std::map<int, std::vector<float>> pointers;
     std::map<int, bool> tracked;
     int first_tracked_slot = 0;
 };
 
-// The intermediate tensors of the first frames (--steps): rpcmem buffers of one call.
 struct Steps {
     int frames = 0;
     float * embedding = nullptr;
@@ -232,9 +220,9 @@ struct Steps {
     std::vector<float> embeddings;
     std::vector<_Float16> feat_s0s;
     std::vector<_Float16> feat_s1s;
-    std::vector<float> conditioneds;        // per (frame, object) of the first frames that ran the memory attention
-    std::vector<int32_t> conditioned_keys;  // frame * objects + object of each
-    std::vector<_Float16> memories;         // per (frame, object)
+    std::vector<float> conditioneds;
+    std::vector<int32_t> conditioned_keys;
+    std::vector<_Float16> memories;
     std::vector<int32_t> memory_keys;
 };
 
@@ -259,7 +247,6 @@ class Tracker {
     Tracker(const Weights & weights, const Bundle & bundle, Steps * steps)
         : weights_(weights), bundle_(bundle), steps_(steps), objects_(static_cast<size_t>(bundle.objects)) {}
 
-    // The bank: per object its conditioning frames' slots, then its ring of the previous frames' slots.
     bool allocate_bank() {
         for (const Prompt & prompt : bundle_.prompts) {
             ObjectState & object = objects_[static_cast<size_t>(prompt.object)];
@@ -286,8 +273,6 @@ class Tracker {
         return rpc_succeeded(benzene_sam2_memory_bank(session(), static_cast<uint32_t>(slots)), "sam2_memory_bank");
     }
 
-    // The prompts in order (add_new_points_or_box / add_new_mask), each frame's memory encoded as
-    // propagate_in_video_preflight does; their results in `outputs` by frame and object.
     bool add_prompts(std::map<std::pair<int, int>, Decoded> * outputs) {
         for (const Prompt & prompt : bundle_.prompts) {
             if (!encode_frame(prompt.frame)) return false;
@@ -309,7 +294,6 @@ class Tracker {
         return true;
     }
 
-    // Tracks frame `frame` for the objects not prompted on it.
     bool track(int frame, std::map<std::pair<int, int>, Decoded> * outputs) {
         for (int o = 0; o < bundle_.objects; o++) {
             ObjectState & object = objects_[static_cast<size_t>(o)];
@@ -354,9 +338,6 @@ class Tracker {
         return true;
     }
 
-    // _prepare_memory_conditioned_features: an initial conditioning frame (no memories), or the conditioning frames'
-    // memories (t_pos 0, prompt order) and the tracked frames t - 6 .. t - 1 (t_pos 1 .. 6), the object pointers of
-    // the conditioning frames up to t (distance t - frame) and of the tracked frames t - 1 .. t - 15.
     bool attend(int frame, int o, bool initial) {
         ObjectState & object = objects_[static_cast<size_t>(o)];
         std::vector<int32_t> slots;
@@ -506,7 +487,7 @@ void print_times(const Times & times, int frames, int calls) {
            ms(m[memory_stat::kOutputMicroseconds]));
 }
 
-}  // namespace
+}
 
 int run_sam2(int argc, char ** argv) {
     const char * steps_text = nullptr;
@@ -529,7 +510,6 @@ int run_sam2(int argc, char ** argv) {
     if (!load_ranges(&weights.range, 1, 0)) return 1;
     print_model_load(weights.range.bytes, 1, now_microseconds() - load_start);
 
-    // propagate_in_video after the prompts: from the earliest prompted frame to the last frame
     Tracker tracker(weights, bundle, &steps);
     std::map<std::pair<int, int>, Decoded> outputs;
     if (!tracker.allocate_bank() || !tracker.add_prompts(&outputs)) return 1;
@@ -545,8 +525,6 @@ int run_sam2(int argc, char ** argv) {
     }
     const double track_end = now_microseconds();
 
-    // the low-res logits [frames from start][objects][kLowRes][kLowRes], per frame and object the IoU estimates, the
-    // chosen mask token, the object score and the object pointer
     const int frames = bundle.frames - start;
     const int objects = bundle.objects;
     std::vector<float> low_res(static_cast<size_t>(frames) * objects * kLowResValues);
@@ -579,4 +557,4 @@ int run_sam2(int argc, char ** argv) {
     return 0;
 }
 
-}  // namespace benzene::host
+}

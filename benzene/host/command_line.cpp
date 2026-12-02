@@ -53,4 +53,4 @@ bool parse_float(const char * text, const char * what, float minimum, float maxi
     return true;
 }
 
-}  // namespace benzene::host
+}

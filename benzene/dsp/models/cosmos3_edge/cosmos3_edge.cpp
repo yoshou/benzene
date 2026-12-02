@@ -1,7 +1,3 @@
-// Cosmos3-Edge on the DSP: the language model (prefill, then decode steps on a KV cache) and the vision encoder. The
-// GEMMs are kernels/gemm_w8a8.h streamed GEMMs (weights through VTCM in runs of column blocks) with a writer per layer
-// kind; attention is primitives/attention.h on HMX (the prefill's causal GQA, the vision encoder's images) or HVX on
-// the KV cache's tiles (a decode step's one query); the decode's linear layers are kernels/gemv.h.
 #include "dsp/models/cosmos3_edge/cosmos3_edge.h"
 #include "dsp/tile/attention.h"
 
@@ -74,28 +70,22 @@ constexpr int kQueryWidth = kQueryHeads * kHeadDimensions;
 constexpr int kKvWidth = kKvHeads * kHeadDimensions;
 constexpr int kQkvColumns = kQueryWidth + 2 * kKvWidth;
 constexpr int kLlmMlpHidden = 9216;
-constexpr int kMaximumKeyBlocks = 128;  // a prefill's tokens / 32
+constexpr int kMaximumKeyBlocks = 128;
 constexpr int kMaximumKvCacheLayers = 64;
 
 constexpr int kVisionHeads = 16;
 constexpr int kVisionHeadDimensions = 72;
-constexpr int kVisionHeadTiles = 3;     // 96 dimensions, the last 24 zero
-constexpr int kVisionMlpHidden = 4320;  // 4304 zero-padded
+constexpr int kVisionHeadTiles = 3;
+constexpr int kVisionMlpHidden = 4320;
 constexpr int kMaximumImages = 64;
 constexpr int kGroupPatches = 2048;
-constexpr int kBatchPatches = 5 * kGroupPatches;  // a batch's layer by layer (run_vision_encoder)
-constexpr int kGroupRows = 2112;                  // the padded layout of a group: images on 32-row boundaries
-constexpr int kVisionKeyBlocks = 64;              // an image's patches / 32
+constexpr int kBatchPatches = 5 * kGroupPatches;
+constexpr int kGroupRows = 2112;
+constexpr int kVisionKeyBlocks = 64;
 constexpr int kPatchWidth = 1152;
 constexpr int kTokenWidth = 4 * kPatchWidth;
 constexpr int kProjectorHidden = 11520;
 constexpr int kOutputWidth = 2048;
-
-// ---- norms into W8A8 activation tiles (per 64-row block kK / 32 tiles) and their rows' scales: per unit a row block,
-// its rows of x streamed into VTCM by the thread's lane (schedule/lane.h; x was written by HVX stores: through L2) quad
-// by quad (layout row r: row rows[r] of x, or r itself without a map; -1 and rows past `count` padding: code 128, scale
-// 0, the valid rows of a quad first), normalized into fp16, then quantized (tile/int8.h quantize_quad) into a
-// streamed GEMM's chunk tiles; the GEMM's next run of column blocks comes in meanwhile (its frame's stream).
 
 struct RmsNorm {
     const float * gamma;
@@ -122,16 +112,15 @@ struct NormArguments {
     const int * rows;
     int count;
     Norm norm;
-    int first_block;  // the chunk's
+    int first_block;
     float * row_scales;
 };
 
-// Into the frame's region Tiles (a chunk's tiles).
 template <int kK, class Norm, class Tiles>
 struct NormTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr size_t kQuadBytes = static_cast<size_t>(4) * kK * sizeof(float);
-    static constexpr size_t kSlotBytes = kQuadBytes + kQuadBytes / 2;  // the quad's rows, then their fp16 values
+    static constexpr size_t kSlotBytes = kQuadBytes + kQuadBytes / 2;
 
     struct QuadSlots : schedule::LaneSlots<kSlotBytes> {};
 
@@ -185,9 +174,6 @@ using NormSchedule =
     schedule::Pipeline<NormArguments<kK, Norm>,
                        schedule::Chain<schedule::Stage<NormTiles<kK, Norm, Tiles>, schedule::OnWorkers<0>>>>;
 
-// A streamed GEMM L on normalized rows (layout rows: those of NormTiles) chunk by chunk in its frame (in `parent`, a
-// session or a frame), each chunk's tiles normalized into the frame's chunk tiles while the chunk's first run of
-// column blocks comes in; the norms' and the GEMM's times lapped into norm_stat and gemm_stat.
 template <class L, class Norm, class Parent>
 runtime::Status normalize_and_multiply(Parent & parent, const float * x, const int * rows, int count, int layout_rows,
                                        const Norm & norm, float * row_scales, const typename L::Arguments & gemm,
@@ -209,23 +195,16 @@ runtime::Status normalize_and_multiply(Parent & parent, const float * x, const i
     return {};
 }
 
-// ---- an MLP's hidden activations from fc1 to fc2 (tile/int8.h): per 64-row block and column block, per quad its
-// two fp16 pairs of rows; per group of fc1's writer columns and row their largest magnitude (fp16 bits). fc2's load
-// quantizes a chunk's rows into its tiles in VTCM, per row by the int8 scale of the largest of its groups'.
-
 struct Handover {
-    _Float16 * values;  // [row blocks][column blocks][16 quads][2 pairs][64]
-    uint16_t * maxima;  // [groups][rows]
-    int blocks;         // column blocks
+    _Float16 * values;
+    uint16_t * maxima;
+    int blocks;
     int groups;
-    int rows;  // per group (a multiple of 64)
+    int rows;
 };
 
-constexpr int kHandoverRanges = 8;  // a row block's column blocks in ranges, one per item of the load
+constexpr int kHandoverRanges = 8;
 
-// Column blocks [first, end) of row block `row_block` of the handover (rows valid below `rows`) into `tiles` (the row
-// block's, VTCM), its values streamed in pieces of kHandoverPieceBlocks column blocks into the slots of a lane (they
-// were written by HVX stores: through L2); the rows' scales into row_scales (of the handover's rows) unless nullptr.
 constexpr int kHandoverPieceBlocks = 8;
 constexpr size_t kHandoverPieceBytes = static_cast<size_t>(kHandoverPieceBlocks) * 32 * 64 * sizeof(_Float16);
 
@@ -280,13 +259,12 @@ void handover_tiles(const Handover & h, int rows, int row_block, int first, int 
 struct HandoverArguments {
     const Handover * handover;
     int first_row_block;
-    int rows;            // valid rows of the handover
-    float * row_scales;  // of the handover's rows
+    int rows;
+    float * row_scales;
 };
 
 struct HandoverSlots : schedule::LaneSlots<kHandoverPieceBytes> {};
 
-// Per unit a row block's range of column blocks, into the frame's region Tiles (a chunk's tiles).
 template <class Tiles>
 struct HandoverTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -309,8 +287,6 @@ using HandoverSchedule =
     schedule::Pipeline<HandoverArguments,
                        schedule::Chain<schedule::Stage<HandoverTiles<Tiles>, schedule::OnWorkers<0>>>>;
 
-// Row blocks [first_row_block, + row_blocks) of the handover (rows valid below `rows`) into the frame's chunk tiles of
-// the streamed GEMM L, their rows' scales into row_scales (of the handover's rows).
 template <class L, class F>
 runtime::Status load_handover(F & frame, const Handover & h, int rows, int first_row_block, int row_blocks,
                               float * row_scales) {
@@ -318,18 +294,12 @@ runtime::Status load_handover(F & frame, const Handover & h, int rows, int first
     return HandoverSchedule<gemm_w8a8::ChunkTiles<L>>::run(frame, a, row_blocks * kHandoverRanges);
 }
 
-// ---- writers of the streamed GEMMs
-
-// The hidden activation times fc2's inverse smoothing into a Handover, every quad of the row block (padding rows
-// included): ReLU^2 of v in f32, then fp16; or GELU of x = fp16(v + bias) by the table in VTCM, gathered into the
-// unit's sums (int8::gelu_lines, 4 blocks at a time).
 enum class Activation : uint8_t { kReluSquared, kGelu };
 
 template <class L, Activation kActivation>
 struct WriteHidden {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    // GELU: by `table` (VTCM).
     template <int kParts>
     static void write(const gemm_w8a8::StreamArguments<L> & args, schedule::Unit unit, schedule::Part<kParts> part,
                       schedule::In<gemm_w8a8::StreamSums<L>> in, const _Float16 * table) {
@@ -341,8 +311,7 @@ struct WriteHidden {
         uint16_t * maxima = h.maxima + static_cast<size_t>(column_block / L::kGroup) * h.rows + 64 * block;
         const int first_quad = 16 * part.index / kParts;
         const int end_quad = 16 * (part.index + 1) / kParts;
-        Vector<int16_t> part_maxima = Vector<int16_t>::zero();  // rows 4 quad + r in lane 4 quad + r (vector stores:
-                                                                // fc2's load reads them by HVX loads)
+        Vector<int16_t> part_maxima = Vector<int16_t>::zero();
         auto * sums = const_cast<Vector<uint8_t> *>(in.data);
         Vector<_Float16> * out =
             vector::vectors(h.values + (static_cast<size_t>(block) * h.blocks + column_block) * 32 * 64);
@@ -406,21 +375,19 @@ struct WriteHidden {
     }
 };
 
-// Arguments of the row-writing and hidden-writing streamed GEMMs.
 struct GemmArguments {
-    const Handover * input;  // the handover read into each chunk (run_streamed)
-    float * row_scales;      // the rows' activation scales [row blocks * 64]
+    const Handover * input;
+    float * row_scales;
     int rows;
     const uint8_t * stream;
     const float * column_scales;
-    const float * bias;  // nullptr: none
-    float * out;         // StreamWriteRows
+    const float * bias;
+    float * out;
     int stride;
-    Handover handover;        // WriteHidden
-    const float * smoothing;  // the next GEMM's inverse smoothing (WriteHidden)
+    Handover handover;
+    const float * smoothing;
 };
 
-// A streamed GEMM layout of kKValue x kNValue (its chunks' tiles normalized, or a handover's), its writer Writer.
 template <int kKValue, int kNValue, int kGroupValue, int kRunBlocksValue, int kChunkBlocksValue,
           template <class> class Writer>
 struct Gemm {
@@ -458,7 +425,6 @@ struct ReluSquared : WriteHidden<L, Activation::kReluSquared> {
     }
 };
 
-// The GELU table: a region of the frame the GEMM's is made from (primitives/activations.h).
 template <class L>
 struct Gelu : WriteHidden<L, Activation::kGelu> {
     template <int kParts>
@@ -473,29 +439,21 @@ runtime::Status streamed(runtime::Session & session, const GemmArguments & a) {
     return kernels::gemm_w8a8::run_streamed<L>(session, a);
 }
 
-// ---- the language model's prefill
-
-// The prefill's attention tiles (primitives/attention.h) in the workspace: Q^T [head][block][4], K [kv head][block][4]
-// and V^T [kv head][4][block]. With a KV cache, a decode step's tiles go there too: K^T and V [kv head][key block][4],
-// the transposed layouts, so that a decode step's products accumulate along vectors.
 struct QkvArguments {
     float * row_scales;
-    int rows;  // tokens
+    int rows;
     const uint8_t * stream;
     const float * column_scales;
-    const float * rope;  // per token 64 cosines, then 64 sines
+    const float * rope;
     _Float16 * queries;
     _Float16 * keys;
     _Float16 * values;
-    _Float16 * cache_keys;  // nullptr: no cache
+    _Float16 * cache_keys;
     _Float16 * cache_values;
-    int cache_capacity;  // key blocks
+    int cache_capacity;
     int blocks;
 };
 
-// Per writer part a 32-row block and a pair of a head's column blocks (q, k or v in the export's dimension order
-// [0 .. 31, 64 .. 95, 32 .. 63, 96 .. 127]: pair p holds dimensions i and i + 64, which q and k rotate (rotate_half)
-// by angle 32 p + i % 32).
 struct QkvLayout;
 
 struct WriteQkv {
@@ -517,7 +475,6 @@ struct QkvLayout {
     using Write = WriteQkv;
 };
 
-// Two tiles whose line i holds rows 2 i and 2 i + 1 (fp16_tile), from 32 rows of 64 halfwords.
 inline void row_pair_lines(const Words (&rows)[32], Vector<_Float16> * first, Vector<_Float16> * second) {
     for (int line = 0; line < 16; line++) {
         const VectorPair<_Float16> lines = fp16::lines_of_rows(vector::reinterpret<_Float16>(rows[2 * line]),
@@ -565,7 +522,7 @@ void WriteQkv::run(const gemm_w8a8::StreamArguments<QkvLayout> & args, schedule:
         }
     }
 
-    const size_t pair_tile = static_cast<size_t>(2 * pair) * fp16::kHalfwords;  // within a block's 4 tiles
+    const size_t pair_tile = static_cast<size_t>(2 * pair) * fp16::kHalfwords;
     if (section == 0) {
         Vector<_Float16> * tiles = vector::vectors(
             a.queries + (static_cast<size_t>(head) * a.blocks + block) * kHeadTiles * fp16::kHalfwords + pair_tile);
@@ -596,30 +553,24 @@ void WriteQkv::run(const gemm_w8a8::StreamArguments<QkvLayout> & args, schedule:
     }
 }
 
-// The causal GQA attention of one KV head's two query heads: its K / V^T tiles in VTCM (the caller's region), per unit
-// a query head and block against key blocks 0 .. block (the last masked causally).
 struct CausalArguments {
     const _Float16 * queries;
     int blocks;
     int tokens;
     int kv_head;
-    _Float16 * outputs;  // [tokens][2048]
+    _Float16 * outputs;
 };
 
-// Per head its K tiles [block][4], then its V^T tiles [4][block] (QKV's writer wrote them: through L2): a segment each
-// of an attention's frame (causal per KV head, the vision's per head).
 struct HeadTiles {
     const _Float16 * keys;
     const _Float16 * values;
-    size_t halfwords;  // a head's K (V^T) tiles
+    size_t halfwords;
 };
 
-// The tile `tiles` tiles from a slot's start (no slot, the softmax's runs: lengths only, the address unused).
 inline const Vector<_Float16> * tiles_at(const uint8_t * slot, size_t tiles) {
     return reinterpret_cast<const Vector<_Float16> *>(reinterpret_cast<uintptr_t>(slot) + tiles * fp16::kBytes);
 }
 
-// A: the attention's Arguments, kHead its member of the units' head (KV head).
 template <class A, int A::* kHead>
 struct HeadKeyValues : schedule::Stream {
     using Source = HeadTiles;
@@ -696,8 +647,6 @@ using CausalSchedule = schedule::Pipeline<
                     schedule::Stage<attention::RunValues<CausalLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<WriteCausalRows, schedule::OnWorkers<2>>>>;
 
-// Per KV head its tiles in a slot of the frame's stream (two: the next head's arriving while the current one runs),
-// then its two query heads' blocks.
 runtime::Status causal_attention(runtime::Session & session, const _Float16 * queries, const _Float16 * keys,
                                  const _Float16 * values, int tokens, _Float16 * outputs) {
     const int blocks = (tokens + 31) / 32;
@@ -716,28 +665,26 @@ runtime::Status causal_attention(runtime::Session & session, const _Float16 * qu
     return {};
 }
 
-// The language model's buffers (a prefill or a decode step).
 struct DecoderWorkspace {
-    int capacity;                       // tokens
-    int mlp_rows;                       // per fc1 -> fc2 chunk
-    runtime::HeapArray<float> x;        // the residual stream [tokens][2048]
-    runtime::HeapArray<float> rope;     // per token 64 cosines, then 64 sines
-    runtime::HeapArray<uint8_t> tiles;  // activation tiles (norm1, norm2)
+    int capacity;
+    int mlp_rows;
+    runtime::HeapArray<float> x;
+    runtime::HeapArray<float> rope;
+    runtime::HeapArray<uint8_t> tiles;
     runtime::HeapArray<float> row_scales;
-    runtime::HeapArray<_Float16> queries;  // the attention's tiles
+    runtime::HeapArray<_Float16> queries;
     runtime::HeapArray<_Float16> keys;
     runtime::HeapArray<_Float16> values;
-    runtime::HeapArray<_Float16> attention_output;  // [tokens][2048]
-    runtime::HeapArray<_Float16> hidden;            // fc1 -> fc2 (Handover)
+    runtime::HeapArray<_Float16> attention_output;
+    runtime::HeapArray<_Float16> hidden;
     runtime::HeapArray<uint16_t> hidden_maxima;
-    // a decode step
     runtime::HeapArray<float> qkv;
     runtime::HeapArray<float> mlp;
-    runtime::HeapArray<float> partials;  // the attention's chunks (DecodeAttentionArguments)
+    runtime::HeapArray<float> partials;
     int partial_chunks;
 };
 
-constexpr int kMlpChunkRows = 1536;  // fc1's chunk, a whole number of fc2's (LlmFc1, LlmFc2)
+constexpr int kMlpChunkRows = 1536;
 
 runtime::Status allocate_decoder(DecoderWorkspace * w, int tokens) {
     if (w->capacity >= tokens && w->x) return {};
@@ -773,16 +720,14 @@ using LlmFc1 = Gemm<kLlmHidden, kLlmMlpHidden, 32, 32, 24, ReluSquared>;
 using LlmFc2 = Gemm<kLlmMlpHidden, kLlmHidden, 2, 6, 6, Accumulate>;
 static_assert(kMlpChunkRows == 64 * LlmFc1::kChunkBlocks && kMlpChunkRows % (64 * LlmFc2::kChunkBlocks) == 0);
 
-// The KV cache: per layer a decode step's K^T and V tiles [kv head][capacity][4].
 struct KvCache {
     runtime::HeapArray<_Float16> keys[kMaximumKvCacheLayers];
     runtime::HeapArray<_Float16> values[kMaximumKvCacheLayers];
     int layers;
-    int capacity;  // key blocks
+    int capacity;
     int keys_count;
 };
 
-// One decoder layer of the prefill on w->x; its keys and values also into the cache's layer (cache_keys nullptr: none).
 runtime::Status run_decoder_layer(runtime::Session & session, const LayerWeights & layer, DecoderWorkspace * w,
                                   int tokens, _Float16 * cache_keys, _Float16 * cache_values, int cache_capacity,
                                   int32_t * statistics) {
@@ -852,9 +797,6 @@ runtime::Status run_decoder_layer(runtime::Session & session, const LayerWeights
     return {};
 }
 
-// ---- the decode step
-
-// One call at a time: the calls share the session's state (the KV cache and the decoder workspaces).
 struct LanguageModelGuard {
     std::atomic<int> in_use;
 };
@@ -870,7 +812,6 @@ struct LanguageModelState {
     runtime::GrowingArray<float> logits;
 };
 
-// rotate_half RoPE of one head's 128 values (the export's order) in place, as WriteQkv.
 void rotate_head(float * head, const float * rope) {
     Vector<float> * v = vector::vectors(head);
     for (int pair = 0; pair < 2; pair++) {
@@ -882,9 +823,6 @@ void rotate_head(float * head, const float * rope) {
     }
 }
 
-// The new key and value (fp16) of every KV head at key `position` into the cache's tiles by masked vector stores (the
-// decode attention reads them through L2): in K^T tile t's line j the word of the key (dimensions 32 t + 2 j, + 1); in
-// V tile t's line of the key's pair its halfwords (even or odd).
 void append_to_cache(const KvCache & cache, int layer, int position, const float * keys, const float * values) {
     alignas(128) static constexpr int16_t kOddLanes[64] = {
         0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
@@ -901,10 +839,10 @@ void append_to_cache(const KvCache & cache, int layer, int position, const float
         Vector<_Float16> * lines = vector::vectors(cache.values[layer].get() + first);
         const Vector<float> * k = vector::vectors(keys + head * kHeadDimensions);
         const Vector<float> * v = vector::vectors(values + head * kHeadDimensions);
-        alignas(128) uint32_t pairs[kHeadDimensions / 2];  // the key's dimension pairs (fp16)
+        alignas(128) uint32_t pairs[kHeadDimensions / 2];
         vector::vectors(reinterpret_cast<_Float16 *>(pairs))[0] = to_float16(k[0], k[1]);
         vector::vectors(reinterpret_cast<_Float16 *>(pairs))[1] = to_float16(k[2], k[3]);
-        for (int p = 0; p < kHeadDimensions / 2; p++) {  // vector p of the block: tile p / 16, line p % 16
+        for (int p = 0; p < kHeadDimensions / 2; p++) {
             vector::store_masked(transposed + p, word, Vector<uint32_t>::splat(pairs[p]));
         }
         for (int t = 0; t < kHeadTiles; t++) {
@@ -914,39 +852,31 @@ void append_to_cache(const KvCache & cache, int layer, int position, const float
     }
 }
 
-// A decode step's attention on HVX. Items: per KV head its chunks of up to kDecodeChunkBlocks key blocks; per lane
-// (schedule/lane.h) a unit, the items lane, lane + kLanes, .., their K^T and V tiles streamed into VTCM in pieces of
-// kBatch blocks. Per item: the scores of its two query heads (vdmpy of a K^T line, a dimension pair of 32 keys, by the
-// query's pair: f32 per key) times log2(e) / sqrt(d) into fp16; the softmax of primitives/attention.h (2^(s - I), I
-// above the largest; tile::attention::softmax_exp2); the item's output (vdmpy of a V line, a key pair of 32 dimensions,
-// by their probabilities) over its sum, with the offset and the sum. The chunks are merged in f32 afterwards as
-// tile::attention::merge_weights merges key passes.
-constexpr int kDecodeChunkBlocks = 32;  // 1024 keys: one softmax tile of scores
-constexpr int kDecodeBatch = 8;         // key blocks per piece and per pass over the queries' pairs
+constexpr int kDecodeChunkBlocks = 32;
+constexpr int kDecodeBatch = 8;
 constexpr size_t kDecodePieceBytes =
     static_cast<size_t>(kDecodeBatch) * kHeadTiles * fp16::kHalfwords * sizeof(_Float16);
-constexpr int kPartialFloats = 160;  // per chunk and query head: offset, sum, (padding), then the 128 outputs from 32
+constexpr int kPartialFloats = 160;
 
 struct DecodeAttentionArguments {
-    const _Float16 * keys;    // the layer's K^T tiles [kv head][capacity][4]
-    const _Float16 * values;  // its V tiles
-    int capacity;             // key blocks
+    const _Float16 * keys;
+    const _Float16 * values;
+    int capacity;
     int keys_count;
-    int chunks;             // per KV head
-    const float * queries;  // [16][128], rotated
-    float * partials;       // [kv head][chunk][2][kPartialFloats]
+    int chunks;
+    const float * queries;
+    float * partials;
 };
 
 struct DecodeSlots : schedule::LaneSlots<kDecodePieceBytes> {};
 
-struct DecodeScores : schedule::Scratch<Vector<_Float16>, 2 * 16> {};  // per query head 1024 keys
+struct DecodeScores : schedule::Scratch<Vector<_Float16>, 2 * 16> {};
 
-// The pieces of a unit in order: per item its K^T pieces, then its V pieces.
 struct DecodePieces {
     const DecodeAttentionArguments * a;
     int unit;
-    int item = 0;   // of the unit
-    int phase = 0;  // 0: K^T, 1: V
+    int item = 0;
+    int phase = 0;
     int batch = 0;
 
     int global_item() const { return unit + item * schedule::kLanes; }
@@ -980,7 +910,7 @@ struct DecodeItems {
         const int newest = (a.keys_count - 1) / 32;
         DecodePieces fetched{&a, unit.index};
         int pushed = 0;
-        const auto push = [&]() {  // the block holding the newest key through L2 (HVX stores wrote it this step)
+        const auto push = [&]() {
             const int first = fetched.first_block() + kDecodeBatch * fetched.batch;
             const int count = fetched.batch_blocks();
             const _Float16 * source = (fetched.phase == 0 ? a.keys : a.values) +
@@ -995,7 +925,7 @@ struct DecodeItems {
         for (int i = 0; i < schedule::kLaneSlots - 1 && !fetched.done(); i++) push();
 
         alignas(128) uint32_t pairs[2][kHeadDimensions / 2];
-        alignas(128) float statistics[2][2][32];  // per query head its offset and its sum, in every lane
+        alignas(128) float statistics[2][2][32];
         Vector<float> out[2][kHeadTiles];
         const Vector<float> scale =
             Vector<float>::splat(1.4426950408889634f / sqrtf(static_cast<float>(kHeadDimensions)));
@@ -1038,7 +968,6 @@ struct DecodeItems {
         }
     }
 
-    // The scores of `count` key blocks (up to kDecodeBatch) of the two query heads into the scratch's pairs of blocks.
     static void scores(const Vector<_Float16> * tiles, int count, const uint32_t (&pairs)[2][kHeadDimensions / 2],
                        Vector<float> scale, Vector<_Float16> * out) {
         const Vector<_Float16> * lines[kDecodeBatch];
@@ -1063,7 +992,6 @@ struct DecodeItems {
         }
     }
 
-    // Per query head: its keys past `keys` masked, the probabilities in place, its offset and sum.
     static void softmax(Vector<_Float16> * scores, int keys, float (&statistics)[2][2][32]) {
         keys = keys < 32 * kDecodeChunkBlocks ? keys : 32 * kDecodeChunkBlocks;
         const Vector<_Float16> lowest = Vector<_Float16>::splat_bits(0xFBFF);
@@ -1084,7 +1012,6 @@ struct DecodeItems {
         }
     }
 
-    // The outputs of `count` key blocks of batch `batch` by their probabilities.
     static void values(const Vector<_Float16> * tiles, int count, const Vector<_Float16> * probabilities, int batch,
                        Vector<float> (&out)[2][kHeadTiles]) {
         for (int block = 0; block < count; block++) {
@@ -1109,8 +1036,6 @@ struct DecodeItems {
 using DecodeAttentionSchedule =
     schedule::Pipeline<DecodeAttentionArguments, schedule::Chain<schedule::Stage<DecodeItems, schedule::OnWorkers<0>>>>;
 
-// The heads' outputs (fp16) from their chunks: running offset M, sum L and output O, per chunk (offset I, sum l, output
-// o) with m = max(M, I) the weights L 2^(M - m) and l 2^(I - m) over their total.
 void merge_chunks(const DecodeAttentionArguments & a, _Float16 * outputs) {
     for (int head = 0; head < kQueryHeads; head++) {
         float running = 0.0f;
@@ -1151,7 +1076,6 @@ runtime::Status decode_attention(runtime::Session & session, const DecodeAttenti
     return {};
 }
 
-// The decode's linear layers: int8 (the GEMM's stream) or Q4_0.
 struct DecodeLayer {
     LayerWeights weights;
     const uint8_t * blob_4bit;
@@ -1167,13 +1091,10 @@ struct DecodeLayer {
     }
 };
 
-// The RMSNorm (epsilon 1e-5, gamma) of the residual stream as a gemv row.
 gemv::Row normalized(const float * x, const float * gamma) {
     return {gemv::Row::Kind::kNormalized, x, gamma, 1e-5f, nullptr, nullptr};
 }
 
-// A next gemv's row parameters (kLlmHidden floats) into L2 while the current gemv streams (its lanes issue DMA only):
-// the first unit quantizes the row with them.
 void prefetch_row_parameters(const float * parameters) {
     vector::prefetch_to_l2(parameters, 128, 128, kLlmHidden * 4 / 128);
 }
@@ -1231,7 +1152,6 @@ runtime::Status decode(runtime::Session & session, LanguageModelState & state, c
         if (!status) return status;
         timer.lap(decode_stat::kAttentionMicroseconds);
 
-        // the output projection's input as the prefill's: the fp16 rows times the inverse smoothing in fp16
         prefetch_row_parameters(layer.weights.part<float>(layer_part::kPostAttentionNormGamma));
         status = layer.linear(session, layer_part::kOutputWeights, layer_part::kOutputScales, q4::kOutput,
                               {gemv::Row::Kind::kHalves, nullptr, nullptr, 0.0f, attention_rows,
@@ -1240,7 +1160,6 @@ runtime::Status decode(runtime::Session & session, LanguageModelState & state, c
         if (!status) return status;
         timer.lap(decode_stat::kOutputMicroseconds);
 
-        // ReLU^2 times fc2's inverse smoothing in f32, as the prefill's WriteHidden
         status =
             layer.linear(session, layer_part::kFc1Weights, layer_part::kFc1Scales, q4::kFc1,
                          normalized(x, layer.weights.part<float>(layer_part::kPostAttentionNormGamma)),
@@ -1278,34 +1197,28 @@ runtime::Status decode(runtime::Session & session, LanguageModelState & state, c
     return {};
 }
 
-// ---- the vision encoder: groups of whole images of up to kGroupPatches patches, in a layout with each image on a
-// 32-row boundary (its padding rows after it)
-
 struct VisionWorkspace {
-    int patches;      // the group's
-    int first_patch;  // the group's first in the batch
+    int patches;
+    int first_patch;
     int images;
     int layout_rows;
     int image_first_rows[kMaximumImages + 1];
     int image_patches[kMaximumImages];
-    runtime::HeapArray<int> patch_of_row;  // layout row -> patch of the group (-1: padding)
-    runtime::HeapArray<float> x;           // the batch's [patches][1152]
+    runtime::HeapArray<int> patch_of_row;
+    runtime::HeapArray<float> x;
     runtime::HeapArray<float> row_scales;
     runtime::HeapArray<float> hidden_scales;
-    // in `shared`: a layer's attention (the batch's output rows, the group's tiles), then its MLP (the batch's hidden
-    // tiles, vision_transformer::mlp), then the tail
     runtime::HeapArray<uint8_t> shared;
-    _Float16 * attention_output;  // [patches][1152]
-    _Float16 * queries;           // Q^T [head][block][3]
-    _Float16 * keys;              // K [head][block][3]
-    _Float16 * values;            // V^T [head][3][block]
+    _Float16 * attention_output;
+    _Float16 * queries;
+    _Float16 * keys;
+    _Float16 * values;
     uint8_t * hidden_tiles;
-    _Float16 * projector;  // [tokens][11520]
+    _Float16 * projector;
     uint16_t * projector_maxima;
-    int batch_capacity;  // patches of the batch buffers
+    int batch_capacity;
 };
 
-// The buffers for batches of `batch_patches` patches (grown when a call needs more).
 runtime::Status allocate_vision(VisionWorkspace * w, int batch_patches) {
     if (w->batch_capacity >= batch_patches) return {};
     const size_t rows = static_cast<size_t>(batch_patches + 63) / 64 * 64;
@@ -1357,13 +1270,9 @@ runtime::Status set_image_layout(VisionWorkspace * w, int patches, int images, c
     return {};
 }
 
-// The vision QKV, whose stream holds the attention's tile layout: per section (Q, K, V) of 36 column blocks, block
-// 2 h + t is d-tile t of head h and block 32 + m dims 64 .. 71 of heads 4 m .. 4 m + 3. Per writer unit 4 column
-// blocks: two heads' d-tiles 0 and 1 (per part a head and a 32-row block), or the section's last unit, d-tile 2 of
-// every head (per part four heads, both 32-row blocks), whose dims 72 .. 95 are zero.
 struct VisionQkvArguments {
     float * row_scales;
-    int rows;  // layout rows
+    int rows;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
@@ -1440,7 +1349,7 @@ void WriteVisionQkv::run(const gemm_w8a8::StreamArguments<VisionQkvLayout> & arg
     for (int half = 0; half < 2; half++) {
         const int block = 2 * row_block + half;
         if (32 * block >= a.rows) break;
-        Words rows[32];  // per row the 32 columns of heads 4 part .. + 3, then zeros
+        Words rows[32];
         for (int quad = 0; quad < 8; quad++) {
             Vector<float> v[4];
             values(part.index, block, quad, v);
@@ -1472,12 +1381,10 @@ void WriteVisionQkv::run(const gemm_w8a8::StreamArguments<VisionQkvLayout> & arg
     }
 }
 
-// The vision attention of one head: its K / V^T tiles in a slot of the frame's stream, per unit a query block of an
-// image against the image's key blocks.
 struct VisionAttentionArguments {
     const VisionWorkspace * w;
-    const int16_t * unit_images;  // per unit its image
-    const int16_t * unit_blocks;  // its query block
+    const int16_t * unit_images;
+    const int16_t * unit_blocks;
     int head;
 };
 
@@ -1521,8 +1428,6 @@ struct LoadVisionQueries {
     }
 };
 
-// The block's rows of its image (in patch order) at the head's 72 columns: dimensions 0 .. 63 by an unaligned store,
-// 64 .. 71 by a masked one (rows of 1152 halfwords keep those 16 bytes within an aligned vector).
 struct WriteVisionRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -1585,8 +1490,6 @@ runtime::Status vision_attention(runtime::Session & session, VisionWorkspace * w
     return {};
 }
 
-// A layer's norm1, QKV and attention for the group (of the batch's x from its first patch on), the attention's rows
-// into the batch's.
 runtime::Status run_vision_attention(runtime::Session & session, const LayerWeights & layer, VisionWorkspace * w,
                                      int32_t * statistics) {
     runtime::StageTimer timer(statistics);
@@ -1610,7 +1513,6 @@ runtime::Status run_vision_attention(runtime::Session & session, const LayerWeig
     return {};
 }
 
-// A layer's output projection and MLP on the batch's `patches` rows.
 runtime::Status run_vision_rows(runtime::Session & session, const LayerWeights & layer, VisionWorkspace * w,
                                 int patches, int32_t * statistics) {
     runtime::StageTimer timer(statistics);
@@ -1637,9 +1539,6 @@ runtime::Status run_vision_rows(runtime::Session & session, const LayerWeights &
     return {};
 }
 
-// The tail: per token (4 consecutive patches) each patch's post LayerNorm, then its merger LayerNorm (over the patch's
-// 1152 values, with its slot's quarter of the tiled gamma / beta), all in f32, quantized into the tokens' tiles
-// (normalize_and_multiply); the projector's fc1 (GELU erf) and fc2 into y.
 struct TailNorm {
     const float * post_gamma;
     const float * post_beta;
@@ -1650,7 +1549,7 @@ struct TailNorm {
         static_assert(kK == 4 * kPatchWidth);
         constexpr int kVectors = kPatchWidth / 32;
         for (int r = 0; r < 4; r++) {
-            auto * row = const_cast<Vector<float> *>(rows[r]);  // the token's patches in its lane slot, in place
+            auto * row = const_cast<Vector<float> *>(rows[r]);
             for (int patch = 0; patch < 4; patch++) {
                 Vector<float> * values = row + patch * kVectors;
                 tile::layer_norm_row<kVectors>(values, values, vector::vectors(post_gamma), vector::vectors(post_beta),
@@ -1673,7 +1572,7 @@ runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights &
     const int tokens = patches / 4;
     const Handover handover{w->projector, w->projector_maxima, kProjectorHidden / 32,
                             kProjectorHidden / (32 * TailFc1::kGroup), kGroupPatches / 4};
-    {  // fc1 in a frame of the GELU table
+    {
         schedule::Frame<activations::GeluTable> table(session);
         if (const runtime::Status placed = table.status(); !placed) return placed;
         vector::place_gelu_table(table.get<activations::GeluTable>(), vector::GeluForm::kErf);
@@ -1708,7 +1607,7 @@ runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights &
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run_prefill(runtime::Session & session, const PrefillArguments & arguments) {
     const int layers = arguments.layers;
@@ -1736,7 +1635,7 @@ runtime::Status run_prefill(runtime::Session & session, const PrefillArguments &
     runtime::Status status =
         runtime::copy_memory(session, w->x.get(), arguments.x, static_cast<size_t>(tokens) * kLlmHidden * 4);
     if (!status) return status;
-    for (int token = 0; token < tokens; token++) {  // vector stores: the workers read the rows by HVX loads
+    for (int token = 0; token < tokens; token++) {
         Vector<float> * row = vector::vectors(w->rope.get() + static_cast<size_t>(token) * kRopeValuesPerToken);
         const float * cosines = arguments.rope + static_cast<size_t>(token) * 64;
         const float * sines = arguments.rope + static_cast<size_t>(tokens + token) * 64;
@@ -1842,10 +1741,8 @@ runtime::Status run_vision_encoder(runtime::Session & session, const VisionEncod
     workspace_timer.lap(vision_stat::kWorkspaceMicroseconds);
     if (!status) return status;
 
-    // batches of whole images of at most kBatchPatches patches, layer by layer; a batch's groups of at most
-    // kGroupPatches patches for the norm1, QKV and attention, its rows together for the output projection and MLP
     int32_t offsets[kMaximumImages + 1];
-    int group_first[kBatchPatches / 32 + 1];  // the batch's groups: their first images, then the batch's end
+    int group_first[kBatchPatches / 32 + 1];
     for (int first = 0; first < arguments.images;) {
         runtime::StageTimer setup_timer(arguments.statistics);
         int end = first + 1;
@@ -1950,4 +1847,4 @@ runtime::Status prepare_workspaces(runtime::Session & session, int prefill_token
     return allocate_decoder(&state->decode, 1);
 }
 
-}  // namespace benzene::models::cosmos3_edge
+}

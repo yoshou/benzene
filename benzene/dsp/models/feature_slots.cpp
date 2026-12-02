@@ -9,7 +9,7 @@ struct FeatureSlots {
     Features slots[protocol::kFeatureSlots];
 };
 
-}  // namespace
+}
 
 Features * feature_slot(runtime::Session & session, int slot) {
     if (slot < 0 || slot >= protocol::kFeatureSlots) return nullptr;
@@ -22,7 +22,7 @@ runtime::Status reserve_features(Features * features, int keypoints, int dimensi
     const int halfwords = keypoints * dimensions;
     if (features->capacity >= keypoints && features->descriptor_capacity >= halfwords) return {};
 
-    features->keypoints.reset();  // both freed before the larger ones are allocated
+    features->keypoints.reset();
     features->descriptors.reset();
     features->keypoints = runtime::allocate_array<float>(static_cast<size_t>(keypoints) * 2);
     features->descriptors = runtime::allocate_array<_Float16>(halfwords);
@@ -33,4 +33,4 @@ runtime::Status reserve_features(Features * features, int keypoints, int dimensi
     return {};
 }
 
-}  // namespace benzene::models
+}

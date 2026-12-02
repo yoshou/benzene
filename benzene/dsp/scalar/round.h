@@ -7,4 +7,4 @@ constexpr T round_up(T value, T multiple) {
     return (value + multiple - 1) / multiple * multiple;
 }
 
-}  // namespace benzene::scalar
+}

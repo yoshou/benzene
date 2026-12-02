@@ -57,10 +57,8 @@ Status pin_power_to_maximum(void * client) {
     return status_of_code(HAP_power_set(client, &request));
 }
 
-}  // namespace
+}
 
-// Append-only. An entry is written before `count` publishes it (release), so lookups read the published entries
-// without the lock. `adding` serializes the callers that make an object.
 struct Session::States {
     static constexpr int kCapacity = 64;
     struct Entry {
@@ -184,4 +182,4 @@ void Session::unlock_hmx() const {
     HAP_compute_res_hmx_unlock(compute_resource_);
 }
 
-}  // namespace benzene::runtime
+}

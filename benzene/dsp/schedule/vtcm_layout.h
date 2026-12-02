@@ -7,7 +7,6 @@ namespace benzene::schedule {
 
 constexpr size_t kVtcmBytes = size_t{8} << 20;
 
-// Regions back to back from the start of VTCM, each at a kAlignment-byte boundary.
 template <size_t kAlignment, auto kSizes>
 struct VtcmLayout {
     static_assert(kAlignment != 0 && (kAlignment & (kAlignment - 1)) == 0, "a power of two");
@@ -26,4 +25,4 @@ struct VtcmLayout {
     static_assert(kTotal <= kVtcmBytes, "the regions do not fit VTCM");
 };
 
-}  // namespace benzene::schedule
+}

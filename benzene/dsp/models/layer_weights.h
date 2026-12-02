@@ -7,8 +7,6 @@
 
 namespace benzene::models {
 
-// A layer's blob (a region of a mapped model file) and the byte offsets of its parts, in the order of the protocol's
-// *_part enums.
 struct LayerWeights {
     const uint8_t * blob;
     const int32_t * offsets;
@@ -19,8 +17,6 @@ struct LayerWeights {
     }
 };
 
-// The weights of a runtime call's layer: reference = {model slot, blob offset in the slot, part offsets ...};
-// kBadParameter when the slot is not mapped or the offset is outside it.
 inline runtime::Result<LayerWeights> layer_in_model(const runtime::Session & session, const int32_t * reference) {
     const auto slot = static_cast<uint32_t>(reference[0]);
     if (!session.model_mapped(static_cast<int>(slot)) ||
@@ -30,4 +26,4 @@ inline runtime::Result<LayerWeights> layer_in_model(const runtime::Session & ses
     return LayerWeights{session.model_base(static_cast<int>(slot)) + reference[1], reference + 2};
 }
 
-}  // namespace benzene::models
+}

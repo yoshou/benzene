@@ -21,4 +21,4 @@ void print_block_stages(const int32_t * statistics) {
     }
 }
 
-}  // namespace benzene::host
+}

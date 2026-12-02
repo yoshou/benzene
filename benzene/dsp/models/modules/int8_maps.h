@@ -7,15 +7,10 @@
 #include "dsp/runtime/status.h"
 #include "dsp/vector/vector.h"
 
-// Maps of uint8 codes (NHWC, per channel x = s (q - z)) through the int8 convolutions (kernels/convolution_int8.h) as
-// one standard layer: LoMa's DaD and DeDoDe, RoMa v2's VGG19-BN and refiners.
 namespace benzene::models::int8_maps {
 
 namespace convolution_int8 = kernels::convolution_int8;
 
-// A convolution call (kernels/convolution_int8.h): the input map (3 x 3 padded with its zero point, or 1 x 1), the
-// weight stream, the codes' map (`output_channels` apart; the stream's m and b) or the fp32 rows (`row_columns` of
-// each row, `row_stride` apart; the stream's S and B).
 struct ConvolutionArguments {
     const uint8_t * input;
     int height;
@@ -46,7 +41,6 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRo
     static int out_columns(const Arguments & a) { return a.row_columns; }
 };
 
-// L's codes into `output` (output_channels per pixel).
 template <class L>
 runtime::Status codes(runtime::Session & session, const uint8_t * weights, const uint8_t * input, int height, int width,
                       int zero_point, uint8_t * output, int output_channels) {
@@ -54,7 +48,6 @@ runtime::Status codes(runtime::Session & session, const uint8_t * weights, const
     return convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
 }
 
-// L's fp32 rows into `rows`.
 template <class L>
 runtime::Status float_rows(runtime::Session & session, const uint8_t * weights, const uint8_t * input, int height,
                            int width, float * rows, int row_stride, int row_columns) {
@@ -62,4 +55,4 @@ runtime::Status float_rows(runtime::Session & session, const uint8_t * weights, 
     return convolution_int8::run_rows<L>(session, a);
 }
 
-}  // namespace benzene::models::int8_maps
+}

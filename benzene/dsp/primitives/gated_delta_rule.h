@@ -6,9 +6,6 @@
 #include "dsp/schedule/pipeline.h"
 #include "dsp/vector/vector.h"
 
-// The gated delta rule (Kimi Delta Attention's recurrence) on HVX in f32. Per head its state S [64 keys][64 values],
-// per token t: S <- Diag(decay_t) S (a factor per key dimension), then S <- S + beta_t k_t (v_t - S^T k_t)^T, and
-// o_t = S^T q_t. A unit per head, its tokens in order; the state of row d is S[d] as two vectors of values.
 namespace benzene::primitives::gated_delta_rule {
 
 using vector::Vector;
@@ -17,14 +14,14 @@ constexpr int kDimensions = 64;
 
 struct Arguments {
     int tokens;
-    int stride;  // floats from one token's q / k / v / decay / o row (every head's) to the next
+    int stride;
     const float * q;
     const float * k;
     const float * v;
     const float * decay;
-    const float * beta;  // [tokens][heads]
+    const float * beta;
     int heads;
-    float * state;  // [heads][kDimensions][kDimensions]
+    float * state;
     float * o;
 };
 
@@ -43,7 +40,6 @@ struct Recurrence {
             const float * q = a.q + row;
             const float * k = a.k + row;
             const float * decay = a.decay + row;
-            // decayed state and S^T k
             Vector<float> projected[2] = {Vector<float>::zero(), Vector<float>::zero()};
             for (int d = 0; d < kDimensions; d++) {
                 const Vector<float> factor = Vector<float>::splat(decay[d]);
@@ -57,7 +53,6 @@ struct Recurrence {
             const Vector<float> beta = Vector<float>::splat(a.beta[static_cast<size_t>(t) * a.heads + unit.index]);
             const Vector<float> delta[2] = {(vector::load(a.v + row) - projected[0]) * beta,
                                             (vector::load(a.v + row + 32) - projected[1]) * beta};
-            // the update and S^T q
             Vector<float> out[2] = {Vector<float>::zero(), Vector<float>::zero()};
             for (int d = 0; d < kDimensions; d++) {
                 const Vector<float> key = Vector<float>::splat(k[d]);
@@ -76,4 +71,4 @@ struct Recurrence {
     }
 };
 
-}  // namespace benzene::primitives::gated_delta_rule
+}

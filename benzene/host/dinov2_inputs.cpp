@@ -17,7 +17,6 @@ constexpr int kPatchInputs = kDinov2PatchInputs;
 constexpr int kPatchValues = 3 * kPatchSize * kPatchSize;
 constexpr int kPositionGrid = 37;
 
-// W[out][in]: PyTorch's antialiased bicubic weights (aten _compute_weights_aa, a = -0.5, align_corners false).
 void antialiased_bicubic_weights(int in, int out, float * W) {
     const float scale = static_cast<float>(in) / static_cast<float>(out);
     const float support = scale >= 1.0f ? 2.0f * scale : 2.0f;
@@ -36,9 +35,9 @@ void antialiased_bicubic_weights(int in, int out, float * W) {
             const float x = fabsf((static_cast<float>(i) - center + 0.5f) * inverse_scale);
             float w = 0.0f;
             if (x < 1.0f) {
-                w = (1.5f * x - 2.5f) * x * x + 1.0f;  // ((a + 2) x - (a + 3)) x^2 + 1
+                w = (1.5f * x - 2.5f) * x * x + 1.0f;
             } else if (x < 2.0f) {
-                w = ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f;  // ((a x - 5 a) x + 8 a) x - 4 a
+                w = ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f;
             }
             W[static_cast<size_t>(o) * in + i] = w;
             total += w;
@@ -49,7 +48,6 @@ void antialiased_bicubic_weights(int in, int out, float * W) {
     }
 }
 
-// positions [1 + M * M][1024] (cls, then the M x M grid) -> out [rows * columns][1024]
 void resample_position_grid(const float * positions, int M, int rows, int columns, float * out) {
     const float * grid = positions + kHidden;
     if (rows == M && columns == M) {
@@ -163,7 +161,7 @@ bool make_dinov2_inputs(const char * model, const ModelTable & table, const char
     return true;
 }
 
-}  // namespace
+}
 
 bool dinov2_inputs(const char * model, const ModelTable & table, const char * prefix, const uint8_t * images,
                    int frames, int height, int width, _Float16 ** patches, std::vector<float> * grid_positions,
@@ -176,4 +174,4 @@ bool dinov2_inputs(const char * model, const ModelTable & table, const char * pr
     return make_dinov2_inputs(model, table, prefix, images, frames, height, width, patches, grid_positions, special);
 }
 
-}  // namespace benzene::host
+}

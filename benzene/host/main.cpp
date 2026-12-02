@@ -52,7 +52,7 @@ bool print_info() {
     return true;
 }
 
-}  // namespace
+}
 
 int main(int argc, char ** argv) {
     const Command * command = argc >= 2 ? find_command(argv[1]) : nullptr;

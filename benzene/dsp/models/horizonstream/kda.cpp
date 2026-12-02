@@ -1,14 +1,3 @@
-// The Kimi Delta Attention blocks (protocol::horizonstream::kda_part): x + ls1 KDA(norm1(x)), then the MLP. Per token
-// (the checkout's GLAAttention: fla's KimiDeltaAttention, its PyTorch definition in benzene.models.horizonstream.kda):
-//   q, k, v  silu(causal depthwise convolution of q_proj / k_proj / v_proj(x), 4 taps), the convolution continuing over
-//            the stream (its inputs of the last three tokens kept in the state)
-//   decay    exp(-exp(A_log[h]) * softplus(f_proj(x) + dt_bias)); beta = sigmoid(b_proj(x))
-//   q, k     per head / sqrt(sum x^2 + 1e-6); q times 1 / 8
-//   o        the gated delta rule (kernels/gated_delta_rule.h), its state the stream's
-//   output   o_proj(RMSNorm(o; 1e-5) * o_norm.weight * sigmoid(g_proj(x))) per head
-// The tokens go in chunks of a frame's tokens; the projections q / k / v are one W8A8 GEMM on norm1's fp16 output
-// (times its inverse smoothing vector), f_proj / g_proj / b_proj fp16 GEMMs (kernels/convolution_fp16.h 1 x 1) on the
-// same rows.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -38,16 +27,14 @@ using vector::Vector;
 
 constexpr int kLowRank = 64;
 constexpr int kLowRankColumns = protocol::horizonstream::kKdaLowRankColumns;
-constexpr int kBetaColumn = 2 * kLowRank;  // b_proj's columns in the low-rank GEMM's output
+constexpr int kBetaColumn = 2 * kLowRank;
 constexpr int kCarried = kKdaConvolutionTaps - 1;
 constexpr int kVectors = kHidden / 32;
 
-// ln(1 + e^x) = max(x, 0) + ln(1 + e^-|x|)
 BENZENE_VECTOR_FUNCTION Vector<float> softplus(Vector<float> x) {
     return max(x, Vector<float>::zero()) + vector::log1p_unit(exponential(vector::minus_absolute(x)));
 }
 
-// The chunk's buffers (C tokens): the stream's, allocated for C tokens once.
 using Buffers = KdaBuffers;
 
 bool allocate(Buffers * b, int tokens) {
@@ -69,12 +56,11 @@ bool allocate(Buffers * b, int tokens) {
 
 struct PrepareJob {
     const Buffers * buffers;
-    const float * convolutions;  // [3][4][1024]
-    const float * decay_rates;   // [16]
-    const float * decay_bias;    // [1024]
+    const float * convolutions;
+    const float * decay_rates;
+    const float * decay_bias;
 };
 
-// Token t's q, k, v, decay factors and beta.
 void prepare_token(void * context, int t, int) {
     const auto * job = static_cast<const PrepareJob *>(context);
     const Buffers & b = *job->buffers;
@@ -95,7 +81,7 @@ void prepare_token(void * context, int t, int) {
         }
     }
 
-    for (int p = 0; p < 2; p++) {  // q and k per head / sqrt(sum x^2 + 1e-6), q times 1 / 8
+    for (int p = 0; p < 2; p++) {
         auto * x = vector::vectors(outputs[p] + static_cast<size_t>(t) * kHidden);
         const float scale = p == 0 ? 0.125f : 1.0f;
         for (int h = 0; h < kHeads; h++) {
@@ -111,7 +97,7 @@ void prepare_token(void * context, int t, int) {
     auto * decay = vector::vectors(b.decay.get() + static_cast<size_t>(t) * kHidden);
     const auto * bias = vector::vectors(job->decay_bias);
     for (int c = 0; c < kVectors; c++) {
-        const float rate = job->decay_rates[c / 2];  // two vectors per head
+        const float rate = job->decay_rates[c / 2];
         decay[c] = exponential(softplus(decay[c] + bias[c]) * -rate);
     }
 
@@ -122,10 +108,9 @@ void prepare_token(void * context, int t, int) {
 
 struct OutputJob {
     const Buffers * buffers;
-    const float * norm_gamma;  // [64]
+    const float * norm_gamma;
 };
 
-// Token t's RMSNorm(o) * o_norm.weight * sigmoid(g) per head, as fp16.
 void output_token(void * context, int t, int) {
     const auto * job = static_cast<const OutputJob *>(context);
     const Buffers & b = *job->buffers;
@@ -144,7 +129,6 @@ struct LowRankJob {
     const Buffers * buffers;
 };
 
-// Row t's f_proj.0 and g_proj.0 outputs as fp16 (the second GEMMs' input rows).
 void convert_low_rank(void * context, int t, int) {
     const Buffers & b = *static_cast<const LowRankJob *>(context)->buffers;
     const auto * row = vector::vectors(b.low_rank.get() + static_cast<size_t>(t) * kLowRankColumns);
@@ -153,15 +137,13 @@ void convert_low_rank(void * context, int t, int) {
 }
 
 struct NormJob {
-    const float * x;  // the chunk's rows
+    const float * x;
     int rows;
     const float * gamma;
     const float * beta;
     _Float16 * out;
 };
 
-// LayerNorm (two passes, as tile/layer_norm.h) of a quad of the chunk's rows into fp16 (a short last quad
-// repeats its last row).
 void normalize_quad(void * context, int quad, int) {
     const auto * job = static_cast<const NormJob *>(context);
     const Vector<float> * inputs[4];
@@ -175,7 +157,6 @@ void normalize_quad(void * context, int quad, int) {
                                         outputs);
 }
 
-// An fp16 GEMM (kernels/convolution_fp16.h, 1 x 1) of `rows` rows of kK into f32 rows of kN.
 template <int kK, int kN>
 runtime::Status gemm_f16(runtime::Session & session, const _Float16 * input, int rows, const uint8_t * weights,
                          float * out) {
@@ -183,7 +164,6 @@ runtime::Status gemm_f16(runtime::Session & session, const _Float16 * input, int
                                                                                         1, rows, weights, {out});
 }
 
-// One chunk of tokens [first, first + count) of w->x.
 runtime::Status run_chunk(runtime::Session & session, Buffers & b, vision_transformer::Workspace * w,
                           const LayerWeights & layer, float * state, int first, int count) {
     NormJob norm{w->x.get() + static_cast<size_t>(first) * kHidden, count, layer.part<float>(kda_part::kNorm1Gamma),
@@ -229,13 +209,12 @@ runtime::Status run_chunk(runtime::Session & session, Buffers & b, vision_transf
         w->x.get() + static_cast<size_t>(first) * kHidden);
     if (!status) return status;
 
-    // the chunk's last inputs carry to the next one
     memmove(b.projections.get(), b.projections.get() + static_cast<size_t>(count) * kKdaProjections,
             static_cast<size_t>(kCarried) * kKdaProjections * sizeof(float));
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run_kda_block(runtime::Session & session, State & state, vision_transformer::Workspace * w,
                               const LayerWeights & layer, int kept, int32_t * statistics) {
@@ -268,4 +247,4 @@ runtime::Status run_kda_block(runtime::Session & session, State & state, vision_
     return {};
 }
 
-}  // namespace benzene::models::horizonstream
+}

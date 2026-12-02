@@ -13,7 +13,6 @@ namespace transpose_network {
 using Words = Vector<uint32_t>;
 using StagePairs = std::make_index_sequence<16>;
 
-// Stage s (0 .. 4) pairs vectors 16 >> s apart.
 constexpr int low_vector(int stage, int pair) {
     const int distance = 16 >> stage;
     const int groups = 16 / distance;
@@ -24,7 +23,6 @@ constexpr int high_vector(int stage, int pair) {
     return low_vector(stage, pair) + (16 >> stage);
 }
 
-// In place: `low` gets the low half of the word interleave, `high` the high half.
 [[gnu::always_inline]] static inline void shuffle_words(Words & high, Words & low) {
     asm("vshuff(%0,%1,%2)" : "+v"(high.bits), "+v"(low.bits) : "r"(-4));
 }
@@ -68,10 +66,8 @@ template <size_t... Row>
     ((store(destination + Row * stride, vectors[Row])), ...);
 }
 
-}  // namespace transpose_network
+}
 
-// 32 rows of 32 words (`stride` bytes apart) -> word column k as vector k: first_tile[0 .. 15], second_tile[0 .. 15].
-// A perfect shuffle of the two halves rotates the 10-bit word index left by one bit; five of them transpose.
 static inline void transpose_words_32x32_in_registers(const void * source, size_t stride, Vector<uint32_t> * first_tile,
                                                       Vector<uint32_t> * second_tile) {
     using namespace transpose_network;
@@ -85,7 +81,6 @@ static inline void transpose_words_32x32_in_registers(const void * source, size_
     store_two_tiles(vectors, first_tile, second_tile, std::make_index_sequence<16>{});
 }
 
-// The inverse: 32 word-column vectors -> 32 rows, `stride` bytes apart.
 static inline void untranspose_words_32x32_in_registers(const Vector<uint32_t> * columns, void * destination,
                                                         size_t stride) {
     using namespace transpose_network;
@@ -99,7 +94,6 @@ static inline void untranspose_words_32x32_in_registers(const Vector<uint32_t> *
     store_rows(vectors, static_cast<uint8_t *>(destination), stride, std::make_index_sequence<32>{});
 }
 
-// transpose_words_32x32_in_registers with rows >= row_count read as zero; scratch0, scratch1: 32 vectors each.
 static inline void transpose_words_32x32(const void * source, size_t stride, int row_count,
                                          Vector<uint32_t> * first_tile, Vector<uint32_t> * second_tile,
                                          Vector<uint32_t> * scratch0, Vector<uint32_t> * scratch1) {
@@ -136,7 +130,6 @@ static inline void transpose_words_32x32(const void * source, size_t stride, int
     }
 }
 
-// The inverse: 32 word-column vectors -> rows 0 .. row_count - 1, `stride` bytes apart.
 static inline void untranspose_words_32x32(const Vector<uint32_t> * columns, void * destination, size_t stride,
                                            int row_count, Vector<uint32_t> * scratch0, Vector<uint32_t> * scratch1) {
     if (row_count == 32) {
@@ -168,9 +161,6 @@ static inline void untranspose_words_32x32(const Vector<uint32_t> * columns, voi
     }
 }
 
-// 32 rows of 64 words (row r = vectors 2r, 2r + 1) -> 64 vectors of 32 words (vector k = word column k) in `result`;
-// `input` is only read, `scratch` holds 64 vectors. As one array of 2048 words, a perfect shuffle of its halves
-// (vshuff of vectors v and v + 32) rotates the 11-bit index left by one; five of them map (r, c) -> (c, r).
 static inline void transpose_words_32x64(const Vector<uint32_t> * input, Vector<uint32_t> * result,
                                          Vector<uint32_t> * scratch) {
     const Vector<uint32_t> * source = input;
@@ -186,7 +176,6 @@ static inline void transpose_words_32x64(const Vector<uint32_t> * input, Vector<
     }
 }
 
-// The inverse: 64 vectors of 32 words -> 32 rows of 64 words (row r = result[2r], result[2r + 1]).
 static inline void untranspose_words_64x32(const Vector<uint32_t> * input, Vector<uint32_t> * result,
                                            Vector<uint32_t> * scratch) {
     const Vector<uint32_t> * source = input;
@@ -202,4 +191,4 @@ static inline void untranspose_words_64x32(const Vector<uint32_t> * input, Vecto
     }
 }
 
-}  // namespace benzene::vector
+}

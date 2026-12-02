@@ -36,9 +36,9 @@ constexpr int kHalf = kMergerKernel / 2;
 struct GaussianWorkspace {
     int height;
     int width;
-    runtime::HeapArray<_Float16> hidden;  // output_conv2.0's output [pixels][dpt_head::kHeadFeatures]
-    runtime::HeapArray<_Float16> strips;  // the merger's strips [pixels][kMergerStrip] (zeros past 3 x 7)
-    _Float16 pixel_values[256];           // u / 255 of every pixel value u
+    runtime::HeapArray<_Float16> hidden;
+    runtime::HeapArray<_Float16> strips;
+    _Float16 pixel_values[256];
 };
 
 runtime::Status allocate_gaussian_workspace(GaussianWorkspace * g, int height, int width) {
@@ -60,15 +60,13 @@ runtime::Status allocate_gaussian_workspace(GaussianWorkspace * g, int height, i
 }
 
 struct StripJob {
-    const uint8_t * image;  // [3][height][width]
+    const uint8_t * image;
     const _Float16 * pixel_values;
     _Float16 * strips;
     int height;
     int width;
 };
 
-// The strips of image row y: per pixel the 7 values around it in the row of each channel, (channel, column) order as
-// input_merger.0's weight per window row, zeros outside the image.
 void make_strips(void * context, int y, int) {
     const auto * job = static_cast<const StripJob *>(context);
     const int W = job->width;
@@ -90,7 +88,7 @@ void make_strips(void * context, int y, int) {
     }
 }
 
-}  // namespace
+}
 
 runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHeadArguments & arguments) {
     std::atomic<int> * guard = vggt::call_guard(session);
@@ -135,7 +133,6 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     StripJob strip_job{arguments.image, g->pixel_values, g->strips.get(), H, W};
     status = runtime::parallel_for(session, runtime::kHvxThreads, H, make_strips, &strip_job);
     if (!status) return status;
-    // the merger: per window row the strip of the pixel that many rows away, then ReLU
     static_assert(kMergerInputs == kMergerKernel * kMergerStrip);
     status = conv::run<conv::Shape<kMergerStrip, kMergerKernel, 1, 1, dpt_head::kHeadFeatures, 8>,
                        conv::ToRows<dpt_head::kHeadFeatures, false, true>>(
@@ -161,4 +158,4 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     return {};
 }
 
-}  // namespace benzene::models::anysplat
+}

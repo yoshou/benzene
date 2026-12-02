@@ -1,18 +1,3 @@
-// ABot-Recon's heads on the DSP, on the last frame call's decoder output: the point and confidence decoders and heads,
-// the camera decoder and the adjacent pose head.
-//
-// A head decoder (Pi3's TransformerDecoder): its input projection of the decoder's output, kHeadBlocks blocks (frame
-// attention, 2D RoPE, no QK norm, no gate), its output projection (fp16 GEMM). The point head's projection gives per
-// patch 14 x 14 pixels of (x, y, log z) (pixel shuffle), the depth z = exp(min(log z, 10)) and the point (x z, y z, z);
-// the confidence head's the confidence logit.
-//
-// The adjacent pose head (the checkout's AdjacentPoseHead, fp32): per frame a descriptor (the mean of the frame
-// descriptor MLP over the camera decoder's register tokens); for a frame after the first, the raw adjacent pose from
-// the pair MLP on (previous, current, current - previous, current * previous), then the rotation refiner's residual
-// rotation: its query (MLPs of the descriptors and of the frames' token means) attends over both frames' patch tokens,
-// a gated depthwise convolution runs over its last kRefinerTaps fused features, and the corrected rotation is the raw
-// one times exp of the residual. The attention runs on the frames' tokens t_j directly (camera_part: the frame
-// projection folded into the keys and values), its single query needs no K / V rows of the 2 x patches tokens.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -45,8 +30,8 @@ using protocol::abot_recon::kPatchSize;
 using protocol::abot_recon::kPointChannels;
 using vector::Vector;
 
-constexpr int kDescriptor = 512;        // the pose head's hidden width
-constexpr int kPair = 4 * kDescriptor;  // (previous, current, difference, product)
+constexpr int kDescriptor = 512;
+constexpr int kPair = 4 * kDescriptor;
 constexpr int kRefinerHeads = 8;
 constexpr int kRefinerHeadDimensions = kDescriptor / kRefinerHeads;
 constexpr int kPixels = kPatchSize * kPatchSize;
@@ -55,10 +40,6 @@ int padded_columns(int channels) {
     return (channels * kPixels + 31) / 32 * 32;
 }
 
-// --- head decoders
-
-// The head decoder of `references` on the decoder's output: its output projection's rows in state.head_output
-// [tokens][width] (fp16).
 runtime::Status run_head_decoder(runtime::Session & session, State & state, const int32_t * references, int width,
                                  int32_t * statistics) {
     vision_transformer::Workspace & w = state.blocks;
@@ -102,10 +83,6 @@ runtime::Status run_head_decoder(runtime::Session & session, State & state, cons
     return {};
 }
 
-// --- the point and confidence heads
-
-// The head's projection of the patch tokens (state.head_output's rows after the register tokens) into
-// state.prediction [patches][padded_columns(channels)] (fp32 of the fp16 GEMM's values).
 runtime::Status project_patches(runtime::Session & session, State & state, const int32_t * references, int channels) {
     const runtime::Result<LayerWeights> head = layer_in_model(session, references + kHeadBlocks * kBlockReferences);
     if (!head) return std::unexpected(head.error());
@@ -125,11 +102,9 @@ runtime::Status project_patches(runtime::Session & session, State & state, const
 struct PixelJob {
     const State * state;
     float * out;
-    bool points;  // the point map (else the confidence)
+    bool points;
 };
 
-// Patch row `patch_row`'s pixels: pixel (14 i + ky, 14 j + kx) of channel c is column c 196 + 14 ky + kx of patch
-// (i, j) (the head's pixel shuffle).
 void write_pixels(void * context, int patch_row, int) {
     const auto * job = static_cast<const PixelJob *>(context);
     const State & state = *job->state;
@@ -157,12 +132,10 @@ void write_pixels(void * context, int patch_row, int) {
     }
 }
 
-// --- the pose head's arithmetic (fp32)
-
 struct LinearJob {
-    const float * weights;  // [out][in], rows 128-byte aligned
+    const float * weights;
     const float * bias;
-    const float * x;  // [in], 128-byte aligned
+    const float * x;
     float * y;
     int in;
     int out;
@@ -190,7 +163,6 @@ void linear_rows(void * context, int item, int) {
     }
 }
 
-// y = relu?(weights x + bias), in a multiple of 32.
 runtime::Status linear(runtime::Session & session, const float * weights, const float * bias, const float * x, int in,
                        int out, bool relu, float * y) {
     LinearJob job{weights, bias, x, y, in, out, relu};
@@ -199,13 +171,11 @@ runtime::Status linear(runtime::Session & session, const float * weights, const 
                                  linear_rows, &job);
 }
 
-// LayerNorm (epsilon 1e-5) of x [n] (a multiple of 32) into y.
 void layer_norm(const float * x, const float * gamma, const float * beta, int n, float * y) {
     tile::layer_norm_row(vector::vectors(x), vector::vectors(y), vector::vectors(gamma), vector::vectors(beta), 1e-5f,
                          n / 32);
 }
 
-// (a, b, b - a, b * a)
 void pair_features(const float * a, const float * b, int n, float * out) {
     for (int i = 0; i < n; i++) {
         out[i] = a[i];
@@ -215,8 +185,6 @@ void pair_features(const float * a, const float * b, int n, float * out) {
     }
 }
 
-// The MLP LayerNorm -> Linear -> ReLU -> Linear -> ReLU of x [in] into y [kDescriptor] (parts from `first`: norm
-// gamma, beta, weights 1, bias 1, weights 2, bias 2).
 runtime::Status norm_mlp(runtime::Session & session, const LayerWeights & head, int first, const float * x, int in,
                          float * y) {
     alignas(128) float normalized[kPair];
@@ -229,15 +197,13 @@ runtime::Status norm_mlp(runtime::Session & session, const LayerWeights & head, 
                   true, y);
 }
 
-// --- the rotation refiner's attention
-
 struct RefinerJob {
-    const float * tokens[2];  // the previous (role 0) and the current frame's (role 1) patch tokens [patches][512]
+    const float * tokens[2];
     int patches;
-    const float * key_queries;  // [heads][512]: K_h^T q_h
-    const float * constants;    // [heads][2]: q_h . key_bias_r
-    float * scores;             // [heads][2 patches]
-    float * sums;               // [heads][512]: sum_j p_j t_j
+    const float * key_queries;
+    const float * constants;
+    float * scores;
+    float * sums;
 };
 
 constexpr int kScoreTokensPerItem = 32;
@@ -264,7 +230,6 @@ void refiner_scores(void * context, int item, int) {
     }
 }
 
-// sums[h][32 v ..] = sum_j p_hj t_j[32 v ..] for item (h, v)
 void refiner_sums(void * context, int item, int) {
     const auto * job = static_cast<const RefinerJob *>(context);
     const int h = item / (kDescriptor / 32);
@@ -286,7 +251,6 @@ void refiner_sums(void * context, int item, int) {
     vector::store(job->sums + h * kDescriptor + 32 * v, first + second);
 }
 
-// The mean of the patch tokens [patches][kCameraWidth] (f32 sums), 32 channels per item.
 struct MeanJob {
     const float * tokens;
     int patches;
@@ -307,7 +271,6 @@ void token_mean(void * context, int item, int) {
     vector::store(job->mean + 32 * item, (first + second) * (1.0f / static_cast<float>(job->patches)));
 }
 
-// R [3][3] of the rotation vector r (the checkout's _rotvec_to_mat).
 void rotation_from_vector(const float * r, float * R) {
     constexpr float kEpsilon2 = 1e-16f;
     const float theta2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
@@ -326,7 +289,6 @@ void rotation_from_vector(const float * r, float * R) {
     }
 }
 
-// R [3][3] of the quaternion (i, j, k, real) (the checkout's _quat_to_mat).
 void rotation_from_quaternion(const float * q, float * R) {
     const float norm = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
     const float scale = 1.0f / (norm > 1e-8f ? norm : 1e-8f);
@@ -342,7 +304,6 @@ void rotation_from_quaternion(const float * q, float * R) {
     memcpy(R, values, sizeof(values));
 }
 
-// The refiner's residual rotation vector [3] for the current frame (its fused feature into the state).
 runtime::Status refiner_residual(runtime::Session & session, State & state, const LayerWeights & refiner,
                                  const LayerWeights & temporal, const float * pair, const float * current_tokens,
                                  const float * current_mean, float * residual) {
@@ -357,7 +318,6 @@ runtime::Status refiner_residual(runtime::Session & session, State & state, cons
     status = norm_mlp(session, refiner, refiner_part::kQueryNormGamma, frame_pair, kPair, query);
     if (!status) return status;
 
-    // the attention of the query over the memory of both frames' tokens (the module docstring)
     alignas(128) float q[kDescriptor];
     status = linear(session, refiner.part<float>(refiner_part::kAttentionQueryWeights),
                     refiner.part<float>(refiner_part::kAttentionQueryBias), query, kDescriptor, kDescriptor, false, q);
@@ -440,15 +400,11 @@ runtime::Status refiner_residual(runtime::Session & session, State & state, cons
     for (int i = 0; i < kDescriptor; i++) attended[i] += query[i];
     layer_norm(attended, refiner.part<float>(refiner_part::kFrameNormGamma),
                refiner.part<float>(refiner_part::kFrameNormBeta), kDescriptor, fuse_input + kDescriptor);
-    // the fused features so far, this frame's included: one per frame after the stream's first (camera.frames: the
-    // frames before this one)
     const int fused_count = camera.frames;
     float * fused = camera.features[(fused_count - 1) % kRefinerTaps];
     status = norm_mlp(session, temporal, temporal_part::kFuseNormGamma, fuse_input, 2 * kDescriptor, fused);
     if (!status) return status;
 
-    // the gated depthwise convolution over the window of the last kRefinerTaps features (tap kRefinerTaps - 1: this
-    // frame's; taps before the stream's first feature: zero, no age embedding)
     const float * age_embedding = temporal.part<float>(temporal_part::kAgeEmbedding);
     const float * convolution = temporal.part<float>(temporal_part::kConvolutionWeights);
     const float * gate = temporal.part<float>(temporal_part::kGateWeights);
@@ -478,7 +434,7 @@ runtime::Status refiner_residual(runtime::Session & session, State & state, cons
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run_point_head(runtime::Session & session, const PointHeadArguments & a) {
     State * state = session.state<State>();
@@ -537,7 +493,6 @@ runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArgu
     }
     const float * current_tokens = state->camera_tokens.get() + static_cast<size_t>(kRegisterTokens) * kCameraWidth;
 
-    // the descriptor: the frame descriptor MLP's mean over the register tokens
     alignas(128) float descriptor[kDescriptor] = {};
     for (int token = 0; token < kRegisterTokens; token++) {
         alignas(128) float described[kDescriptor];
@@ -609,4 +564,4 @@ runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArgu
     return {};
 }
 
-}  // namespace benzene::models::abot_recon
+}

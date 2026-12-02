@@ -41,13 +41,12 @@ using vector::Vector;
 using vector::VectorPair;
 
 constexpr int kScales[rv::kRefinerScales] = {4, 2, 1};
-constexpr int kStateValues = 8;  // per pixel: the warp (x, y), the confidence (4), two zeros
+constexpr int kStateValues = 8;
 constexpr float kAnchor = 512.0f;
 constexpr float kRefineInit = 4.0f;
 constexpr float kCholeskyEpsilon = 1e-6f;
-constexpr int kTableChannels = 128;  // the displacement embedding's outputs, padded
+constexpr int kTableChannels = 128;
 
-// Whether each of the grid's first `window` rows (`side` lanes apart) lies in one vector.
 constexpr bool grid_rows_in_vectors(int side, int window) {
     for (int row = 0; row < window; row++) {
         if ((side * row) % 32 + window > 32) return false;
@@ -55,22 +54,19 @@ constexpr bool grid_rows_in_vectors(int side, int window) {
     return true;
 }
 
-// The blocks' input of the refiner at scale index kIndex (device_cnn.DeviceCnn.refiner_input): per pixel kHidden
-// channels [proj_A, proj_B at the warp, the displacement embedding, the local correlation].
 template <int kIndex>
 struct InputShape {
     static constexpr int kProjections = rv::kRefinerProjections[kIndex];
-    static constexpr int kColumns = (kProjections + 31) / 32 * 32;  // proj's rows
-    static constexpr int kGroups = kColumns / 32;                   // their vectors
+    static constexpr int kColumns = (kProjections + 31) / 32 * 32;
+    static constexpr int kGroups = kColumns / 32;
     static constexpr int kRadius = rv::kRefinerRadius[kIndex];
-    static constexpr int kSide = 2 * kRadius + 2;  // the integer grid around the warp
+    static constexpr int kSide = 2 * kRadius + 2;
     static constexpr int kWindow = 2 * kRadius + 1;
     static constexpr int kNeighbours = kRadius > 0 ? kSide * kSide : 0;
     static constexpr int kDisplacements = rv::kRefinerDisplacements[kIndex];
     static constexpr int kEmbeddingVectors = (kDisplacements + 31) / 32;
     static constexpr int kHidden = rv::kRefinerHidden[kIndex];
     static constexpr int kCodeGroups = kHidden / 32;
-    // the parts' first channels
     static constexpr int kSampled = kProjections;
     static constexpr int kEmbedding = 2 * kProjections;
     static constexpr int kCorrelation = kEmbedding + kDisplacements;
@@ -82,12 +78,12 @@ struct InputShape {
 
 struct RefineMemory {
     int pixels;
-    runtime::HeapArray<float> states[2];     // [pixels][kStateValues] per scale: the current and the next
-    runtime::HeapArray<float> projected[2];  // proj rows of A and B [pixels][192] at most
-    runtime::HeapArray<uint8_t> codes[3];    // the blocks' maps [pixels][512] at most
-    runtime::HeapArray<float> head;          // [pixels][kHeadColumns]
-    runtime::HeapArray<BilinearTap> taps;    // a resampling's columns, then rows
-    runtime::HeapArray<float> tables;        // fill_tables's
+    runtime::HeapArray<float> states[2];
+    runtime::HeapArray<float> projected[2];
+    runtime::HeapArray<uint8_t> codes[3];
+    runtime::HeapArray<float> head;
+    runtime::HeapArray<BilinearTap> taps;
+    runtime::HeapArray<float> tables;
 };
 
 runtime::Status allocate_refine(RefineMemory * m, int pixels, int height, int width) {
@@ -96,7 +92,6 @@ runtime::Status allocate_refine(RefineMemory * m, int pixels, int height, int wi
     const size_t P = static_cast<size_t>(pixels);
     bool ok = true;
     for (auto & s : m->states) ok &= runtime::allocate(s, P * kStateValues);
-    // the largest scale's maps: at 1/4 (P / 16 pixels) 192 columns, 512 channels; at 1 (P pixels) 32 and 32
     const size_t projected = P / 16 * 192 > P * 32 ? P / 16 * 192 : P * 32;
     for (auto & p : m->projected) ok &= allocate_with_slack(p, projected * sizeof(float));
     const size_t codes = P / 16 * 512 > P * 32 ? P / 16 * 512 : P * 32;
@@ -112,11 +107,6 @@ runtime::Status allocate_refine(RefineMemory * m, int pixels, int height, int wi
     return {};
 }
 
-// ---- the warp and confidence to a scale (states [pixels][kStateValues]): bilinear, align_corners False
-// (scalar::bilinear_taps), columns first: t = f32(f32(l0 x0) + f32(l1 x1)), then rows the same on t. At twice the
-// columns the interior pixels go by vectors of four: output pixels 4 j .. 4 j + 3 take the inputs 2 j - 1, 2 j, 2 j,
-// 2 j + 1 with l0 = 1/4, 3/4, 1/4, 3/4 and 2 j, 2 j + 1, 2 j + 1, 2 j + 2 with l1 = 3/4, 1/4, 3/4, 1/4.
-
 struct ResampleJob {
     const float * input;
     int input_width;
@@ -124,7 +114,7 @@ struct ResampleJob {
     int width;
     const BilinearTap * columns;
     const BilinearTap * rows;
-    bool doubled;  // the columns' taps are those of twice the size (doubled_columns)
+    bool doubled;
 };
 
 bool doubled_columns(const BilinearTap * taps, int inputs, int outputs) {
@@ -166,7 +156,6 @@ alignas(128) constexpr float kDoubledSecond[32] = {
     0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f,
     0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};
 
-// The states of input pixels p, p + 1, p + 1, p + 2 (`pixels` at p).
 [[gnu::always_inline]] inline Vector<float> spread(const float * pixels) {
     const Vector<float> four = vector::load_unaligned(pixels);
     return vector::select(Mask::first_bytes(64), four, vector::rotate_right_bytes(four, 96));
@@ -211,7 +200,6 @@ runtime::Status resample_states(runtime::Session & session, RefineMemory * m, co
     return runtime::parallel_for(session, runtime::kHvxThreads, height, resample_row, &job);
 }
 
-// The coarse warp [pixels][kCoarseChannels] as states (a row per item).
 struct CoarseRows {
     const float * coarse;
     float * states;
@@ -231,16 +219,13 @@ void coarse_row(void * context, int y, int) {
     }
 }
 
-// ---- per scale: the displacement embedding's weights as channel vectors (zeros past its outputs) and the pixels'
-// grid coordinates (2 x + 1) / w - 1, (2 y + 1) / h - 1 (device_cnn.DeviceCnn.grid)
-
 struct TablesJob {
-    const float * displacement_weights;  // [D][2]
-    const float * displacement_bias;     // [D]
+    const float * displacement_weights;
+    const float * displacement_bias;
     int displacements;
     int height;
     int width;
-    float * tables;  // [3][kTableChannels]: the weights of dx, of dy, the bias; then [width], [height]
+    float * tables;
 };
 
 void fill_tables(void * context, int, int) {
@@ -268,26 +253,21 @@ void fill_tables(void * context, int, int) {
     }
 }
 
-// ---- the blocks' input codes of a pixel (device_cnn.DeviceCnn.refiner_input), quantized q = trunc(clamp(f32(f32(v R)
-// + Zq), 0, 255.5)); the parts are assembled in registers, group by group of 32 channels
-
 struct InputJob {
-    const float * states;       // [pixels][kStateValues]
-    const float * projected_a;  // [pixels][columns]
+    const float * states;
+    const float * projected_a;
     const float * projected_b;
     int height;
     int width;
-    float scale_x;  // (W / 512, H / 512)
+    float scale_x;
     float scale_y;
-    float inverse;                    // 1 / sqrt(proj's outputs): the correlation's factor
-    const float * tables;             // fill_tables's
-    const float * reciprocal_scales;  // [hidden]
+    float inverse;
+    const float * tables;
+    const float * reciprocal_scales;
     const float * offsets;
-    uint8_t * codes;  // [pixels][hidden]
+    uint8_t * codes;
 };
 
-// The warp's source position in B (grid_sample, align_corners False): its integer corner, the bilinear weights and
-// the displacement (warp - grid) (W / 512, H / 512).
 struct Warped {
     int x0;
     int y0;
@@ -299,7 +279,6 @@ struct Warped {
     float dy;
 };
 
-// floorf of a source position (NaN and magnitudes past 1e9 clamped: their neighbours lie outside).
 [[gnu::always_inline]] inline int floor_to_int(float v) {
     v = fmaxf(fminf(v, 1e9f), -1e9f);
     const int t = static_cast<int>(v);
@@ -333,7 +312,6 @@ struct Warped {
     return w;
 }
 
-// Lanes [kFirst, kEnd) of a vector (0 <= kFirst < kEnd <= 32).
 template <int kFirst, int kEnd>
 [[gnu::always_inline]] inline Mask lane_range() {
     const Mask below_end = Mask::first_bytes_up_to_128(4 * kEnd);
@@ -344,11 +322,9 @@ template <int kFirst, int kEnd>
     }
 }
 
-// Into group kGroup (channels 32 kGroup ..) the part of kLength channels at channel kOffset whose vector k (its
-// channels 32 k ..) is source(k).
 template <int kOffset, int kLength, int kGroup, class Source>
 [[gnu::always_inline]] inline void place(Vector<float> & group, Source && source) {
-    constexpr int s = 32 * kGroup - kOffset;  // the part's channel at the group's lane 0
+    constexpr int s = 32 * kGroup - kOffset;
     if constexpr (s > -32 && s < kLength) {
         constexpr int first = s < 0 ? -s : 0;
         constexpr int end = kLength - s < 32 ? kLength - s : 32;
@@ -370,7 +346,6 @@ template <int kOffset, int kLength, int kGroup, class Source>
     }
 }
 
-// Into group kGroup the part of kLength channels at channel kOffset held in lanes kBase .. kBase + kLength - 1 of v.
 template <int kOffset, int kLength, int kBase, int kGroup>
 [[gnu::always_inline]] inline void place_lanes(Vector<float> & group, Vector<float> v) {
     static_assert(kBase + kLength <= 32);
@@ -384,8 +359,6 @@ template <int kOffset, int kLength, int kBase, int kGroup>
     }
 }
 
-// The lane sums of the products kFirst .. kFirst + kCount - 1 (those from kValid on: zero), lane p the sum of product
-// kFirst + p's lanes: the tree of a 32-vector lane_sums (pairs interleaved by 4 bytes, then 8, .. 64), depth first.
 template <int kFirst, int kCount, int kValid, class Product>
 [[gnu::always_inline]] inline Vector<float> tree_sums(Product & product) {
     if constexpr (kFirst >= kValid) {
@@ -408,14 +381,11 @@ template <int kGroup>
     return truncate_to_int32(q);
 }
 
-// The bytes of four groups' codes in order.
 [[gnu::always_inline]] inline Vector<uint8_t> pack_codes(const Vector<int32_t> (&words)[4]) {
     return vector::pack_to_uint8_saturating(vector::pack_to_int16_saturating(words[3], words[2]),
                                             vector::pack_to_int16_saturating(words[1], words[0]));
 }
 
-// A pixel's codes: emit.template operator()<G>(codes of group G) for G = 0 .. kCodeGroups - 1. kInside: the warp's
-// integer grid (and so its corners) lies inside B.
 template <int kIndex, bool kInside, class Emit>
 [[gnu::always_inline]] inline void pixel_codes(const InputJob & job, const Warped & w, const float * a_row,
                                                Emit && emit) {
@@ -430,7 +400,6 @@ template <int kIndex, bool kInside, class Emit>
     };
     const Vector<float> * a = vector::vectors(a_row);
 
-    // proj_B at the warp: the corners nw, ne, sw, se weighted and summed in that order (zeros outside)
     const Vector<float> * corners[4] = {row_of(w.x0, w.y0), row_of(w.x0 + 1, w.y0), row_of(w.x0, w.y0 + 1),
                                         row_of(w.x0 + 1, w.y0 + 1)};
     const float weights[4] = {w.w00, w.w01, w.w10, w.w11};
@@ -443,7 +412,6 @@ template <int kIndex, bool kInside, class Emit>
         return total;
     };
 
-    // the displacement embedding: (w_x dx + w_y dy) + bias
     Vector<float> embedding[S::kEmbeddingVectors];
     {
         const Vector<float> dx = Vector<float>::splat(w.dx);
@@ -456,9 +424,6 @@ template <int kIndex, bool kInside, class Emit>
         }
     }
 
-    // the local correlation: per neighbour (x0 + i, y0 + j), i, j in [-r, r + 1] (lane (j + r) side + i + r of the
-    // grid), the dot product of proj_A and its proj_B row (0 outside), then per window offset the bilinear sum of its
-    // four neighbours, times 1 / sqrt(P)
     Vector<float> grid[2];
     if constexpr (S::kRadius > 0) {
         Vector<float> a_vectors[S::kGroups];
@@ -487,9 +452,9 @@ template <int kIndex, bool kInside, class Emit>
         for (int v = 0; v < kGridVectors; v++) {
             const Vector<float> next = v + 1 < kGridVectors ? dots[v + 1] : Vector<float>::zero();
             Vector<float> c = w00 * dots[v];
-            c = c + w01 * vector::slide_down(next, dots[v], 4);                   // lane + 1
-            c = c + w10 * vector::slide_down(next, dots[v], 4 * S::kSide);        // lane + side
-            c = c + w11 * vector::slide_down(next, dots[v], 4 * (S::kSide + 1));  // lane + side + 1
+            c = c + w01 * vector::slide_down(next, dots[v], 4);
+            c = c + w10 * vector::slide_down(next, dots[v], 4 * S::kSide);
+            c = c + w11 * vector::slide_down(next, dots[v], 4 * (S::kSide + 1));
             grid[v] = c * inverse;
         }
     }
@@ -566,22 +531,17 @@ void input_row(void * context, int y, int) {
     }
 }
 
-// ---- the warp and confidence updates from the head's rows [pixels][kHeadColumns]: warp += displacement (1 / (4 w),
-// 1 / (4 h)), confidence += [delta0, l00 l00, l00 l10, l10 l10 + l11 l11] (l00 = softplus(delta1) + 1e-6, l10 =
-// delta2, l11 = softplus(delta3) + 1e-6), four pixels a vector (lane 8 p + k: value k of pixel p)
-
 struct UpdateJob {
     const float * head;
     float * states;
     int width;
-    float factor_x;  // 1 / (4 w), 1 / (4 h)
+    float factor_x;
     float factor_y;
 };
 
 alignas(128) constexpr int32_t kStateLanes[32] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
                                                   0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
 
-// log(1 + e^x) = max(x, 0) + log(1 + e^-|x|)
 [[gnu::always_inline]] inline Vector<float> softplus(Vector<float> x) {
     const Vector<float> t = vector::exponential(vector::minus_absolute(x));
     return max(x, Vector<float>::zero()) + vector::log1p_unit(t);
@@ -605,15 +565,14 @@ void update_row(void * context, int y, int) {
                        vector::select(warp_y, Vector<float>::splat(job->factor_y), Vector<float>::splat(1.0f)));
     for (int x = 0; x < job->width; x += 4) {
         const Vector<float> * h = vector::vectors(head + static_cast<size_t>(x) * rv::kHeadColumns);
-        // the head's first 8 columns of the four pixels
         const VectorPair<float> h01 = vector::interleave_chunks<32>(h[1], h[0]);
         const VectorPair<float> h23 = vector::interleave_chunks<32>(h[3], h[2]);
         const Vector<float> d = vector::interleave_chunks<64>(h23.low(), h01.low()).low();
-        const Vector<float> l = softplus(d) + kCholeskyEpsilon;           // lanes 3, 5: l00, l11
-        const Vector<float> l_next = vector::rotate_right_bytes(l, 124);  // lane k: lane k - 1 (lane 4: l00)
-        const Vector<float> d_next = vector::rotate_right_bytes(d, 124);  // lane 5: l10
-        const Vector<float> squares = l * l;                              // lanes 3, 5: l00 l00, l11 l11
-        Vector<float> delta = d * factors;                                // lanes 0, 1: the warp's; lane 2: delta0
+        const Vector<float> l = softplus(d) + kCholeskyEpsilon;
+        const Vector<float> l_next = vector::rotate_right_bytes(l, 124);
+        const Vector<float> d_next = vector::rotate_right_bytes(d, 124);
+        const Vector<float> squares = l * l;
+        Vector<float> delta = d * factors;
         delta = vector::select(l00_l00, squares, delta);
         delta = vector::select(l00_l10, l_next * d, delta);
         delta = vector::select(squares_sum, d_next * d_next + squares, delta);
@@ -623,7 +582,6 @@ void update_row(void * context, int y, int) {
     }
 }
 
-// ---- the outputs: warp [pixels][2], confidence [pixels][4]
 struct OutputJob {
     const float * states;
     float * warp;
@@ -641,8 +599,6 @@ void output_row(void * context, int y, int) {
         for (int k = 0; k < 4; k++) job->confidence[4 * pixel + k] = s[2 + k];
     }
 }
-
-// ---- one refiner
 
 struct Refiner {
     const uint8_t * proj;
@@ -683,7 +639,6 @@ runtime::Status load_refiner(const runtime::Session & session, const int32_t * r
     return {};
 }
 
-// The refiner at scale index kIndex on its fine maps (kFineChannels[2 - kIndex] channels) and the states at its scale.
 template <int kIndex>
 runtime::Status run_convolutions(runtime::Session & session, const Refiner & r, RefineMemory * m,
                                  const uint8_t * fine_a, const uint8_t * fine_b, int H, int W, float * states,
@@ -755,7 +710,7 @@ runtime::Status run_convolutions(runtime::Session & session, const Refiner & r, 
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run_refine(runtime::Session & session, const RefineArguments & a) {
     runtime::StageTimer call_timer(a.statistics);
@@ -784,7 +739,6 @@ runtime::Status run_refine(runtime::Session & session, const RefineArguments & a
     if (!status) return status;
     workspace_timer.lap(refine_stat::kWorkspaceMicroseconds);
 
-    // the coarse warp at 1/4 as the first scale's states
     int current = 0;
     {
         CoarseRows job{state->coarse.get(), m->states[current].get(), W / 4};
@@ -802,7 +756,7 @@ runtime::Status run_refine(runtime::Session & session, const RefineArguments & a
             timer.lap(index * refine_stat::kPerScale + refine_stat::kResampleMicroseconds);
         }
         const Refiner & r = refiners[index];
-        const int fine_index = 2 - index;  // scale 4 reads the maps at 1/4
+        const int fine_index = 2 - index;
         const uint8_t * fine_a = state->fine[0].get() + fine_map_offset(H * W, fine_index);
         const uint8_t * fine_b = state->fine[1].get() + fine_map_offset(H * W, fine_index);
         float * states = m->states[current].get();
@@ -828,4 +782,4 @@ runtime::Status run_refine(runtime::Session & session, const RefineArguments & a
     return {};
 }
 
-}  // namespace benzene::models::romav2
+}

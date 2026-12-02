@@ -7,11 +7,10 @@
 
 namespace benzene::runtime {
 
-// AEE error codes (AEEStdErr.h). An Error made by status_of_code keeps the SDK call's code, named here or not.
 enum class Error : unsigned {
-    kFailed = AEE_EFAILED,         // a system call failed
-    kNoMemory = AEE_ENOMEMORY,     // the heap, VTCM or a fixed-size table is full
-    kBadParameter = AEE_EBADPARM,  // arguments the call does not support
+    kFailed = AEE_EFAILED,
+    kNoMemory = AEE_ENOMEMORY,
+    kBadParameter = AEE_EBADPARM,
 };
 
 using Status = std::expected<void, Error>;
@@ -30,4 +29,4 @@ inline Status status_of_code(int code) {
     return std::unexpected(static_cast<Error>(code));
 }
 
-}  // namespace benzene::runtime
+}

@@ -11,21 +11,18 @@
 #include "dsp/schedule/pipeline.h"
 #include "dsp/vector/vector.h"
 
-// 5x5 depthwise convolutions of uint8 NHWC maps on HVX (primitives/depthwise_int8.h): a band of output rows per lane.
 namespace benzene::kernels::depthwise_int8 {
 
 using primitives::depthwise_int8::Layer;
 using primitives::depthwise_int8::Prepared;
 
-constexpr size_t kVtcmBudget = size_t{7} << 20;  // a call's VTCM: the bands' slots and the prepared weights
+constexpr size_t kVtcmBudget = size_t{7} << 20;
 
 template <int kC>
 using Schedule = schedule::Pipeline<
     primitives::depthwise_int8::Arguments<kC>,
     schedule::Chain<schedule::Stage<primitives::depthwise_int8::Convolution<kC>, schedule::OnWorkers<0>>>>;
 
-// The layer on the map (input_stride bytes per pixel, the first kC channels) into out [height][width][kC]: its
-// weights prepared into `prepared` (the caller's) and copied into a frame's region, then a band per lane.
 template <int kC>
 runtime::Status run(runtime::Session & session, const Layer & layer, const uint8_t * input, int height, int width,
                     int input_stride, uint8_t * out, Prepared<kC> * prepared) {
@@ -53,7 +50,6 @@ runtime::Status run(runtime::Session & session, const Layer & layer, const uint8
     return Schedule<kC>::run(frame, a, bands);
 }
 
-// The same, allocating the prepared weights' buffer for the call.
 template <int kC>
 runtime::Status run(runtime::Session & session, const Layer & layer, const uint8_t * input, int height, int width,
                     int input_stride, uint8_t * out) {
@@ -62,4 +58,4 @@ runtime::Status run(runtime::Session & session, const Layer & layer, const uint8
     return run<kC>(session, layer, input, height, width, input_stride, out, prepared.get());
 }
 
-}  // namespace benzene::kernels::depthwise_int8
+}

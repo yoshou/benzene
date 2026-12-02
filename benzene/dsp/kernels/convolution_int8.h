@@ -10,8 +10,6 @@
 #include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
 
-// 3x3 (pad 1) and 1x1 convolutions of uint8 NHWC maps on HMX (primitives/convolution_int8.h): the im2col, the HMX
-// products and the layer's writer over its whole output in one pipeline run.
 namespace benzene::kernels::convolution_int8 {
 
 using primitives::convolution_int8::kRowBlocks;
@@ -22,7 +20,6 @@ using primitives::convolution_int8::OverriddenCodes;
 using primitives::convolution_int8::SeluCodes;
 using primitives::convolution_int8::Shape;
 
-// Room for a map (or any buffer the kernels read or write past its end) of `bytes`, and kSlack more.
 template <class T>
 bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
     return runtime::allocate_bytes(buffer, bytes + kSlack);
@@ -38,8 +35,6 @@ using Schedule = schedule::Pipeline<
         schedule::Stage<primitives::convolution_int8::Multiply<L, G>, schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<Write, schedule::OnWorkers<1>>>>;
 
-// The layer over its whole output in one run; a staged layer's input by the lanes when their slots take at most a
-// quarter of VTCM.
 template <class L, class G, class Write>
 runtime::Status run_units(runtime::Session & session, const typename L::Arguments & a) {
     using primitives::convolution_int8::kStageBytes;
@@ -52,7 +47,6 @@ runtime::Status run_units(runtime::Session & session, const typename L::Argument
     return Schedule<L, G, Write>::run(session, a, G::units(a));
 }
 
-// Codes requantized by R into the layer's maps, in strips where the layer and the map allow.
 template <class L, class R>
 runtime::Status run_codes(runtime::Session & session, const typename L::Arguments & a) {
     using primitives::convolution_int8::Flat;
@@ -64,7 +58,6 @@ runtime::Status run_codes(runtime::Session & session, const typename L::Argument
     return run_units<L, Flat<L>, WriteCodes<L, Flat<L>, R>>(session, a);
 }
 
-// fp32 rows (primitives::convolution_int8::WriteRows).
 template <class L>
 runtime::Status run_rows(runtime::Session & session, const typename L::Arguments & a) {
     using primitives::convolution_int8::Flat;
@@ -72,4 +65,4 @@ runtime::Status run_rows(runtime::Session & session, const typename L::Arguments
     return run_units<L, Flat<L>, WriteRows<L, Flat<L>>>(session, a);
 }
 
-}  // namespace benzene::kernels::convolution_int8
+}

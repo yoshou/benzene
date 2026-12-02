@@ -9,8 +9,6 @@
 #include "dsp/vector/prefetch.h"
 #include "dsp/vector/vector.h"
 
-// W8A8 GEMMs on HMX: uint8 activation tiles times the W8A8 weight stream (tile/int8.h), the int32 sums as slices,
-// their values written on HVX.
 namespace benzene::primitives::gemm_w8a8 {
 
 using tile::int8::column_block_bytes;
@@ -23,15 +21,6 @@ using tile::int8::multiply_deep;
 using tile::int8::quad_values;
 using vector::Vector;
 
-// ---- few rows (at most 64 kRowBlocks) against a large weight stream: the arguments' column blocks of the stream and
-// the rows' activation tiles resident (DMA); per unit a group of kGroup column blocks times the rows on HMX, then the
-// f32 values of its columns. The layout L gives: Arguments; kK, kN, kGroup, kRowBlocks, kRunBlocks (the most column
-// blocks of one GroupArguments, a multiple of kGroup; kernels/gemm_w8a8.h adds it);
-// stream(a), tiles(a) (per row block its kK / 32 activation tiles, tile::int8::quantize_rows), row_scales(a), rows(a),
-// column_scales(a), bias(a) (nullptr: none); write(a, row, column, values) of 32 columns' values
-// sum * row scale * column scale + bias.
-
-// The column blocks [first_block, first_block + blocks) of the layout's arguments.
 template <class L>
 struct GroupArguments {
     const typename L::Arguments * arguments;
@@ -47,7 +36,6 @@ struct RowTiles : schedule::Weights<static_cast<size_t>(L::kRowBlocks) * (L::kK 
     }
 };
 
-// The arguments' column blocks of the weight stream.
 template <class L>
 struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * column_block_bytes<L::kK>()> {
     static const uint8_t * source(const GroupArguments<L> & args) {
@@ -101,15 +89,6 @@ struct GroupWrite {
     }
 };
 
-// ---- streamed GEMMs: per chunk of row blocks its activation tiles in a frame's region (ChunkTiles), the weights (deep
-// layout) through the frame's stream of runs of column blocks (RunStream: two slots, the next run's blocks arriving
-// while one multiplies; a run's segment per chunk and run, or one segment, placed once, when a run covers the
-// columns). A chunk's units, run by run, go in one pipeline run; a run's units: per row block of the chunk its groups
-// of kGroup column blocks, multiplied on HMX, then written by the layout's writer. The layout L gives:
-//   Arguments; kK; kN (a multiple of 32 kGroup); kGroup; kRunBlocks (column blocks per run, a multiple of kGroup);
-//   kChunkBlocks (the most row blocks per chunk); stream(a); Write: the writer, a split HVX primitive of
-//   (const StreamArguments<L> &, Unit, Part, In<StreamSums<L>>, ...).
-
 template <class L>
 constexpr int kStreamBlocks = L::kN / 32;
 template <class L>
@@ -125,8 +104,6 @@ template <class L>
 struct ChunkTiles : schedule::Region<Vector<uint8_t>, static_cast<size_t>(L::kChunkBlocks) * (L::kK / 32) * kVectors> {
 };
 
-// A chunk of a streamed GEMM: row blocks [first_row_block, + row_blocks) of the layout's arguments, its runs'
-// segments from first_segment.
 template <class L>
 struct StreamArguments {
     const typename L::Arguments * arguments;
@@ -152,8 +129,6 @@ struct RunStream : schedule::Stream {
 template <class L>
 struct StreamSums : tile::int8::SumBuffer<L::kGroup> {};
 
-// A unit of a chunk (units run by run, per run row block by row block): its run, its row block (of the layer), its
-// group's first column block.
 struct StreamUnit {
     int run;
     int row_block;
@@ -197,9 +172,6 @@ struct StreamMultiply {
     }
 };
 
-// A writer into f32 rows, the layout giving out(a), out_stride(a) (floats from one row to the next), rows(a),
-// row_scales(a), column_scales(a), bias(a) (nullptr: none): out[row] += v (+ bias) for the rows below rows(a), or
-// out[row] = v (+ bias) without kAccumulate.
 template <class L, bool kAccumulate>
 struct StreamWriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -212,7 +184,7 @@ struct StreamWriteRows {
         const int column = 32 * stream_column_block(args, unit.index);
         const int first_quad = 16 * part.index / kParts;
         const int end_quad = 16 * (part.index + 1) / kParts;
-        if (kAccumulate) {  // the part's rows of the group's columns
+        if (kAccumulate) {
             const int first = 64 * block + 4 * first_quad;
             const int end = 64 * block + 4 * end_quad < L::rows(a) ? 64 * block + 4 * end_quad : L::rows(a);
             if (first < end) {
@@ -240,19 +212,10 @@ struct StreamWriteRows {
     }
 };
 
-// ---- resident GEMMs: per unit 64 rows (L::Tiles, their kK / 32 activation tiles) times every column block of the
-// stream, resident in VTCM in the deep layout (DeepWeights), the sums (L::Sums, kSumVectors per column block) written
-// into f32 rows (DeepWriteRows). The layout L gives: Arguments; kK; kN; Tiles; Sums; stream(a); for DeepWriteRows
-// token(a, row) (-1: none), out(a), out_stride(a), row_scales(a), column_scales(a), bias(a) (nullptr: none).
-
-// The row of quad `quad` + 1 of the part's quads [first_quad, end_quad) of the unit: past the part's last quad, the
-// part's first quad of the next unit (rows prefetched a quad ahead: a thread's next prefetch cancels a running one).
 inline int next_quad_row(int unit, int quad, int first_quad, int end_quad) {
     return quad + 1 < end_quad ? 64 * unit + 4 * (quad + 1) : 64 * (unit + 1) + 4 * first_quad;
 }
 
-// A GEMM's weight stream (L::stream(a)) in the deep layout (multiply_deep): resident, a transfer per column
-// block, progressive.
 template <class L>
 struct DeepWeights : schedule::Weights<static_cast<size_t>(L::kN / 32 + 1) / 2 * 2 * column_block_bytes<L::kK>()> {
     static constexpr bool kProgressive = true;
@@ -262,8 +225,6 @@ struct DeepWeights : schedule::Weights<static_cast<size_t>(L::kN / 32 + 1) / 2 *
     }
 };
 
-// HMX: the unit's 64 rows times every column block of the weights in the deep layout. The call's first unit
-// multiplies each pair of column blocks as it arrives (the workers' first stage runs meanwhile).
 template <class L>
 struct DeepMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -285,8 +246,6 @@ struct DeepMultiply {
     }
 };
 
-// A writer into f32 rows, split by quads: out(a)[token] += v + bias for the GEMM rows' tokens (L::token(a, row), -1:
-// none), out_stride(a) floats apart, or out(a)[token] = v + bias without kAccumulate.
 template <class L, bool kAccumulate>
 struct DeepWriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -297,8 +256,6 @@ struct DeepWriteRows {
         write_quads(a, unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts, sums.data);
     }
 
-    // Quads [first_quad, end_quad) of the unit (inline specified: the inliner's hint, which a function defined in its
-    // class does not get).
     static inline void write_quads(const typename L::Arguments & a, int unit, int first_quad, int end_quad,
                                    const Vector<uint8_t> * __restrict sums) {
         for (int quad = first_quad; quad < end_quad; quad++) {
@@ -331,4 +288,4 @@ struct DeepWriteRows {
     }
 };
 
-}  // namespace benzene::primitives::gemm_w8a8
+}

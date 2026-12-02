@@ -41,26 +41,25 @@ using vector::Vector;
 using vector::VectorPair;
 
 constexpr float kNorm2dEpsilon = 1e-6f;
-constexpr float kSigmoidScale = 20.0f;  // sigmoid_scale_for_mem_enc
-constexpr float kSigmoidBias = -10.0f;  // sigmoid_bias_for_mem_enc
+constexpr float kSigmoidScale = 20.0f;
+constexpr float kSigmoidBias = -10.0f;
 constexpr int kFuserHidden = 1024;
 constexpr int kDepthwiseKernel = 7;
-// The downsampler's grids: 1024 -> 512 -> 256 -> 128 -> 64.
 constexpr int kGrid1 = kImageSize / 2;
 constexpr int kGrid2 = kImageSize / 4;
 constexpr int kGrid3 = kImageSize / 8;
 
 struct Workspace {
-    runtime::HeapArray<float> rows;                          // the upsampling's horizontal pass [256][1024]
-    runtime::HeapArray<float> mask;                          // the mask for the memory [1024][1024]
-    runtime::HeapArray<float> planes1;                       // [4][512][512]
-    runtime::HeapArray<float> planes2;                       // [16][256][256]
-    runtime::HeapArray<_Float16> rows3;                      // [128 * 128][64]
-    runtime::HeapArray<_Float16> a;                          // [kTokens][256]
-    runtime::HeapArray<_Float16> b;                          // [kTokens][256]
-    runtime::HeapArray<float> x;                             // the fuser's residual stream [kTokens][256]
-    runtime::HeapArray<Vector<_Float16>> depthwise16;        // [49][4]
-    runtime::HeapArray<Vector<float>> depthwise_parameters;  // biases, gamma, beta
+    runtime::HeapArray<float> rows;
+    runtime::HeapArray<float> mask;
+    runtime::HeapArray<float> planes1;
+    runtime::HeapArray<float> planes2;
+    runtime::HeapArray<_Float16> rows3;
+    runtime::HeapArray<_Float16> a;
+    runtime::HeapArray<_Float16> b;
+    runtime::HeapArray<float> x;
+    runtime::HeapArray<Vector<_Float16>> depthwise16;
+    runtime::HeapArray<Vector<float>> depthwise_parameters;
 };
 
 runtime::Status allocate_workspace(Workspace * w) {
@@ -82,10 +81,6 @@ runtime::Status allocate_workspace(Workspace * w) {
     return {};
 }
 
-// ---- the mask for the memory: F.interpolate(low_res, 1024 x 1024, bilinear) as PyTorch computes it (per output
-// position src = 0.25 (dst + 0.5) - 0.5, clamped at 0; the horizontal interpolation of the two source rows, then the
-// vertical), then sigmoid * 20 - 10
-
 struct Interpolation {
     int first;
     int second;
@@ -103,9 +98,9 @@ Interpolation interpolation(int destination) {
 }
 
 struct UpsampleJob {
-    const float * low_res;  // [256][256]
-    float * rows;           // [256][1024]
-    float * mask;           // [1024][1024]
+    const float * low_res;
+    float * rows;
+    float * mask;
 };
 
 void interpolate_rows(void * context, int y, int) {
@@ -129,7 +124,6 @@ void interpolate_columns(void * context, int y, int) {
     const Vector<float> one = Vector<float>::splat(1.0f);
     for (int v = 0; v < kImageSize / 32; v++) {
         const Vector<float> logit = first_weight * first[v] + second_weight * second[v];
-        // sigmoid: with e = exp(-|x|) in (0, 1], 1 / (1 + e) for x >= 0, e / (1 + e) below
         const Vector<float> e = vector::exp2(vector::minus_absolute(logit) * 1.4426950408889634f);
         const Vector<float> r = vector::reciprocal(one + e);
         const Vector<float> sigmoid = select(vector::sign_bit_set(logit), e * r, r);
@@ -137,19 +131,16 @@ void interpolate_columns(void * context, int y, int) {
     }
 }
 
-// ---- the mask downsampler's small convolutions (planar fp32): out[co][y][x] = b[co] + sum w[co][ci][ky][kx]
-// in[ci][2 y + ky - 1][2 x + kx - 1] (zero padding), LayerNorm2d over co, GELU; 32 outputs of a row per item.
-
 struct StridedJob {
-    const float * input;  // planes [input_channels][2 height][2 width]
+    const float * input;
     int input_channels;
-    int height;             // output
-    int width;              // output, a multiple of 32
-    const float * weights;  // [output_channels][input_channels][3][3], then the biases
-    const float * norm;     // gamma, then beta [output_channels]
+    int height;
+    int width;
+    const float * weights;
+    const float * norm;
     int output_channels;
-    float * planes;   // output planes, or nullptr
-    _Float16 * rows;  // output rows [height * width][output_channels], or nullptr
+    float * planes;
+    _Float16 * rows;
 };
 
 constexpr int kMaximumStridedChannels = 64;
@@ -172,9 +163,9 @@ void convolve_strided(void * context, int item, int) {
             if (row < 0 || row >= input_height) continue;
             const float * in = job->input + (static_cast<size_t>(c) * input_height + row) * input_width + 64 * group;
             const VectorPair<float> pairs = deinterleave(vector::load(in + 32), vector::load(in));
-            const Vector<float> center = pairs.low();  // column 2 x
-            const Vector<float> right = pairs.high();  // 2 x + 1
-            const Vector<float> left = slide_up(right, Vector<float>::splat(group > 0 ? in[-1] : 0.0f), 4);  // 2 x - 1
+            const Vector<float> center = pairs.low();
+            const Vector<float> right = pairs.high();
+            const Vector<float> left = slide_up(right, Vector<float>::splat(group > 0 ? in[-1] : 0.0f), 4);
             const float * w = job->weights + (static_cast<size_t>(c) * 3 + ky) * 3;
             for (int o = 0; o < outputs; o++) {
                 const float * wo = w + static_cast<size_t>(o) * job->input_channels * 9;
@@ -183,7 +174,6 @@ void convolve_strided(void * context, int item, int) {
         }
     }
 
-    // LayerNorm2d over the output channels per pixel (lane), GELU
     Vector<float> mean = Vector<float>::zero();
     for (int o = 0; o < outputs; o++) mean = mean + sums[o];
     mean = mean * (1.0f / static_cast<float>(outputs));
@@ -205,8 +195,6 @@ void convolve_strided(void * context, int item, int) {
         }
         return;
     }
-    // per channel its 32 pixels as fp16 (explicit conversions: see to_f16_rows in mask_decoder.cpp), then per pixel
-    // its channels
     alignas(128) _Float16 values[kMaximumStridedChannels][64];
     for (int o = 0; o < outputs; o++) vector::store(values[o], to_float16(sums[o], Vector<float>::zero()));
     for (int p = 0; p < 32; p++) {
@@ -219,25 +207,22 @@ runtime::Status convolve(runtime::Session & session, StridedJob job) {
     return runtime::parallel_for(session, runtime::kHvxThreads, job.height * (job.width / 32), convolve_strided, &job);
 }
 
-// ---- the downsampler's last convolution (3x3 stride 2 as a GEMM over 9 taps) with LayerNorm2d and GELU, then its
-// 1x1 output; the pixel projection plus that; the fuser's blocks; the output projection into the bank slot
-
 constexpr int kHiddenTiles = kHidden / 32;
 constexpr int kTapTiles = 9 * 64 / 32;
 constexpr int kFuserTiles = kFuserHidden / 32;
 
 struct EncoderArguments {
-    const _Float16 * input;     // rows3 [128 * 128][64]; the pixel features; the fuser's input a
-    const _Float16 * residual;  // the downsampler's output b (the projection's residual)
+    const _Float16 * input;
+    const _Float16 * residual;
     const uint8_t * weights;
     const uint8_t * weights2;
     const float * gamma;
     const float * beta;
-    const _Float16 * depthwise16;  // prepare_depthwise's
+    const _Float16 * depthwise16;
     const float * depthwise_parameters;
-    _Float16 * output;        // b; a; the next block's a; the bank slot
-    float * x;                // the fuser's residual stream
-    const float * no_object;  // the output: no_obj_embed_spatial, or nullptr
+    _Float16 * output;
+    float * x;
+    const float * no_object;
 };
 
 struct TapTiles : fp16::Buffer<kTapTiles> {};
@@ -261,7 +246,6 @@ struct EncoderWeights2 : gemm_fp16::Weights<kK, kN> {
     static const uint8_t * source(const EncoderArguments & a) { return a.weights2; }
 };
 
-// Output pixel (y, x) of the 64 grid reads tap t at (2 y + t / 3 - 1, 2 x + t % 3 - 1) of the 128 grid (zeros outside).
 struct GatherTaps {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -284,7 +268,6 @@ struct GatherTaps {
     }
 };
 
-// LayerNorm2d and GELU (fp32) of the downsampled tiles.
 struct NormalizeGelu {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -338,7 +321,6 @@ struct GatherF16 {
     }
 };
 
-// a = the projection + b (fp16), and x = a (fp32).
 struct WriteProjected {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -368,9 +350,6 @@ using ProjectionSchedule = schedule::Pipeline<
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<WriteProjected, schedule::OnWorkers<1>>>>;
 
-// The fuser block's depthwise 7x7 (zero padding) of 8 consecutive pixels of row y from x0, the 64 channels of
-// `group`: fp16 inputs and weights, qf32 sums from the bias (per pixel the group's even channels, then its odd
-// ones, as f32).
 [[gnu::always_inline]] inline void depthwise(const _Float16 * input, const Vector<_Float16> * weights,
                                              const Vector<float> * biases, int y, int x0, int group,
                                              Vector<float> (&x)[8][kHiddenTiles]) {
@@ -411,8 +390,6 @@ using ProjectionSchedule = schedule::Pipeline<
     }
 }
 
-// The depthwise of the unit's 32 pixels (half a row), then its LayerNorm2d (the channels as even / odd halves per
-// group: the parameters prepared in that order), into activation tiles.
 struct DepthwiseNorm {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -448,8 +425,6 @@ struct DepthwiseNorm {
     }
 };
 
-// The depthwise weights as fp16 [49][256]; the biases, gamma and beta per 64-channel group as its even, then its odd
-// channels (f32).
 void prepare_depthwise(const float * depthwise, const float * gamma, const float * beta, Vector<_Float16> * weights16,
                        Vector<float> * parameters) {
     const Vector<float> * w = vector::vectors(depthwise);
@@ -470,7 +445,6 @@ void prepare_depthwise(const float * depthwise, const float * gamma, const float
     }
 }
 
-// x += pwconv2 (gamma in its weights); the next block's input a = fp16(x).
 struct AccumulateFuser {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -504,8 +478,6 @@ using FuserSchedule = schedule::Pipeline<
                                     schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<AccumulateFuser, schedule::OnWorkers<2>>>>;
 
-// The memory features into the slot: + no_obj_embed_spatial without the object, rounded to bf16 (to nearest even),
-// held in fp16 (explicit conversions: see to_f16_rows in mask_decoder.cpp).
 Vector<float> round_to_bfloat16(Vector<float> x) {
     const Vector<uint32_t> bits = reinterpret<uint32_t>(x);
     const Vector<uint32_t> odd = (bits >> 16) & Vector<uint32_t>::splat(1u);
@@ -539,7 +511,7 @@ using OutputSchedule = schedule::Pipeline<
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<WriteMemory, schedule::OnWorkers<1>>>>;
 
-}  // namespace
+}
 
 runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncoderArguments & a) {
     runtime::StageTimer call_timer(a.statistics);
@@ -594,7 +566,6 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     if (!status) return status;
     timer.lap(stat::kDownsamplerMicroseconds);
 
-    // x = pix_feat_proj(pix_feat) + the mask features (fp16), then the fuser's blocks on the fp32 residual
     e.input = features->embedding_f16.get();
     e.residual = w->b.get();
     e.weights = encoder->part<uint8_t>(encoder_part::kPixelProjection);
@@ -602,7 +573,7 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     e.x = w->x.get();
     status = ProjectionSchedule::run(session, e, kTokens / 32);
     _Float16 * block_rows[2] = {w->a.get(), w->b.get()};
-    if (status) {  // the fuser's blocks in a frame of the GELU table
+    if (status) {
         schedule::Frame<activations::GeluTable> fuser(session);
         status = fuser.status();
         if (status) vector::place_gelu_table(fuser.get<activations::GeluTable>());
@@ -635,4 +606,4 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     return {};
 }
 
-}  // namespace benzene::models::sam2
+}

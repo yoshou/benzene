@@ -46,24 +46,20 @@ using vector::Vector;
 using vector::VectorPair;
 using Model = protocol::lightglue::Model;
 
-// The most token rows: n0p + n1p, each image's tokens rounded up to 32.
 constexpr int kMaximumTokens = 4096;
 
 template <int DimensionsValue, int HeadsValue, int LayersValue, int InputDimensionsValue>
 struct LightGlueShape {
-    static constexpr int kDimensions = DimensionsValue;  // D
+    static constexpr int kDimensions = DimensionsValue;
     static constexpr int kHeads = HeadsValue;
     static constexpr int kHeadDimensions = DimensionsValue / HeadsValue;
     static constexpr int kLayers = LayersValue;
     static constexpr int kInputDimensions = InputDimensionsValue;
     static constexpr bool kInputProjection = InputDimensionsValue != DimensionsValue;
-    // Halfwords of a head's columns in a q / k / v / o row, of a q / k / v / o row and of an x row: whole HVX vectors,
-    // the columns beyond the dimensions zero.
     static constexpr int kHeadStride = scalar::round_up(kHeadDimensions, 64);
     static constexpr int kAttentionRowStride = kHeads * kHeadStride;
     static constexpr int kTokenRowStride = scalar::round_up(DimensionsValue, 64);
-    static constexpr int kTiles = DimensionsValue / 32;  // HMX tiles of a D-wide matrix
-    // Row vectors of a D-wide matrix; with an odd kTiles, the buffers have an extra tile, kept zero.
+    static constexpr int kTiles = DimensionsValue / 32;
     static constexpr int kTilePairs = (kTiles + 1) / 2;
     static constexpr int kFfnTiles = 2 * kTiles;
     static_assert(DimensionsValue % 32 == 0 && kHeadDimensions % 32 == 0 && InputDimensionsValue % 64 == 0);
@@ -81,12 +77,8 @@ template <protocol::lightglue::Model kModel>
 struct Variant;
 
 struct LightGlueConventions {
-    // The slots' keypoints are in pixels, normalized as cvg/LightGlue does: (kp - size / 2) / (max(size) / 2); else
-    // they come normalized per axis ([-1, 1]).
     static constexpr bool kPixelKeypoints = true;
-    // The assignment scores add logsigmoid(x wm + bm) of both tokens; else the dual softmax alone.
     static constexpr bool kMatchability = true;
-    // > 0: the attention calls whose bound on |q . k| exceeds it run in f32 on HVX instead of on HMX.
     static constexpr float kPreciseScoreBound = 0.0f;
 };
 
@@ -105,8 +97,6 @@ struct Variant<protocol::lightglue::Model::kAliked> : LightGlueConventions {
     using Shape = AlikedLightGlue;
 };
 
-// LoMa-B: its matchability head is unused; its cross blocks 4 and 5 are nearly hard argmaxes, with |q . k| beyond the
-// precision of the HMX fp16 accumulator (the other calls stay below the bound).
 template <>
 struct Variant<protocol::lightglue::Model::kLoma> {
     using Shape = SuperPointLightGlue;
@@ -115,69 +105,54 @@ struct Variant<protocol::lightglue::Model::kLoma> {
     static constexpr float kPreciseScoreBound = 8192.0f;
 };
 
-// LightGlue's LearnableFourierPositionalEncoding, computed as LightGlue does in fp16: table rows
-// [rows][2][Shape::kHeadStride], cos | sin, zero beyond the head's d dimensions and in padding rows. Token r:
-// - its keypoint normalized as normalize_keypoints ((kp - size / 2) / (max(size) / 2), f32) and rounded to fp16;
-// - angle p = fp16(Wr[p] . kp) (Wr in fp16; the two exact products summed in f32);
-// - cos / sin rounded to fp16 and duplicated over the pair's lanes 2p, 2p + 1.
 struct RotaryTableJob {
     _Float16 * table;
-    const float * keypoints[2];  // per image [n][2]
-    const float * frequencies;   // Wr [d / 2][2], fp16 values
-    int first_image_tokens;      // the images' rows [0, n0) and [n0p, n0p + n1)
+    const float * keypoints[2];
+    const float * frequencies;
+    int first_image_tokens;
     int second_image_tokens;
     int second_image_first_row;
     int rows;
-    float half_size[2][2];   // per image: size / 2 (x, y)
-    float half_max_size[2];  // per image: max(size) / 2
+    float half_size[2][2];
+    float half_max_size[2];
 };
 
-// q, k of the token rows rotated as apply_cached_rotary_emb in fp16 (every head by the same table row).
 struct RotationJob {
-    _Float16 * queries;  // rows of Shape::kAttentionRowStride
+    _Float16 * queries;
     _Float16 * keys;
-    const _Float16 * table;  // RotaryTableJob rows
+    const _Float16 * table;
     int rows;
-    const int * table_rows;  // the table row of each token row
+    const int * table_rows;
 };
 
 constexpr int kRotationRowsPerItem = 8;
 
-// Attention over heads of 64 dimensions; the queries of segment i attend to the keys of segment key_segments[i]
-// (nullptr: its own).
 struct PreciseAttentionArguments {
-    const _Float16 * queries;  // token rows [tokens][row_stride], head h's dimensions from halfword 64 h
+    const _Float16 * queries;
     const _Float16 * keys;
     const _Float16 * values;
-    _Float16 * outputs;  // may be `keys` (the keys are read before any output row is written)
-    int row_stride;      // halfwords (128-byte multiples)
+    _Float16 * outputs;
+    int row_stride;
     int heads;
-    int segment_count;         // 1 or 2
-    const int * first_tokens;  // multiples of 32
-    const int * token_counts;  // the rows after a segment's tokens, up to a multiple of 32, are zero
-    const int * key_segments;  // nullptr: its own
+    int segment_count;
+    const int * first_tokens;
+    const int * token_counts;
+    const int * key_segments;
 };
 
 struct BlockPipelineArguments {
-    _Float16 * attention_output;  // O rows [rows][Shape::kAttentionRowStride]
-    _Float16 * token_rows;        // x rows [rows][Shape::kTokenRowStride]
-    int rows;                     // a multiple of 32, at most kMaximumTokens
-    // fp16 GEMM weight streams (the fp16 weight stream, primitives/gemm_fp16.h): out projection (K = the O row width,
-    // N = D), FFN1 (K 2D, N 2D), FFN2 (K 2D, N D), and the next block's projections (K = the x row width, N = 32
-    // projection_blocks) or nullptr
+    _Float16 * attention_output;
+    _Float16 * token_rows;
+    int rows;
     const uint8_t * weights[4];
-    const float * layer_norm;  // gamma [2D] | beta [2D]
-    // the projections' column blocks (3D / 32 self, 2D / 32 cross), into projection_rows[block / (D / 32)] (rows of
-    // Shape::kAttentionRowStride)
+    const float * layer_norm;
     int projection_blocks;
     _Float16 * projection_rows[3];
-    int first_image_tokens;  // the images' rows [0, n0) and [n0p, n0p + n1), the rest padding
+    int first_image_tokens;
     int second_image_first_row;
     int second_image_tokens;
 };
 
-// The heads' parameters in one buffer: the token confidence's weight [D] (zero up to kTokenRowStride) and its bias at
-// kTokenRowStride, the matchability's the same from matchability_parameters<Shape>() (a vector boundary).
 template <class Shape>
 constexpr int matchability_parameters() {
     return scalar::round_up(Shape::kTokenRowStride + 1, 32);
@@ -187,69 +162,60 @@ constexpr int head_parameter_floats() {
     return 2 * matchability_parameters<Shape>();
 }
 
-// z = fp16(x . w + b) per token row for the token confidence and / or the matchability.
 struct HeadJob {
-    const _Float16 * token_rows;  // x rows (Shape::kTokenRowStride)
+    const _Float16 * token_rows;
     const float * parameters;
     float * confidence_logits;
     float * matchability_logits;
-    int confidence;  // the heads to evaluate
+    int confidence;
     int matchability;
 };
 
-// Rows r < rows of each array from row source_rows[r] >= r (so in place), or zero where it is -1.
 struct MoveJob {
-    _Float16 * arrays[4];  // x (Shape::kTokenRowStride), Q, K, V (Shape::kAttentionRowStride); nullptr: not moved
+    _Float16 * arrays[4];
     const int * source_rows;
     int rows;
 };
 
-// ls = logsigmoid(z), z = x . wm + bm, per token row (padding rows 0).
 struct MatchabilityJob {
-    const _Float16 * token_rows;  // x rows [N][Shape::kTokenRowStride]
-    const float * parameters;     // matchability weight [D] (zero up to kTokenRowStride), bias at kTokenRowStride
+    const _Float16 * token_rows;
+    const float * parameters;
     float * log_sigmoids;
-    int first_image_tokens;  // the images' rows [0, n0) and [n0p, n0p + n1)
+    int first_image_tokens;
     int second_image_first_row;
     int second_image_tokens;
 };
 
-// The similarity GEMM's K in tiles: the projected descriptors' whole rows (zero beyond D).
 template <class Shape>
 constexpr int similarity_k_tiles() {
     return Shape::kTokenRowStride / 32;
 }
 
-// Image 1's projected descriptors d1^T as the similarity GEMM's weight stream (the fp16 weight stream,
-// primitives/gemm_fp16.h): per 32-key block similarity_k_tiles() tiles (dimension pairs x keys) + an output block
-// (scale 1, bias 0).
 struct SimilarityWeightsJob {
-    const _Float16 * second_image_descriptors;  // [n1p][Shape::kTokenRowStride]
+    const _Float16 * second_image_descriptors;
     vector::Vector<uint32_t> * stream;
 };
 
-// LightGlue's log_assignment: scores = 2 sim - lse_rows - lse_cols + ls0 + ls1.
 struct AssignmentJob {
-    const float * similarity;  // [n0p][stride]
+    const float * similarity;
     int first_image_tokens;
     int second_image_tokens;
-    int stride;  // n1p
+    int stride;
     float * row_lse;
     float * column_lse;
-    const float * first_log_sigmoids;  // ls0
+    const float * first_log_sigmoids;
     float * row_max_scores;
     int * row_matches;
     int * column_matches;
-    float * column_terms;          // ls1 - lse_cols per column
-    float * row_terms;             // ls0 - lse_rows per row
-    const int32_t * lane_indices;  // 0 .. 31
+    float * column_terms;
+    float * row_terms;
+    const int32_t * lane_indices;
 };
 
-// LightGlue's filter_matches for rows 32 item ..: mutual maxima with exp(max) > threshold; outputs by keypoint index.
 struct MatchFilterJob {
     const int * row_matches;
     const int * column_matches;
-    const int * first_keypoints;  // the keypoint index of each token
+    const int * first_keypoints;
     const int * second_keypoints;
     const float * row_max_scores;
     float threshold;
@@ -259,10 +225,6 @@ struct MatchFilterJob {
     std::atomic<int> match_count;
 };
 
-// sin and cos of f32 lanes (|x| < 1e4):
-// - k = the nearest integer of x 2 / pi (t = x 2 / pi + 1.5 * 2^23 rounds it; t's low bits are k's);
-// - r = x - k pi / 2 in three parts (Cody-Waite);
-// - Cephes sinf / cosf polynomials on [-pi/4, pi/4], swapped and negated by the quadrant k & 3.
 inline void sine_and_cosine(Vector<float> x, Vector<float> * sine, Vector<float> * cosine) {
     const Vector<float> rounding = Vector<float>::splat(12582912.0f);
     const Vector<float> t = x * 0.63661977236758134f + rounding;
@@ -287,8 +249,6 @@ inline void sine_and_cosine(Vector<float> x, Vector<float> * sine, Vector<float>
     *cosine = select(swap, sine_r, cosine_r) ^ reinterpret<float>(cosine_sign);
 }
 
-// q, k rotated as apply_cached_rotary_emb in fp16: t c + rotate_half(t) s, each product and the sum rounded.
-// rotate_half: lanes 2p, 2p + 1 <- -t[2p + 1], t[2p], i.e. the halfwords of each word swapped, the low one negated.
 template <class Shape>
 inline void rotate_row(const RotationJob * job, int row) {
     constexpr int kVectors = Shape::kHeadStride / 64;
@@ -353,7 +313,6 @@ void compute_rotary_rows(void * context, int item, int) {
 
         for (int a = 0; a < kAngleVectors; a++) {
             const Vector<float> angle_f32 = first_weights[a] * x0 + second_weights[a] * x1;
-            // the angle rounded to fp16
             const Vector<float> angle = to_float32_deinterleaved(to_float16_interleaved(angle_f32, angle_f32)).low();
             Vector<float> sine;
             Vector<float> cosine;
@@ -389,13 +348,13 @@ void rotate_rows(void * context, int item, int) {
 constexpr int kPreciseHeadDimensions = 64;
 constexpr int kMaximumHeads = 4;
 constexpr int kChunkBlocks = 8;
-constexpr float kScoreScale = 1.4426950408889634f / 8.0f;  // log2(e) / sqrt(64)
+constexpr float kScoreScale = 1.4426950408889634f / 8.0f;
 
 struct PreciseAttentionWorkspace {
-    runtime::HeapArray<float> scores;  // per thread [2][kMaximumTokens + 32]
+    runtime::HeapArray<float> scores;
 };
 
-constexpr size_t kScoreFloats = kMaximumTokens + 32;  // room for a zero vector after an odd vector count
+constexpr size_t kScoreFloats = kMaximumTokens + 32;
 
 runtime::Status allocate_precise_attention_workspace(PreciseAttentionWorkspace & workspace) {
     if (workspace.scores) return {};
@@ -424,9 +383,7 @@ inline T * head_columns(T * rows, int row_stride, int row, int head) {
 struct PrepareJob {
     const PreciseAttentionArguments * arguments;
     int blocks;
-    // [heads][blocks][32]: vector j = dimensions 2j, 2j + 1 of the block's 32 keys (word lane i: key i)
     Vector<uint32_t> * key_pairs;
-    // [heads][blocks * 16][2]: per pair of keys m, word lane d = (v[2m][d], v[2m + 1][d]) for d = 0 .. 31, 32 .. 63
     Vector<_Float16> * value_pairs;
 };
 
@@ -506,8 +463,6 @@ void score_pair(HVX_Vector q0, HVX_Vector q1, const Vector<uint32_t> * key_pairs
     }
 }
 
-// The probabilities' numerators e = exp2(s log2(e) / 8 - max) of `keys` scores in place (zero past the keys up to an
-// even vector count); returns sum e.
 float exponentials(float * s, int keys) {
     const int vectors = (keys + 31) / 32;
     auto * v = vector::vectors(s);
@@ -525,14 +480,12 @@ float exponentials(float * s, int keys) {
     maximum = vector::max_to_all_lanes(maximum);
     Vector<float> sum = Vector<float>::zero();
 
-    // exp2 clamps its argument at -100 (fraction 0, polynomial 1.0): exactly 2^-100 there, so a batch with every lane
-    // at or below -100 takes that value without the polynomial.
     const Vector<float> clamp = Vector<float>::splat(-100.0f);
     const Vector<float> at_clamp = Vector<float>::splat(0x1p-100f);
     int i = 0;
     for (; i + 8 <= vectors; i += 8) {
         Vector<float> e[8];
-        Mask above = clamp > clamp;  // no lane set
+        Mask above = clamp > clamp;
 #pragma clang loop unroll(full)
         for (int k = 0; k < 8; k++) {
             e[k] = v[i + k] - maximum;
@@ -640,12 +593,9 @@ struct BoundJob {
     const PreciseAttentionArguments * arguments;
     int blocks;
     int block_starts[3];
-    // per thread and side (queries, keys): max |row|^2 at segment * kMaximumHeads + head, 128 bytes apart
     float maxima[runtime::kHvxThreads][2][32];
 };
 
-// max |row|^2 of 32 rows for one head. The deal + add reduction leaves the rows in any lane order: only the maximum is
-// taken.
 inline float block_maximum(const _Float16 * rows, int row_stride, int head) {
     Vector<float> v[32];
 #pragma clang loop unroll(full)
@@ -760,7 +710,6 @@ runtime::Status run_precise_attention(runtime::Session & session, const PreciseA
                                  arguments.heads * (job.query_blocks[0] + job.query_blocks[1]), attend_block, &job);
 }
 
-// The rows in VTCM (frames of a call): x, then Q | K | V; after the layers, the similarity's weight stream and rows.
 struct TokenRows : schedule::Region<_Float16> {};
 struct AttentionRows : schedule::Region<_Float16> {};
 struct SimilarityWeights : schedule::Region<uint8_t> {};
@@ -771,19 +720,17 @@ struct PipelineTiles {
     static constexpr int kOutputInput = Shape::kAttentionRowStride / 32;
     static constexpr int kFfn = Shape::kFfnTiles;
     static constexpr int kFfnPairs = kFfn / 2;
-    static constexpr int kFfn2Output = 2 * Shape::kTilePairs;  // Shape::kTiles, plus a zero tile if odd
+    static constexpr int kFfn2Output = 2 * Shape::kTilePairs;
     static constexpr int kProjectionInput = Shape::kTokenRowStride / 32;
     static constexpr int kProjectionOutput = 3 * Shape::kTiles;
     static_assert(kFfn % 2 == 0 && kOutputInput % 2 == 0 && kProjectionInput % 2 == 0);
 };
 
-// The block pipeline's resources, per row block of 32 token rows.
-
 template <class Shape>
 struct AttentionTiles : fp16::Buffer<PipelineTiles<Shape>::kOutputInput> {};
 
 template <class Shape>
-struct FfnInputTiles : fp16::Buffer<PipelineTiles<Shape>::kFfn> {};  // cat(x, m)
+struct FfnInputTiles : fp16::Buffer<PipelineTiles<Shape>::kFfn> {};
 
 template <class Shape>
 struct Ffn1OutputTiles : fp16::Buffer<PipelineTiles<Shape>::kFfn> {};
@@ -841,8 +788,6 @@ inline void multiply_tile(const Vector<_Float16> * activations, const uint8_t * 
     tile::store_fp16(output);
 }
 
-// With an odd Shape::kTiles, the x rows' zero columns also fill tile Shape::kTiles of the FFN1 input, which the out
-// projection then overwrites.
 template <class Shape>
 struct GatherTile {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -870,7 +815,6 @@ struct GatherTile {
     }
 };
 
-// A row block times a weight matrix, into the output's tiles from kFirstTile on.
 template <class Input, class Weights, class Output, int kFirstTile = 0>
 struct MatmulTile {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -910,7 +854,6 @@ struct LayerNormGeluTile {
         static_assert(kLines * kParts == 16 && kLines <= 4,
                       "whole lines, few enough for the sums to stay in registers");
 
-        // n0p is a multiple of 32, so a part's padding rows are its last ones; a line with a real row is valid.
         int valid_lines = 0;
         while (valid_lines < kLines) {
             const int row = 32 * unit.index + 2 * kLines * part.index + 2 * valid_lines;
@@ -980,7 +923,7 @@ struct ProjectionRowsTile {
                 }
             }
 
-            if constexpr (Shape::kTiles % 2 != 0) {  // an odd last tile: masked stores keep the zero padding
+            if constexpr (Shape::kTiles % 2 != 0) {
                 const Mask first_half = Mask::first_bytes(64);
                 Vector<_Float16> * out = group_rows + Shape::kTiles / 2;
                 for (int i = 0; i < 16; i++) {
@@ -994,7 +937,6 @@ struct ProjectionRowsTile {
     }
 };
 
-// The last block's call leaves out the next block's projections.
 template <class Shape>
 using BlockSchedule = schedule::Pipeline<
     BlockPipelineArguments,
@@ -1020,17 +962,15 @@ runtime::Status run_block_pipeline(runtime::Session & session, const BlockPipeli
     return BlockSchedule<Shape>::run(session, arguments, arguments.rows / 32, projections ? 7 : 5);
 }
 
-// ---- the projections outside the block pipeline and the similarity
-
 struct ProjectionArguments {
-    const _Float16 * input;  // rows of input_stride halfwords
+    const _Float16 * input;
     int input_stride;
     const uint8_t * weights;
-    _Float16 * output;  // rows of output_stride halfwords
+    _Float16 * output;
     int output_stride;
-    float * similarity;  // fp32 rows [n0p][columns]
+    float * similarity;
     int columns;
-    const uint8_t * similarity_weights;  // VTCM: the second image's descriptors as a weight stream
+    const uint8_t * similarity_weights;
 };
 
 template <int kColumns>
@@ -1081,8 +1021,6 @@ using ProjectionSchedule = schedule::Pipeline<
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<WriteProjectionRows<kOutput>, schedule::OnWorkers<1>>>>;
 
-// The first block's q / k / v before any block pipeline made them: the x rows through the projection stages of the
-// block pipeline.
 template <class Shape>
 struct GatherTokenTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -1105,7 +1043,6 @@ using FirstProjectionSchedule = schedule::Pipeline<
                     schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<ProjectionRowsTile<Shape>, schedule::OnWorkers<1>>>>;
 
-// The similarity sim = d0 d1^T (fp32): the first image's projected descriptors times the stream of the second's.
 constexpr int kSimilarityColumnBlocks = kMaximumTokens / 32;
 
 struct SimilarityOutput : fp16::Buffer<kSimilarityColumnBlocks> {};
@@ -1151,24 +1088,20 @@ using SimilaritySchedule =
                                        schedule::Stage<SimilarityTile<Shape>, schedule::OnDriver<0>, schedule::Ring<2>>,
                                        schedule::Stage<WriteSimilarity, schedule::OnWorkers<1>>>>;
 
-// ---- the attention: per group of heads their K and V^T tiles packed into VTCM, then every (head, query block) of the
-// group against its segment's keys
-
 struct AttentionArguments {
-    const _Float16 * queries;  // rows of Shape::kAttentionRowStride
+    const _Float16 * queries;
     const _Float16 * keys;
     const _Float16 * values;
     _Float16 * outputs;
-    int head;    // the group's first
-    int heads;   // in the group
-    int blocks;  // N / 32
-    bool cross;  // the queries of segment i attend to the keys of segment 1 - i
+    int head;
+    int heads;
+    int blocks;
+    bool cross;
     int first_image_tokens;
     int second_image_first_row;
     int second_image_tokens;
 };
 
-// A head's columns of 32 rows (stride kAttentionRowStride) transposed: tile t of its dimensions at tiles + t stride.
 template <class Shape>
 void transposed_tiles(const _Float16 * rows, Vector<_Float16> * tiles, size_t stride) {
     constexpr int kDTiles = Shape::kHeadDimensions / 32;
@@ -1178,8 +1111,6 @@ void transposed_tiles(const _Float16 * rows, Vector<_Float16> * tiles, size_t st
     }
 }
 
-// Per head of a group its K tiles [key block][d tile] (PackedKeys) and its V^T tiles [d tile][key block]
-// (PackedValues), in a frame (attend).
 struct PackedKeys : schedule::Region<Vector<_Float16>> {};
 struct PackedValues : schedule::Region<Vector<_Float16>> {};
 
@@ -1188,7 +1119,6 @@ struct PackKeys {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kDTiles = Shape::kHeadDimensions / 32;
 
-    // The head's columns of the block's rows (stride kAttentionRowStride) as its kDTiles tiles.
     static void tiles_of(const _Float16 * rows, int head, Vector<_Float16> * tiles) {
         const _Float16 * first = rows + static_cast<size_t>(head) * Shape::kHeadStride;
         for (int line = 0; line < 16; line++) {
@@ -1207,7 +1137,6 @@ struct PackKeys {
         }
     }
 
-    // Key block `unit` of every head of the group: its K tiles and its V^T tiles.
     static void run(const AttentionArguments & a, schedule::Unit unit, schedule::Held<PackedKeys> keys,
                     schedule::Held<PackedValues> values) {
         const size_t first = 32 * static_cast<size_t>(unit.index) * Shape::kAttentionRowStride;
@@ -1226,7 +1155,6 @@ template <class Shape>
 using PackSchedule =
     schedule::Pipeline<AttentionArguments, schedule::Chain<schedule::Stage<PackKeys<Shape>, schedule::OnWorkers<0>>>>;
 
-// Unit u: head a.head + u / blocks, query block u % blocks; at most kKeys keys per segment.
 template <class Shape, int kKeys>
 struct AttentionLayout {
     using Arguments = AttentionArguments;
@@ -1251,7 +1179,6 @@ struct AttentionLayout {
     static int value_stride(const Arguments & a) { return a.blocks; }
 };
 
-// The rows of unit u's head and query block.
 template <class Shape>
 inline size_t head_rows(const AttentionArguments & a, int unit) {
     const int h = unit / a.blocks;
@@ -1286,7 +1213,6 @@ struct HeadOutputs {
     }
 };
 
-// Segments of at most 1024 keys: score buffers deep enough for every worker to run a softmax; longer ones with two.
 template <class Shape, int kKeys>
 using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
@@ -1304,9 +1230,6 @@ using AttentionSchedule = schedule::Pipeline<
                         schedule::Ring<2>>,
         schedule::Stage<HeadOutputs<Shape, AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<2>>>>;
 
-// The attention of every head: the queries of segment i against the keys of its own segment (self) or of the other
-// (cross). The K / V^T tiles of as many heads as fit beside the pipelines (1.25 MB) in a frame, the pipelines below;
-// per group of those heads a run packing their tiles, then one attending.
 template <class Shape>
 runtime::Status attend(runtime::Session & session, AttentionArguments a) {
     constexpr int kDTiles = Shape::kHeadDimensions / 32;
@@ -1332,13 +1255,11 @@ runtime::Status attend(runtime::Session & session, AttentionArguments a) {
     return {};
 }
 
-// The finite fp16 values in increasing order, k in [-0x7BFF, 0x7BFF].
 float ordered_f16(int k) {
     const auto bits = static_cast<uint16_t>(k >= 0 ? k : (0x8000 | -k));
     return static_cast<float>(std::bit_cast<_Float16>(bits));
 }
 
-// z < -88: this expf returns a finite wrong value instead of overflowing.
 float sigmoid_f16(float z) {
     return z < -88.0f ? 0.0f : static_cast<float>(static_cast<_Float16>(1.0f / (1.0f + expf(-z))));
 }
@@ -1378,7 +1299,7 @@ void evaluate_heads(void * context, int item, int) {
         vector::sum_to_all_lanes_batch<4>(confidence);
         vector::sum_to_all_lanes_batch<4>(matchability);
 #pragma clang loop unroll(full)
-        for (int q = 0; q < 4; q++) {  // after the 32 rows, lane i: row 32 item + i
+        for (int q = 0; q < 4; q++) {
             confidence_sums = slide_down(confidence[q], confidence_sums, 4);
             matchability_sums = slide_down(matchability[q], matchability_sums, 4);
         }
@@ -1396,9 +1317,6 @@ void evaluate_heads(void * context, int item, int) {
     }
 }
 
-// sigmoid_f16 is monotone over the fp16 values, so for every finite fp16 z:
-//   sigmoid(z) >= t <=> z >= sigmoid_threshold_logit(t, 0)
-//   sigmoid(z) > t  <=> z >= sigmoid_threshold_logit(t, 1)
 [[gnu::noinline]] float sigmoid_threshold_logit(float threshold, int strict) {
     int low = -0x7BFF;
     int high = 0x7BFF + 1;
@@ -1515,7 +1433,7 @@ void compute_matchability(void * context, int item, int) {
 
         vector::sum_to_all_lanes_batch<4>(sums);
 #pragma clang loop unroll(full)
-        for (int q = 0; q < 4; q++) z = slide_down(sums[q], z, 4);  // after the 32 rows, lane i: row 32 item + i
+        for (int q = 0; q < 4; q++) z = slide_down(sums[q], z, 4);
     }
 
     alignas(128) float logits[32];
@@ -1529,8 +1447,6 @@ void compute_matchability(void * context, int item, int) {
     }
 }
 
-// Tile t, line p, word c = dimension pair 16 t + p of key c: a 32 x 32 word transpose per vector of the rows (32
-// dimension pairs).
 template <class Shape>
 void write_similarity_weights(void * context, int item, int) {
     constexpr int kTiles = similarity_k_tiles<Shape>();
@@ -1545,7 +1461,7 @@ void write_similarity_weights(void * context, int item, int) {
                                       tiles + v * 32 + 16, scratch_b, scratch_a);
     }
 
-    tiles[16 * kTiles] = Vector<uint32_t>::splat(0x3C00);  // output block: scale fp16 1.0, bias 0
+    tiles[16 * kTiles] = Vector<uint32_t>::splat(0x3C00);
     for (int k = 1; k < 16; k++) tiles[16 * kTiles + k] = Vector<uint32_t>::zero();
 }
 
@@ -1577,7 +1493,7 @@ void row_log_sum_exp(void * context, int item, int) {
     }
 
     int v = 0;
-    for (; v + 4 < vectors; v += 4) {  // `<`: the masked last vector is left to the tail
+    for (; v + 4 < vectors; v += 4) {
         Vector<float> e[8];
 #pragma clang loop unroll(full)
         for (int q = 0; q < 2; q++) {
@@ -1680,7 +1596,6 @@ void column_log_sum_exp(void * context, int item, int) {
     }
 }
 
-// The argmax over a row of 2 sim + column terms (the row's own terms do not change it), the first among equal maxima.
 void row_argmax(void * context, int item, int) {
     const auto * job = static_cast<const AssignmentJob *>(context);
     const int first_row = 2 * item;
@@ -1719,8 +1634,6 @@ void row_argmax(void * context, int item, int) {
     }
 }
 
-// The argmax over a column of 2 sim + row terms (the column's own terms do not change it), the first among equal
-// maxima.
 void column_argmax(void * context, int item, int) {
     const auto * job = static_cast<const AssignmentJob *>(context);
     Vector<float> best = Vector<float>::splat_bits(kMinusInfinityBits);
@@ -1795,8 +1708,6 @@ struct Workspace {
     runtime::HeapArray<float> row_max_scores;
     runtime::HeapArray<float> column_terms;
     runtime::HeapArray<float> row_terms;
-    // a LayerNorm's gamma | beta or the heads' weights (matchability_parameters layout), copied out of the mapped
-    // model: HVX loads from it are slow
     runtime::HeapArray<float> parameters;
     runtime::HeapArray<int> first_keypoints;
     runtime::HeapArray<int> second_keypoints;
@@ -1804,7 +1715,7 @@ struct Workspace {
     runtime::HeapArray<float> matchability_logits;
     runtime::HeapArray<_Float16> ddr_token_rows;
     runtime::HeapArray<_Float16> ddr_attention_rows;
-    runtime::HeapArray<float> ddr_similarity;  // [n0p][n1p], n0p + n1p <= kMaximumTokens
+    runtime::HeapArray<float> ddr_similarity;
 };
 
 runtime::Status allocate_workspace(Workspace & workspace) {
@@ -1855,7 +1766,6 @@ runtime::Status allocate_ddr_rows(Workspace & workspace) {
     return {};
 }
 
-// block: 0 self ([q|k|v]), 1 cross ([qk|v]: LightGlue's CrossBlock shares qk between queries and keys)
 inline const uint8_t * block_part(const LayerWeights & model, int layer, int block, int which) {
     return model.part<uint8_t>(protocol::lightglue::block_part_reference(layer, block, which));
 }
@@ -1910,7 +1820,6 @@ void copy_head_parameters(float * destination, const uint8_t * source) {
     memcpy(destination + Shape::kTokenRowStride, source + Shape::kDimensions * 4, 4);
 }
 
-// One call at a time: the calls share the session's state.
 struct CallGuard {
     std::atomic<int> in_use;
 };
@@ -1935,8 +1844,6 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
         return std::unexpected(runtime::Error::kBadParameter);
     }
 
-    // Image 0's tokens are rows [0, n0), image 1's [n0p, n0p + n1) (n0p, n1p: n0, n1 rounded up to 32), N rows in all;
-    // pruning lowers the counts. The padding rows start at zero and stay finite.
     int n0 = first->count;
     int n1 = second->count;
     const LayerWeights weights{session.model_base(model_slot), arguments.references};
@@ -1947,8 +1854,6 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     int N = n0p + n1p;
     runtime::StageTimer timer(arguments.statistics);
 
-    // VTCM: x and Q | K | V in a frame, then after the layers the similarity's weight stream and rows in another, their
-    // largest (sized before pruning, which only makes the similarity smaller) kept from the kernels.
     const size_t token_bytes = static_cast<size_t>(N) * Shape::kTokenRowStride * 2;
     const size_t qkv_bytes = static_cast<size_t>(3) * N * Shape::kAttentionRowStride * 2;
     const auto similarity_weight_bytes = [](int n1_padded) {
@@ -1957,7 +1862,6 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     const size_t similarity_bytes = static_cast<size_t>(n0p) * n1p * 4 + similarity_weight_bytes(n1p);
     const size_t region_bytes =
         (token_bytes + qkv_bytes > similarity_bytes ? token_bytes + qkv_bytes : similarity_bytes);
-    // The rows stay in VTCM if the kernels keep 2 MB; in DDR, the attention needs the head stride d.
     const bool rows_in_vtcm = region_bytes + (static_cast<size_t>(2) << 20) <= session.vtcm_bytes();
     if (N > kMaximumTokens || (!rows_in_vtcm && Shape::kHeadStride != Shape::kHeadDimensions)) {
         return std::unexpected(runtime::Error::kBadParameter);
@@ -1977,7 +1881,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
         if (!status) return status;
     }
 
-    std::optional<schedule::Frame<TokenRows, AttentionRows>> rows;  // no bytes with the rows in DDR
+    std::optional<schedule::Frame<TokenRows, AttentionRows>> rows;
     rows.emplace(session, schedule::Bytes<TokenRows>{rows_in_vtcm ? region_bytes - qkv_bytes : 0},
                  schedule::Bytes<AttentionRows>{rows_in_vtcm ? qkv_bytes : 0});
     if (status = rows->status(); !status) return status;
@@ -1985,7 +1889,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     _Float16 * Q = rows_in_vtcm ? rows->get<AttentionRows>() : workspace.ddr_attention_rows.get();
     _Float16 * K = Q + static_cast<size_t>(N) * Shape::kAttentionRowStride;
     _Float16 * V = K + static_cast<size_t>(N) * Shape::kAttentionRowStride;
-    _Float16 * const O = K;  // K's rows: packed into tiles by then (self) or unused (cross)
+    _Float16 * const O = K;
     runtime::Session & kernel_session = rows->session();
 
     DescriptorRowsJob descriptor_job{Shape::kInputProjection ? Q : X,
@@ -1999,7 +1903,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     status = runtime::parallel_for(session, runtime::kHvxThreads, N / 32, write_descriptor_rows, &descriptor_job);
     if (!status) return status;
     if constexpr (Shape::kInputProjection) {
-        zero_rows(X, Shape::kTokenRowStride, 0, N, Shape::kDimensions / 64, kTokenVectors);  // columns >= D stay zero
+        zero_rows(X, Shape::kTokenRowStride, 0, N, Shape::kDimensions / 64, kTokenVectors);
         const ProjectionArguments projection{
             Q,
             Shape::kInputDimensions,
@@ -2012,7 +1916,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
         status =
             ProjectionSchedule<Shape::kInputDimensions, Shape::kDimensions>::run(kernel_session, projection, N / 32);
         if (!status) return status;
-        zero_rows(X, Shape::kTokenRowStride, n0, n0p, 0, kTokenVectors);  // the projection put its bias there
+        zero_rows(X, Shape::kTokenRowStride, n0, n0p, 0, kTokenVectors);
         zero_rows(X, Shape::kTokenRowStride, n0p + n1, N, 0, kTokenVectors);
     }
 
@@ -2116,8 +2020,6 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
             attention_timer.lap(stat::kAttentionMicroseconds);
             if (!status) return status;
 
-            // After a cross block, the next layer's projections run before the stop / pruning decision: the pruning
-            // moves their rows, a stop drops them.
             const int next_projections = block == 0 || layer + 1 < Shape::kLayers;
             memcpy(workspace.parameters.get(), block_part(weights, layer, block, part::kLayerNorm),
                    4 * Shape::kDimensions * 4);
@@ -2166,7 +2068,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
             status = runtime::parallel_for(session, runtime::kHvxThreads, N / 32, evaluate_heads<Shape>, &head_job);
             if (!status) return status;
 
-            if (depth_confidence > 0) {  // as LightGlue: pruned keypoints count as confident
+            if (depth_confidence > 0) {
                 const float low_limit = sigmoid_threshold_logit(layer_threshold, 0);
                 int low = 0;
                 for (int i = 0; i < n0; i++) low += workspace.confidence_logits[i] < low_limit;
@@ -2177,7 +2079,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
                 }
             }
 
-            if (last_layer != layer && width_confidence > 0) {  // at any token count, as LightGlue on the CPU
+            if (last_layer != layer && width_confidence > 0) {
                 const float confidence_limit = sigmoid_threshold_logit(layer_threshold, 1);
                 const float matchability_limit =
                     sigmoid_threshold_logit(static_cast<float>(static_cast<_Float16>(1.0f - width_confidence)), 1);
@@ -2228,7 +2130,6 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     }
     if (n0 == 0 || n1 == 0) return {};
 
-    // d = x Wf^T + bf, Wf and bf scaled by D^-0.25 at export (LightGlue scales both sides)
     if constexpr (Shape::kTokenRowStride > Shape::kDimensions) {
         zero_rows(workspace.projected_descriptors.get(), Shape::kTokenRowStride, 0, N, Shape::kDimensions / 64,
                   kTokenVectors);
@@ -2332,7 +2233,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     switch (arguments.model) {
@@ -2348,4 +2249,4 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     return std::unexpected(runtime::Error::kBadParameter);
 }
 
-}  // namespace benzene::models::lightglue
+}

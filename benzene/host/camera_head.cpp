@@ -8,7 +8,7 @@ namespace {
 namespace block_part = protocol::vision_transformer::block_part;
 namespace camera_part = protocol::camera_head::camera_part;
 
-}  // namespace
+}
 
 bool plan_camera_head(const ModelTable & table, const char * model, const char * prefix, int maximum_ranges,
                       std::vector<WeightRange> * ranges, int32_t * references) {
@@ -52,4 +52,4 @@ void print_camera_head(const int32_t * statistics, double call_microseconds) {
            call_microseconds / 1e3);
 }
 
-}  // namespace benzene::host
+}

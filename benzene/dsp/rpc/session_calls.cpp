@@ -14,12 +14,11 @@ namespace {
 
 constexpr uint64_t kClockMeasurementMicroseconds = 20000;
 
-}  // namespace
+}
 
 AEEResult benzene_open(const char *, remote_handle64 * handle) {
     benzene::runtime::Result<Session::Owner> session = Session::open();
     if (!session) return aee_code(session.error());
-    // the handle owns the session until benzene_close
     *handle = static_cast<remote_handle64>(reinterpret_cast<uintptr_t>(session->release()));
     return AEE_SUCCESS;
 }
@@ -36,7 +35,7 @@ AEEResult benzene_info(remote_handle64 handle, uint32_t * architecture, uint32_t
     if (session == nullptr) return AEE_EBADPARM;
     *architecture = __HEXAGON_ARCH__;
     *vtcm_bytes = session->vtcm_bytes();
-    *hvx_units = (static_cast<uint32_t>(qurt_hvx_get_units()) >> 8) & 0xff;  // 128-byte contexts
+    *hvx_units = (static_cast<uint32_t>(qurt_hvx_get_units()) >> 8) & 0xff;
     *hmx_units = 1;
 
     const uint64_t start_microseconds = HAP_perf_get_time_us();

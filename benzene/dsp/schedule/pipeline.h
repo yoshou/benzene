@@ -18,22 +18,6 @@
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/vtcm_layout.h"
 
-// A primitive computes one unit (a row block, a tile) and declares the resources it needs: kEngine, and the
-// parameters of its run, which the schedule provides for each unit:
-//   const Arguments &   the call's arguments
-//   Unit                the unit
-//   Part<kParts>        the part of the unit, when the stage splits units (run is then a template on kParts)
-//   In<B>, Out<B>       the unit's entry of buffer B in VTCM
-//   Resident<W>         weights W in VTCM, brought in by the driver's DMA once per run
-//   Streamed<W>         the unit's segment of stream W, brought into a frame's region by the driver's DMA as the runs
-//                       in the frame free its slots
-//   Held<R>             region R of the frame the run is in (VTCM kept from run to run), on either engine
-//   Local<S>            the thread's scratch S: in DDR (Scratch) or in VTCM (Staging)
-// bound by their types, a run taking them in the order: the arguments, the unit, the part, what it reads, what it
-// writes, its scratch. The schedule decides the rest: the stages and the primitives fused into each, the thread a stage
-// runs on, its split, the depth of its ring to the next stage and the order in which the threads look for work. The
-// VTCM layout and the DMA order follow from it. A run takes any number of units; a frame keeps its regions at the top
-// of VTCM for the runs in it, below them.
 namespace benzene::schedule {
 
 enum class Engine : uint8_t {
@@ -42,11 +26,10 @@ enum class Engine : uint8_t {
 };
 
 constexpr int kMaximumStages = 8;
-constexpr size_t kRegionAlignment = 2048;  // a frame's regions and slots: HMX operands (tiles) among them
+constexpr size_t kRegionAlignment = 2048;
 constexpr int kMaximumSlots = 4;
 constexpr int kMaximumFrameStreams = 4;
 
-// Elements [kZeroFrom, kCount) stay zero in every entry.
 template <class T, size_t kElements, size_t kZeroFrom = kElements>
 struct Buffer {
     using Element = T;
@@ -54,8 +37,6 @@ struct Buffer {
     static constexpr size_t kZeroPaddingFrom = kZeroFrom;
 };
 
-// A DMA transfer: `rows` rows of row_bytes from `source` (source_stride apart) to the bytes from `offset` on of the
-// weights or the segment's slot (destination_stride apart).
 struct Transfer {
     size_t offset;
     const void * source;
@@ -65,17 +46,11 @@ struct Transfer {
     uint32_t source_stride;
 };
 
-// A Weights type also has source(arguments), one transfer of kBytes (bytes(arguments) when a call may use less), or
-// transfers(arguments) and transfer(arguments, i) (bytes(arguments): their extent, when less than kBytes); kBypass,
-// the transfers' L2 bypass (both sides by default: read-only weights); kProgressive, the primitives waiting for the
-// transfers themselves (Resident::wait) instead of the schedule for all of them before a primitive's unit.
 template <size_t kMaximumBytes>
 struct Weights {
     static constexpr size_t kBytes = kMaximumBytes;
 };
 
-// A thread's scratch of kElements Ts, in DDR (Scratch) or in VTCM beside the run's buffers (Staging: kElements 0
-// takes count(arguments) of them, at most one such staging per pipeline).
 template <class T, size_t kElements>
 struct Scratch {
     using Element = T;
@@ -90,19 +65,12 @@ struct Staging {
     static constexpr bool kVtcm = true;
 };
 
-// VTCM a Frame keeps for the runs in it: kElements Ts (0: the frame's caller gives its bytes, Bytes<R>).
 template <class T, size_t kElements = 0>
 struct Region {
     using Element = T;
     static constexpr size_t kCount = kElements;
 };
 
-// Segments brought into a frame's region by the DMA of the runs' driver, segment s into slot s % slots, a slot taking
-// the next segment once no run needs its segment again. A type derived from Stream has Source;
-// transfers(source, segment) and transfer(source, segment, i) (offsets within the slot); segment(arguments, unit) for
-// the Arguments of each run that reads it, which do not decrease from unit to unit nor from one run in the frame to the
-// next; kSlots and kSlotBytes, or the frame's caller gives them (Slots<W>); kBypass and kProgressive as Weights. The
-// frame's caller starts it (Frame::start) before the runs.
 struct Stream {};
 
 template <class R>
@@ -132,21 +100,17 @@ struct In {
     const typename B::Element * data;
 };
 
-// nullptr when the call leaves out the stage that reads it
 template <class B>
 struct Out {
     using Resource = B;
     typename B::Element * data;
 };
 
-// A ring's free descriptors for a push (the oldest waited for when it is full).
 inline void push_transfer(runtime::DmaRing & ring, uint8_t * base, const Transfer & t) {
     if (ring.depth() >= runtime::DmaRing::kCapacity - 1) ring.pop();
     ring.push(base + t.offset, t.source, t.row_bytes, t.rows, t.destination_stride, t.source_stride);
 }
 
-// Progressive weights on the way (the driver's): their transfers pushed as the ring has room, consecutive in it (the
-// last of a run's pushes until all are in); a primitive waits for each transfer before reading its bytes.
 struct Progressive {
     runtime::DmaRing * ring;
     uint8_t * region;
@@ -156,7 +120,7 @@ struct Progressive {
     int transfers;
     int pushed;
     int arrived;
-    uint32_t first;  // transfer 0's sequence number in the ring
+    uint32_t first;
 
     void top_up() {
         if (pushed < transfers) ring->set_bypass(bypass);
@@ -170,7 +134,7 @@ struct Progressive {
     void wait(int index) {
         if (index < arrived) return;
 #pragma clang loop vectorize(disable) unroll(disable)
-        while (index >= pushed) {  // the ring full of earlier transfers
+        while (index >= pushed) {
             ring->pop();
             top_up();
         }
@@ -187,16 +151,15 @@ struct Resident {
     using Resource = W;
     const uint8_t * data;
     uint32_t bytes;
-    Progressive * progress;  // progressive weights
+    Progressive * progress;
 
-    // Progressive weights: until transfers 0 .. index are in.
     void wait(int index) const { progress->wait(index); }
 };
 
 template <class W>
 struct Streamed {
     using Resource = W;
-    const uint8_t * data;  // the slot of the unit's segment
+    const uint8_t * data;
     int segment;
 };
 
@@ -212,7 +175,6 @@ struct Local {
     typename S::Element * data;
 };
 
-// The thread a stage runs on, and its priority there: a thread looks for work in its stages of higher priority first.
 template <int kPriority>
 struct OnDriver {};
 
@@ -479,8 +441,6 @@ constexpr bool accessed_within(int first, int last, List<Uses...>) {
     return within;
 }
 
-// The fixed-size weights first, then `between` regions (the buffers, the fixed stagings), then the weights of a size
-// known at run time, each in DMA order.
 template <class W, class... Ws>
 constexpr int stream_region(List<Ws...>, int between) {
     const int fixed = ((kBounded<Ws> ? 0 : 1) + ... + 0);
@@ -497,7 +457,7 @@ constexpr size_t round_up(size_t bytes, size_t alignment) {
     return (bytes + alignment - 1) / alignment * alignment;
 }
 
-}  // namespace detail
+}
 
 template <class... Stages>
 struct Chain {};
@@ -506,14 +466,10 @@ struct alignas(128) Counter {
     int value;
 };
 
-// Per stage, a counter (a driver stage's units finished, a worker stage's parts claimed).
 struct Progress {
     Counter counters[kMaximumStages];
 };
 
-// One per session, shared by the schedules: one run at a time. Per worker stage of a run, the parts finished of each
-// unit (rows of 128-byte lines). The driver's ring: its sequence numbers go on from run to run, a frame's segments on
-// the way from a run into the next ones.
 struct Resources {
     std::atomic<int> in_use{0};
     runtime::HeapObject<Progress> progress;
@@ -522,15 +478,12 @@ struct Resources {
     runtime::GrowingArray<uint8_t> scratch;
 };
 
-// The ints of a worker stage's row of finished parts for `units` units.
 constexpr int finished_stride(int units) {
     return (units + 31) / 32 * 32;
 }
 
-// The finished parts' ints allocated with the resources: few, as a run with more units grows them then.
 constexpr size_t kFinishedReserved = 1024;
 
-// On the calling thread (the ring's initialization may take vector stores).
 [[gnu::noinline]] inline bool allocate_resources(Resources & resources) {
     static_assert(std::is_trivially_destructible_v<Progress>, "freed without a destructor call");
     if (!resources.progress) {
@@ -545,7 +498,6 @@ constexpr size_t kFinishedReserved = 1024;
     return resources.progress && resources.driver_ring;
 }
 
-// The session's resources, allocated at the first call; nullptr when out of memory.
 inline Resources * session_resources(runtime::Session & session) {
     Resources * resources = session.state<Resources>();
     if (resources == nullptr) return nullptr;
@@ -555,8 +507,6 @@ inline Resources * session_resources(runtime::Session & session) {
     return resources;
 }
 
-// The driver's ring's transfers done, waited for by the driver thread: they are its DMA (only the issuing thread's
-// dmpoll moves a stalled transfer on), and QuRT pauses them while that thread sleeps.
 [[gnu::noinline]] inline void drain_driver_main(void * ring) {
     static_cast<runtime::DmaRing *>(ring)->drain();
 }
@@ -568,8 +518,6 @@ inline void drain_on_driver(runtime::Session & session, runtime::DmaRing & ring)
     static_cast<void>(runtime::run_parallel_with_driver(session, 1, no_work, drain_driver_main, &ring));
 }
 
-// A frame's stream between its runs: the segments to bring in, those pushed (brought in or on the way) and those
-// released (their slots free); per slot the sequence numbers of its segment's first and last transfers.
 struct StreamState {
     const void * source;
     int segments;
@@ -582,7 +530,6 @@ struct StreamState {
     uint32_t ends[kMaximumSlots];
 };
 
-// The slot of a stream's segment: no division for one or two slots (the usual counts), as the driver finds it per unit.
 inline int slot_of(const StreamState & s, int segment) {
     return s.slots == 2 ? (segment & 1) : s.slots == 1 ? 0 : segment % s.slots;
 }
@@ -597,15 +544,8 @@ constexpr bool kIsFrameType = false;
 template <class... Regions>
 constexpr bool kIsFrameType<Frame<Regions...>> = true;
 
-}  // namespace detail
+}
 
-// Regions of VTCM at the top of a session's (each at a 2 KB boundary, the first at the top) for pipeline runs in the
-// frame, below them (Pipeline::run(frame, ...)): their primitives' Held<R> is the frame's region R, their Streamed<W> a
-// slot of its stream W. Regions of no fixed size take their bytes from the constructor's Bytes<R> and Slots<W>. A frame
-// made from another (F::With<More...>) holds the other's regions and streams too and places its own below them. A
-// stream's segments come in during the runs in the frame, those of a later run's units during the runs before it: they
-// stay on the way from a run into the next. A segment pushed for a run that does not come is waited for when the
-// stream starts again or the frame ends, by the driver thread.
 template <class... Regions>
 class Frame {
   public:
@@ -628,7 +568,6 @@ class Frame {
     explicit Frame(runtime::Session & session, Sizes... sizes)
         : Frame(Placed{}, session, 0, nullptr, nullptr, sizes...) {}
 
-    // The regions and streams of `parent` (the first of Regions), its own below them.
     template <class... Parents, class... Sizes>
     explicit Frame(Frame<Parents...> & parent, Sizes... sizes)
         : Frame(Placed{}, parent.session(), static_cast<int>(sizeof...(Parents)), parent.regions_, parent.streams_,
@@ -652,7 +591,6 @@ class Frame {
         return {};
     }
 
-    // The session of the runs in the frame: the VTCM below its regions.
     runtime::Session & session() { return below_; }
 
     template <class R>
@@ -661,7 +599,6 @@ class Frame {
         return reinterpret_cast<typename R::Element *>(regions_[detail::index_of<R>(RegionList{})]);
     }
 
-    // Stream W's segments [0, segments) of `source` (kept by the caller), brought in by the next runs in the frame.
     template <class W>
     void start(const typename W::Source & source, int segments) {
         StreamState & s = stream<W>();
@@ -743,7 +680,7 @@ class Frame {
                              }) {
             return {W::kSlots, W::kSlotBytes};
         } else {
-            return {0, 0};  // inherited, or none given: no slots
+            return {0, 0};
         }
     }
 
@@ -815,7 +752,6 @@ struct Stage {
 
 namespace detail {
 
-// A run outside any frame.
 struct NoFrame {
     using RegionList = List<>;
     using StreamList = List<>;
@@ -823,7 +759,6 @@ struct NoFrame {
     static constexpr bool kHolds = false;
 };
 
-// The stages on the driver (kDriver) or on the workers, highest priority first.
 template <bool kDriver, class... Stages>
 consteval auto priority_order() {
     constexpr bool on_driver[] = {Stages::kOnDriver...};
@@ -858,7 +793,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
   public:
     static constexpr int kStages = static_cast<int>(sizeof...(Stages));
 
-    // Runs units [0, units) through stages [0, stages): the optional stages from `stages` on are left out.
     static runtime::Status run(runtime::Session & session, const Arguments & arguments, int units,
                                int stages = kStages) {
         static_assert(size(HeldRegions{}) == 0 && size(StreamedList{}) == 0, "held and streamed: a run in a Frame");
@@ -866,7 +800,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return start(session, frame, arguments, units, stages);
     }
 
-    // The same in a frame, below its regions.
     template <class F>
         requires F::kIsFrame
     static runtime::Status run(F & frame, const Arguments & arguments, int units, int stages = kStages) {
@@ -875,7 +808,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return start(frame.session(), frame, arguments, units, stages);
     }
 
-    // The VTCM of a run of the arguments, below any frame.
     static size_t vtcm_bytes(const Arguments & arguments, int stages = kStages) {
         if constexpr (size(SizedStagings{}) > 0) {
             return kSizedStagingOffset + runtime::kHvxThreads * sized_stride(arguments);
@@ -885,7 +817,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
                 return Layout::kTotal;
             } else if constexpr (!kBounded<typename At<kLast, Streams>::Type>) {
                 return Layout::kTotal;
-            } else {  // the weights of a size known at run time come last: the last of them takes what the call uses
+            } else {
                 using W = typename At<kLast, Streams>::Type;
                 return Layout::kOffsets[kStreamRegion<W>] + (kFirstReader<W> < stages ? stream_bytes<W>(arguments) : 0);
             }
@@ -973,8 +905,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     static constexpr size_t kScratchOffset = kScratchOffsets[index_of<S>(Scratches{})];
     static constexpr size_t kScratchBytes = kScratchOffsets[size(Scratches{})];
 
-    // The last weights (in DMA order) a primitive waits for before its unit: of those it reads, the last one not
-    // progressive (-1: none).
     template <class Primitive, int kParts>
     static constexpr int kLastWaited = []<class... Ws>(List<Ws...>) {
         int last = -1;
@@ -982,8 +912,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return last;
     }(typename Collect<WeightsOf, Parameters<Primitive, kParts>>::Type{});
 
-    // The regions' addresses come from a table: with them visible as one base plus offsets, the compiler schedules the
-    // primitives' loads and stores worse.
     struct Run {
         const Arguments * arguments;
         uint8_t * scratch;
@@ -992,22 +920,21 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         runtime::Session * session;
         runtime::DmaRing * driver_ring;
         Progress * progress;
-        int * finished;  // [worker stage][stride]
+        int * finished;
         int stride;
-        uint8_t * staging;  // the staging of a size known at run time
+        uint8_t * staging;
         size_t staging_stride;
         uint8_t * regions[kRegionBytes.size()];
         uint8_t * held[size(HeldRegions{}) > 0 ? size(HeldRegions{}) : 1];
-        StreamState * streams[kMaximumFrameStreams];  // the frame's
+        StreamState * streams[kMaximumFrameStreams];
     };
 
     struct DriverState {
         int next[kStages];
-        uint32_t ends[size(Streams{}) > 0 ? size(Streams{}) : 1];  // per weights its last transfer's sequence number
-        bool pushed;                                               // any weights not progressive
-        uint32_t last;                                             // their last transfer's sequence number
+        uint32_t ends[size(Streams{}) > 0 ? size(Streams{}) : 1];
+        bool pushed;
+        uint32_t last;
         Progressive progressive;
-        // per stream of the frame, the slot (and segment) of the unit segment_in found in, for the unit's primitives
         const uint8_t * slot_data[kMaximumFrameStreams];
         int slot_segment[kMaximumFrameStreams];
     };
@@ -1225,7 +1152,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         }
     }
 
-    // u's input is in the ring from the stage before, and its entry in the ring to the stage after is free.
     template <int kStage>
     [[gnu::always_inline]] static bool ready(const Run & run, int unit) {
         if constexpr (kStage > 0) {
@@ -1283,7 +1209,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
             using W = typename P::Resource;
             return P{run.regions[kStreamRegion<W>], stream_bytes<W>(*run.arguments),
                      kProgressive<W> ? &state->progressive : nullptr};
-        } else if constexpr (kIs<P, Streamed>) {  // on the driver (resources_match): the slot segment_in found
+        } else if constexpr (kIs<P, Streamed>) {
             using W = typename P::Resource;
             constexpr int kIndex = index_of<W>(typename F::StreamList{});
             return P{state->slot_data[kIndex], state->slot_segment[kIndex]};
@@ -1317,9 +1243,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         }
     }
 
-    // ---- the driver: weights and stream segments by DMA (its ring, scalar code only), then its stages
-
-    // Weights not progressive, all of their transfers.
     template <class W>
     [[gnu::always_inline]] static void push(const Run & run, DriverState & state) {
         if constexpr (!kProgressive<W>) {
@@ -1351,7 +1274,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return W::transfer(*static_cast<const Arguments *>(arguments), index);
     }
 
-    // The progressive weights: the transfers the ring takes, the others as the primitives wait for them.
     template <class W>
     [[gnu::always_inline]] static void start_progressive(const Run & run, DriverState & state) {
         if constexpr (kProgressive<W>) {
@@ -1376,9 +1298,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         (start_progressive<Ws>(run, state), ...);
     }
 
-    // Segments into the stream's free slots (none while progressive weights still come: their transfers stay
-    // consecutive in the ring). A run that does not read the stream pushes only the next segment, the one a later run
-    // reads first, and leaves the others to the runs that read them.
     template <class W>
     static void refill(const Run & run, const DriverState & state, StreamState & s) {
         if (state.progressive.pending()) return;
@@ -1403,8 +1322,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         (refill<Ws>(run, state, stream_state<F, Ws>(run)), ...);
     }
 
-    // The segment of W a stage needs next (its last unit's once it is done; INT_MAX when it reads none, or is left
-    // out).
     template <class W, int kStage>
     [[gnu::always_inline]] static int needed_segment(const Run & run, const DriverState & state) {
         if constexpr (used_at<Streamed<W>>(kStage, Uses{})) {
@@ -1424,7 +1341,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return lowest;
     }
 
-    // The slots of the segments no stage of the run needs again, for the next ones.
     template <class F, class W>
     static void release(const Run & run, const DriverState & state) {
         StreamState & s = stream_state<F, W>(run);
@@ -1440,7 +1356,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         (release<F, Ws>(run, state), ...);
     }
 
-    // The unit's segment of W is pushed and in: its slot, for the unit's primitives.
     template <class F, class W>
     [[gnu::always_inline]] static bool segment_in(const Run & run, DriverState & state, int unit) {
         const StreamState & s = stream_state<F, W>(run);
@@ -1491,7 +1406,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return true;
     }
 
-    // Element by element at constant indices: a loop or a memset could become vector stores.
     template <int... kStage>
     [[gnu::always_inline]] static void clear(DriverState & state, std::integer_sequence<int, kStage...>) {
         ((state.next[kStage] = 0), ...);
@@ -1503,7 +1417,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         state.progressive.first = 0;
     }
 
-    // The fifth thread holds HMX and must not execute an HVX instruction.
     template <class F>
     [[gnu::noinline]] static void driver_main(void * pointer) {
         const Run run = *static_cast<const Run *>(pointer);
@@ -1519,8 +1432,6 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
             static_cast<void>((try_driver<F, kDriverOrder>(run, state) || ... || false));
         }
 
-        // The run's weights in; the frame's next segments stay on the way into the next runs, which this thread drives
-        // and where it waits for them (QuRT pauses its DMA while it sleeps and resumes it when it runs again).
         Progressive & progressive = state.progressive;
         if (progressive.pushed > 0) {
             ring.wait_through(progressive.first + static_cast<uint32_t>(progressive.pushed - 1));
@@ -1531,15 +1442,12 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         run.session->unlock_hmx();
     }
 
-    // ---- the workers
-
     template <int kStage, class... Primitives>
     [[gnu::always_inline]] static void work(const Run & run, int unit, int part, int thread, List<Primitives...>) {
         constexpr int kParts = StageAt<kStage>::kParts;
         (call<NoFrame, kStage, Primitives>(run, nullptr, unit, part, thread, Parameters<Primitives, kParts>{}), ...);
     }
 
-    // true when it tried (the thread then starts over from its first stage); `waiting` when parts are left to claim
     template <int kStage>
     [[gnu::always_inline]] static bool try_worker(const Run & run, int thread, bool & waiting) {
         constexpr int kParts = StageAt<kStage>::kParts;
@@ -1582,9 +1490,9 @@ struct PipelineOf<Arguments, Chain<Stages...>> {
                           typename PriorityOrder<false, Stages...>::Type>;
 };
 
-}  // namespace detail
+}
 
 template <class Arguments, class StageChain>
 using Pipeline = typename detail::PipelineOf<Arguments, StageChain>::Type;
 
-}  // namespace benzene::schedule
+}

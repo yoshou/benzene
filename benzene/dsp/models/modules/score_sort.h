@@ -6,9 +6,6 @@
 
 namespace benzene::models {
 
-// Candidates (scores >= 0 and their positions) in descending score order, ties in their order: a stable LSD radix sort
-// of ~bits (the bit patterns of floats >= 0 order as their values), the digits every candidate shares skipped. The
-// sorted arrays are the given ones or the others (room for `count` each).
 inline void sort_descending(float * scores, int32_t * positions, float * other_scores, int32_t * other_positions,
                             int count, float ** sorted_scores, int32_t ** sorted_positions) {
     int histograms[4][256] = {};
@@ -42,4 +39,4 @@ inline void sort_descending(float * scores, int32_t * positions, float * other_s
     *sorted_positions = positions;
 }
 
-}  // namespace benzene::models
+}

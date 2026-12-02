@@ -1,19 +1,3 @@
-// benzene horizonstream: HorizonStream over a stream of frames (python/benzene/models/horizonstream).
-//
-// The checkout's schedule (runner.chunk_schedule): the first chunk of kWindow frames (or all of a shorter stream) in
-// one frames call, then chunks of `--sliding` frames (at most the temporal RoPE period; 21, the reported inference's),
-// their frames one call each; after every frames call the camera and depth heads, after a chunk's last frame its metric
-// scale.
-//
-// The DSP's address space holds the aggregator's weights and the KV caches together (12 buffers within 256 MiB IOVA
-// windows), not the heads' weights as well: those two buffers are mapped for the head calls in place of the last two
-// KV cache buffers (the caches keep their contents in their rpcmem buffers; a frames call finds them anew).
-//
-// Outputs in out_dir: depth.f32 [frames][height][width][2] (the depth times its chunk's metric scale, the confidence),
-// cam.f32 [frames][window][9] (window: the first chunk's frames; the camera head's last iteration, translations times
-// the metric scale), scale.f32 [frames] (the frame's chunk's metric scale), times.txt per frames call
-// "first_frame frames total_ms"; with --tokens inter.f16 [kKeptOutputs][frames][1 + patches][kKeptOutputWidth] (the
-// kept outputs: frame | global blocks 4, 11, 17, 23 of the readout and patch tokens).
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -43,14 +27,14 @@ namespace tail_part = protocol::horizonstream::tail_part;
 namespace metric_part = protocol::horizonstream::metric_part;
 namespace block_part = protocol::horizonstream::block_part;
 
-constexpr int kBlocks = 24 + 2 * hs::kLayers;    // 24 DINOv2 blocks, then the frame / global pairs
-constexpr uint64_t kBufferBytes = 248ull << 20;  // per rpcmem buffer: within one 256 MiB IOVA window
+constexpr int kBlocks = 24 + 2 * hs::kLayers;
+constexpr uint64_t kBufferBytes = 248ull << 20;
 constexpr int kMaximumRanges = 8;
 constexpr int kPoseValues = protocol::camera_head::kPoseValues;
 constexpr int kIterations = protocol::camera_head::kIterations;
 
 struct Weights {
-    std::vector<WeightRange> ranges;  // the aggregator's, then the camera head's, then the depth and metric heads'
+    std::vector<WeightRange> ranges;
     int aggregator_ranges = 0;
     int32_t blocks[kBlocks * hs::kBlockReferences];
     int32_t kda[hs::kKeptOutputs * hs::kKdaReferences];
@@ -60,14 +44,12 @@ struct Weights {
     int32_t metric[hs::kMetricReferences];
 };
 
-// A layer blob's references {slot, offset in the slot's range, parts}.
 void set_references(const TensorRecord & record, int slot, const WeightRange & range, int32_t * reference) {
     reference[0] = slot;
     reference[1] = static_cast<int32_t>(record.offset - range.offset);
     for (uint32_t i = 0; i < record.part_count; i++) reference[2 + i] = static_cast<int32_t>(record.parts[i]);
 }
 
-// The blocks, the KDA blocks and the tail in ranges of at most kBufferBytes, in model file order.
 bool plan_aggregator(const ModelTable & table, const char * model, Weights * w) {
     std::vector<const TensorRecord *> records;
     for (int block = 0; block < kBlocks; block++) {
@@ -112,7 +94,6 @@ bool plan_aggregator(const ModelTable & table, const char * model, Weights * w) 
     return true;
 }
 
-// The camera head in a range, then the depth head with the metric head (after it in the file) in another.
 bool plan_heads(const ModelTable & table, const char * model, Weights * w) {
     if (!plan_camera_head(table, model, "horizonstream", kMaximumRanges, &w->ranges, w->camera)) return false;
     const DptHeadTensors depth{"horizonstream.dpt", "misc", protocol::dpt_head::prediction_part::kCount, w->dpt};
@@ -129,7 +110,6 @@ bool plan_heads(const ModelTable & table, const char * model, Weights * w) {
     return true;
 }
 
-// The KV caches: kv_cache_bytes per layer, as many layers per rpcmem buffer as kBufferBytes holds.
 struct KvCaches {
     uint64_t layer_bytes = 0;
     int per_buffer = 0;
@@ -151,7 +131,6 @@ bool plan_kv_caches(int patch_tiles, KvCaches * caches) {
     return true;
 }
 
-// The buffers mapped into slots first_slot on, and the frames calls' references.
 bool allocate_kv_caches(int first_slot, KvCaches * caches) {
     const int buffers = (hs::kKvCacheLayers + caches->per_buffer - 1) / caches->per_buffer;
     caches->first_slot = first_slot;
@@ -171,13 +150,10 @@ bool allocate_kv_caches(int first_slot, KvCaches * caches) {
     return true;
 }
 
-// A head range's buffer: at least a KV cache buffer's bytes, so that a swap exchanges equal IOVA windows (in the room
-// a smaller buffer's window left, the DSP heap could grow, and the KV cache buffer would not map back).
 uint64_t head_buffer_bytes(const WeightRange & range, const KvCaches & caches) {
     return std::max(range.bytes, caches.buffer_bytes);
 }
 
-// The heads' buffers into the DSP in place of the last KV cache buffers (heads true), or back.
 bool swap_heads(const Weights & w, const KvCaches & caches, bool heads) {
     const int head_ranges = static_cast<int>(w.ranges.size()) - w.aggregator_ranges;
     const int kv_buffers = static_cast<int>(caches.buffers.size());
@@ -196,7 +172,6 @@ bool swap_heads(const Weights & w, const KvCaches & caches, bool heads) {
     return true;
 }
 
-// [start, end) of every chunk (runner.chunk_schedule).
 std::vector<std::pair<int, int>> chunk_schedule(int frames, int sliding) {
     std::vector<std::pair<int, int>> chunks;
     if (frames <= hs::kWindow) return {{0, frames}};
@@ -218,7 +193,7 @@ void print_frames(int first, int frames, const int32_t * s, double call_microsec
            s[frames_stat::kKeptOutputsMicroseconds] / 1e3, s[frames_stat::kWorkspaceMicroseconds] / 1e3);
 }
 
-}  // namespace
+}
 
 int run_horizonstream(int argc, char ** argv) {
     const char * sliding_text = nullptr;
@@ -251,7 +226,6 @@ int run_horizonstream(int argc, char ** argv) {
         return 1;
     }
 
-    // the weights read on threads while DINOv2's inputs are made; the aggregator's mapped, the heads' kept for swaps
     const double load_start = now_microseconds();
     std::vector<std::thread> loaders;
     std::vector<char> loaded(w.ranges.size());
@@ -293,7 +267,6 @@ int run_horizonstream(int argc, char ** argv) {
     std::vector<float> scales(static_cast<size_t>(S));
     std::string times;
     const int patches_per_frame = patch_rows * patch_columns;
-    // the kept outputs: a frames call's [kKeptOutputs][frames][1 + patches][width], the stream's [..][S][..][..]
     const size_t frame_kept = static_cast<size_t>(1 + patches_per_frame) * hs::kKeptOutputWidth;
     _Float16 * call_kept = nullptr;
     std::vector<_Float16> kept;
@@ -371,7 +344,6 @@ int run_horizonstream(int argc, char ** argv) {
         }
     }
 
-    // the depths and translations times their chunk's metric scale
     for (int f = 0; f < S; f++) {
         const float scale = scales[static_cast<size_t>(f)];
         float * d = depth.data() + static_cast<size_t>(f) * pixels * 2;
@@ -389,4 +361,4 @@ int run_horizonstream(int argc, char ** argv) {
     return written ? 0 : 1;
 }
 
-}  // namespace benzene::host
+}

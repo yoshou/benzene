@@ -6,14 +6,10 @@
 #include "dsp/vector/gelu_table.h"
 #include "dsp/vector/vector.h"
 
-// Activations of fp16 values on HVX, vector by vector from a buffer into another: GELU by the table in VTCM
-// (vector/gelu_table.h), ReLU.
 namespace benzene::primitives::activations {
 
 using vector::Vector;
 
-// The GELU table in VTCM for the primitives that apply it: a frame's region (schedule::Frame), filled by
-// vector::place_gelu_table.
 struct GeluTable : schedule::Region<_Float16, vector::kGeluTableEntries> {};
 
 template <class Input, class Output>
@@ -36,4 +32,4 @@ struct Relu {
     }
 };
 
-}  // namespace benzene::primitives::activations
+}

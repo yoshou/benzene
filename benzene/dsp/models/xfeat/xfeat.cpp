@@ -55,8 +55,6 @@ constexpr size_t padded_image_row_bytes(int width) {
     return (static_cast<size_t>(width) + kVectorBytes - 1) / kVectorBytes * kVectorBytes + kVectorBytes;
 }
 
-// InterpolateSparse2d's g = 2 (k / (size - 1)) - 1, then grid_sample's ((g + 1) map_size - 1) / 2, every step
-// rounded to fp32.
 inline float sample_coordinate(int k, int size, int map_size) {
     const float ratio = static_cast<float>(k) / static_cast<float>(size - 1);
     const float doubled = 2.0f * ratio;
@@ -88,7 +86,6 @@ SampleTaps sample_taps(int k, int size) {
 struct Workspace {
     int height;
     int width;
-    // the padded image (Block1Arguments::image), zeroed at allocation: the copies write only the pixels
     runtime::HeapArray<uint8_t> image;
     runtime::HeapArray<uint8_t> block2_input;
     runtime::HeapArray<uint8_t> maps[16];
@@ -124,10 +121,10 @@ enum MapIndex : int {
     kBlock5Second,
     kBlock5Third,
     kX5,
-    kFusionInput,  // then fusion.0 / .1 reuse kBlock3First / kBlock3Second (same size)
+    kFusionInput,
     kHeatmapInput,
     kKeypointInput,
-    kHeadScratch,  // the heads' hidden maps reuse it and kFusionInput
+    kHeadScratch,
     kMapCount
 };
 
@@ -211,17 +208,6 @@ struct ImageNormalization {
     float inverse_std;
 };
 
-// - height, width: multiples of 32.
-// - image: uint8 rows round_up(width, 128) + 128 bytes apart, zero beyond width, with a zero row above and below.
-// - map0 [H][W][4], map1 [H/2][W/2][8], map2 [H/2][W/2][8]: each with a zero row above and below.
-// - output: block2's signed input [H/4][W/4][32] (channels 24 .. 31 at the zero point 128).
-// - tensors (protocol::xfeat::tensor::kBlock1Layer0 ..): int8 weight words padded to 128 bytes, then 32-lane vectors:
-//   - layer 0: words [4][3 rows] (bytes: taps dx = -1, 0, 1, then 0); fp32 k, beta; int32 tap sums S (the weights'
-//     sum over the taps inside the image) of 9 border classes 3 r + c (r, c: 0 first, 1 inner, 2 last row / column);
-//   - layer 1: words [8][9 taps] (bytes: input channels 0 .. 3); fp32 m, b;
-//   - layer 2: words [8][9][2] (input channels 4g .. 4g + 3); m, b;
-//   - layer 3: words [24][9][2]; scale, bias, the skip branch's weight / 16, weight and bias, the inverse of block2's
-//     input scales.
 struct Block1Arguments {
     const uint8_t * image;
     int height;
@@ -244,12 +230,10 @@ LayerTensor layer_tensor(const uint8_t * tensor, int weight_words) {
             reinterpret_cast<const float *>(tensor + scalar::round_up(4 * weight_words, kVectorBytes))};
 }
 
-// The saturating packs of the result clamp it to [0, 255].
 inline Vector<int32_t> requantize(Vector<int32_t> acc, Vector<float> m, Vector<float> b) {
     return truncate_to_int32(to_float(acc) * m + b);
 }
 
-// Clamped first (same bytes after the packs): per-image multipliers can be large, out-of-range conversions are slow.
 inline Vector<int32_t> requantize_clamped(Vector<int32_t> acc, Vector<float> m, Vector<float> b) {
     const Vector<float> v = to_float(acc) * m + b;
     return truncate_to_int32(min(max(v, -256.0f), 512.0f));
@@ -310,7 +294,6 @@ struct Layer0Job {
     float biases[4][9];
 };
 
-// words[g] lane i: the bytes (x - 1, x, x + 1, 0) of pixel x = x0 + 32 g + i of a padded image row.
 inline void window_words(const uint8_t * row, int x0, Vector<uint8_t> words[4]) {
     const Vector<uint8_t> current = vector::load(row + x0);
     const Vector<uint8_t> previous = x0 > 0 ? vector::load(row + x0 - kVectorBytes) : Vector<uint8_t>::zero();
@@ -454,7 +437,7 @@ void layer2_row(void * context, int y, int) {
     }
 
     for (int group = 0; group < groups; group++) {
-        if (group + 1 == groups && last_pixels < 32) {  // the lanes beyond the row: zero padding
+        if (group + 1 == groups && last_pixels < 32) {
 #pragma clang loop unroll(full)
             for (int r = 0; r < 3; r++) {
                 current[r][0] = select(last_lanes, current[r][0], Vector<uint8_t>::zero());
@@ -655,7 +638,6 @@ runtime::Result<ImageNormalization> normalize_image(runtime::Session & session, 
 runtime::Status run_block1(runtime::Session & session, const Block1Arguments & arguments) {
     const int image_row_bytes = block1_padded_image_row_bytes(arguments.width);
 
-    // The normalization folded into layer 0: m = k inv_std, b = beta - (mean S) m, S the border class's tap sum.
     {
         const LayerTensor tensor = layer_tensor(arguments.tensors[0], 12);
         const auto * tap_sums = reinterpret_cast<const int32_t *>(tensor.constants + 64);
@@ -701,7 +683,6 @@ runtime::Status run_block1(runtime::Session & session, const Block1Arguments & a
         if (!status) return status;
     }
 
-    // skip = Ws avg_pool4((x - mean) inv_std) + bs = block sum u + v, u = Ws / 16 inv_std, v = bs - (Ws mean) inv_std
     {
         const LayerTensor tensor = layer_tensor(arguments.tensors[3], 432);
         Layer3Job job{arguments.map2,
@@ -733,7 +714,6 @@ runtime::Status run_block1(runtime::Session & session, const Block1Arguments & a
     return {};
 }
 
-// Cell (Y, X)'s byte 8 ky + kx is pixel (8 Y + ky, 8 X + kx), unfold2d's channel order.
 struct SpaceToDepthJob {
     const uint8_t * image;
     size_t row_bytes;
@@ -776,7 +756,6 @@ void space_to_depth_row(void * context, int cell_y, int) {
     }
 }
 
-// up2 / up4 (bilinear, of the codes) are exact in fp32: the weights are multiples of 1/8, the codes bytes.
 struct FusionJob {
     const uint8_t * x3;
     const uint8_t * x4;
@@ -787,7 +766,6 @@ struct FusionJob {
     Vector<float> scales[3][2];
 };
 
-// PyTorch's bilinear source index and weights (area_pixel_compute_source_index, align_corners False).
 struct UpsampleTap {
     int first;
     int second;
@@ -902,7 +880,6 @@ void compute_reliability(void * context, int item, int) {
 
     for (int cell = first; cell < first + cells; cell++) {
         const float z = job->rows[static_cast<size_t>(cell) * kReliabilityColumns];
-        // sigmoid; this expf returns a wrong finite value for arguments > 88, where 1 / (1 + e) is 0
         job->reliability[cell] = -z > 88.0f ? 0.0f : 1.0f / (1.0f + expf(-z));
     }
 }
@@ -915,12 +892,10 @@ struct CandidateJob {
     float threshold;
     const float * reliability;
     float * rings[runtime::kHvxThreads];
-    float *
-        row_buffers[runtime::kHvxThreads];  // per thread: the row in cached memory (scalar loads from VTCM are slow)
+    float * row_buffers[runtime::kHvxThreads];
     Workspace * workspace;
 };
 
-// The max over x - 2 .. x + 2, zeros beyond the row (= max_pool2d's -inf padding: the values are >= 0).
 void horizontal_maxima(const Vector<float> * row, Vector<float> * out, int vectors) {
     const Vector<float> zero = Vector<float>::zero();
     for (int v = 0; v < vectors; v++) {
@@ -934,7 +909,6 @@ void horizontal_maxima(const Vector<float> * row, Vector<float> * out, int vecto
     }
 }
 
-// As detectAndCompute: nearest(heatmap) x bilinear(reliability), grid_sample's formulas with zeros outside.
 float keypoint_score(const CandidateJob * job, int x, int y, const float * row_values) {
     const SampleTaps & column = job->workspace->column_taps[x];
     const SampleTaps & row = job->workspace->row_taps[y];
@@ -967,7 +941,6 @@ float keypoint_score(const CandidateJob * job, int x, int y, const float * row_v
     return nearest * bilinear;
 }
 
-// Scores <= 0 are dropped as in detectAndCompute, where (0, 0) is a padding marker of score -1.
 void collect_candidates(void * job_pointer, int thread) {
     const auto * job = static_cast<const CandidateJob *>(job_pointer);
     Workspace & workspace = *job->workspace;
@@ -1029,7 +1002,6 @@ void collect_candidates(void * job_pointer, int thread) {
     workspace.candidate_counts[thread] = count;
 }
 
-// A band's candidates by descending score (models/modules/score_sort.h).
 void sort_band(void * job_pointer, int thread) {
     Workspace & workspace = *static_cast<Workspace *>(job_pointer);
     const int count = workspace.candidate_counts[thread];
@@ -1066,7 +1038,7 @@ void normalize_cells(void * context, int item, int) {
         const int cell = c < count ? c : 0;
         const Vector<float> sum =
             vector::sum_to_all_lanes(rows[2 * cell] * rows[2 * cell] + rows[2 * cell + 1] * rows[2 * cell + 1]);
-        sums = slide_down(sum, sums, 4);  // lane i: cell i after the 32
+        sums = slide_down(sum, sums, 4);
     }
 
     const Vector<float> reciprocal = vector::l2_normalization_scale(sums);
@@ -1080,7 +1052,6 @@ void normalize_cells(void * context, int item, int) {
     }
 }
 
-// PyTorch's cubic convolution coefficients (A = -0.75) of fraction t.
 inline void cubic_coefficients(float t, float coefficients[4]) {
     constexpr float A = -0.75f;
     const auto inner = [](float x) { return ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f; };
@@ -1131,8 +1102,6 @@ void sample_descriptors(void * context, int item, int) {
     }
 }
 
-// A convolution call: the input map (zero_point: its padding code), the weight stream, the codes' map of kColumns
-// channels or the fp32 rows of kColumns, and the multipliers / biases replacing the stream's (nullptr: the stream's).
 struct ConvolutionArguments {
     const uint8_t * input;
     int height;
@@ -1179,12 +1148,11 @@ runtime::Status float_rows(runtime::Session & session, const LayerWeights & mode
     return convolution_int8::run_rows<L>(session, a);
 }
 
-// One call at a time: the calls share the session's state.
 struct CallGuard {
     std::atomic<int> in_use;
 };
 
-}  // namespace
+}
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const int height = arguments.height;
@@ -1238,7 +1206,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     uint8_t * map1 = vtcm + map0_bytes + map1_row;
     uint8_t * map2 = vtcm + map0_bytes + map1_bytes + map1_row;
 
-    for (size_t v = 0; v < map0_row / kVectorBytes; v++) {  // the zero rows by vector stores (VTCM)
+    for (size_t v = 0; v < map0_row / kVectorBytes; v++) {
         vector::vectors(map0 - map0_row)[v] = Vector<uint8_t>::zero();
         vector::vectors(map0 + height * map0_row)[v] = Vector<uint8_t>::zero();
     }
@@ -1348,7 +1316,6 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     status = runtime::parallel_for(session, runtime::kHvxThreads, h8, space_to_depth_row, &space_to_depth_job);
     if (!status) return status;
 
-    // The normalization folded into keypoint.0: m = k inv_std, b = beta - (mean S) m, S the channel's weight sum.
     {
         const uint8_t * keypoint_tensor = model.part<uint8_t>(tensor::kKeypointLayer0);
         const auto * constants =
@@ -1431,7 +1398,6 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     status = runtime::run_parallel(session, runtime::kHvxThreads, sort_band, &workspace);
     if (!status) return status;
 
-    // the bands merged by score (ties: the earlier band), their heads' scores and positions held as values
     const float * band_scores[runtime::kHvxThreads];
     const int32_t * band_positions[runtime::kHvxThreads];
     int band_left[runtime::kHvxThreads];
@@ -1483,4 +1449,4 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     return {};
 }
 
-}  // namespace benzene::models::xfeat
+}

@@ -10,7 +10,6 @@
 #include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
 
-// The decode's linear layers on HVX (primitives/gemv.h): one row against a weight stream, a unit per lane.
 namespace benzene::kernels::gemv {
 
 using primitives::gemv::Epilogue;
@@ -22,7 +21,6 @@ using Schedule =
     schedule::Pipeline<primitives::gemv::Arguments,
                        schedule::Chain<schedule::Stage<primitives::gemv::Multiply, schedule::OnWorkers<0>>>>;
 
-// y = the linear layer of x (the format's weight stream; column_scales for int8): a unit per lane.
 inline runtime::Status run(runtime::Session & session, Format format, int k, int n, const uint8_t * stream,
                            const float * column_scales, const Row & x, const Output & y) {
     using primitives::gemv::Arguments;
@@ -42,4 +40,4 @@ inline runtime::Status run(runtime::Session & session, Format format, int k, int
     return Schedule::run(session, a, (blocks + per_unit - 1) / per_unit);
 }
 
-}  // namespace benzene::kernels::gemv
+}

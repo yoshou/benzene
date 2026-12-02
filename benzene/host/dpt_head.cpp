@@ -10,8 +10,6 @@ namespace convolution = protocol::dpt_head::convolution;
 namespace convolution_part = protocol::dpt_head::convolution_part;
 namespace dpt_stat = protocol::dpt_head::stat;
 
-// As vggt/heads/utils.py: u = linspace(-span (n - 1) / n, span (n - 1) / n, n), then per u the C / 2 channels
-// 0.1 sin(u w_d) | 0.1 cos(u w_d), w_d = 100^(-d / (C / 4)).
 void uv_embedding(float * embedding, int n, double span, int channels) {
     const int quarter = channels / 4;
     for (int i = 0; i < n; i++) {
@@ -26,7 +24,7 @@ void uv_embedding(float * embedding, int n, double span, int channels) {
     }
 }
 
-}  // namespace
+}
 
 bool plan_dpt_heads(const ModelTable & table, const char * model, const DptHeadTensors * heads, int count,
                     int maximum_ranges, std::vector<WeightRange> * ranges) {
@@ -100,4 +98,4 @@ void print_dpt_head(const char * head, const int32_t * s, double call_microsecon
         s[dpt_stat::kWorkspaceMicroseconds] / 1e3);
 }
 
-}  // namespace benzene::host
+}

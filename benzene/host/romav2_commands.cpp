@@ -31,14 +31,12 @@ namespace refiner_part = protocol::romav2::refiner_part;
 namespace image_part = protocol::romav2::image_part;
 namespace dpt_stat = protocol::dpt_head::stat;
 
-constexpr float kMean[3] = {0.485f, 0.456f, 0.406f};  // ImageNet
+constexpr float kMean[3] = {0.485f, 0.456f, 0.406f};
 constexpr float kStd[3] = {0.229f, 0.224f, 0.225f};
-constexpr int kRopePeriods = 16;  // per axis (a head half's 16 lane pairs)
+constexpr int kRopePeriods = 16;
 constexpr int kFourierFrequencies = 512;
 constexpr int kMaximumRanges = 8;
 
-// A bundle (python/benzene/models/romav2/prepare_bundle.py): meta.txt "2 height width", images.u8 the two images'
-// planes [2][3][height][width] (A, B) at the network's resolution.
 struct Bundle {
     int height = 0;
     int width = 0;
@@ -74,11 +72,9 @@ struct Weights {
     int32_t refine[rv::kRefineReferences] = {};
     MallocBuffer<float> dinov3_periods;
     MallocBuffer<float> matcher_periods;
-    MallocBuffer<float> fourier;  // scale omega [kFourierFrequencies][2]
+    MallocBuffer<float> fourier;
 };
 
-// The reference of a blob in the last range: {slot, offset, parts}; false and a message when it is missing or lies
-// before the range.
 bool blob_reference(const ModelTable & table, const char * name, int parts, std::vector<WeightRange> * ranges,
                     int32_t * reference) {
     const TensorRecord * record = find_layer(table, name, parts);
@@ -105,7 +101,6 @@ MallocBuffer<float> f32_tensor(const char * model, const ModelTable & table, con
     return read_f32_tensor(model, *record);
 }
 
-// DINOv3's blocks and tail in a range, the matcher's blob and blocks in a range, the DPT head in a range.
 bool plan_weights(const ModelTable & table, const char * model, Weights * weights) {
     std::vector<WeightRange> & ranges = weights->ranges;
     const int blocks = plan_layer_groups(table, "romav2.dinov3.blocks", block_part::kCount, rv::kDinov3Blocks, 0, 0,
@@ -137,7 +132,6 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * weight
     const DptHeadTensors dpt{"romav2.dpt", "misc", protocol::dpt_head::prediction_part::kCount, dpt_references};
     if (!plan_dpt_heads(table, model, &dpt, 1, kMaximumRanges, &ranges)) return false;
 
-    // the CNNs in one range from VGG's first convolution on
     const TensorRecord * first_cnn = find_layer(table, "romav2.fine.0", convolution_part::kCount);
     if (first_cnn == nullptr || !add_range(model, first_cnn->offset, 0, kMaximumRanges, &ranges)) return false;
     const int convolution_stride = protocol::blob_references(convolution_part::kCount);
@@ -195,10 +189,6 @@ bool load_weights(Weights * weights) {
     return true;
 }
 
-// ---- the inputs
-
-// The ImageNet-normalized patches of an image's planes [3][H][W]: [patches][kPatchInputs] fp16 in (c, ky, kx) order,
-// each value fp16((code / 255 - mean) / std) as the reference computes it in fp32.
 void image_patches(const uint8_t * planes, int height, int width, _Float16 * patches) {
     const int columns = width / rv::kPatchSize;
     const int patches_count = height / rv::kPatchSize * columns;
@@ -218,7 +208,6 @@ void image_patches(const uint8_t * planes, int height, int width, _Float16 * pat
     }
 }
 
-// bf16 round-to-nearest-even of a float (finite values).
 float bf16(float x) {
     uint32_t bits;
     memcpy(&bits, &x, 4);
@@ -227,9 +216,6 @@ float bf16(float x) {
     return x;
 }
 
-// An entry of a RoPE table (protocol.h romav2) from a coordinate in [-1, 1]: the angles 2 pi coordinate / period_j,
-// lanes j and j + 16 sharing period j; with `half_precision` every step rounded to bf16 as the matcher's tables are
-// computed (dtype bf16), else in f32 as DINOv3's.
 void rope_entry(const float * periods, float coordinate, bool half_precision, float * entry) {
     for (int j = 0; j < kRopePeriods; j++) {
         float angle;
@@ -251,11 +237,9 @@ void rope_entry(const float * periods, float coordinate, bool half_precision, fl
     }
 }
 
-// The table of a patch grid: entry 0 the identity, then the rows' coordinates, then the columns' (normalized per axis
-// to (-1, 1): 2 (i + 0.5) / n - 1, each step in the table's precision).
 std::vector<float> rope_table(const float * periods, int rows, int columns, bool half_precision) {
     std::vector<float> table(static_cast<size_t>(rv::rope_table_values(rows, columns)), 0.0f);
-    for (int j = 0; j < 32; j++) table[j] = 1.0f;  // the identity: cos 1, sin 0
+    for (int j = 0; j < 32; j++) table[j] = 1.0f;
     const auto coordinate = [&](int i, int n) {
         float c = (static_cast<float>(i) + 0.5f) / static_cast<float>(n);
         if (half_precision) return bf16(bf16(2.0f * bf16(c)) - 1.0f);
@@ -270,8 +254,6 @@ std::vector<float> rope_table(const float * periods, int rows, int columns, bool
     return table;
 }
 
-// The Fourier embedding of the patch grid: per patch [sin(phases) | cos(phases)], phases = (x, y) (scale omega)^T of
-// its normalized centre (x = -1 + (2 c + 1) / columns).
 std::vector<float> fourier_embedding(const float * weights, int rows, int columns) {
     std::vector<float> out(static_cast<size_t>(rows) * columns * rv::kMatchWidth);
     for (int r = 0; r < rows; r++) {
@@ -289,8 +271,6 @@ std::vector<float> fourier_embedding(const float * weights, int rows, int column
     return out;
 }
 
-// The image's codes as the first convolution reads them: [height][width][kImageChannels] (R, G, B, zeros) from its
-// planes [3][height][width].
 void image_codes(const uint8_t * planes, int height, int width, uint8_t * out) {
     const size_t pixels = static_cast<size_t>(height) * width;
     memset(out, 0, pixels * rv::kImageChannels);
@@ -298,8 +278,6 @@ void image_codes(const uint8_t * planes, int height, int width, uint8_t * out) {
         for (int c = 0; c < 3; c++) out[p * rv::kImageChannels + c] = planes[c * pixels + p];
     }
 }
-
-// ---- the calls
 
 void print_features(int slot, const int32_t * s, double call_microseconds) {
     printf("romav2 features %c: %.1f ms (call %.1f) | ", slot == 0 ? 'A' : 'B',
@@ -342,7 +320,7 @@ void print_match(const int32_t * s, double call_microseconds) {
     print_dpt_head("romav2 dpt", s + match_stat::kDptStatistics, 0.0);
 }
 
-}  // namespace
+}
 
 int run_romav2(int argc, char ** argv) {
     bool keep = false;
@@ -351,8 +329,7 @@ int run_romav2(int argc, char ** argv) {
     if (!parse_command_line(argc, argv, 3, options, 2, "model.hexmodel bundle_dir out_dir [--keep] [--repeat N]")) {
         return 1;
     }
-    int repeat =
-        1;  // runs of the pair in one session: the first warms up (the DSP's workspaces), the outputs are the last's
+    int repeat = 1;
     if (repeat_text != nullptr && !parse_integer(repeat_text, "--repeat", 1, 100, &repeat)) return 1;
     const char * model = argv[2];
     const char * output = argv[4];
@@ -380,7 +357,6 @@ int run_romav2(int argc, char ** argv) {
     const size_t matched_values = static_cast<size_t>(2) * patches * rv::kMatchWidth;
     auto * coarse = static_cast<float *>(allocate_rpc_memory(coarse_values * 4));
     auto * matched = keep ? static_cast<_Float16 *>(allocate_rpc_memory(matched_values * 2)) : nullptr;
-    // the fine maps of both images: the codes with the convolution's slack after them (its loads run past a row)
     const size_t pixels = static_cast<size_t>(bundle.height) * bundle.width;
     constexpr size_t kInputSlack = 64 << 10;
     auto * codes = static_cast<uint8_t *>(allocate_rpc_memory(pixels * rv::kImageChannels + kInputSlack));
@@ -458,4 +434,4 @@ int run_romav2(int argc, char ** argv) {
     return 0;
 }
 
-}  // namespace benzene::host
+}

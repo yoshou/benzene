@@ -55,23 +55,14 @@ using vision_transformer::kHidden;
 constexpr int kDimensions = loma::kDescriptorDimensions;
 constexpr int kMaximumKeypoints = 8192;
 
-// The context upsampled into the next scale's input codes:
-// - The rows, fp32 [height][width][row_stride], hold the out convolution's context part in columns [0, channels)
-//   (channels a multiple of 32).
-// - They are upsampled bilinearly (device_model.bilinear) to output_height x output_width and quantized,
-//   q = trunc(clamp(f32(f32(v R) + Zq), 0, 255.5)), into channels [feature_channels, + channels) of the output rows
-//   (output_channels codes per pixel).
-// - With `feature`, its codes ([output_height][output_width][feature_channels], compact) are copied into channels
-//   [0, feature_channels); without it, the caller writes them.
-// - The channels after the context are zeroed.
 struct ContextArguments {
     const float * rows = nullptr;
     int height = 0;
     int width = 0;
     int row_stride = 0;
     int channels = 0;
-    const float * R = nullptr;   // [channels]
-    const float * Zq = nullptr;  // [channels]
+    const float * R = nullptr;
+    const float * Zq = nullptr;
     const uint8_t * feature = nullptr;
     int feature_channels = 0;
     int output_height = 0;
@@ -80,8 +71,6 @@ struct ContextArguments {
     int output_channels = 0;
 };
 
-// A refiner's working maps: [pixels][hidden] codes each, and x_and_x0 [pixels][2 hidden], which holds [x | x0] (the
-// out layers' input) after run_refiner.
 struct RefinerBuffers {
     uint8_t * middle;
     uint8_t * hidden_a;
@@ -101,18 +90,18 @@ struct RefinerMemory {
 };
 
 struct RefinerArguments {
-    const int32_t * references = nullptr;  // the refiner's first tensor (protocol.h loma::refiner_part order)
-    const uint8_t * input = nullptr;       // [height][width][input_channels] codes
+    const int32_t * references = nullptr;
+    const uint8_t * input = nullptr;
     int height = 0;
     int width = 0;
     int input_channels = 0;
     int hidden = 0;
     int hidden_blocks = 0;
-    int context_columns = 0;  // out.context's N (padded to 32); 0: no context
-    int delta_columns = 0;    // out.deltas' N; the logit: 32, written as rows of 8; 0: no dense deltas
+    int context_columns = 0;
+    int delta_columns = 0;
     bool logit = false;
-    float * context_rows = nullptr;  // [pixels][context_columns]
-    float * delta_rows = nullptr;    // [pixels][delta_columns] (logit: [pixels][8])
+    float * context_rows = nullptr;
+    float * delta_rows = nullptr;
     RefinerBuffers buffers{};
 };
 
@@ -189,13 +178,11 @@ void vertical_context_row(const ContextJob & job, int i, const float * h0, const
     const auto * t1 = reinterpret_cast<const Vector<float> *>(h1);
     const size_t first_pixel = static_cast<size_t>(i) * a.output_width;
 
-    // whole pixels at vector boundaries: plain stores (a masked or unaligned store to DDR is a slow partial-line write)
     const bool aligned = reinterpret_cast<uintptr_t>(a.output) % 128 == 0;
     if (aligned && a.feature != nullptr && a.feature_channels == 64 && a.channels == 32 && a.output_channels == 128) {
         const Mask first_half = Mask::first_bytes(64);
         for (int j = 0; j < a.output_width; j++) {
             const Vector<int32_t> words = context_words(t0[j], t1[j], b0, b1, job.R[0], job.Zq[0]);
-            // The codes in bytes 0 .. 31, zeros after them.
             const Vector<uint8_t> codes =
                 pack_to_uint8_saturating(reinterpret<int16_t>(zero), pack_to_int16_saturating(zero, words));
             const size_t pixel = first_pixel + j;
@@ -234,7 +221,6 @@ void vertical_context_row(const ContextJob & job, int i, const float * h0, const
             const Vector<int32_t> words =
                 context_words(t0[static_cast<size_t>(j) * groups + g], t1[static_cast<size_t>(j) * groups + g], b0, b1,
                               job.R[g], job.Zq[g]);
-            // The codes in bytes 0 .. 31.
             const Vector<uint8_t> bytes =
                 pack_to_uint8_saturating(reinterpret<int16_t>(zero), pack_to_int16_saturating(zero, words));
             store_unaligned(codes + 32 * g, bytes);
@@ -286,8 +272,6 @@ void context_band(void * job_pointer, int thread) {
     }
 }
 
-// PyTorch's cubic convolution coefficients (A = -0.75) at t = 0.75 (even outputs: taps -2 .. 1) and t = 0.25 (odd
-// outputs: taps -1 .. 2), exact in fp32.
 constexpr float kEvenCoefficients[4] = {-0.03515625f, 0.26171875f, 0.87890625f, -0.10546875f};
 constexpr float kOddCoefficients[4] = {-0.10546875f, 0.87890625f, 0.26171875f, -0.03515625f};
 
@@ -365,7 +349,7 @@ void vertical_row(void * context, int i, int) {
         for (int k = 1; k < 4; k++) v = v + c[k] * at(k);
         const int count = job->width - j < 32 ? job->width - j : 32;
 
-        if (job->delta_stride == 8) {  // column 0 of 32 rows of 8: three rounds of deinterleave keep every eighth word
+        if (job->delta_stride == 8) {
             const float * d = delta_row + static_cast<size_t>(j) * 8;
             Vector<float> quarters[4];
             for (int k = 0; k < 4; k++) {
@@ -551,7 +535,6 @@ void concatenate_pixels(void * context, int item, int) {
     }
 }
 
-// [first | second | zeros] per pixel into `output` (output_channels per pixel).
 runtime::Status concatenate(runtime::Session & session, const uint8_t * first, int first_channels,
                             const uint8_t * second, int second_channels, int pixels, uint8_t * output,
                             int output_channels) {
@@ -585,10 +568,6 @@ runtime::Status depthwise(runtime::Session & session, const LayerWeights & weigh
     return depthwise_int8::run<kChannels>(session, layer, input, height, width, input_stride, output);
 }
 
-// A refiner of kInput input channels, kHidden hidden ones, out.context's kContext columns (0: none) and out.deltas'
-// kDeltas (0: none; kLogit: written as rows of 8). Adds the times of block1, the hidden blocks and the out layers to
-// statistics[0], [1] and [2] (consecutive loma::stat entries), and that of the hidden blocks' depthwise layers (part of
-// the hidden blocks) to *depthwise_statistic.
 template <int kInput, int kHidden, int kContext, int kDeltas, bool kLogit>
 runtime::Status run_refiner(runtime::Session & session, const RefinerArguments & arguments, int32_t * statistics,
                             int32_t * depthwise_statistic) {
@@ -660,7 +639,6 @@ runtime::Status run_refiner(runtime::Session & session, const RefinerArguments &
     return {};
 }
 
-// The refiner of the arguments' shape (the detector's and the descriptor's scales).
 runtime::Status run_refiner(runtime::Session & session, const RefinerArguments & r, int32_t * statistics,
                             int32_t * depthwise_statistic) {
     const auto shape = [&](int input, int hidden, int context, int deltas, bool logit) {
@@ -694,7 +672,6 @@ runtime::Status run_refiner(runtime::Session & session, const RefinerArguments &
 struct DetectorWorkspace {
     size_t pixels;
     runtime::HeapArray<uint8_t> e0;
-    // in2, in4, e2, e4 and e5 for the encoder and the coarser refiners, then in1 [pixels][128] over them.
     runtime::HeapArray<uint8_t> region;
     RefinerMemory refiner;
     runtime::HeapArray<float> context_rows;
@@ -725,7 +702,6 @@ runtime::Status allocate_detector_workspace(DetectorWorkspace & workspace, size_
     return {};
 }
 
-// Encoder layer `layer` (3 x 3) of kChannels -> kColumns.
 template <int kChannels, int kColumns>
 runtime::Status encoder_convolution(runtime::Session & session, const int32_t * references, int tensor_index,
                                     const uint8_t * input, int height, int width, int zero_point, uint8_t * output,
@@ -847,8 +823,6 @@ constexpr float kLog2e = 1.4426950408889634f;
 constexpr int kBuckets = 65536;
 constexpr int kItemKeypoints = 32;
 
-// e >= 0 orders like its bits: the histograms bucket the maxima by their upper 16 bits, and the sort keys
-// bits << 32 | ~index in descending order run by value descending, then by raster index ascending.
 struct KeypointWorkspace {
     size_t pixels;
     runtime::HeapArray<float> e;
@@ -856,7 +830,7 @@ struct KeypointWorkspace {
     runtime::HeapArray<float> row_maxima;
     runtime::HeapArray<float> row_totals;
     runtime::HeapArray<uint32_t> histograms;
-    uint32_t largest[runtime::kHvxThreads * 32];  // per thread, 128 bytes apart
+    uint32_t largest[runtime::kHvxThreads * 32];
     runtime::HeapArray<uint64_t> selection;
     runtime::HeapArray<uint64_t> row_lists;
     runtime::HeapArray<int> row_counts;
@@ -918,7 +892,6 @@ void row_maximum(void * context, int y, int) {
     workspace.row_maxima[y] = lanes[0];
 }
 
-// The row's total as device_model.lane_row_totals: 32 lane sums in order, then the rotate-and-add tree.
 void exponential_row(void * context, int y, int) {
     const auto * job = static_cast<const PassJob *>(context);
     KeypointWorkspace & workspace = *job->workspace;
@@ -950,7 +923,6 @@ void exponential_row(void * context, int y, int) {
     workspace.row_totals[y] = total[0];
 }
 
-// Pixels outside the map read 0, which no e is below: the 3x3 maximum is that of the pixels inside.
 void nms_row(void * context, int y, int thread) {
     const auto * job = static_cast<const PassJob *>(context);
     KeypointWorkspace & workspace = *job->workspace;
@@ -987,7 +959,6 @@ void nms_row(void * context, int y, int thread) {
         }
 
         const Vector<float> centre = current[1];
-        // e >= 0: equal values have equal bits.
         Mask maximum = reinterpret<int32_t>(centre) == reinterpret<int32_t>(m);
         if (count < 32) maximum = maximum & Mask::first_bytes(4 * count);
         const Vector<uint32_t> codes = reinterpret<uint32_t>(select(maximum, centre, zero));
@@ -1041,7 +1012,6 @@ struct PositionJob {
     float * scores;
 };
 
-// The 3x3 logits read 0 outside the map, as in device_model.DeviceLoMa.keypoints (unfold's zero padding).
 void position_block(void * context, int item, int) {
     const auto * job = static_cast<const PositionJob *>(context);
     const float * logits = job->logits;
@@ -1093,7 +1063,6 @@ void position_block(void * context, int item, int) {
     store(sums[0], total_w);
     store(sums[1], num_x);
     store(sums[2], num_y);
-    // Scalar for IEEE fp32 divisions.
     for (int i = 0; i < lanes; i++) {
         const int index = first + i;
         const int p = chosen[index];
@@ -1218,7 +1187,6 @@ struct CodesJob {
     uint8_t * codes;
 };
 
-// Token 0 is the class token, then the patches.
 void quantize_token(void * context, int item, int) {
     const auto * job = static_cast<const CodesJob *>(context);
     const auto * x = vector::vectors(job->workspace->x.get() + static_cast<size_t>(item + 1) * kHidden);
@@ -1292,7 +1260,6 @@ struct DescriptorWorkspace {
     size_t patches;
     int keypoints;
     runtime::HeapArray<uint8_t> f1;
-    // in2, t2, t4a and t4b for the encoder and the coarser refiners, then in1 [pixels][128] over them.
     runtime::HeapArray<uint8_t> fine;
     runtime::HeapArray<uint8_t> coarse;
     RefinerMemory refiner;
@@ -1364,7 +1331,6 @@ struct SampleJob {
     int * pixels1;
 };
 
-// One fp32 operation per statement (no fused multiply-add), rounded as in device_model.DeviceLoMa.sample.
 void sample_keypoint(void * context, int k, int) {
     const auto * job = static_cast<const SampleJob *>(context);
     const int width = job->width;
@@ -1461,8 +1427,6 @@ runtime::Status sparse_deltas(runtime::Session & session, const DescriptorWorksp
     return std::unexpected(runtime::Error::kBadParameter);
 }
 
-// Per keypoint, F1 = upsampled F2 + D1 at its corners, from F2 = upsampled F4 + D2 at their 1/2 pixels; the corners
-// weighted and summed in order (device_model.DeviceLoMa.sample).
 struct CombineJob {
     const Sample * samples;
     int count;
@@ -1775,12 +1739,11 @@ void convert_descriptions(void * context, int item, int) {
     }
 }
 
-// One call at a time: the calls share the session's state.
 struct CallGuard {
     std::atomic<int> in_use;
 };
 
-}  // namespace
+}
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     runtime::StageTimer timer(arguments.statistics);
@@ -1836,4 +1799,4 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     return {};
 }
 
-}  // namespace benzene::models::loma
+}

@@ -1,4 +1,3 @@
-// The Hexagon DMA engine's 2D descriptors in a ring per thread, submitted with release + dmlink.
 #pragma once
 
 #include <cstddef>
@@ -10,16 +9,16 @@ namespace benzene::runtime {
 struct DmaDescriptor {
     void * next;
     uint32_t destination_stride : 24;
-    uint32_t descriptor_size : 2;  // 1: 2D
+    uint32_t descriptor_size : 2;
     uint32_t destination_compressed : 1;
     uint32_t source_compressed : 1;
     uint32_t destination_bypass : 1;
     uint32_t source_bypass : 1;
     uint32_t order : 1;
-    uint32_t done : 1;  // set by the engine on completion
+    uint32_t done : 1;
     uint32_t source;
     uint32_t destination;
-    uint32_t descriptor_type : 8;  // 9: 2D with 24-bit row size and strides (v75 .. v79)
+    uint32_t descriptor_type : 8;
     uint32_t reserved0 : 24;
     uint32_t row_bytes : 24;
     uint32_t rows_low : 8;
@@ -29,21 +28,18 @@ struct DmaDescriptor {
     uint32_t reserved1 : 8;
 };
 
-// Which side of a transfer bypasses L2: right when the caller keeps DDR and the cache coherent itself.
 enum class DmaBypass : uint32_t { kSource = 1, kDestination = 2, kBoth = 3 };
 
-// One ring per issuing thread.
 class alignas(64) DmaRing {
   public:
-    static constexpr uint32_t kCapacity = 64;  // a power of two
+    static constexpr uint32_t kCapacity = 64;
 
     void initialize(DmaBypass bypass) {
         memset(this, 0, sizeof(*this));
-        tail_ = &descriptors_[kCapacity - 1];  // never submitted; the first dmlink starts the engine
+        tail_ = &descriptors_[kCapacity - 1];
         bypass_ = static_cast<uint32_t>(bypass);
     }
 
-    // initialize() for a thread that must not execute HVX: a memset of the ring compiles to vector stores.
     void initialize_with_scalar_stores(DmaBypass bypass) {
         volatile uint32_t * words = reinterpret_cast<volatile uint32_t *>(this);
 #pragma clang loop vectorize(disable)
@@ -56,10 +52,8 @@ class alignas(64) DmaRing {
 
     uint32_t depth() const { return pushed_ - popped_; }
 
-    // The sequence number of the next push (each push takes the next one).
     uint32_t pushed() const { return pushed_; }
 
-    // The caller keeps depth() < kCapacity.
     void push(void * destination, const void * source, uint32_t row_bytes, uint32_t rows, uint32_t destination_stride,
               uint32_t source_stride) {
         DmaDescriptor * descriptor = &descriptors_[pushed_ & (kCapacity - 1)];
@@ -93,7 +87,6 @@ class alignas(64) DmaRing {
         push(destination, source, bytes, 1, bytes, bytes);
     }
 
-    // Waits for the oldest outstanding descriptor.
     void pop() {
         volatile DmaDescriptor * descriptor = &descriptors_[popped_ & (kCapacity - 1)];
         while (!descriptor->done) {
@@ -108,17 +101,13 @@ class alignas(64) DmaRing {
         while (popped_ != pushed_) pop();
     }
 
-    // Waits for the descriptors up to the one of sequence number `sequence` (pushed); those before it complete first.
     void wait_through(uint32_t sequence) {
         while (static_cast<int32_t>(popped_ - sequence) <= 0) pop();
     }
 
-    // The same without waiting: false while the descriptor of `sequence` is in flight (those done are popped).
     bool try_wait_through(uint32_t sequence) {
         while (static_cast<int32_t>(popped_ - sequence) <= 0) {
             if (!static_cast<volatile DmaDescriptor *>(&descriptors_[popped_ & (kCapacity - 1)])->done) {
-                // A stalled transfer (on a TLB miss, for one) resumes only when the issuing thread executes a DMA
-                // instruction: poll as pop() does, as done bits alone can wait forever.
                 uint32_t state;
                 asm volatile("%0 = dmpoll" : "=r"(state)::"memory");
                 (void)state;
@@ -137,4 +126,4 @@ class alignas(64) DmaRing {
     uint32_t bypass_;
 };
 
-}  // namespace benzene::runtime
+}

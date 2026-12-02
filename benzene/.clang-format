@@ -12,3 +12,4 @@ AllowShortBlocksOnASingleLine: Empty
 SortIncludes: Never
 IncludeBlocks: Preserve
 SpacesBeforeTrailingComments: 2
+FixNamespaceComments: false

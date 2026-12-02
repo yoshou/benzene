@@ -31,7 +31,6 @@ class SpinBarrier {
     int participants_ = 0;
 };
 
-// Takes `in_use` (0 -> 1) for the scope if it is 0, without waiting; taken() is false when another call holds it.
 class ExclusiveUse {
   public:
     explicit ExclusiveUse(std::atomic<int> & in_use) : in_use_(in_use) {
@@ -51,4 +50,4 @@ class ExclusiveUse {
     bool taken_;
 };
 
-}  // namespace benzene::runtime
+}

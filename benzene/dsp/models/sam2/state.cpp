@@ -18,4 +18,4 @@ Decoded * decoded_mask(runtime::Session & session) {
     return session.state<Decoded>();
 }
 
-}  // namespace benzene::models::sam2
+}

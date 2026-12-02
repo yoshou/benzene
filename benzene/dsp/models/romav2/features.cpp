@@ -24,18 +24,17 @@ namespace block_stat = protocol::block_stat;
 using vector::Vector;
 using vision_transformer::kHidden;
 
-constexpr int kFeatureBlocks[2] = {11, 17};  // their outputs, normalized: columns 0 .. 1023 and 1024 .. 2047
-constexpr float kEpsilon = 1e-5f;            // DINOv3's LayerNorms
+constexpr int kFeatureBlocks[2] = {11, 17};
+constexpr float kEpsilon = 1e-5f;
 
 struct KeepJob {
     const float * x;
     const float * gamma;
     const float * beta;
-    _Float16 * features;  // the slot's
+    _Float16 * features;
     int column;
 };
 
-// The final norm of patch token `patch` (token kSpecialTokens + patch of x) into its features' columns.
 void keep_patch(void * context, int patch, int) {
     const auto * job = static_cast<const KeepJob *>(context);
     const auto * x = vector::vectors(job->x + static_cast<size_t>(rv::kSpecialTokens + patch) * kHidden);
@@ -47,7 +46,7 @@ void keep_patch(void * context, int patch, int) {
     for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(normalized[2 * k], normalized[2 * k + 1]);
 }
 
-}  // namespace
+}
 
 runtime::Status prepare_slots(State * state, int patch_rows, int patch_columns) {
     if (state->features && state->patch_rows == patch_rows && state->patch_columns == patch_columns) return {};
@@ -171,4 +170,4 @@ runtime::Status run_features(runtime::Session & session, const FeatureArguments 
     return {};
 }
 
-}  // namespace benzene::models::romav2
+}

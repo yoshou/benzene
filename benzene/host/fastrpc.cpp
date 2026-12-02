@@ -23,7 +23,6 @@ namespace {
 remote_handle64 session_handle = 0;
 std::atomic<bool> stop_signalled{false};
 
-// libcdsprpc's functions, loaded at run time by open_session.
 struct LibraryFunctions {
     int (*handle_open)(const char * name, remote_handle64 * handle);
     int (*handle_invoke)(remote_handle64 handle, uint32_t scalars, remote_arg * arguments);
@@ -60,7 +59,7 @@ bool load_library() {
            load_function(handle, "fastrpc_munmap", &library.unmap);
 }
 
-constexpr int kSystemHeap = 25;  // RPCMEM_HEAP_ID_SYSTEM
+constexpr int kSystemHeap = 25;
 constexpr uint32_t kCachedFlag = 1;
 
 void pin_to_big_cores() {
@@ -89,7 +88,7 @@ void pin_to_big_cores() {
     if (big > 0 && big < count) sched_setaffinity(0, sizeof set, &set);
 }
 
-}  // namespace
+}
 
 void install_signal_guard() {
     signal(SIGPIPE, SIG_IGN);
@@ -147,7 +146,6 @@ bool open_session() {
         return false;
     }
 
-    // The DSP side runs GEMM thread 0 on the FastRPC thread, which needs a large stack.
     remote_rpc_thread_params thread_parameters{};
     thread_parameters.domain = CDSP_DOMAIN_ID;
     thread_parameters.prio = -1;
@@ -252,9 +250,8 @@ bool load_into_slot(const char * path, uint64_t offset, uint64_t bytes, int slot
            map_into_slot(buffer, bytes, slot);
 }
 
-}  // namespace benzene::host
+}
 
-// Called by the generated stub (benzene_stub.c); forwarded to the libcdsprpc loaded at run time.
 extern "C" {
 
 int remote_handle64_open(const char * name, remote_handle64 * handle) {
@@ -272,5 +269,4 @@ int remote_handle64_close(remote_handle64 handle) {
 int remote_session_control(uint32_t request, void * data, uint32_t length) {
     return benzene::host::library.session_control(request, data, length);
 }
-
-}  // extern "C"
+}

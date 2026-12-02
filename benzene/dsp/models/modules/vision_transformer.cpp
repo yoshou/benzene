@@ -42,27 +42,20 @@ using vector::VectorPair;
 using Words = fp16::Words;
 
 constexpr int kHeadTiles = kHeadDimensions / 32;
-constexpr int kKeyPass = 2048;  // keys per attention pass
+constexpr int kKeyPass = 2048;
 constexpr int kPassBlocks = kKeyPass / 32;
 
 using QuadScratch = schedule::Scratch<Vector<_Float16>, 4 * kMlpHidden / 64>;
 
-// The units (64 GEMM rows each) of `rows` rows.
 inline int row_units(int rows) {
     return (rows + 63) / 64;
 }
 
-// ---- LayerNorm into activation tiles: per quad of GEMM rows (L::token(a, row): the row's token of x, -1: padding,
-// valid rows first in a quad) the normalized fp16 rows, quantized; the rows' scales into L::row_scales(a).
-
-// A quad's rows of x in a slot of the thread's lane (schedule/lane.h).
 template <class L>
 inline constexpr size_t kQuadBytes = static_cast<size_t>(4) * L::kHidden * 4;
 template <class L>
 struct QuadSlots : schedule::LaneSlots<kQuadBytes<L>> {};
 
-// The part's quads normalized from VTCM: each quad's rows by the thread's lane (its ring and slots; through L2: HVX
-// stores wrote them), kSlots - 1 quads ahead of the one normalized.
 template <class L>
 inline void staged_norm_tiles(const typename L::Arguments & a, int unit, int first_quad, int end_quad,
                               Vector<uint8_t> * tiles, Vector<_Float16> * scratch, runtime::DmaRing & lane_ring,
@@ -73,7 +66,7 @@ inline void staged_norm_tiles(const typename L::Arguments & a, int unit, int fir
     float * row_scales = L::row_scales(a);
     schedule::Lane lane(lane_ring, slots, kQuadBytes<L>, runtime::DmaBypass::kDestination);
     runtime::DmaRing & ring = lane.ring();
-    int rows_of[schedule::kLaneSlots];  // per slot its quad's valid rows (pushed)
+    int rows_of[schedule::kLaneSlots];
     const auto push = [&](int quad) {
         auto * slot = reinterpret_cast<float *>(lane.slot(quad - first_quad));
         int rows = 0;
@@ -97,7 +90,7 @@ inline void staged_norm_tiles(const typename L::Arguments & a, int unit, int fir
         for (int r = 0; r < 4; r++) {
             outputs[r] = scratch + r * (L::kHidden / 64);
             quad_rows[r] = outputs[r];
-            inputs[r] = slot + static_cast<size_t>(r) * (L::kHidden / 32);  // past `rows`: stale, unused
+            inputs[r] = slot + static_cast<size_t>(r) * (L::kHidden / 32);
         }
         float quad_scales[4];
         if (rows > 0) {
@@ -130,8 +123,7 @@ inline void norm_tiles(const typename L::Arguments & a, int unit, int first_quad
             outputs[r] = scratch + r * (L::kHidden / 64);
             quad_rows[r] = outputs[r];
             const int token = L::token(a, first + r);
-            inputs[r] =
-                vector::vectors(x + static_cast<size_t>(token >= 0 ? token : 0) * L::kHidden);  // padding: unused
+            inputs[r] = vector::vectors(x + static_cast<size_t>(token >= 0 ? token : 0) * L::kHidden);
             if (token >= 0 && rows == r) rows = r + 1;
         }
         if (rows > 0) tile::layer_norm_quad<L::kHidden / 32>(inputs, gamma, beta, L::epsilon(a), outputs);
@@ -141,7 +133,6 @@ inline void norm_tiles(const typename L::Arguments & a, int unit, int first_quad
     }
 }
 
-// Split by quads; the quads' rows by the thread's lane.
 template <class L>
 struct NormTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -155,30 +146,26 @@ struct NormTiles {
     }
 };
 
-// ---- QKV: norm1 into tiles, the GEMM, then per 32-row block and head the attention tiles (QK LayerNorm and 2D RoPE
-// in the aggregator's blocks)
-
 struct QkvArguments {
     const float * x;
-    const int * rows;  // GEMM (layout) row -> token, -1: padding
+    const int * rows;
     int layout_rows;
     const float * gamma;
     const float * beta;
     float epsilon;
-    float * row_scales;  // [layout rows]
+    float * row_scales;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
-    const float * qk_norm;  // q gamma, q beta, k gamma, k beta [4][64]; nullptr: none
+    const float * qk_norm;
     Rope rope;
     _Float16 * queries;
     _Float16 * keys;
     _Float16 * values;
-    float * gates;  // the fourth group's sigmoids [kHeads][layout rows][64] (kGroups 4)
-    int blocks;     // layout rows / 32
+    float * gates;
+    int blocks;
 };
 
-// kGroups groups of kWidth columns: q, k, v (and the attention output's gates).
 template <int kGroupsValue, int kWidth>
 struct QkvLayout {
     using Arguments = QkvArguments;
@@ -197,7 +184,6 @@ struct QkvLayout {
     static int token(const Arguments & a, int row) { return row < a.layout_rows ? a.rows[row] : -1; }
 };
 
-// The sums of 4 rows' lanes (s[r]) together: row r's sum in the lanes r mod 4.
 [[gnu::always_inline]] inline Vector<float> quad_sums(const Vector<float> (&s)[4]) {
     const VectorPair<float> p01 = vector::interleave(s[1], s[0]);
     const VectorPair<float> p23 = vector::interleave(s[3], s[2]);
@@ -208,9 +194,8 @@ struct QkvLayout {
     return u + rotate_right_bytes(u, 16);
 }
 
-// The lanes r mod 4 of v into every lane of out[r].
 [[gnu::always_inline]] inline void broadcast_quad(Vector<float> v, Vector<float> (&out)[4]) {
-    const VectorPair<float> rows = vector::deinterleave(v, v);  // rows 0, 2 alternating | rows 1, 3
+    const VectorPair<float> rows = vector::deinterleave(v, v);
     const VectorPair<float> even = vector::deinterleave(rows.low(), rows.low());
     const VectorPair<float> odd = vector::deinterleave(rows.high(), rows.high());
     out[0] = even.low();
@@ -219,8 +204,6 @@ struct QkvLayout {
     out[3] = odd.high();
 }
 
-// LayerNorm over a head's 64 values (v[t][r]: its column block t of row r) of 4 rows in f32, as
-// tile/layer_norm.h: the mean, then the variance of the centered values.
 [[gnu::always_inline]] inline void normalize_heads(Vector<float> (&v)[2][4], const Vector<float> (&gamma)[2],
                                                    const Vector<float> (&beta)[2]) {
     Vector<float> s[4];
@@ -243,7 +226,6 @@ struct QkvLayout {
     }
 }
 
-// The cos and sin lanes of half t of a head at layout row `row` (Rope).
 [[gnu::always_inline]] inline void rope_lanes(const Rope & rope, int row, int t, Vector<float> & cosines,
                                               Vector<float> & sines) {
     if (rope.axes == 2) {
@@ -259,7 +241,6 @@ struct QkvLayout {
     }
 }
 
-// Split by heads: part p of kParts the heads p heads / kParts ...
 template <int kGroups, int kWidth>
 struct QkvTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -279,7 +260,6 @@ struct QkvTiles {
         }
     }
 
-    // The head's 32 rows of the gates group of the block: sigmoid of the values, f32 rows of the head's 64.
     static void head_gates(const QkvArguments & a, const Vector<uint8_t> * sums, int block, int half, int head) {
         const int first_block = 3 * (kWidth / 32) + head * kHeadTiles;
         for (int quad = 0; quad < 8; quad++) {
@@ -299,7 +279,6 @@ struct QkvTiles {
         }
     }
 
-    // The head's 32 rows of group (q, k, v) of the block as f32, normalized and rotated, in fp16 words.
     static void head_tiles(const QkvArguments & a, const Vector<uint8_t> * sums, int block, int half, int head,
                            int group) {
         const float * row_scales = a.row_scales + 32 * block;
@@ -371,28 +350,23 @@ using QkvSchedule = schedule::Pipeline<
         schedule::Stage<gemm_w8a8::DeepMultiply<QkvLayout<kGroups, kWidth>>, schedule::OnDriver<0>, schedule::Ring<2>>,
         schedule::Stage<QkvTiles<kGroups, kWidth>, schedule::OnWorkers<0>, schedule::Split<4>>>>;
 
-// ---- the attention of one head: its K / V^T tiles copied into VTCM, per query block its segment's keys in passes of
-// kKeyPass keys (the passes merged by their offsets and sums)
-
 struct AttentionArguments {
-    const _Float16 * queries;  // Q^T of every head
-    _Float16 * outputs;        // [layout rows][width]
-    float * state;             // [layout rows][64] running outputs, then [layout rows][4] statistics
+    const _Float16 * queries;
+    _Float16 * outputs;
+    float * state;
     int head;
     int blocks;
     int segment_blocks;
     int segment_tokens;
-    int pass_first;  // the pass's first key block within the segment
-    bool single;     // one pass covers every segment
+    int pass_first;
+    bool single;
     bool first_pass;
 };
 
-// Per head its K tiles, then its V^T tiles (QKV wrote them: through L2), from the workspace into the attention's
-// frame: a segment per head.
 struct HeadTiles {
     const _Float16 * keys;
     const _Float16 * values;
-    size_t halfwords;  // a head's K (V^T) tiles
+    size_t halfwords;
 };
 
 struct HeadKeyValues : schedule::Stream {
@@ -466,8 +440,6 @@ struct PassSoftmax {
     }
 };
 
-// The block's 32 rows of the head (rows of kWidth): one pass written as fp16 rows, passes merged in f32
-// (tile::attention::merge_weights), the last written.
 template <class Layout, int kWidth>
 struct WriteHeadRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -497,7 +469,6 @@ struct WriteHeadRows {
     }
 };
 
-// Passes of kPass key blocks: rings deep enough for every worker to run a softmax.
 template <int kPass, int kRing, int kWidth>
 using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
@@ -509,12 +480,8 @@ using AttentionSchedule = schedule::Pipeline<
         schedule::Stage<attention::StreamedValues<AttentionLayout<kPass>>, schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<WriteHeadRows<AttentionLayout<kPass>, kWidth>, schedule::OnWorkers<2>>>>;
 
-constexpr int kLongPassBlocks = 272;  // 8704 keys in one pass
+constexpr int kLongPassBlocks = 272;
 
-// Every head of a kWidth workspace: its K / V^T tiles in a slot of the frame's stream (a segment per head); its query
-// blocks in one run per pass. Passes of kPassBlocks key blocks keep two slots, the next head's tiles arriving while the
-// current one runs; the long pass gives that space to its rings (every worker in a softmax) and waits for each head's
-// tiles.
 template <int kWidth>
 runtime::Status attend_heads(runtime::Session & session, Workspace * w, int layout_rows, int segment_blocks,
                              int segment_tokens) {
@@ -551,14 +518,12 @@ runtime::Status attend_heads(runtime::Session & session, Workspace * w, int layo
     return {};
 }
 
-// ---- the output projection: the attention's fp16 rows times the inverse smoothing, quantized; the GEMM; x += v + b
-
 struct ProjectionArguments {
-    const _Float16 * rows;    // [layout rows][kK]
-    const int * layout_rows;  // token -> layout row; nullptr: the token
+    const _Float16 * rows;
+    const int * layout_rows;
     int tokens;
     const float * inverse_scale;
-    float * row_scales;  // [tokens]
+    float * row_scales;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
@@ -568,7 +533,6 @@ struct ProjectionArguments {
 template <int kK>
 struct ProjectionTiles : int8::Buffer<kK / 32> {};
 
-// kK-wide fp16 rows times kN columns into f32 rows kN apart.
 template <int kKValue, int kNValue>
 struct ProjectionLayout {
     using Arguments = ProjectionArguments;
@@ -585,7 +549,6 @@ struct ProjectionLayout {
     static int token(const Arguments & a, int row) { return row < a.tokens ? row : -1; }
 };
 
-// Split by quads.
 template <int kK>
 struct ScaledTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -636,25 +599,21 @@ using ProjectionSchedule = schedule::Pipeline<
                     schedule::Stage<gemm_w8a8::DeepWriteRows<ProjectionLayout<kK, kColumns>, kAccumulate>,
                                     schedule::OnWorkers<1>, schedule::Split<4>>>>;
 
-// ---- the MLP of kH -> kM -> kH: norm2, fc1, GELU (table) and fc2's inverse smoothing into fc2's activation tiles
-// (DDR), per 64-row block its kM / 32 tiles, with the rows' scales; then fc2 on those tiles into x
-
 struct Fc1Arguments {
     const float * x;
-    int first_token;  // of the chunk
-    int tokens;       // in the chunk
+    int first_token;
+    int tokens;
     const float * gamma;
     const float * beta;
     float epsilon;
-    float * row_scales;  // [chunk tokens]
+    float * row_scales;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
-    uint8_t * hidden_tiles;  // per 64-row block 128 activation tiles
-    float * hidden_scales;   // [chunk tokens]
+    uint8_t * hidden_tiles;
+    float * hidden_scales;
 };
 
-// Per column block fc2's 32 inverse scales, each twice (fp16): with the GELU table, the MLP's frame.
 template <int kM>
 struct Smoothing : schedule::Region<Vector<_Float16>, kM / 32> {};
 
@@ -675,9 +634,6 @@ struct Fc1Layout {
     static int token(const Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
 };
 
-// The hidden rows of the unit's quads (split by quads), in place in their sums' lines (int8::gelu_lines, kStep blocks
-// at a time), then times fc2's inverse smoothing with the rows' largest magnitudes; then the quads' lines of fc2's
-// activation tiles (DDR).
 template <class L, int kM>
 struct Fc1Hidden {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -752,7 +708,6 @@ struct Fc1Hidden {
                             vector::vectors(a.hidden_tiles + static_cast<size_t>(unit_index) * kBlocks * int8::kBytes));
     }
 
-    // The quads' lines of the tiles (DDR) from their activations in the blocks' lines 2 and 3.
     template <int kQuads>
     [[gnu::always_inline]] static void write_lines(const Vector<uint8_t> * __restrict sums,
                                                    const Vector<_Float16> (&inverse)[kQuads][2], int first_quad,
@@ -770,7 +725,6 @@ struct Fc1Hidden {
     }
 };
 
-// The sums of a unit take kM / 32 * 8 KB: two of them in VTCM beside the weights past 4096 columns.
 template <int kH, int kM>
 using Fc1Schedule = schedule::Pipeline<
     Fc1Arguments,
@@ -827,8 +781,6 @@ using Fc2Schedule = schedule::Pipeline<
         schedule::Stage<gemm_w8a8::DeepWriteRows<Fc2Layout<kH, kM>, true>, schedule::OnWorkers<1>,
                         schedule::Split<4>>>>;
 
-// ---- normalize(): the input tiles of other GEMMs (DDR)
-
 struct NormArguments {
     const float * x;
     const int * rows;
@@ -870,19 +822,16 @@ struct NormToMemory {
 using NormSchedule =
     schedule::Pipeline<NormArguments, schedule::Chain<schedule::Stage<NormToMemory, schedule::OnWorkers<0>>>>;
 
-// ---- the patch embedding: fp16 rows times an fp16 weight stream into x rows
-
 struct EmbeddingArguments {
-    const _Float16 * patches;  // [frames * patch count][inputs]
+    const _Float16 * patches;
     int patches_per_frame;
-    int count;  // patches
+    int count;
     int tokens_per_frame;
     int special_tokens;
     const uint8_t * stream;
     float * x;
 };
 
-// Patches of kInputs fp16 values.
 template <int kInputs>
 struct EmbeddingLayout {
     static constexpr int kTiles = kInputs / 32;
@@ -1014,7 +963,7 @@ consteval std::array<float, kRopeTablePositions * kRopeTableValues> rope_table()
     return table;
 }
 
-}  // namespace
+}
 
 alignas(128) constexpr std::array<float, kRopeTablePositions * kRopeTableValues> kRopeTable = rope_table();
 
@@ -1332,4 +1281,4 @@ runtime::Status normalize_patch_tokens(runtime::Session & session, Workspace * w
     return runtime::parallel_for(session, runtime::kHvxThreads, w->tokens, normalize_patch_token, &job);
 }
 
-}  // namespace benzene::models::vision_transformer
+}

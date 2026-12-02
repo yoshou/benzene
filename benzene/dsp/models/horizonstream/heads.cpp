@@ -1,5 +1,3 @@
-// HorizonStream's heads on the DSP, on what the last frames call kept: the camera head (camera_head) on the window
-// slots' pose tokens, the depth head (dpt_head::run_prediction), and the chunk's metric scale.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -21,7 +19,6 @@ using protocol::horizonstream::kPatchSize;
 constexpr int kMetricHidden1 = 256;
 constexpr int kMetricHidden2 = 128;
 
-// y [out] = relu?(weights [out][in] x + bias)
 void linear(const float * weights, const float * bias, const float * x, int in, int out, bool relu, float * y) {
     for (int o = 0; o < out; o++) {
         float a = bias[o];
@@ -31,7 +28,7 @@ void linear(const float * weights, const float * bias, const float * x, int in, 
     }
 }
 
-}  // namespace
+}
 
 runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArguments & a) {
     State * state = session.state<State>();
@@ -113,4 +110,4 @@ runtime::Status metric_scale(runtime::Session & session, const int32_t * referen
     return {};
 }
 
-}  // namespace benzene::models::horizonstream
+}

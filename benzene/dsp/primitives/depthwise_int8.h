@@ -11,33 +11,22 @@
 #include "dsp/vector/prefetch.h"
 #include "dsp/vector/vector.h"
 
-// 5x5 depthwise convolutions (padding 2) of uint8 NHWC maps on HVX: per channel c the exact sum over the taps of
-// w[tap][c] (int8) times the input codes (outside the map the padding codes), plus initial[c] (int32), requantized:
-// q = trunc(clamp(f32(sum) m[c] + b[c], 0, 255.5)). Output rows go in blocks of four, y0 .. y0 + 3, from the input
-// rows in groups of four, A = rows y0 - 2 .. y0 + 1 and B = rows y0 + 2 .. y0 + 5, interleaved in VTCM: per pixel and
-// 32 channels a vector of words, byte r of word i the code of row r and channel 32 k + i. Output row y0 + j sums per
-// kernel column a vrmpy of A and one of B by the column's weights of phase j (zero at the groups' rows outside the
-// row's taps), four pixels of 32 channels at a time.
 namespace benzene::primitives::depthwise_int8 {
 
 using vector::Vector;
 using vector::VectorPair;
 
 constexpr int kTaps = 25;
-constexpr int kMaximumRowBytes = 72 << 10;  // an output row's scratch, at least
+constexpr int kMaximumRowBytes = 72 << 10;
 
-// A layer's parts.
 struct Layer {
-    const int8_t * weights;  // [kTaps][C]
+    const int8_t * weights;
     const int32_t * initial;
     const float * multipliers;
     const float * biases;
-    const uint8_t * padding;  // the padding codes [C]
+    const uint8_t * padding;
 };
 
-// Per 32-channel chunk: per phase j, group (A, B) and kernel column the weights as the groups' words (byte r: the
-// weight of the group's row r); the initial sums, multipliers and biases; the padding codes as the groups' words. A
-// row's codes outside the map, from a span's start (128 / kC pixels, or 128 channels of a pixel).
 template <int kC>
 struct Prepared {
     static constexpr int kChunks = kC / 32;
@@ -54,13 +43,12 @@ struct Arguments {
     const uint8_t * input;
     int height;
     int width;
-    int input_stride;   // bytes from one input pixel to the next (kC for kC < 128)
-    uint8_t * out;      // [height][width][kC]
-    size_t slot_bytes;  // of a lane's three slots (BandMemory in them)
+    int input_stride;
+    uint8_t * out;
+    size_t slot_bytes;
     int bands;
 };
 
-// The layer's prepared weights in VTCM (a frame's region), and a band's VTCM (the thread's lane slots).
 template <int kC>
 struct PreparedRegion : schedule::Region<Prepared<kC>, 1> {};
 
@@ -72,7 +60,7 @@ struct BandSlots : schedule::Staging<uint8_t> {
 template <int kC>
 void prepare(const Layer & layer, Prepared<kC> * p) {
     for (int k = 0; k < Prepared<kC>::kChunks; k++) {
-        alignas(128) int8_t taps[kTaps * 32 + 128] = {};  // the chunk's weights [tap][32]
+        alignas(128) int8_t taps[kTaps * 32 + 128] = {};
         for (int tap = 0; tap < kTaps; tap++) memcpy(taps + 32 * tap, layer.weights + tap * kC + 32 * k, 32);
         for (int j = 0; j < 4; j++) {
             for (int group = 0; group < 2; group++) {
@@ -102,13 +90,10 @@ void prepare(const Layer & layer, Prepared<kC> * p) {
 template <int kC>
 constexpr int kChunks = kC / 32;
 
-// The column units of a group: pixels -2 .. width + 5.
 inline size_t group_vectors(int width, int chunks) {
     return static_cast<size_t>(width + 8) * chunks;
 }
 
-// A band's VTCM, from its lane's slots: two groups, two stagings of four input rows (row_bytes apart), then an output
-// row's chunks (by spans of four pixels) before they become pixels: kMaximumRowBytes, or a wider row's.
 struct BandMemory {
     size_t group_bytes;
     size_t row_bytes;
@@ -124,16 +109,12 @@ inline BandMemory band_memory(int width) {
             scratch > kMaximumRowBytes ? scratch : static_cast<size_t>(kMaximumRowBytes)};
 }
 
-// Per unit a band of blocks, in order: a block's group B (rows y0 + 2 .. y0 + 5) is the next block's group A, so a
-// group is built once (the band's first A besides); its input rows come into a staging by the lane's DMA (through
-// L2) while the block before is convolved.
 template <int kC>
 struct Convolution {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kSpanPixels = kC >= 128 ? 1 : 128 / kC;
     static constexpr int kSpanGroups = kC >= 128 ? kC / 128 : 1;
 
-    // Rows first_row .. + 3 of the map (those inside it) into the staging; the transfers pushed.
     static int stage(const Arguments<kC> & a, runtime::DmaRing & ring, uint8_t * staging, size_t row_bytes,
                      int first_row) {
         int pushed = 0;
@@ -153,7 +134,6 @@ struct Convolution {
         return pushed;
     }
 
-    // The group of rows first_row .. + 3 from the staging (a row outside the map: the padding codes).
     static void build(const Arguments<kC> & a, const Prepared<kC> & p, const uint8_t * staging, size_t row_bytes,
                       int first_row, Vector<uint8_t> * group) {
         const int width = a.width;
@@ -176,7 +156,7 @@ struct Convolution {
                                         group + static_cast<size_t>(span * kSpanPixels + 2) * kChunks<kC> + 4 * g);
             }
         }
-        if (full * kSpanPixels < width) {  // a short last span: its pixels, then padding codes
+        if (full * kSpanPixels < width) {
             const int x = full * kSpanPixels;
             Vector<uint8_t> v[4];
             for (int r = 0; r < 4; r++) {
@@ -195,14 +175,12 @@ struct Convolution {
         }
     }
 
-    // The sums of pixels x .. x + 3 of chunk k (32 channels each).
     [[gnu::always_inline]] static void four_sums(const Vector<uint8_t> * __restrict a,
                                                  const Vector<uint8_t> * __restrict b, int x, int k,
                                                  const Vector<int8_t> (&wa)[5], const Vector<int8_t> (&wb)[5],
                                                  Vector<int32_t> initial, Vector<int32_t> (&sums)[4]) {
 #pragma clang loop unroll(full)
         for (int t = 0; t < 4; t++) sums[t] = initial;
-        // column unit x + s (pixel x + s - 2) for every pixel t and kernel column kx = s - t, as soon as it is loaded
 #pragma clang loop unroll(full)
         for (int s = 0; s < 8; s++) {
             const size_t unit = static_cast<size_t>(x + s) * kChunks<kC> + k;
@@ -217,7 +195,6 @@ struct Convolution {
         }
     }
 
-    // The four pixels' codes (pixel-major, 32 channels each) of their sums.
     [[gnu::always_inline]] static Vector<uint8_t> four_codes(const Vector<int32_t> (&sums)[4],
                                                              Vector<float> multipliers, Vector<float> biases) {
         const Vector<float> ceiling = Vector<float>::splat(255.5f);
@@ -231,8 +208,6 @@ struct Convolution {
                                                 vector::pack_to_int16_saturating(words[1], words[0]));
     }
 
-    // Spans [0, spans) of chunk k: span s's codes into write(s, codes), its sums accumulated while the previous span's
-    // codes are made.
     template <class Write>
     [[gnu::always_inline]] static void spans_of(const Vector<uint8_t> * __restrict a,
                                                 const Vector<uint8_t> * __restrict b, int spans, int k,
@@ -259,7 +234,6 @@ struct Convolution {
         }
     }
 
-    // Output row y (phase j) from groups A and B.
     static void convolve_row(const Arguments<kC> & a, const Prepared<kC> & p, const Vector<uint8_t> * group_a,
                              const Vector<uint8_t> * group_b, int y, int j, Vector<uint8_t> * scratch) {
         const int width = a.width;
@@ -288,7 +262,7 @@ struct Convolution {
                                  vector::store_unaligned(out + static_cast<size_t>(4 * s) * kC, codes);
                              });
                 }
-                if (full < spans) {  // the last pixels
+                if (full < spans) {
                     Vector<int32_t> sums[4];
                     four_sums(group_a, group_b, 4 * full, k, wa, wb, initial, sums);
                     alignas(128) uint8_t bytes[128];
@@ -336,13 +310,12 @@ struct Convolution {
         }
     }
 
-    // The chunks of four pixels at a time (scratch [chunk][span]) as the pixels' channels.
     static void write_pixels(const Vector<uint8_t> * scratch, int spans, int width, uint8_t * out) {
         for (int s = 0; s < spans; s++) {
             const int x = 4 * s;
             if constexpr (kChunks<kC> == 2) {
                 const VectorPair<uint8_t> pixels = vector::interleave_chunks<32>(scratch[spans + s], scratch[s]);
-                const Vector<uint8_t> halves[2] = {pixels.low(), pixels.high()};  // pixels x, x + 1 | x + 2, x + 3
+                const Vector<uint8_t> halves[2] = {pixels.low(), pixels.high()};
                 for (int h = 0; h < 2; h++) {
                     if (x + 2 * h + 2 <= width) {
                         vector::store_unaligned(out + static_cast<size_t>(x + 2 * h) * kC, halves[h]);
@@ -371,4 +344,4 @@ struct Convolution {
     }
 };
 
-}  // namespace benzene::primitives::depthwise_int8
+}

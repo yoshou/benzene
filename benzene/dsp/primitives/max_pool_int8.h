@@ -8,8 +8,6 @@
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/vector.h"
 
-// 2 x 2 max pool of uint8 NHWC maps on HVX (channels a multiple of 64, pixels input_stride bytes apart) into a compact
-// map ([height / 2][width / 2][channels]): a unit per output row.
 namespace benzene::primitives::max_pool_int8 {
 
 using vector::Mask;
@@ -80,4 +78,4 @@ struct Pool {
     }
 };
 
-}  // namespace benzene::primitives::max_pool_int8
+}

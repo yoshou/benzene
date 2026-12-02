@@ -44,4 +44,4 @@ bool write_file(const char * directory, const char * name, const void * data, si
     return write_file(join_path(directory, name).c_str(), data, bytes);
 }
 
-}  // namespace benzene::host
+}

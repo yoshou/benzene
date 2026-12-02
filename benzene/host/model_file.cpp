@@ -9,7 +9,7 @@
 namespace benzene::host {
 
 bool ModelTable::load(const char * path) {
-    constexpr size_t kHeaderBytes = 8;  // "HXTB", then the record count (int32)
+    constexpr size_t kHeaderBytes = 8;
     size_t bytes = 0;
     const MallocBuffer<uint8_t> data = load_file(path, &bytes);
     if (data == nullptr || bytes < kHeaderBytes || memcmp(data.get(), "HXTB", 4) != 0) return false;
@@ -179,4 +179,4 @@ bool add_range(const char * model, uint64_t offset, uint64_t bytes, int maximum,
     return true;
 }
 
-}  // namespace benzene::host
+}

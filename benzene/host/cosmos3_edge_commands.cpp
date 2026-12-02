@@ -35,7 +35,6 @@ using protocol::cosmos3_edge::kVisionHidden;
 using protocol::cosmos3_edge::kVisionLayerReferences;
 using protocol::cosmos3_edge::kVisionTailReferences;
 
-// Layers per rpcmem buffer: a group of layers fits one 256 MiB IOVA window.
 constexpr int kLlmLayersPerBuffer = 5;
 constexpr int kVisionLayersPerBuffer = 16;
 constexpr int k4BitLayersPerBuffer = 9;
@@ -65,9 +64,6 @@ class BackgroundThread {
     std::thread thread_;
 };
 
-// The 4-bit decode weights: per LLM layer a blob "llm.dec4.<l>" of four Q4_0 GEMV streams (qkv, o, fc1, fc2), and the
-// stream "llm.dec4.head". Appends their ranges (the head with the last) to `ranges` for the slots from first_slot and
-// writes the decode call's dec4 argument to references_4bit; returns its length (0 and a message on error).
 int plan_4bit_decode(const ModelTable & table, const char * model, int layers, int columns, int first_slot,
                      int32_t * references_4bit, std::vector<WeightRange> * ranges) {
     const TensorRecord * head = table.find("llm.dec4.head");
@@ -93,7 +89,6 @@ int plan_4bit_decode(const ModelTable & table, const char * model, int layers, i
     return kLlmLayer4BitReferences * layers_4bit + 2;
 }
 
-// The end of the last LLM layer group, which holds the final norm and, unless the decode is 4-bit, the int8 lm_head.
 uint64_t llm_head_end(const TensorRecord & norm, const TensorRecord & lm_head, const TensorRecord & lm_head_scales,
                       bool decode_4bit) {
     uint64_t end = lm_head_scales.offset + lm_head_scales.bytes;
@@ -102,7 +97,6 @@ uint64_t llm_head_end(const TensorRecord & norm, const TensorRecord & lm_head, c
     return decode_4bit ? norm.offset + norm.bytes : end;
 }
 
-// The decode step's head (protocol::cosmos3_edge::llm_head_reference), all in slot `slot` mapped from `base`.
 void plan_head(const TensorRecord & norm, const TensorRecord & lm_head, const TensorRecord & lm_head_scales, int slot,
                uint64_t base, int32_t * head) {
     head[head_reference::kNormSlot] = slot;
@@ -114,8 +108,6 @@ void plan_head(const TensorRecord & norm, const TensorRecord & lm_head, const Te
     head[head_reference::kColumns] = static_cast<int32_t>(lm_head.aux);
 }
 
-// cos / sin of a text position (all three M-RoPE sections equal), in f32 like torch:
-// angle i = position * theta^(-2i / 128).
 void text_rope(float position, float * cosines, float * sines) {
     for (int i = 0; i < kRopeAngles; i++) {
         const auto inverse_frequency = static_cast<float>(1.0 / pow(1e8, (2.0 * i) / 128.0));
@@ -144,7 +136,7 @@ int most_likely_token(const float * logits, int count) {
 }
 
 struct PromptBundle {
-    const float * vision_input = nullptr;  // rpcmem
+    const float * vision_input = nullptr;
     MallocBuffer<int32_t> image_boundaries;
     MallocBuffer<int32_t> prompt_ids;
     MallocBuffer<float> prompt_rope;
@@ -239,8 +231,6 @@ bool embed_prompt(const PromptBundle & bundle, FILE * embeddings, const float * 
 }
 
 struct GenerationWeights {
-    // By slot: the LLM layer groups (the final norm and the lm_head with the last), the vision layer groups (the tail
-    // with the last), then the 4-bit decode groups.
     std::vector<WeightRange> ranges;
     std::vector<int32_t> llm_references = std::vector<int32_t>(kMaximumLayers * kLlmLayerReferences);
     std::vector<int32_t> vision_references = std::vector<int32_t>(kMaximumLayers * kVisionLayerReferences);
@@ -252,12 +242,10 @@ struct GenerationWeights {
     int vision_layers = 0;
     int head_slot = 0;
     int first_vision_slot = 0;
-    int slots = 0;  // the LLM and vision ranges
+    int slots = 0;
     int groups_4bit = 0;
-    // 4-bit ranges mapped from the start; the others take the vision weights' windows after the vision run (the DSP's
-    // address space does not hold all the weights together with the KV cache and the workspaces).
     int early_4bit = 0;
-    int columns = 0;  // vocabulary
+    int columns = 0;
 };
 
 bool plan_generation_weights(const ModelTable & table, const char * model, bool decode_4bit, GenerationWeights * w) {
@@ -325,9 +313,6 @@ int run_vision_images(const GenerationWeights & weights, const PromptBundle & bu
         patches / kPatchesPerVisionToken * kLlmHidden, statistics, vision_stat::kCount);
 }
 
-// The rpcmem buffers of GenerationWeights. start() maps all of them but the late 4-bit ones, the largest first: a
-// mapping made after the DSP heap has grown may find no IOVA window. Host threads then read the LLM buffers, then the
-// 4-bit ones; each late one is allocated (late_4bit_allocated_), mapped after the vision run (late_4bit_mapped_), read.
 class WeightLoader {
   public:
     explicit WeightLoader(GenerationWeights & weights) : weights_(weights) {}
@@ -448,8 +433,6 @@ class WeightLoader {
     std::atomic<bool> stopping_{false};
 };
 
-// The language model's layers in groups of kLlmLayersPerBuffer from slot 0; the last group extends to `end`. The
-// layer count (0 and a message: none).
 int plan_language_model(const ModelTable & table, const char * model, uint64_t end, std::vector<int32_t> * references,
                         std::vector<WeightRange> * ranges) {
     references->resize(static_cast<size_t>(kMaximumLayers) * kLlmLayerReferences);
@@ -459,7 +442,6 @@ int plan_language_model(const ModelTable & table, const char * model, uint64_t e
     return layers;
 }
 
-// <directory>/<name> as Ts (empty and a message on failure); *count = the number of values.
 template <typename T>
 MallocBuffer<T> load_bundle_file(const char * directory, const char * name, size_t * count) {
     const std::string path = join_path(directory, name);
@@ -473,7 +455,7 @@ MallocBuffer<T> load_bundle_file(const char * directory, const char * name, size
     return values;
 }
 
-}  // namespace
+}
 
 int run_cosmos3_edge_llm_prefill(int argc, char ** argv) {
     if (!parse_command_line(argc, argv, 3, nullptr, 0, "model.hexmodel bundle_dir out_dir")) return 1;
@@ -582,7 +564,6 @@ int run_cosmos3_edge_llm_decode(int argc, char ** argv) {
     }
     const int groups_4bit = static_cast<int>(ranges.size()) - llm_groups;
 
-    // The largest range first: its IOVA window is the hardest to find.
     const double load_start = now_microseconds();
     if (!load_ranges(&ranges[head_slot], 1, head_slot) || !load_ranges(ranges.data(), head_slot, 0) ||
         !load_ranges(ranges.data() + llm_groups, groups_4bit, llm_groups)) {
@@ -880,4 +861,4 @@ int run_cosmos3_edge_generate(int argc, char ** argv) {
     return stopped_by_signal() ? 1 : 0;
 }
 
-}  // namespace benzene::host
+}

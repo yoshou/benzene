@@ -15,7 +15,6 @@ using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
 
-// The three extractors' calls: the same arguments, the model's sizes.
 template <class Arguments, benzene::runtime::Status (*kRun)(Session &, const Arguments &), int kReferences,
           int kDescriptorDimensions, int kStatistics>
 AEEResult extract(remote_handle64 handle, const int32_t * references, int references_length, const uint8_t * image,
@@ -45,7 +44,7 @@ AEEResult extract(remote_handle64 handle, const int32_t * references, int refere
     return aee_code(kRun(*session, arguments));
 }
 
-}  // namespace
+}
 
 namespace protocol = benzene::protocol;
 namespace models = benzene::models;

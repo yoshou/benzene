@@ -14,20 +14,6 @@
 #include "dsp/vector/reductions.h"
 #include "dsp/vector/vector.h"
 
-// One row against a weight stream on HVX (the decode's linear layers): the row (Row: f32 values, their RMSNorm or fp16
-// values times a smoothing) quantized as the GEMMs' activations (int8 codes q, a row scale), the value of column c
-// v = (sum_k W[c][k] q[k]) * column scale[c] * row scale (Q4_0: per block its scale), then the Output's epilogue. A
-// word of 4 codes is the scalar operand of a vrmpy by the stream's bytes of 4 depths of 32 columns. A unit (one per
-// lane, schedule/lane.h) is a range of column blocks streamed into VTCM by its lane's DMA; the first unit quantizes the
-// row while the lanes' first transfers run, the others wait for its codes.
-//   int8: the W8A8 stream (tile/int8.h), its bytes + 128 (unsigned) times the signed codes, less 128 sum q; only
-//         the blocks' weight tiles streamed (the output blocks, unused, stay in DDR), in pieces within a block (its
-//         sums carried from one to the next) or of whole blocks, a lane's first piece small (its first compute
-//         sooner).
-//   Q4_0: python/benzene/kernels/gemv.py gemv_q4_stream: per 32 columns, per 32 depths 4 vectors of nibbles (vector h:
-//         bytes 4 c .. 4 c + 3 of column c, low nibbles depths 8 h + j, high nibbles 8 h + 4 + j), codes + 8, then the
-//         blocks' fp16 scales (lane 2 c + (b & 1) of vector b / 2); per block the sum of (code - 8) q; streamed in
-//         whole blocks.
 namespace benzene::primitives::gemv {
 
 using vector::Vector;
@@ -37,11 +23,9 @@ enum class Format : uint8_t { kInt8, kQ4 };
 
 constexpr int kMaximumK = 16384;
 constexpr size_t kPieceBytes = size_t{96} << 10;
-constexpr int kSlots = 4;  // per lane: three pieces in flight while one is summed
+constexpr int kSlots = 4;
 constexpr size_t kFirstPieceBytes = size_t{16} << 10;
 
-// The quantized row: per 4 depths a word of 4 codes (signed), their total, per 32 depths their sum; the row in fp16,
-// its scale; `ready` once they are.
 struct Codes {
     alignas(128) int32_t words[kMaximumK / 4];
     alignas(128) int32_t block_sums[kMaximumK / 32];
@@ -51,25 +35,22 @@ struct Codes {
     std::atomic<int> ready;
 };
 
-// The row: fp16(values), fp16(values * rms_scale * gamma) (tile/layer_norm.h RMSNorm), or halves *
-// fp16(smoothing).
 struct Row {
     enum class Kind : uint8_t { kValues, kNormalized, kHalves };
     Kind kind;
     const float * values;
-    const float * gamma;  // kNormalized
+    const float * gamma;
     float epsilon;
-    const _Float16 * halves;  // kHalves
+    const _Float16 * halves;
     const float * smoothing;
 };
 
-// y = v, y += v, or y = max(v, 0)^2 * smoothing.
 enum class Epilogue : uint8_t { kStore, kAccumulate, kReluSquared };
 
 struct Output {
     float * y;
     Epilogue epilogue;
-    const float * smoothing;  // kReluSquared
+    const float * smoothing;
 };
 
 struct Arguments {
@@ -77,15 +58,14 @@ struct Arguments {
     int k;
     int n;
     const uint8_t * stream;
-    const float * column_scales;  // int8
+    const float * column_scales;
     Row row;
     Codes * codes;
     int blocks_per_unit;
-    size_t slot_bytes;  // of the lanes' slots
+    size_t slot_bytes;
     Output out;
 };
 
-// A unit's lane slots (the thread's, VTCM).
 struct ColumnSlots : schedule::Staging<uint8_t> {
     static size_t count(const Arguments & a) { return kSlots * a.slot_bytes; }
 };
@@ -122,8 +102,6 @@ struct Multiply {
         }
     }
 
-    // The row (k values, a multiple of 128) in fp16, quantized as the GEMMs' activations (the largest magnitude's int8
-    // scale, codes round(h inverse)) into the codes.
     static void quantize_row(const Arguments & a) {
         const Row & row = a.row;
         const int k = a.k;
@@ -159,7 +137,7 @@ struct Multiply {
         for (int v = 0; v < k / 128; v++) {
             const Vector<_Float16> low = h[2 * v] * inverse;
             const Vector<_Float16> high = h[2 * v + 1] * inverse;
-            const Vector<int8_t> c = vector::reinterpret<int8_t>(  // depths 128 v ..
+            const Vector<int8_t> c = vector::reinterpret<int8_t>(
                 vector::deinterleave_halves(vector::reinterpret<int16_t>(round_to_int8_interleaved(low, high))));
             vector::vectors(codes->words)[v] = vector::reinterpret<int32_t>(c);
             const Vector<int32_t> fours =
@@ -179,7 +157,6 @@ struct Multiply {
         codes->row_scale = scale.scale;
     }
 
-    // The row's codes: unit 0 quantizes it, the others wait for them.
     static void await_codes(const Arguments & a, int unit) {
         if (unit == 0) {
             quantize_row(a);
@@ -189,16 +166,13 @@ struct Multiply {
         while (a.codes->ready.load(std::memory_order_acquire) == 0) {}
     }
 
-    // The unit's blocks' weight tiles (their output blocks left in DDR) in pieces: the first small, then up to
-    // kPieceBytes of a block's tiles, or whole blocks' (one transfer of rows); per block its weight vectors' sums (from
-    // -128 sum q), then y.
     static void int8_unit(const Arguments & a, int unit, int first, int end, schedule::Lane & lane) {
         const size_t block = block_bytes(Format::kInt8, a.k);
         const size_t tiles = block - 1024;
         const size_t total = static_cast<size_t>(end - first) * tiles;
         const uint8_t * stream = a.stream + static_cast<size_t>(first) * block;
-        const size_t whole = tiles <= kPieceBytes ? kPieceBytes / tiles : 0;  // blocks of a piece of whole blocks
-        const auto next = [&](size_t at) {  // the end of the piece from `at` on (offsets in the tiles)
+        const size_t whole = tiles <= kPieceBytes ? kPieceBytes / tiles : 0;
+        const auto next = [&](size_t at) {
             const size_t block_end = at - at % tiles + tiles;
             size_t to;
             if (at == 0 && tiles > kFirstPieceBytes) {
@@ -237,7 +211,7 @@ struct Multiply {
             const size_t to = next(at);
             const auto * vectors = reinterpret_cast<const Vector<uint8_t> *>(lane.slot(static_cast<int>(p)));
             for (size_t x = at; x < to;) {
-                const size_t offset = x % tiles;  // in the column block's tiles
+                const size_t offset = x % tiles;
                 if (offset == 0) {
                     sums[0] = Vector<int32_t>::splat(-128 * a.codes->total);
                     sums[1] = sums[2] = sums[3] = Vector<int32_t>::zero();
@@ -257,7 +231,6 @@ struct Multiply {
         }
     }
 
-    // `count` weight vectors (a multiple of 4) of 4 depths each by their codes' words.
     [[gnu::always_inline]] static void accumulate(const Vector<uint8_t> * __restrict vectors,
                                                   const int32_t * __restrict words, int count,
                                                   Vector<int32_t> (&sums)[4]) {
@@ -268,7 +241,6 @@ struct Multiply {
         }
     }
 
-    // The unit's blocks in groups of whole blocks.
     static void q4_unit(const Arguments & a, int unit, int first, int end, schedule::Lane & lane) {
         const size_t bytes = block_bytes(Format::kQ4, a.k);
         const int per_group = static_cast<int>(a.slot_bytes / bytes);
@@ -302,7 +274,7 @@ struct Multiply {
         const Vector<uint8_t> low_nibbles = Vector<uint8_t>::splat(0x0F);
         Vector<float> y = Vector<float>::zero();
         for (int b = 0; b < a.k / 32; b++) {
-            Vector<int32_t> sum = Vector<int32_t>::splat(-8 * a.codes->block_sums[b]);  // sum (code - 8) q
+            Vector<int32_t> sum = Vector<int32_t>::splat(-8 * a.codes->block_sums[b]);
 
 #pragma clang loop unroll(full)
             for (int h = 0; h < 4; h++) {
@@ -317,4 +289,4 @@ struct Multiply {
     }
 };
 
-}  // namespace benzene::primitives::gemv
+}

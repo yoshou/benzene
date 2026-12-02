@@ -36,7 +36,6 @@ constexpr int kKeptPairs[protocol::vggt::kKeptOutputs] = {4, 11, 17, 23};
 constexpr int kKeepItemRows = 16;
 static_assert(protocol::vggt::kKeptOutputs == dpt_head::kKeptOutputs);
 
-// One call at a time: the calls share the session's state (the heads read the transformer's kept outputs).
 struct CallGuard {
     std::atomic<int> in_use;
 };
@@ -58,7 +57,7 @@ runtime::Status allocate_transformer_workspace(Workspace * w, int tokens, int ro
     const runtime::Status blocks = vision_transformer::allocate_workspace(&w->blocks, tokens, rows);
     if (!blocks || w->kept_capacity >= tokens) return blocks;
 
-    for (runtime::HeapArray<_Float16> & kept : w->kept) kept.reset();  // (freed before the larger ones are allocated)
+    for (runtime::HeapArray<_Float16> & kept : w->kept) kept.reset();
     bool allocated = true;
     for (runtime::HeapArray<_Float16> & kept : w->kept) {
         kept = runtime::allocate_array<_Float16>(static_cast<size_t>(tokens) * 2 * kHidden);
@@ -130,7 +129,7 @@ const _Float16 * kept_output(runtime::Session & session, int k, TransformerGeome
     return workspace->kept[k].get();
 }
 
-}  // namespace
+}
 
 runtime::Status run_transformer(runtime::Session & session, const TransformerArguments & arguments) {
     runtime::StageTimer call_timer(arguments.statistics);
@@ -308,4 +307,4 @@ std::atomic<int> * call_guard(runtime::Session & session) {
     return guard != nullptr ? &guard->in_use : nullptr;
 }
 
-}  // namespace benzene::models::vggt
+}

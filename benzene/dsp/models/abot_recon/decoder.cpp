@@ -1,13 +1,3 @@
-// ABot-Recon's DINOv2 encoder and decoder on the DSP: the stream (KV caches, 3D RoPE) and the frame calls.
-//
-// A frame call's rows: the frame's tokens (the residual stream x: the register tokens, the patches), and its attention
-// layout, the tokens padded to their tiles, in which a block's queries, keys and values are tiles. The attention of a
-// decoder block (the checkout's ABotReconNetwork, Pi3's decoder):
-//   frame block   the frame's tokens among themselves, 2D RoPE (vision_transformer's)
-//   global block  the frame's tokens over the KV caches' frames (the kWindow - 1 frames before it) and its own, 3D
-//                 RoPE at the frames' stream indices (the cached keys keep theirs)
-// each attention output times its elementwise gate sigmoid(gate_proj(norm1's output)), which the qkv GEMM writes as
-// its fourth group.
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -38,11 +28,6 @@ constexpr int kDinov2Blocks = 24;
 constexpr int kDinov2Special = protocol::abot_recon::kDinov2SpecialTokens;
 static_assert(kDinov2Special == kRegisterTokens, "DINOv2's special tokens and the decoder's share the frame layout");
 
-// The 3D RoPE of the global blocks' heads: the checkout rotates the 32 dim pairs (2p, 2p + 1) of a head, pairs 0..9 by
-// the frame's stream index (20 dims), 10..20 by the row position, 21..31 by the column position (22 dims each), pair
-// j of an axis of n dims by the angle position / 10000^(2 j / n). The export moves pair p to device lanes (p % 16,
-// p % 16 + 16) of half p / 16 (python benzene.models.abot_recon.device_layout ROPE3D_LANES). Positions: the register
-// token r at row and column r, the patch (i, j) at kRegisterTokens + i, kRegisterTokens + j.
 struct PairAxis {
     int axis;
     int index;
@@ -55,8 +40,6 @@ constexpr PairAxis pair_axis(int pair) {
     return {2, pair - 21, 22};
 }
 
-// The table entry of axis `axis` at `position` (vision_transformer::Rope axes 3): the angles in double precision, as
-// the checkout's float64 tables, rounded to f32.
 void fill_rope_entry(float * entry, int axis, double position) {
     for (int half = 0; half < 2; half++) {
         float * cosines = entry + 64 * half;
@@ -75,8 +58,6 @@ void fill_rope_entry(float * entry, int axis, double position) {
     }
 }
 
-// The row and column axes' entries (fill_rope_entry's) for positions 0 .. kRopePositions - 1 (patch rows and columns
-// <= 126), computed at compile time.
 constexpr int kRopePositions = kRegisterTokens + 126;
 using RopeTable = std::array<float, kRopePositions * 128>;
 
@@ -89,7 +70,7 @@ consteval RopeTable rope_table(int axis) {
             for (int position = 0; position < kRopePositions; position++) {
                 float * cosines = table.data() + static_cast<size_t>(position) * 128 + 64 * half;
                 float * sines = cosines + 32;
-                float c = 1.0f;  // cos 0 and sin 0: the other axes' lanes
+                float c = 1.0f;
                 float s = 0.0f;
                 if (pair.axis == axis) {
                     const scalar::SineCosine rotation = scalar::sine_cosine(position / divisor);
@@ -109,12 +90,9 @@ consteval RopeTable rope_table(int axis) {
 alignas(128) constexpr RopeTable kRowRopeTable = rope_table(1);
 alignas(128) constexpr RopeTable kColumnRopeTable = rope_table(2);
 
-// The KV cache's first key row of stream frame n.
 int cache_row(const State & state, int n) {
     return n % kKvCacheFrames * state.frame_tiles * 32;
 }
-
-// --- the frame's K / V into a KV cache
 
 struct CacheJob {
     const State * state;
@@ -128,8 +106,6 @@ void copy_to_cache(void * context, int head, int) {
                                       state.cache_keys[job->layer], state.cache_values[job->layer],
                                       kKvCacheFrames * state.frame_tiles, cache_row(state, state.frames_seen) / 32);
 }
-
-// --- the DINOv2 blocks, then the decoder's input tokens in x
 
 runtime::Status run_dinov2(runtime::Session & session, State & state, const FrameArguments & a,
                            const LayerWeights & tail) {
@@ -148,13 +124,10 @@ runtime::Status run_dinov2(runtime::Session & session, State & state, const Fram
     status = vision_transformer::normalize_patch_tokens(session, &w, tail.part<float>(tail_part::kDinov2NormGamma),
                                                         tail.part<float>(tail_part::kDinov2NormBeta));
     if (!status) return status;
-    // the decoder's register tokens in place of DINOv2's special tokens (x_norm_patchtokens drops those)
     memcpy(w.x.get(), tail.part<float>(tail_part::kRegisterTokens),
            static_cast<size_t>(kRegisterTokens) * kHidden * sizeof(float));
     return {};
 }
-
-// --- the decoder's output: blocks 34 | 35 as fp16 rows
 
 struct KeepJob {
     State * state;
@@ -169,7 +142,7 @@ void keep_rows(void * context, int token, int) {
     for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(x[2 * k], x[2 * k + 1]);
 }
 
-}  // namespace
+}
 
 runtime::Status run_block(runtime::Session & session, State & state, const LayerWeights & layer, const BlockForm & form,
                           int32_t * statistics) {
@@ -188,7 +161,6 @@ runtime::Status run_block(runtime::Session & session, State & state, const Layer
     timer.lap(block_stat::kQkvMicroseconds);
 
     {
-        // the global block's keys: the cached frames from the oldest on, then the frame's own (the checkout's order)
         segment_attention::KeyRange ranges[kKvCacheFrames + 1];
         int range_count = 0;
         if (form.global) {
@@ -274,7 +246,7 @@ runtime::Status begin_stream(runtime::Session & session, const StreamArguments &
     for (int row = 0; row < rows; row++) {
         int16_t * position = state->rope_positions.get() + static_cast<size_t>(row) * kRopeAxes;
         const int patch = row - kRegisterTokens;
-        position[0] = 0;  // the time axis's entry 0: the current frame's index
+        position[0] = 0;
         if (row >= state->tokens) {
             position[1] = 0;
             position[2] = 0;
@@ -345,4 +317,4 @@ runtime::Status run_frame(runtime::Session & session, const FrameArguments & a) 
     return {};
 }
 
-}  // namespace benzene::models::abot_recon
+}

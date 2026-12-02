@@ -54,15 +54,12 @@ using Words = vector::transpose_network::Words;
 
 constexpr int kHeadDimensions = 96;
 constexpr int kHeadTiles = kHeadDimensions / 32;
-constexpr int kHeadStride = 128;  // O rows: per head its 96 values, then zeros
+constexpr int kHeadStride = 128;
 constexpr float kNormEpsilon = 1e-6f;
 constexpr int kPatchTokens = kHieraPatchGrid * kHieraPatchGrid;
-constexpr int kStripValues = kHieraPatchKernel * 3;    // a window row's pixels x channels
-constexpr int kStrips = kImageSize * kHieraPatchGrid;  // per image row, per patch column
+constexpr int kStripValues = kHieraPatchKernel * 3;
+constexpr int kStrips = kImageSize * kHieraPatchGrid;
 
-// A Hiera block: its input grid and channels, its output channels (heads of kHeadDimensions), its window side (0:
-// global attention) and whether it max-pools its queries and shortcut 2 x 2. A window's tokens fill whole blocks of 32
-// rows (its slot: padding rows zero); the padded grid's positions past the grid are zeros too (padded after the norm).
 template <int kGridValue, int kChannelsValue, int kOutputChannelsValue, int kWindowValue, bool kPoolsValue>
 struct Block {
     static constexpr int kGrid = kGridValue;
@@ -82,12 +79,11 @@ struct Block {
     static constexpr int kQueryWindow = kPools ? kWindow / 2 : kWindow;
     static constexpr int kQueryTokens = kWindow == 0 ? kWindowTokens : kQueryWindow * kQueryWindow;
     static constexpr int kQueryBlocks = (kQueryTokens + 31) / 32;
-    // per head of a window: Q^T (per query block its tiles and the scores' output block), K, V^T tiles in its chunk
     static constexpr int kQueryChunk = kQueryBlocks * (kHeadTiles + 1);
     static constexpr int kKeyChunk = kKeyBlocks * kHeadTiles;
     static constexpr int kInputChunk = kQueryChunk + 2 * kKeyChunk;
-    static constexpr int kScoreChunk = kQueryBlocks * kKeyBlocks + kKeyChunk;              // S^T, V^T copied
-    static constexpr int kProbabilityChunk = kQueryBlocks * (kKeyBlocks + 1) + kKeyChunk;  // P^T, V^T
+    static constexpr int kScoreChunk = kQueryBlocks * kKeyBlocks + kKeyChunk;
+    static constexpr int kProbabilityChunk = kQueryBlocks * (kKeyBlocks + 1) + kKeyChunk;
     static constexpr int kOutputChunk = kQueryBlocks * kHeadTiles;
     static_assert(kHeads * kHeadDimensions == kOutputChannels);
     static_assert(!kPools || kWindow % 2 == 0);
@@ -102,11 +98,8 @@ using Block7 = Block<64, 384, 384, 0, false>;
 using Block14 = Block<64, 384, 768, 14, true>;
 using Block15 = Block<32, 768, 768, 7, false>;
 
-// The first block's input: the patch embeddings plus the positions (the fp32 residual stream), the second's that
-// stream (its fp16 copy the neck's stage-1 input), the others' fp16 rows.
 enum class Input : uint8_t { kPatches, kResidual32, kRows };
 
-// The grid token of slot row `row` of window `window` (-1: padding).
 template <class B>
 [[gnu::always_inline]] inline int window_token(int window, int row) {
     if (row >= B::kWindowTokens) return -1;
@@ -115,7 +108,6 @@ template <class B>
     return y < B::kGrid && x < B::kGrid ? y * B::kGrid + x : -1;
 }
 
-// The output token of query `query` of window `window` (-1: outside the output grid).
 template <class B>
 [[gnu::always_inline]] inline int query_token(int window, int query) {
     const int y = (window / B::kSide) * B::kQueryWindow + query / B::kQueryWindow;
@@ -123,7 +115,6 @@ template <class B>
     return y < B::kOutputGrid && x < B::kOutputGrid ? y * B::kOutputGrid + x : -1;
 }
 
-// The identity weight tile (HMX weight layout) and its output block (scale 1): copies V^T tiles through HMX.
 struct IdentityStream {
     alignas(2048) uint16_t halfwords[2 * 1024];
 };
@@ -135,21 +126,19 @@ constexpr IdentityStream make_identity_stream() {
 }
 alignas(2048) constinit const IdentityStream kIdentity = make_identity_stream();
 
-// ---- the windowed attention of a block: norm1, q / k / v, attention per window and head, the output rows
-
 struct WindowArguments {
-    const _Float16 * rows;     // kRows: the input [kGrid^2][kChannels]
-    const _Float16 * patches;  // kPatches: [256^2][96]
-    const float * positions;   // kPatches: [256^2][96]
-    float * residual32;        // kPatches: written; kResidual32: read
-    _Float16 * stage_rows;     // kResidual32: its fp16 copy
+    const _Float16 * rows;
+    const _Float16 * patches;
+    const float * positions;
+    float * residual32;
+    _Float16 * stage_rows;
     const float * gamma;
     const float * beta;
     const uint8_t * qkv;
-    const uint8_t * shortcut;  // pooling blocks: the shortcut projection, pooled into shortcut_rows
-    _Float16 * shortcut_rows;  // [output tokens][kOutputChannels]
-    _Float16 * chunks;         // split pipelines: per window and head its input chunk
-    _Float16 * attended;       // O rows [output tokens][heads][kHeadStride]
+    const uint8_t * shortcut;
+    _Float16 * shortcut_rows;
+    _Float16 * chunks;
+    _Float16 * attended;
 };
 
 template <class B, int kWindowsPerUnit>
@@ -179,7 +168,6 @@ struct IdentityWeights : gemm_fp16::Weights<1, 1> {
     static const uint8_t * source(const WindowArguments &) { return reinterpret_cast<const uint8_t *>(&kIdentity); }
 };
 
-// Norm1 of a token into f32 vectors (zeros for padding), with the first blocks' residual stream side outputs.
 template <class B, Input kInput>
 [[gnu::always_inline]] inline void load_input(const WindowArguments & a, int token,
                                               Vector<float> (&x)[B::kInputTiles]) {
@@ -208,7 +196,6 @@ template <class B, Input kInput>
     }
 }
 
-// Norm1 of the unit's windows' slot rows into activation tiles.
 template <class B, Input kInput, int kWindowsPerUnit>
 struct WindowNorm {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -239,9 +226,6 @@ struct WindowNorm {
     }
 };
 
-// The q / k / v tiles of one window's row blocks (rows: slot rows, columns: q | k | v of every head) -> per head a
-// chunk: Q^T per query block (with the scores' output block), K per key block, V^T per d tile; pooled queries from
-// the max of their 4 window rows.
 template <class B>
 inline void arrange_window(const Vector<_Float16> * qkv, Vector<_Float16> * chunks) {
     constexpr int kRowTiles = 3 * B::kOutputTiles;
@@ -297,7 +281,6 @@ inline void arrange_window(const Vector<_Float16> * qkv, Vector<_Float16> * chun
     }
 }
 
-// A pooling block's shortcut: per output token the max of its 4 window rows' projections.
 template <class B>
 inline void pool_shortcut(const WindowArguments & a, int window, const Vector<_Float16> * shortcut) {
     for (int query = 0; query < B::kQueryTokens; query++) {
@@ -315,7 +298,6 @@ inline void pool_shortcut(const WindowArguments & a, int window, const Vector<_F
     }
 }
 
-// The unit's windows: their chunks into the next stage (kSplit false) or into DDR per window and head.
 template <class B, int kWindowsPerUnit, bool kSplit>
 struct ArrangeWindows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -371,7 +353,6 @@ struct ArrangePooledToMemory : ArrangeWindows<B, 1, true> {
     }
 };
 
-// Split pipelines: unit = one window and head, its chunk from DDR.
 template <class B>
 struct LoadChunk {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -452,7 +433,6 @@ struct WindowValues {
     }
 };
 
-// O^T of one head and query block -> its rows' 96 values in O rows [token][head][kHeadStride] (the rest zero).
 inline void write_head_rows(const Vector<_Float16> * tiles, _Float16 * attended, int head, int heads,
                             const int (&tokens)[32]) {
     Words rows[32];
@@ -468,7 +448,6 @@ inline void write_head_rows(const Vector<_Float16> * tiles, _Float16 * attended,
     }
 }
 
-// kChunks chunks per unit: the unit's windows' heads in order, or (split) one window and head per unit.
 template <class B, int kChunks, bool kSplit>
 struct WriteAttended {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -493,7 +472,6 @@ struct WriteAttended {
     }
 };
 
-// Stages 1 and 2: the whole chain per unit of kWindowsPerUnit windows.
 template <class B, Input kInput, int kWindowsPerUnit>
 using FusedWindowSchedule = schedule::Pipeline<
     WindowArguments,
@@ -518,7 +496,6 @@ using FusedWindowSchedule = schedule::Pipeline<
         schedule::Stage<WindowValues<B, kWindowsPerUnit * B::kHeads>, schedule::OnDriver<2>, schedule::Ring<2>>,
         schedule::Stage<WriteAttended<B, kWindowsPerUnit * B::kHeads, false>, schedule::OnWorkers<3>>>>;
 
-// Stages 3 and 4: q / k / v per window into DDR chunks, then the attention per window and head.
 template <class B, Input kInput>
 using WindowQkvSchedule = schedule::Pipeline<
     WindowArguments,
@@ -545,16 +522,14 @@ using WindowAttentionSchedule =
                                        schedule::Stage<WindowValues<B, 1>, schedule::OnDriver<1>, schedule::Ring<3>>,
                                        schedule::Stage<WriteAttended<B, 1, true>, schedule::OnWorkers<2>>>>;
 
-// ---- global attention: norm1 and q / k / v per row block into DDR tiles, then per head against its resident K / V^T
-
 struct GlobalArguments {
-    const _Float16 * rows;  // the input [kGrid^2][kChannels]
+    const _Float16 * rows;
     const float * gamma;
     const float * beta;
     const uint8_t * qkv;
-    _Float16 * queries;  // per head and query block its Q^T chunk
-    _Float16 * keys;     // per head [key block][d tile]
-    _Float16 * values;   // per head [d tile][key block]
+    _Float16 * queries;
+    _Float16 * keys;
+    _Float16 * values;
     _Float16 * attended;
     int head;
 };
@@ -680,18 +655,16 @@ using GlobalAttentionSchedule = schedule::Pipeline<
         schedule::Stage<attention::ResidentValues<GlobalLayout<B>>, schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<GlobalWrite<B>, schedule::OnWorkers<2>>>>;
 
-// ---- the MLP: the output projection plus the residual, norm2, fc1 with GELU, fc2 plus the residual
-
 struct MlpArguments {
-    const _Float16 * attended;  // O rows [tokens][heads][kHeadStride]
-    _Float16 * x;               // the residual rows [tokens][kOutputChannels] (block 0: residual32)
+    const _Float16 * attended;
+    _Float16 * x;
     float * residual32;
     const float * gamma;
     const float * beta;
     const uint8_t * projection;
     const uint8_t * fc1;
     const uint8_t * fc2;
-    _Float16 * hidden;  // the split MLP's GELU rows [tokens][4 kOutputChannels]
+    _Float16 * hidden;
 };
 
 template <class B, int kRowBlocks>
@@ -720,7 +693,6 @@ struct Fc2Weights : gemm_fp16::Weights<4 * B::kOutputTiles, B::kOutputTiles> {
     static const uint8_t * source(const MlpArguments & a) { return a.fc2; }
 };
 
-// The O rows of the unit's tokens as the projection's activation tiles (per head 3 tiles of its 96 values).
 template <class B, int kRowBlocks>
 struct GatherAttended {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -746,7 +718,6 @@ struct GatherAttended {
     }
 };
 
-// x = projection + x (block 0: the fp32 stream), written back; norm2 of it into activation tiles.
 template <class B, int kRowBlocks, bool kResidual32>
 struct ResidualNorm {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -781,7 +752,6 @@ struct ResidualNorm {
     }
 };
 
-// x = fc2 + x (block 0: the fp32 stream).
 template <class B, int kRowBlocks, bool kResidual32>
 struct Residual {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -826,7 +796,6 @@ using MlpSchedule = schedule::Pipeline<
                         schedule::OnDriver<2>, schedule::Ring<3>>,
         schedule::Stage<Residual<B, kRowBlocks, kResidual32>, schedule::OnWorkers<3>>>>;
 
-// Stage 4's MLP in two pipelines (its weights exceed VTCM together): up to the GELU rows, then fc2.
 template <class B>
 struct WriteActivated {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -888,14 +857,12 @@ using MlpDownSchedule = schedule::Pipeline<
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<Residual<B, 1, false>, schedule::OnWorkers<1>>>>;
 
-// ---- the patch embedding and the neck: GEMMs of rows
-
 struct RowsArguments {
     const _Float16 * input;
     const uint8_t * weights;
     _Float16 * output;
-    float * output32;          // the neck's level 2 (fp32), with the top-down level 3 added
-    const _Float16 * lateral;  // level 3 [32 * 32][kHidden]
+    float * output32;
+    const _Float16 * lateral;
 };
 
 template <int kChannels, int kRowBlocks>
@@ -907,7 +874,6 @@ struct RowWeights : gemm_fp16::Weights<kInputChannels / 32, kOutputChannels / 32
     static const uint8_t * source(const RowsArguments & a) { return a.weights; }
 };
 
-// Rows [kRowBlocks * 32 unit, ..) of the input [rows][kChannels].
 template <int kChannels, int kRowBlocks>
 struct GatherRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -925,7 +891,6 @@ struct GatherRows {
     }
 };
 
-// The patch embedding's input: per patch token, its 7 window rows' strips (one tile each, zeros outside the image).
 template <int kRowBlocks>
 struct GatherStrips {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -973,7 +938,6 @@ struct WriteRows {
     }
 };
 
-// The neck's level 2: the lateral projection plus the nearest upsampling of level 3, fp32 and fp16.
 struct WriteTopDown {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -1008,10 +972,6 @@ using RowsSchedule = schedule::Pipeline<
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<Write, schedule::OnWorkers<1>>>>;
 
-// ---- the workspace
-
-// The neck reads each stage's last residual stream: stage 1's fp16 copy (written by block 1's norm), then the stage
-// buffers 1 .. 3 of blocks 2, 13 and 15.
 constexpr int kStageEnds[4] = {0, 2, 13, 15};
 constexpr int kStageGrids[4] = {256, 128, 64, 32};
 constexpr int kStageChannels[4] = {96, 192, 384, 768};
@@ -1020,21 +980,21 @@ constexpr size_t kChunkValues = static_cast<size_t>(Block14::kWindows) * Block14
 constexpr size_t kGlobalQueryValues =
     static_cast<size_t>(Block7::kHeads) * Block7::kKeyBlocks * (kHeadTiles + 1) * 1024;
 constexpr size_t kGlobalKeyValues = static_cast<size_t>(Block7::kHeads) * Block7::kKeyBlocks * kHeadTiles * 1024;
-constexpr size_t kSlack = 64;  // halfwords after a rows array: whole-vector reads of a 96-wide row's tail
+constexpr size_t kSlack = 64;
 
 struct Workspace {
     bool ready;
-    runtime::HeapArray<float> residual32;    // block 0's residual stream fp32 [256 * 256][96]
-    runtime::HeapArray<_Float16> stages[4];  // the stages' residual streams (the neck's inputs)
-    runtime::HeapArray<_Float16> strips;     // [kStrips][kHieraPatchStrip]
-    runtime::HeapArray<_Float16> patches;    // [256 * 256][96]
-    runtime::HeapArray<_Float16> attended;   // O rows
-    runtime::HeapArray<_Float16> chunks;     // stages 3 and 4: per window and head its attention inputs
-    runtime::HeapArray<_Float16> queries;    // global blocks: Q^T, K, V^T tiles
+    runtime::HeapArray<float> residual32;
+    runtime::HeapArray<_Float16> stages[4];
+    runtime::HeapArray<_Float16> strips;
+    runtime::HeapArray<_Float16> patches;
+    runtime::HeapArray<_Float16> attended;
+    runtime::HeapArray<_Float16> chunks;
+    runtime::HeapArray<_Float16> queries;
     runtime::HeapArray<_Float16> keys;
     runtime::HeapArray<_Float16> values;
-    runtime::HeapArray<_Float16> hidden;    // stage 4's GELU rows [32 * 32][3072]
-    runtime::HeapArray<_Float16> lateral3;  // the neck's level 3 [32 * 32][256]
+    runtime::HeapArray<_Float16> hidden;
+    runtime::HeapArray<_Float16> lateral3;
 };
 
 runtime::Status prepare_workspace(Workspace * w) {
@@ -1064,15 +1024,12 @@ runtime::Status prepare_workspace(Workspace * w) {
 
 struct StripJob {
     const uint8_t * image;
-    const _Float16 * pixel_values;  // [3][256]
+    const _Float16 * pixel_values;
     _Float16 * strips;
 };
 
-constexpr int kRowLead = 16;  // zeros before a normalized row: the first strips' pixels left of the image
+constexpr int kRowLead = 16;
 
-// The strips of image row y: per patch column x, the 7 pixels from 4 x - 3 in (column, channel) order as the
-// normalized values (zeros outside the image), then zeros to kHieraPatchStrip. The row's bytes are normalized once (the
-// channel of byte j is j % 3), then each strip is the 21 consecutive values from byte 12 x - 9, two strips per vector.
 void make_strips(void * context, int y, int) {
     const auto * job = static_cast<const StripJob *>(context);
     const uint8_t * row = job->image + static_cast<size_t>(y) * kImageSize * 3;
@@ -1089,7 +1046,7 @@ void make_strips(void * context, int y, int) {
     const vector::Mask second = vector::Mask::first_bytes(64 + kStripValues * 2) & !vector::Mask::first_bytes(64);
     Vector<_Float16> * strips =
         vector::vectors(job->strips + static_cast<size_t>(y) * kHieraPatchGrid * kHieraPatchStrip);
-    const _Float16 * start = values + kRowLead - 3 * (kHieraPatchKernel / 2);  // byte 12 x - 9 of strip x = 0
+    const _Float16 * start = values + kRowLead - 3 * (kHieraPatchKernel / 2);
     for (int pair = 0; pair < kHieraPatchGrid / 2; pair++) {
         const Vector<_Float16> a = vector::load_unaligned(start + 24 * pair);
         const Vector<_Float16> b = vector::load_unaligned(start + 24 * pair + 12);
@@ -1097,15 +1054,13 @@ void make_strips(void * context, int y, int) {
     }
 }
 
-// The encoder's runs in a frame of the GELU table.
 struct EncoderRun {
     schedule::Frame<activations::GeluTable> & frame;
     Workspace & w;
-    const float * positions;  // [256 * 256][96]
+    const float * positions;
     int32_t * statistics;
 };
 
-// The block's residual stream: block 0's in fp32, then each stage's fp16 buffer.
 int stage_of(int index) {
     int stage = 0;
     while (kStageEnds[stage] < index) stage++;
@@ -1132,8 +1087,6 @@ WindowArguments window_arguments(EncoderRun & run, const LayerWeights & weights,
     return a;
 }
 
-// The work of a unit: of the fused window blocks B::kWindows / kFusedUnits windows, of the MLPs
-// B::kOutputTokens / 32 / kMlpUnits row blocks (at least one).
 constexpr int kFusedUnits = 128;
 constexpr int kMlpUnits = 128;
 
@@ -1163,7 +1116,7 @@ runtime::Status run_global_attention(EncoderRun & run, const LayerWeights & weig
     a.values = w.values.get();
     a.attended = w.attended.get();
     runtime::Status status = GlobalQkvSchedule<B>::run(run.frame, a, B::kKeyBlocks);
-    runtime::flush_data_cache();  // the K / V^T streams' DMA bypasses the caches
+    runtime::flush_data_cache();
     for (int head = 0; status && head < B::kHeads; head++) {
         a.head = head;
         status = GlobalAttentionSchedule<B>::run(run.frame, a, B::kKeyBlocks);
@@ -1224,8 +1177,6 @@ runtime::Status run_blocks(EncoderRun & run, const LayerWeights * blocks) {
     return status;
 }
 
-// The FPN neck (top-down into level 2 only; levels 0 and 1 straight through conv_s0 / conv_s1, folded into their
-// lateral convolutions) into the frame features.
 runtime::Status run_neck(EncoderRun & run, const LayerWeights & encoder, FrameFeatures & features) {
     Workspace & w = run.w;
     const auto stream = [&](int part) { return encoder.part<uint8_t>(part); };
@@ -1270,7 +1221,7 @@ runtime::Status allocate_features(FrameFeatures * f) {
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoderArguments & arguments) {
     runtime::StageTimer call_timer(arguments.statistics);
@@ -1345,4 +1296,4 @@ runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoder
     return {};
 }
 
-}  // namespace benzene::models::sam2
+}

@@ -7,9 +7,6 @@
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/vector.h"
 
-// fp16 rows of kChannels values (a multiple of 32) to and from f32 vectors and the lines of fp16 tiles. Rows of a
-// multiple of 64 values are at 128-byte boundaries; the others at 64-byte boundaries, their last 32 values read as a
-// whole vector (64 bytes past a row must be readable).
 namespace benzene::tile::rows {
 
 using fp16::kVectors;
@@ -35,7 +32,6 @@ template <int kChannels>
     }
 }
 
-// The first 32 values of `values` at a 64-byte boundary.
 [[gnu::always_inline]] inline void store_half(_Float16 * destination, Vector<_Float16> values) {
     const auto address = reinterpret_cast<uintptr_t>(destination);
     const bool second_half = (address & 127) != 0;
@@ -72,7 +68,6 @@ template <int kCount>
     for (int i = 0; i < kCount; i++) x[i] = Vector<float>::zero();
 }
 
-// row + x rounded to fp16, stored; x becomes the stored values.
 template <int kChannels>
 [[gnu::always_inline]] inline void add_f16_and_store(_Float16 * row, Vector<float> (&x)[kChannels / 32]) {
     Vector<float> sum[kChannels / 32];
@@ -83,7 +78,6 @@ template <int kChannels>
     load<kChannels>(row, x);
 }
 
-// Rows 2 line and 2 line + 1 into line `line` of their kChannels / 32 tiles.
 template <int kChannels>
 [[gnu::always_inline]] inline void store_pair_to_tiles(const Vector<float> (&even)[kChannels / 32],
                                                        const Vector<float> (&odd)[kChannels / 32],
@@ -103,7 +97,6 @@ template <int kChannels>
     }
 }
 
-// The same from fp16 rows.
 template <int kChannels>
 [[gnu::always_inline]] inline void pair_to_tiles(const _Float16 * even, const _Float16 * odd, Vector<_Float16> * tiles,
                                                  int line) {
@@ -122,7 +115,6 @@ template <int kChannels>
     }
 }
 
-// Line `line` of the tiles as rows 2 line and 2 line + 1, f32.
 template <int kChannels>
 [[gnu::always_inline]] inline void tile_rows_f32(const Vector<_Float16> * tiles, int line,
                                                  Vector<float> (&even)[kChannels / 32],
@@ -147,7 +139,6 @@ template <int kChannels>
     }
 }
 
-// The same into fp16 rows.
 template <int kChannels>
 [[gnu::always_inline]] inline void tiles_to_pair(const Vector<_Float16> * tiles, int line, _Float16 * even,
                                                  _Float16 * odd) {
@@ -167,7 +158,6 @@ template <int kChannels>
     }
 }
 
-// Row `row` of tiles laid out [row block][tile_count]: the 64 values of tiles `tile`, `tile` + 1.
 [[gnu::always_inline]] inline Vector<_Float16> tile_row(const Vector<_Float16> * tiles, int tile_count, int row,
                                                         int tile) {
     const Vector<_Float16> * block = tiles + static_cast<size_t>(row / 32) * tile_count * kVectors;
@@ -177,4 +167,4 @@ template <int kChannels>
     return row % 2 != 0 ? pair.high() : pair.low();
 }
 
-}  // namespace benzene::tile::rows
+}

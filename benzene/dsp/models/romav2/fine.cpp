@@ -29,9 +29,8 @@ using int8_maps::codes;
 using int8_maps::ConvolutionArguments;
 using int8_maps::Layer;
 
-// The first convolution: the image's codes (kImageChannels per pixel) padded with their own zero point per channel.
 struct ImageArguments : ConvolutionArguments {
-    const uint8_t * padding_codes;  // a vector, the channels' codes in its first lanes
+    const uint8_t * padding_codes;
 };
 
 struct ImageLayer : Layer<rv::kImageChannels, 9, rv::kFineChannels[0]> {
@@ -53,8 +52,6 @@ runtime::Status allocate_fine(State * state, int pixels) {
             return std::unexpected(runtime::Error::kNoMemory);
         }
     }
-    // the work maps: the first convolution's output (64 at 1), a pool (at most 64 at 1/2 or 128 at 1/4), two at 1/4
-    // (256) or one at 1/2 (128)
     const size_t P = static_cast<size_t>(pixels);
     const size_t work = P * 64 + kSlack + P / 4 * 64 + kSlack + P / 4 * 128 + kSlack;
     if (!allocate_with_slack(state->fine_work, work)) return std::unexpected(runtime::Error::kNoMemory);
@@ -69,7 +66,7 @@ runtime::Result<const uint8_t *> weights_of(const runtime::Session & session, co
     return layer->part<uint8_t>(convolution_part::kWeights);
 }
 
-}  // namespace
+}
 
 size_t fine_map_offset(int pixels, int scale_index) {
     size_t offset = 0;
@@ -116,10 +113,10 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     uint8_t * map1 = maps + fine_map_offset(pixels, 0);
     uint8_t * map2 = maps + fine_map_offset(pixels, 1);
     uint8_t * map4 = maps + fine_map_offset(pixels, 2);
-    uint8_t * first = state->fine_work.get();                                   // 64 at 1
-    uint8_t * pooled = first + static_cast<size_t>(pixels) * 64 + kSlack;       // 64 at 1/2, 128 at 1/4
-    uint8_t * second = pooled + static_cast<size_t>(pixels) / 4 * 64 + kSlack;  // 128 at 1/2, 256 at 1/4
-    uint8_t * third = first;                                                    // 256 at 1/4
+    uint8_t * first = state->fine_work.get();
+    uint8_t * pooled = first + static_cast<size_t>(pixels) * 64 + kSlack;
+    uint8_t * second = pooled + static_cast<size_t>(pixels) / 4 * 64 + kSlack;
+    uint8_t * third = first;
 
     runtime::StageTimer timer(a.statistics);
     {
@@ -171,4 +168,4 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     return {};
 }
 
-}  // namespace benzene::models::romav2
+}

@@ -59,7 +59,7 @@ bool write_matches(const char * directory, int pair, int keypoints, const int32_
     return written;
 }
 
-}  // namespace
+}
 
 bool read_pair_bundle(const char * directory, int sizes_per_image, PairBundle * bundle) {
     const std::string meta_path = join_path(directory, "meta.txt");
@@ -175,4 +175,4 @@ bool match_pair(const LightGlueSettings & settings, const int keypoints[2], int 
     return write_matches(directory, pair, keypoints[0], matches, match_scores);
 }
 
-}  // namespace benzene::host
+}
