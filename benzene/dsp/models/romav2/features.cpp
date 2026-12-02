@@ -131,7 +131,7 @@ runtime::Status run_features(runtime::Session & session, const FeatureArguments 
         embedding_timer.lap(feature_stat::kEmbeddingMicroseconds);
     }
 
-    const vision_transformer::Rope rope{2, state->positions.get(), a.rope_table, 1 + a.patch_rows + a.patch_columns};
+    const vision_transformer::Rope rope{2, state->positions.get(), {a.rope_table}};
     _Float16 * features = state->features.get() + static_cast<size_t>(a.slot) * patches * rv::kFeatureWidth;
     for (int block = 0; block < rv::kDinov3Blocks; block++) {
         runtime::StageTimer timer(a.statistics);

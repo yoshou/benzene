@@ -13,6 +13,7 @@
 //                 alone
 // each attention output times its headwise gate: sigmoid(gate_proj(mean of norm1's output)) over the attending tokens
 // (frame block: a frame's patch tokens, a slot's pose tokens; global block: a frame's tokens, the first chunk's all).
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -32,6 +33,7 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/tiles/fp16.h"
+#include "dsp/vector_math/constexpr_math.h"
 #include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
@@ -98,6 +100,46 @@ constexpr LanePair kLanePairs[2][16] = {{{0, 0},
                                          {2, 10},
                                          {-1, 0}}};
 constexpr int kRotated[kRopeAxes] = {20, 20, 22};
+
+// The 3D RoPE tables (vision_transformer::Rope axes 3), computed at compile time: per axis (time, row, column) and
+// position p 128 values, lane pair (i, i + 16) of a half by kLanePairs: for the axis's pairs cos and sin of the angle
+// p / 100^(2 j / kRotated[axis]) (f32), cos 1 and sin 0 for the others. Positions below kRopePositions: time positions
+// below 2 kTemporalPeriod, rows and columns + 2 at most 128 (rope_positions).
+constexpr int kRopePositions = 128;
+static_assert(2 * protocol::horizonstream::kTemporalPeriod <= kRopePositions);
+using RopeTable = std::array<float, kRopePositions * 128>;
+
+consteval RopeTable rope_table(int axis) {
+    namespace math = vector_math::constexpr_math;
+    RopeTable table{};
+    for (int half = 0; half < 2; half++) {
+        for (int pair = 0; pair < 16; pair++) {
+            const LanePair lanes = kLanePairs[half][pair];
+            const float frequency =
+                lanes.axis == axis ? 1.0f / static_cast<float>(math::pow(100.0, static_cast<float>(2 * lanes.index) /
+                                                                                    static_cast<float>(kRotated[axis])))
+                                   : 0.0f;
+            for (int p = 0; p < kRopePositions; p++) {
+                float * cosines = table.data() + static_cast<size_t>(p) * 128 + 64 * half;
+                float * sines = cosines + 32;
+                float c = 1.0f;
+                float s = 0.0f;
+                if (lanes.axis == axis) {
+                    const math::SineCosine rotation = math::sine_cosine(static_cast<float>(p) * frequency);
+                    c = static_cast<float>(rotation.cosine);
+                    s = static_cast<float>(rotation.sine);
+                }
+                cosines[pair] = c;
+                cosines[pair + 16] = c;
+                sines[pair] = -s;
+                sines[pair + 16] = s;
+            }
+        }
+    }
+    return table;
+}
+
+alignas(128) constexpr RopeTable kRopeTables[kRopeAxes] = {rope_table(0), rope_table(1), rope_table(2)};
 
 // A frames call's buffers.
 struct Workspace {
@@ -401,8 +443,8 @@ void keep_frame(void * context, int f, int) {
 runtime::Status run_block(runtime::Session & session, State & state, Workspace * w, const LayerWeights & layer,
                           bool global, bool first_chunk, int cache_layer, int32_t * statistics) {
     runtime::StageTimer timer(statistics);
-    const vision_transformer::Rope rope{kRopeAxes, w->rope_positions.get(), state.rope_table.get(),
-                                        state.rope_table_positions};
+    const vision_transformer::Rope rope{
+        kRopeAxes, w->rope_positions.get(), {kRopeTables[0].data(), kRopeTables[1].data(), kRopeTables[2].data()}};
     runtime::Status status = vision_transformer::qkv(session, layer, &w->blocks, w->layout_tokens.get(), w->layout_rows,
                                                      layer.part<float>(vt_part::kQkNorm), rope, 1e-5f);
     if (!status) return status;
@@ -496,33 +538,13 @@ runtime::Status run_dinov2(runtime::Session & session, State & state, Workspace 
     return {};
 }
 
-void build_rope_table(State * state) {
-    for (int axis = 0; axis < kRopeAxes; axis++) {
-        for (int p = 0; p < state->rope_table_positions; p++) {
-            float * entry =
-                state->rope_table.get() + (static_cast<size_t>(axis) * state->rope_table_positions + p) * 128;
-            for (int half = 0; half < 2; half++) {
-                float * cosines = entry + 64 * half;
-                float * sines = cosines + 32;
-                for (int pair = 0; pair < 16; pair++) {
-                    const LanePair lanes = kLanePairs[half][pair];
-                    float c = 1.0f;
-                    float s = 0.0f;
-                    if (lanes.axis == axis) {
-                        const float frequency = 1.0f / powf(100.0f, static_cast<float>(2 * lanes.index) /
-                                                                        static_cast<float>(kRotated[axis]));
-                        const float angle = static_cast<float>(p) * frequency;
-                        c = cosf(angle);
-                        s = sinf(angle);
-                    }
-                    cosines[pair] = c;
-                    cosines[pair + 16] = c;
-                    sines[pair] = -s;
-                    sines[pair + 16] = s;
-                }
-            }
-        }
-    }
+// The positions of each axis the stream's frames may take (run_frames keeps rope_start + chunk_frame + frames below
+// them): time positions up to rope_start + chunk frame + 1 <= 2 kTemporalPeriod - 1; rows and columns + 1.
+int rope_positions(const State & state) {
+    int positions = 2 * protocol::horizonstream::kTemporalPeriod;
+    if (state.patch_rows + 2 > positions) positions = state.patch_rows + 2;
+    if (state.patch_columns + 2 > positions) positions = state.patch_columns + 2;
+    return positions;
 }
 
 }  // namespace
@@ -555,15 +577,6 @@ runtime::Status begin_stream(runtime::Session & session, const StreamArguments &
     memset(state->kda_states.get(), 0, state_floats * sizeof(float));
     memset(state->kda_inputs.get(), 0, input_floats * sizeof(float));
 
-    // time positions up to rope_start + chunk frame + 1 <= 2 kTemporalPeriod - 1; rows and columns + 1
-    int positions = 2 * protocol::horizonstream::kTemporalPeriod;
-    if (a.patch_rows + 2 > positions) positions = a.patch_rows + 2;
-    if (a.patch_columns + 2 > positions) positions = a.patch_columns + 2;
-    state->rope_table_positions = positions;
-    if (!runtime::allocate(state->rope_table, static_cast<size_t>(kRopeAxes) * positions * 128)) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-    build_rope_table(state);
     state->begun = true;
     return {};
 }
@@ -576,7 +589,7 @@ runtime::Status run_frames(runtime::Session & session, const FramesArguments & a
     if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
     if (!state->begun || a.frames < 1 || a.frames > kMaximumFrames || (a.first_chunk && state->frames_seen != 0) ||
         (!a.first_chunk && (a.frames != 1 || state->window != kWindow)) || a.rope_start < 0 || a.chunk_frame < 0 ||
-        a.rope_start + a.chunk_frame + a.frames >= state->rope_table_positions) {
+        a.rope_start + a.chunk_frame + a.frames >= rope_positions(*state)) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     if (a.first_chunk) {

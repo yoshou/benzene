@@ -69,9 +69,6 @@ struct State {
     // [kKeptOutputs][kKdaConvolutionTaps - 1][kKdaProjections]: the short convolutions' inputs of the last tokens
     runtime::HeapArray<float> kda_inputs;
     KdaBuffers kda_buffers;
-    // The 3D RoPE table (vision_transformer::Rope axes 3): per axis (time, row, column) and position 128 values
-    runtime::HeapArray<float> rope_table;
-    int rope_table_positions;
 
     // The last frames call: the heads' inputs.
     int frames;

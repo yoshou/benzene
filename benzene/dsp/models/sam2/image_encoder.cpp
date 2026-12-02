@@ -1032,7 +1032,6 @@ struct Workspace {
     runtime::HeapArray<_Float16> values;
     runtime::HeapArray<_Float16> hidden;    // stage 4's GELU rows [32 * 32][3072]
     runtime::HeapArray<_Float16> lateral3;  // the neck's level 3 [32 * 32][256]
-    runtime::HeapArray<Vector<_Float16>> gelu_table;
 };
 
 runtime::Status prepare_workspace(Workspace * w) {
@@ -1296,9 +1295,7 @@ runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoder
     if (status) status = allocate_features(features);
     schedule::Frame<activations::GeluTable> frame(session);
     if (status) status = frame.status();
-    if (status && !vector_math::place_gelu_table(w->gelu_table, frame.get<activations::GeluTable>())) {
-        status = std::unexpected(runtime::Error::kNoMemory);
-    }
+    if (status) vector_math::place_gelu_table(frame.get<activations::GeluTable>());
     timer.lap(encoder_stat::kWorkspaceMicroseconds);
     if (!status) return status;
 

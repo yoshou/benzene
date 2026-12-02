@@ -22,7 +22,7 @@ class Session {
     };
     using Owner = std::unique_ptr<Session, Closer>;
 
-    // Pins power to the maximum corners, acquires VTCM + HMX and builds the int8 scale table.
+    // Pins power to the maximum corners and acquires VTCM + HMX.
     static Result<Owner> open();
 
     uint32_t compute_resource() const { return compute_resource_; }

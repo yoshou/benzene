@@ -11,7 +11,6 @@
 #include <HAP_power.h>
 
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/int8_scale_table.h"
 
 namespace benzene::runtime {
 namespace {
@@ -118,8 +117,6 @@ Result<Session::Owner> Session::open() {
     if (!states) return std::unexpected(Error::kNoMemory);
     Owner created(new (memory.release()) Session());
     created->states_ = new (states.release()) States();
-
-    if (const Status built = build_int8_scales(*created); !built) return std::unexpected(built.error());
 
     if (const Status powered = pin_power_to_maximum(created.get()); !powered) {
         FARF(ERROR, "benzene: power setup failed 0x%x", aee_code(powered));

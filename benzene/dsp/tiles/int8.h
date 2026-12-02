@@ -8,10 +8,10 @@
 #include "dsp/hvx/quantization.h"
 #include "dsp/hvx/reductions.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/runtime/int8_scale_table.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/vector_math/functions.h"
 #include "dsp/vector_math/gelu_table.h"
+#include "dsp/vector_math/int8_scale_table.h"
 
 // uint8 activation tiles and int32 sums of HMX (the W8A8 GEMMs, the int8 convolutions). Activation tiles hold uint8
 // codes (64 rows x 32 depth positions: byte (r / 4) * 128 + k * 4 + r % 4): in the GEMMs int8 codes + 128 with a scale
@@ -115,12 +115,11 @@ inline schedule::Transfer deep_transfer(const uint8_t * stream, int block) {
 }
 
 // Quantization of 4 rows of fp16 values into one line of their activation tiles: per row its largest magnitude ->
-// the session's int8 scale (inverse = 127 / amax in fp16, scale = 1 / inverse), codes 128 + round(y * inverse).
-// Rows past `rows` (padding) get code 128 and scale 0.
+// its int8 scale (vector_math/int8_scale_table.h: inverse = 127 / amax in fp16, scale = 1 / inverse), codes
+// 128 + round(y * inverse). Rows past `rows` (padding) get code 128 and scale 0.
 template <int kK>
 [[gnu::always_inline]] inline void quantize_quad(const Vector<_Float16> * const (&quad)[4], int rows,
-                                                 const runtime::Int8Scale * scales, Vector<uint8_t> * line,
-                                                 float * row_scales) {
+                                                 Vector<uint8_t> * line, float * row_scales) {
     const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
     Vector<int16_t> maxima[4];
 #pragma clang loop unroll(full)
@@ -136,7 +135,8 @@ template <int kK>
     uint16_t inverse[4];
     const Vector<_Float16> * present[4];
     for (int r = 0; r < 4; r++) {
-        const runtime::Int8Scale scale = r < rows ? scales[bits[r]] : runtime::Int8Scale{0.0f, 0, 0};
+        const vector_math::Int8Scale scale =
+            r < rows ? vector_math::kInt8Scales[bits[r]] : vector_math::Int8Scale{0.0f, 0, 0};
         inverse[r] = scale.inverse_bits;
         row_scales[r] = scale.scale;
         present[r] = r < rows ? quad[r] : nullptr;
@@ -149,8 +149,7 @@ template <int kK>
 template <int kK>
 [[gnu::always_inline]] inline void normalize_and_quantize_quad(Vector<float> * const (&rows)[4], int count,
                                                                const Vector<float> * gamma, const Vector<float> * beta,
-                                                               float epsilon, const runtime::Int8Scale * scales,
-                                                               Vector<_Float16> * const (&out)[4],
+                                                               float epsilon, Vector<_Float16> * const (&out)[4],
                                                                Vector<uint8_t> * line, float * row_scales) {
     constexpr int kVectors = kK / 32;
     constexpr float kInverseCount = 1.0f / static_cast<float>(kK);
@@ -209,7 +208,8 @@ template <int kK>
     uint16_t inverse[4];
     const Vector<_Float16> * present[4];
     for (int r = 0; r < 4; r++) {
-        const runtime::Int8Scale s = r < count ? scales[bits[r]] : runtime::Int8Scale{0.0f, 0, 0};
+        const vector_math::Int8Scale s =
+            r < count ? vector_math::kInt8Scales[bits[r]] : vector_math::Int8Scale{0.0f, 0, 0};
         inverse[r] = s.inverse_bits;
         row_scales[r] = s.scale;
         present[r] = r < count ? out[r] : nullptr;

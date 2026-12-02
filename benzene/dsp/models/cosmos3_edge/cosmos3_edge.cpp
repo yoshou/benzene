@@ -24,7 +24,6 @@
 #include "dsp/primitives/gemm_w8a8.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/int8_scale_table.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
@@ -35,6 +34,7 @@
 #include "dsp/tiles/int8.h"
 #include "dsp/vector_math/functions.h"
 #include "dsp/vector_math/gelu_table.h"
+#include "dsp/vector_math/int8_scale_table.h"
 #include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
@@ -121,7 +121,6 @@ struct NormArguments {
     const int * rows;
     int count;
     Norm norm;
-    const runtime::Int8Scale * scales;
     int first_block;  // the chunk's
     float * row_scales;
 };
@@ -174,7 +173,7 @@ struct NormTiles {
             }
             if (pushed[quad] > 0) a.norm.template apply<kK>(inputs, outputs);
             float scales[4];
-            int8::quantize_quad<kK>(quad_rows, pushed[quad], a.scales, tiles + quad, scales);
+            int8::quantize_quad<kK>(quad_rows, pushed[quad], tiles + quad, scales);
             for (int r = 0; r < 4; r++) a.row_scales[first + r] = scales[r];
         }
     }
@@ -198,8 +197,7 @@ runtime::Status normalize_and_multiply(Parent & parent, const float * x, const i
     frame.template start<gemm_w8a8::RunStream<L>>(gemm, kernels::gemm_w8a8::stream_segments<L>(row_blocks));
     for (int chunk = 0, first = 0; first < row_blocks; chunk++, first += L::kChunkBlocks) {
         const int blocks = row_blocks - first < L::kChunkBlocks ? row_blocks - first : L::kChunkBlocks;
-        const NormArguments<L::kK, Norm> a{x,     rows,      count, norm, runtime::int8_scales(frame.session()),
-                                           first, row_scales};
+        const NormArguments<L::kK, Norm> a{x, rows, count, norm, first, row_scales};
         runtime::Status status = NormSchedule<L::kK, Norm, gemm_w8a8::ChunkTiles<L>>::run(frame, a, blocks);
         if (!status) return status;
         timer.lap(norm_stat);
@@ -230,8 +228,8 @@ constexpr int kHandoverRanges = 8;  // a row block's column blocks in ranges, on
 constexpr int kHandoverPieceBlocks = 8;
 constexpr size_t kHandoverPieceBytes = static_cast<size_t>(kHandoverPieceBlocks) * 32 * 64 * sizeof(_Float16);
 
-void handover_tiles(const Handover & h, const runtime::Int8Scale * scales, int rows, int row_block, int first, int end,
-                    uint8_t * tiles, float * row_scales, runtime::DmaRing & lane_ring, uint8_t * slots) {
+void handover_tiles(const Handover & h, int rows, int row_block, int first, int end, uint8_t * tiles,
+                    float * row_scales, runtime::DmaRing & lane_ring, uint8_t * slots) {
     Vector<int16_t> maximum = Vector<int16_t>::zero();
     for (int g = 0; g < h.groups; g++) {
         maximum = max(maximum, hvx::load(reinterpret_cast<const int16_t *>(h.maxima) + static_cast<size_t>(g) * h.rows +
@@ -242,7 +240,8 @@ void handover_tiles(const Handover & h, const runtime::Int8Scale * scales, int r
     uint32_t inverse[64];
     for (int r = 0; r < 64; r++) {
         const bool valid = 64 * row_block + r < rows;
-        const runtime::Int8Scale scale = valid ? scales[bits[r]] : runtime::Int8Scale{0.0f, 0, 0};
+        const vector_math::Int8Scale scale =
+            valid ? vector_math::kInt8Scales[bits[r]] : vector_math::Int8Scale{0.0f, 0, 0};
         inverse[r] = scale.inverse_bits;
         if (row_scales != nullptr) row_scales[64 * row_block + r] = scale.scale;
     }
@@ -280,7 +279,6 @@ void handover_tiles(const Handover & h, const runtime::Int8Scale * scales, int r
 
 struct HandoverArguments {
     const Handover * handover;
-    const runtime::Int8Scale * scales;
     int first_row_block;
     int rows;            // valid rows of the handover
     float * row_scales;  // of the handover's rows
@@ -299,7 +297,7 @@ struct HandoverTiles {
         const int block = unit.index / kHandoverRanges;
         const int range = unit.index % kHandoverRanges;
         handover_tiles(
-            h, a.scales, a.rows, a.first_row_block + block, range * h.blocks / kHandoverRanges,
+            h, a.rows, a.first_row_block + block, range * h.blocks / kHandoverRanges,
             (range + 1) * h.blocks / kHandoverRanges,
             reinterpret_cast<uint8_t *>(chunk_tiles.data) + static_cast<size_t>(block) * h.blocks * int8::kBytes,
             range == 0 ? a.row_scales : nullptr, *lane_ring.data, slots.data);
@@ -316,7 +314,7 @@ using HandoverSchedule =
 template <class L, class F>
 runtime::Status load_handover(F & frame, const Handover & h, int rows, int first_row_block, int row_blocks,
                               float * row_scales) {
-    const HandoverArguments a{&h, runtime::int8_scales(frame.session()), first_row_block, rows, row_scales};
+    const HandoverArguments a{&h, first_row_block, rows, row_scales};
     return HandoverSchedule<gemm_w8a8::ChunkTiles<L>>::run(frame, a, row_blocks * kHandoverRanges);
 }
 
@@ -1159,12 +1157,10 @@ struct DecodeLayer {
 
     runtime::Status linear(runtime::Session & session, int stream_part, int scales_part, int part_4bit,
                            const gemv::Row & x, const gemv::Output & y, int k, int n) const {
-        const runtime::Int8Scale * scales = runtime::int8_scales(session);
         if (blob_4bit != nullptr) {
-            return gemv::run(session, scales, gemv::Format::kQ4, k, n, blob_4bit + offsets_4bit[part_4bit], nullptr, x,
-                             y);
+            return gemv::run(session, gemv::Format::kQ4, k, n, blob_4bit + offsets_4bit[part_4bit], nullptr, x, y);
         }
-        return gemv::run(session, scales, gemv::Format::kInt8, k, n, weights.part<uint8_t>(stream_part),
+        return gemv::run(session, gemv::Format::kInt8, k, n, weights.part<uint8_t>(stream_part),
                          weights.part<float>(scales_part), x, y);
     }
 };
@@ -1262,13 +1258,12 @@ runtime::Status decode(runtime::Session & session, LanguageModelState & state, c
 
     const gemv::Row row = normalized(x, head_gamma);
     const gemv::Output out{state.logits.get(), gemv::Epilogue::kStore, nullptr};
-    const runtime::Int8Scale * scales = runtime::int8_scales(session);
     if (references_4bit != nullptr) {
         const int32_t * lm_head = references_4bit + layers_4bit * kLlmLayer4BitReferences;
-        status = gemv::run(session, scales, gemv::Format::kQ4, kLlmHidden, columns,
-                           session.model_base(lm_head[0]) + lm_head[1], nullptr, row, out);
+        status = gemv::run(session, gemv::Format::kQ4, kLlmHidden, columns, session.model_base(lm_head[0]) + lm_head[1],
+                           nullptr, row, out);
     } else {
-        status = gemv::run(session, scales, gemv::Format::kInt8, kLlmHidden, columns,
+        status = gemv::run(session, gemv::Format::kInt8, kLlmHidden, columns,
                            session.model_base(head[head_reference::kLmHeadSlot]) + head[head_reference::kLmHeadOffset],
                            reinterpret_cast<const float *>(session.model_base(head[head_reference::kScalesSlot]) +
                                                            head[head_reference::kScalesOffset]),
@@ -1295,8 +1290,6 @@ struct VisionWorkspace {
     runtime::HeapArray<float> x;           // the batch's [patches][1152]
     runtime::HeapArray<float> row_scales;
     runtime::HeapArray<float> hidden_scales;
-    runtime::HeapArray<Vector<_Float16>> gelu_tanh;
-    runtime::HeapArray<Vector<_Float16>> gelu_erf;
     // in `shared`: a layer's attention (the batch's output rows, the group's tiles), then its MLP (the batch's hidden
     // tiles, vision_transformer::mlp), then the tail
     runtime::HeapArray<uint8_t> shared;
@@ -1634,8 +1627,8 @@ runtime::Status run_vision_rows(runtime::Session & session, const LayerWeights &
         layer.part<float>(vision_part::kFc2Bias),
         layer.part<float>(vision_part::kFc2InverseScale)};
     status = vision_transformer::mlp<kVisionHidden, kVisionMlpHidden>(
-        session, {w->x.get(), patches, w->row_scales.get(), w->hidden_tiles, w->hidden_scales.get(), &w->gelu_tanh},
-        mlp, 1e-6f, vector_math::GeluForm::kTanh, statistics);
+        session, {w->x.get(), patches, w->row_scales.get(), w->hidden_tiles, w->hidden_scales.get()}, mlp, 1e-6f,
+        vector_math::GeluForm::kTanh, statistics);
     if (!status) return status;
     statistics[vision_stat::kLayersMicroseconds] += timer.elapsed();
     return {};
@@ -1677,13 +1670,10 @@ runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights &
     const int tokens = patches / 4;
     const Handover handover{w->projector, w->projector_maxima, kProjectorHidden / 32,
                             kProjectorHidden / (32 * TailFc1::kGroup), kGroupPatches / 4};
-    {  // fc1 in a frame of the GELU table (built once into w->gelu_erf)
+    {  // fc1 in a frame of the GELU table
         schedule::Frame<activations::GeluTable> table(session);
         if (const runtime::Status placed = table.status(); !placed) return placed;
-        if (!vector_math::place_gelu_table(w->gelu_erf, table.get<activations::GeluTable>(),
-                                           vector_math::GeluForm::kErf)) {
-            return std::unexpected(runtime::Error::kNoMemory);
-        }
+        vector_math::place_gelu_table(table.get<activations::GeluTable>(), vector_math::GeluForm::kErf);
         GemmArguments fc1{};
         fc1.row_scales = w->row_scales.get();
         fc1.rows = tokens;

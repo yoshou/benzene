@@ -8,11 +8,11 @@
 #include "dsp/hvx/lane_movement.h"
 #include "dsp/hvx/reductions.h"
 #include "dsp/hvx/vector.h"
-#include "dsp/runtime/int8_scale_table.h"
 #include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tiles/int8.h"
 #include "dsp/vector_math/functions.h"
+#include "dsp/vector_math/int8_scale_table.h"
 #include "dsp/vector_math/layer_norm.h"
 
 // One row against a weight stream on HVX (the decode's linear layers): the row (Row: f32 values, their RMSNorm or fp16
@@ -79,7 +79,6 @@ struct Arguments {
     int n;
     const uint8_t * stream;
     const float * column_scales;  // int8
-    const runtime::Int8Scale * scales;
     Row row;
     Codes * codes;
     int blocks_per_unit;
@@ -127,7 +126,6 @@ struct Multiply {
     // The row (k values, a multiple of 128) in fp16, quantized as the GEMMs' activations (the largest magnitude's int8
     // scale, codes round(h inverse)) into the codes.
     static void quantize_row(const Arguments & a) {
-        const runtime::Int8Scale * scales = a.scales;
         const Row & row = a.row;
         const int k = a.k;
         const Format format = a.format;
@@ -156,7 +154,7 @@ struct Multiply {
                 maximum = max(maximum, hvx::reinterpret<int16_t>(h[v]) & magnitude);
             }
         }
-        const runtime::Int8Scale scale = scales[hvx::max_f16_magnitude_bits(maximum)];
+        const vector_math::Int8Scale scale = vector_math::kInt8Scales[hvx::max_f16_magnitude_bits(maximum)];
         const Vector<_Float16> inverse = Vector<_Float16>::splat_bits(scale.inverse_bits);
         Vector<int32_t> totals = Vector<int32_t>::zero();
         for (int v = 0; v < k / 128; v++) {

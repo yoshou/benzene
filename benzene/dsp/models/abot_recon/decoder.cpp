@@ -8,6 +8,7 @@
 //                 RoPE at the frames' stream indices (the cached keys keep theirs)
 // each attention output times its elementwise gate sigmoid(gate_proj(norm1's output)), which the qkv GEMM writes as
 // its fourth group.
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/vector_math/constexpr_math.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::abot_recon {
@@ -47,7 +49,7 @@ struct PairAxis {
     int dimensions;
 };
 
-PairAxis pair_axis(int pair) {
+constexpr PairAxis pair_axis(int pair) {
     if (pair < 10) return {0, pair, 20};
     if (pair < 21) return {1, pair - 10, 22};
     return {2, pair - 21, 22};
@@ -73,9 +75,40 @@ void fill_rope_entry(float * entry, int axis, double position) {
     }
 }
 
-float * rope_entry(State & state, int axis, int position) {
-    return state.rope_table.get() + (static_cast<size_t>(axis) * state.rope_table_positions + position) * 128;
+// The row and column axes' entries (fill_rope_entry's) for positions 0 .. kRopePositions - 1 (patch rows and columns
+// <= 126), computed at compile time.
+constexpr int kRopePositions = kRegisterTokens + 126;
+using RopeTable = std::array<float, kRopePositions * 128>;
+
+consteval RopeTable rope_table(int axis) {
+    namespace math = vector_math::constexpr_math;
+    RopeTable table{};
+    for (int half = 0; half < 2; half++) {
+        for (int lane = 0; lane < 16; lane++) {
+            const PairAxis pair = pair_axis(16 * half + lane);
+            const double divisor = pair.axis == axis ? math::pow(10000.0, 2.0 * pair.index / pair.dimensions) : 0.0;
+            for (int position = 0; position < kRopePositions; position++) {
+                float * cosines = table.data() + static_cast<size_t>(position) * 128 + 64 * half;
+                float * sines = cosines + 32;
+                float c = 1.0f;  // cos 0 and sin 0: the other axes' lanes
+                float s = 0.0f;
+                if (pair.axis == axis) {
+                    const math::SineCosine rotation = math::sine_cosine(position / divisor);
+                    c = static_cast<float>(rotation.cosine);
+                    s = static_cast<float>(rotation.sine);
+                }
+                cosines[lane] = c;
+                cosines[lane + 16] = c;
+                sines[lane] = -s;
+                sines[lane + 16] = s;
+            }
+        }
+    }
+    return table;
 }
+
+alignas(128) constexpr RopeTable kRowRopeTable = rope_table(1);
+alignas(128) constexpr RopeTable kColumnRopeTable = rope_table(2);
 
 // The KV cache's first key row of stream frame n.
 int cache_row(const State & state, int n) {
@@ -145,9 +178,10 @@ runtime::Status run_block(runtime::Session & session, State & state, const Layer
     const int layout_rows = w.frame_layout_rows;
     runtime::StageTimer timer(statistics);
     const vision_transformer::Rope rope =
-        form.global ? vision_transformer::Rope{kRopeAxes, state.rope_positions.get(), state.rope_table.get(),
-                                               state.rope_table_positions}
-                    : vision_transformer::Rope{2, w.frame_positions.get(), w.rope_table.get(), w.rope_positions};
+        form.global ? vision_transformer::Rope{kRopeAxes,
+                                               state.rope_positions.get(),
+                                               {state.time_rope, kRowRopeTable.data(), kColumnRopeTable.data()}}
+                    : vision_transformer::Rope{2, w.frame_positions.get(), {vision_transformer::kRopeTable.data()}};
     runtime::Status status = vision_transformer::qkv(session, layer, &w, w.frame_rows.get(), layout_rows,
                                                      form.qk_norm ? layer.part<float>(vt_part::kQkNorm) : nullptr, rope,
                                                      1e-6f, form.gated ? state.gates.get() : nullptr);
@@ -226,12 +260,9 @@ runtime::Status begin_stream(runtime::Session & session, const StreamArguments &
                                               kDinov2Special);
     if (!status) return status;
 
-    const int longest = a.patch_rows > a.patch_columns ? a.patch_rows : a.patch_columns;
-    state->rope_table_positions = kRegisterTokens + longest;
     const size_t tokens = static_cast<size_t>(state->tokens);
     const size_t point_columns = (protocol::abot_recon::kPointChannels * 196 + 31) / 32 * 32;
-    if (!runtime::allocate(state->rope_table, static_cast<size_t>(kRopeAxes) * state->rope_table_positions * 128) ||
-        !runtime::allocate(state->rope_positions, static_cast<size_t>(rows) * kRopeAxes) ||
+    if (!runtime::allocate(state->rope_positions, static_cast<size_t>(rows) * kRopeAxes) ||
         !runtime::allocate(state->gates, static_cast<size_t>(rows) * kHidden) ||
         !runtime::allocate(state->output, tokens * kOutputWidth) ||
         !runtime::allocate(state->head_rows, tokens * kHidden) ||
@@ -240,9 +271,6 @@ runtime::Status begin_stream(runtime::Session & session, const StreamArguments &
         !runtime::allocate(state->camera_tokens, tokens * kCameraWidth) ||
         !runtime::allocate(state->camera.previous_tokens, static_cast<size_t>(state->patches) * kCameraWidth)) {
         return std::unexpected(runtime::Error::kNoMemory);
-    }
-    for (int axis = 0; axis < kRopeAxes; axis++) {
-        for (int p = 0; p < state->rope_table_positions; p++) fill_rope_entry(rope_entry(*state, axis, p), axis, p);
     }
     for (int row = 0; row < rows; row++) {
         int16_t * position = state->rope_positions.get() + static_cast<size_t>(row) * kRopeAxes;
@@ -284,7 +312,7 @@ runtime::Status run_frame(runtime::Session & session, const FrameArguments & a) 
         state->cache_values[layer] = state->cache_keys[layer] + cache_bytes / 2;
     }
     state->output_ready = false;
-    fill_rope_entry(rope_entry(*state, 0, 0), 0, state->frames_seen);
+    fill_rope_entry(state->time_rope, 0, state->frames_seen);
 
     {
         runtime::StageTimer dinov2_timer(a.statistics);

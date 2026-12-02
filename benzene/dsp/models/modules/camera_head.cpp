@@ -11,7 +11,6 @@
 #include "dsp/primitives/attention.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/int8_scale_table.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
@@ -47,11 +46,6 @@ constexpr int kMaximumBlocks = kMaximumTokens / 32;  // the query / key blocks o
 constexpr size_t kGatherVectors = 8;                 // per thread, VTCM
 struct GatherVectors : schedule::Region<Vector<_Float16>, kGatherVectors * runtime::kHvxThreads> {};
 
-// The GELU table's copy, built once per session.
-struct GeluState {
-    runtime::HeapArray<Vector<_Float16>> table;
-};
-
 // An attention unit: a head's queries [first, first + count) of a group against the group's first `keys` tokens.
 struct AttentionUnit {
     int16_t head;
@@ -67,7 +61,6 @@ struct Workspace {
     int group_tokens;
     int key_blocks;  // per group
     bool first_window_mask;
-    const runtime::Int8Scale * int8_scales;
     const _Float16 * gelu_table;        // VTCM
     Vector<_Float16> * gather_vectors;  // VTCM, kGatherVectors per thread
     runtime::HeapArray<float> normalized_tokens;
@@ -144,7 +137,7 @@ void quantize_scratch(Workspace * w, int quad, int rows, Vector<_Float16> * scra
     for (int r = 0; r < 4; r++) quad_rows[r] = scratch + r * (kK / 64);
     float scales[4];
     int8::quantize_quad<kK>(
-        quad_rows, rows, w->int8_scales,
+        quad_rows, rows,
         hvx::vectors(w->tiles.get() + static_cast<size_t>(quad / 16) * (kK / 32) * int8::kBytes) + quad % 16, scales);
     for (int r = 0; r < 4; r++) w->row_scales[4 * quad + r] = scales[r];
 }
@@ -586,16 +579,11 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
     w.group_tokens = a.group_tokens;
     w.key_blocks = (a.group_tokens + 31) / 32;
     w.first_window_mask = a.first_window_mask;
-    w.int8_scales = runtime::int8_scales(session);
 
     // the GELU table and the threads' gather vectors in a frame, the pipelines below
     schedule::Frame<activations::GeluTable, GatherVectors> frame(session);
-    GeluState * gelu_state = session.state<GeluState>();
-    if (gelu_state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     if (const runtime::Status placed = frame.status(); !placed) return placed;
-    if (!vector_math::place_gelu_table(gelu_state->table, frame.get<activations::GeluTable>())) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
+    vector_math::place_gelu_table(frame.get<activations::GeluTable>());
     w.gelu_table = frame.get<activations::GeluTable>();
     w.gather_vectors = frame.get<GatherVectors>();
 

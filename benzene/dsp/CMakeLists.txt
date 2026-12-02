@@ -13,11 +13,12 @@ include_directories(
 # (no source file directly in this directory: the SDK's cmake helpers treat top-level C++ files as a request to
 # package libc++ with the skel)
 set(RUNTIME_SOURCES
-    runtime/int8_scale_table.cpp
     runtime/session.cpp
     runtime/thread_pool.cpp)
 set(VECTOR_MATH_SOURCES
-    vector_math/bilinear.cpp)
+    vector_math/bilinear.cpp
+    vector_math/gelu_table.cpp
+    vector_math/int8_scale_table.cpp)
 set(KERNEL_SOURCES
     kernels/int8_maps.cpp)
 set(MODEL_SOURCES

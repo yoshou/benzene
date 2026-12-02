@@ -475,7 +475,7 @@ runtime::Status run_match(runtime::Session & session, const MatchArguments & a) 
         timer.lap(match_stat::kProjectorMicroseconds);
     }
 
-    const vision_transformer::Rope rope{2, state->positions.get(), a.rope_table, 1 + patch_rows + patch_columns};
+    const vision_transformer::Rope rope{2, state->positions.get(), {a.rope_table}};
     for (int block = 0; block < rv::kMatcherBlocks; block++) {
         const bool within = block % 2 == 1;  // within each image, with RoPE; even blocks over both images
         runtime::StageTimer timer(a.statistics);

@@ -51,15 +51,14 @@ constexpr int kGrid2 = kImageSize / 4;
 constexpr int kGrid3 = kImageSize / 8;
 
 struct Workspace {
-    runtime::HeapArray<float> rows;      // the upsampling's horizontal pass [256][1024]
-    runtime::HeapArray<float> mask;      // the mask for the memory [1024][1024]
-    runtime::HeapArray<float> planes1;   // [4][512][512]
-    runtime::HeapArray<float> planes2;   // [16][256][256]
-    runtime::HeapArray<_Float16> rows3;  // [128 * 128][64]
-    runtime::HeapArray<_Float16> a;      // [kTokens][256]
-    runtime::HeapArray<_Float16> b;      // [kTokens][256]
-    runtime::HeapArray<float> x;         // the fuser's residual stream [kTokens][256]
-    runtime::HeapArray<Vector<_Float16>> gelu_table;
+    runtime::HeapArray<float> rows;                          // the upsampling's horizontal pass [256][1024]
+    runtime::HeapArray<float> mask;                          // the mask for the memory [1024][1024]
+    runtime::HeapArray<float> planes1;                       // [4][512][512]
+    runtime::HeapArray<float> planes2;                       // [16][256][256]
+    runtime::HeapArray<_Float16> rows3;                      // [128 * 128][64]
+    runtime::HeapArray<_Float16> a;                          // [kTokens][256]
+    runtime::HeapArray<_Float16> b;                          // [kTokens][256]
+    runtime::HeapArray<float> x;                             // the fuser's residual stream [kTokens][256]
     runtime::HeapArray<Vector<_Float16>> depthwise16;        // [49][4]
     runtime::HeapArray<Vector<float>> depthwise_parameters;  // biases, gamma, beta
 };
@@ -605,9 +604,7 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     if (status) {  // the fuser's blocks in a frame of the GELU table
         schedule::Frame<activations::GeluTable> fuser(session);
         status = fuser.status();
-        if (status && !vector_math::place_gelu_table(w->gelu_table, fuser.get<activations::GeluTable>())) {
-            status = std::unexpected(runtime::Error::kNoMemory);
-        }
+        if (status) vector_math::place_gelu_table(fuser.get<activations::GeluTable>());
         for (int block = 0; status && block < 2; block++) {
             const int first_part = block == 0 ? encoder_part::kFuser1Depthwise : encoder_part::kFuser2Depthwise;
             e.input = block_rows[block];

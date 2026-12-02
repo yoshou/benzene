@@ -1,6 +1,6 @@
 #include "dsp/models/modules/vision_transformer.h"
 
-#include <cmath>
+#include <array>
 
 #include "dsp/hvx/lane_movement.h"
 #include "dsp/hvx/prefetch.h"
@@ -11,15 +11,16 @@
 #include "dsp/primitives/attention.h"
 #include "dsp/primitives/gemm_w8a8.h"
 #include "dsp/primitives/gemm_fp16.h"
-#include "dsp/runtime/int8_scale_table.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tiles/fp16.h"
 #include "dsp/tiles/int8.h"
+#include "dsp/vector_math/constexpr_math.h"
 #include "dsp/vector_math/functions.h"
 #include "dsp/vector_math/gelu_table.h"
+#include "dsp/vector_math/int8_scale_table.h"
 #include "dsp/vector_math/layer_norm.h"
 #include "benzene/protocol.h"
 
@@ -40,8 +41,6 @@ using hvx::VectorPair;
 using protocol::vision_transformer::BlockKind;
 using Words = fp16::Words;
 
-constexpr int kRopeTablePositions = 128;
-constexpr int kRopeTableValues = 64;
 constexpr int kHeadTiles = kHeadDimensions / 32;
 constexpr int kKeyPass = 2048;  // keys per attention pass
 constexpr int kPassBlocks = kKeyPass / 32;
@@ -71,7 +70,6 @@ inline void staged_norm_tiles(const typename L::Arguments & a, int unit, int fir
     const Vector<float> * gamma = hvx::vectors(L::gamma(a));
     const Vector<float> * beta = hvx::vectors(L::beta(a));
     const float * x = L::x(a);
-    const runtime::Int8Scale * scales = L::int8_scales(a);
     float * row_scales = L::row_scales(a);
     schedule::Lane lane(lane_ring, slots, kQuadBytes<L>, runtime::DmaBypass::kDestination);
     runtime::DmaRing & ring = lane.ring();
@@ -103,10 +101,10 @@ inline void staged_norm_tiles(const typename L::Arguments & a, int unit, int fir
         }
         float quad_scales[4];
         if (rows > 0) {
-            int8::normalize_and_quantize_quad<L::kHidden>(inputs, rows, gamma, beta, L::epsilon(a), scales, outputs,
+            int8::normalize_and_quantize_quad<L::kHidden>(inputs, rows, gamma, beta, L::epsilon(a), outputs,
                                                           tiles + quad, quad_scales);
         } else {
-            int8::quantize_quad<L::kHidden>(quad_rows, 0, scales, tiles + quad, quad_scales);
+            int8::quantize_quad<L::kHidden>(quad_rows, 0, tiles + quad, quad_scales);
         }
         for (int r = 0; r < 4; r++) row_scales[64 * unit + 4 * quad + r] = quad_scales[r];
     }
@@ -118,7 +116,6 @@ inline void norm_tiles(const typename L::Arguments & a, int unit, int first_quad
     const Vector<float> * gamma = hvx::vectors(L::gamma(a));
     const Vector<float> * beta = hvx::vectors(L::beta(a));
     const float * x = L::x(a);
-    const runtime::Int8Scale * scales = L::int8_scales(a);
     float * row_scales = L::row_scales(a);
     for (int quad = first_quad; quad < end_quad; quad++) {
         const int first = 64 * unit + 4 * quad;
@@ -138,7 +135,7 @@ inline void norm_tiles(const typename L::Arguments & a, int unit, int first_quad
         }
         if (rows > 0) vector_math::layer_norm_quad<L::kHidden / 32>(inputs, gamma, beta, L::epsilon(a), outputs);
         float quad_scales[4];
-        int8::quantize_quad<L::kHidden>(quad_rows, rows, scales, tiles + quad, quad_scales);
+        int8::quantize_quad<L::kHidden>(quad_rows, rows, tiles + quad, quad_scales);
         for (int r = 0; r < 4; r++) row_scales[first + r] = quad_scales[r];
     }
 }
@@ -167,7 +164,6 @@ struct QkvArguments {
     const float * gamma;
     const float * beta;
     float epsilon;
-    const runtime::Int8Scale * int8_scales;
     float * row_scales;  // [layout rows]
     const uint8_t * stream;
     const float * column_scales;
@@ -196,7 +192,6 @@ struct QkvLayout {
     static const float * beta(const Arguments & a) { return a.beta; }
     static float epsilon(const Arguments & a) { return a.epsilon; }
     static const float * x(const Arguments & a) { return a.x; }
-    static const runtime::Int8Scale * int8_scales(const Arguments & a) { return a.int8_scales; }
     static float * row_scales(const Arguments & a) { return a.row_scales; }
     static int token(const Arguments & a, int row) { return row < a.layout_rows ? a.rows[row] : -1; }
 };
@@ -252,15 +247,13 @@ struct QkvLayout {
 [[gnu::always_inline]] inline void rope_lanes(const Rope & rope, int row, int t, Vector<float> & cosines,
                                               Vector<float> & sines) {
     if (rope.axes == 2) {
-        const float * angles = rope.table + static_cast<size_t>(rope.positions[2 * row + t]) * kRopeTableValues;
+        const float * angles = rope.tables[0] + static_cast<size_t>(rope.positions[2 * row + t]) * kRopeTableValues;
         cosines = hvx::load(angles);
         sines = hvx::load(angles + 32);
         return;
     }
     for (int axis = 0; axis < 3; axis++) {
-        const float * angles =
-            rope.table +
-            ((static_cast<size_t>(axis) * rope.table_positions + rope.positions[3 * row + axis]) * 2 + t) * 64;
+        const float * angles = rope.tables[axis] + (static_cast<size_t>(rope.positions[3 * row + axis]) * 2 + t) * 64;
         cosines = axis == 0 ? hvx::load(angles) : cosines * hvx::load(angles);
         sines = axis == 0 ? hvx::load(angles + 32) : sines + hvx::load(angles + 32);
     }
@@ -564,7 +557,6 @@ struct ProjectionArguments {
     const int * layout_rows;  // token -> layout row; nullptr: the token
     int tokens;
     const float * inverse_scale;
-    const runtime::Int8Scale * int8_scales;
     float * row_scales;  // [tokens]
     const uint8_t * stream;
     const float * column_scales;
@@ -626,7 +618,7 @@ struct ScaledTiles {
                 rows = r + 1;
             }
             float quad_scales[4];
-            int8::quantize_quad<kK>(quad_rows, rows, a.int8_scales, tiles.data + quad, quad_scales);
+            int8::quantize_quad<kK>(quad_rows, rows, tiles.data + quad, quad_scales);
             for (int r = 0; r < 4; r++) {
                 if (first + r < a.tokens) a.row_scales[first + r] = quad_scales[r];
             }
@@ -653,7 +645,6 @@ struct Fc1Arguments {
     const float * gamma;
     const float * beta;
     float epsilon;
-    const runtime::Int8Scale * int8_scales;
     float * row_scales;  // [chunk tokens]
     const uint8_t * stream;
     const float * column_scales;
@@ -679,7 +670,6 @@ struct Fc1Layout {
     static const float * beta(const Arguments & a) { return a.beta; }
     static float epsilon(const Arguments & a) { return a.epsilon; }
     static const float * x(const Arguments & a) { return a.x; }
-    static const runtime::Int8Scale * int8_scales(const Arguments & a) { return a.int8_scales; }
     static float * row_scales(const Arguments & a) { return a.row_scales; }
     static int token(const Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
 };
@@ -746,8 +736,8 @@ struct Fc1Hidden {
             uint32_t inverse_bits[4];
             for (int r = 0; r < 4; r++) {
                 const int row = 64 * unit_index + 4 * quad + r;
-                const runtime::Int8Scale scale =
-                    row < a.tokens ? a.int8_scales[bits[r]] : runtime::Int8Scale{0.0f, 0, 0};
+                const vector_math::Int8Scale scale =
+                    row < a.tokens ? vector_math::kInt8Scales[bits[r]] : vector_math::Int8Scale{0.0f, 0, 0};
                 a.hidden_scales[row] = scale.scale;
                 inverse_bits[r] = scale.inverse_bits;
             }
@@ -845,7 +835,6 @@ struct NormArguments {
     const float * gamma;
     const float * beta;
     float epsilon;
-    const runtime::Int8Scale * int8_scales;
     float * row_scales;
     uint8_t * tiles;
 };
@@ -857,7 +846,6 @@ struct NormLayout {
     static const float * beta(const Arguments & a) { return a.beta; }
     static float epsilon(const Arguments & a) { return a.epsilon; }
     static const float * x(const Arguments & a) { return a.x; }
-    static const runtime::Int8Scale * int8_scales(const Arguments & a) { return a.int8_scales; }
     static float * row_scales(const Arguments & a) { return a.row_scales; }
     static int token(const Arguments & a, int row) {
         if (row >= a.layout_rows) return -1;
@@ -1006,21 +994,35 @@ void set_rope_position(runtime::HeapArray<int16_t> & positions, int row, int tok
     positions[2 * row + 1] = static_cast<int16_t>(patch < 0 ? 0 : patch % patch_columns + 1);
 }
 
+consteval std::array<float, kRopeTablePositions * kRopeTableValues> rope_table() {
+    namespace math = vector_math::constexpr_math;
+    std::array<float, kRopeTablePositions * kRopeTableValues> table{};
+    for (int i = 0; i < 16; i++) {
+        const float frequency = 1.0f / static_cast<float>(math::pow(100.0, static_cast<float>(2 * i) / 32.0f));
+        for (int position = 0; position < kRopeTablePositions; position++) {
+            const float angle = static_cast<float>(position) * frequency;
+            const math::SineCosine rotation = math::sine_cosine(angle);
+            float * cosines = table.data() + static_cast<size_t>(position) * kRopeTableValues;
+            float * sines = cosines + 32;
+            cosines[i] = static_cast<float>(rotation.cosine);
+            cosines[i + 16] = cosines[i];
+            sines[i] = -static_cast<float>(rotation.sine);
+            sines[i + 16] = static_cast<float>(rotation.sine);
+        }
+    }
+    return table;
+}
+
 }  // namespace
+
+alignas(128) constexpr std::array<float, kRopeTablePositions * kRopeTableValues> kRopeTable = rope_table();
 
 runtime::Status normalize(runtime::Session & session, Workspace * w, const float * gamma, const float * beta,
                           float epsilon, const int * rows, int layout_rows) {
     if (w->width != kHidden) return std::unexpected(runtime::Error::kBadParameter);
-    const NormArguments a{w->x.get(),
-                          rows,
-                          w->tokens,
-                          layout_rows,
-                          gamma,
-                          beta,
-                          epsilon,
-                          runtime::int8_scales(session),
-                          w->input_row_scales.get(),
-                          w->input_tiles.get()};
+    const NormArguments a{
+        w->x.get(),          rows, w->tokens, layout_rows, gamma, beta, epsilon, w->input_row_scales.get(),
+        w->input_tiles.get()};
     return NormSchedule::run(session, a, row_units(layout_rows));
 }
 
@@ -1051,12 +1053,11 @@ runtime::Status allocate_workspace(Workspace * w, int tokens, int rows, int widt
     w->token_frame_rows = runtime::allocate_array<int>(tokens);
     w->frame_positions = runtime::allocate_array<int16_t>(static_cast<size_t>(rows) * 2);
     w->global_positions = runtime::allocate_array<int16_t>(static_cast<size_t>(rows) * 2);
-    w->rope_table = runtime::allocate_array<float>(static_cast<size_t>(kRopeTablePositions) * kRopeTableValues);
 
     const bool allocated = w->x && w->input_tiles && w->input_row_scales && w->query_tiles && w->key_tiles &&
                            w->value_tiles && w->attention_state && w->attention_output && w->row_scales &&
                            w->hidden_tiles && w->hidden_scales && w->frame_rows && w->global_rows &&
-                           w->token_frame_rows && w->frame_positions && w->global_positions && w->rope_table;
+                           w->token_frame_rows && w->frame_positions && w->global_positions;
     if (!allocated) {
         *w = Workspace{};
         return std::unexpected(runtime::Error::kNoMemory);
@@ -1107,20 +1108,6 @@ runtime::Status set_geometry(Workspace * w, int frames, int tokens_per_frame, in
         const int token = row < w->tokens ? row % tokens_per_frame : 0;
         set_rope_position(w->global_positions, row, token, special_tokens, patch_columns);
     }
-
-    w->rope_positions = (patch_rows > patch_columns ? patch_rows : patch_columns) + 1;
-    for (int position = 0; position < w->rope_positions; position++) {
-        float * cosines = w->rope_table.get() + static_cast<size_t>(position) * kRopeTableValues;
-        float * sines = cosines + 32;
-        for (int i = 0; i < 16; i++) {
-            const float frequency = 1.0f / powf(100.0f, static_cast<float>(2 * i) / 32.0f);
-            const float angle = static_cast<float>(position) * frequency;
-            cosines[i] = cosf(angle);
-            cosines[i + 16] = cosines[i];
-            sines[i] = -sinf(angle);
-            sines[i + 16] = sinf(angle);
-        }
-    }
     return {};
 }
 
@@ -1133,7 +1120,6 @@ runtime::Status qkv(runtime::Session & session, const LayerWeights & layer, Work
     a.gamma = layer.part<float>(block_part::kNorm1Gamma);
     a.beta = layer.part<float>(block_part::kNorm1Beta);
     a.epsilon = epsilon;
-    a.int8_scales = runtime::int8_scales(session);
     a.row_scales = w->row_scales.get();
     a.stream = layer.part<uint8_t>(block_part::kQkvWeights);
     a.column_scales = layer.part<float>(block_part::kQkvScales);
@@ -1170,7 +1156,6 @@ runtime::Status project(runtime::Session & session, const LayerWeights & layer, 
                                 token_rows,
                                 w->tokens,
                                 layer.part<float>(block_part::kOutputInverseScale),
-                                runtime::int8_scales(session),
                                 w->row_scales.get(),
                                 layer.part<uint8_t>(block_part::kOutputWeights),
                                 layer.part<float>(block_part::kOutputScales),
@@ -1184,8 +1169,7 @@ template <int kK, int kColumns, bool kAccumulate>
 runtime::Status linear(runtime::Session & session, float * row_scales, const _Float16 * rows, int tokens,
                        const float * inverse_scale, const GemmWeights & weights, const float * bias, float * out) {
     return project_rows<kK, kColumns, kAccumulate>(
-        session, {rows, nullptr, tokens, inverse_scale, runtime::int8_scales(session), row_scales, weights.stream,
-                  weights.column_scales, bias, out});
+        session, {rows, nullptr, tokens, inverse_scale, row_scales, weights.stream, weights.column_scales, bias, out});
 }
 
 template runtime::Status linear<kHidden, kHidden, true>(runtime::Session &, float *, const _Float16 *, int,
@@ -1227,9 +1211,9 @@ runtime::Status run_block(runtime::Session & session, const LayerWeights & layer
     const int layout_rows = global ? w->global_layout_rows : w->frame_layout_rows;
     runtime::StageTimer timer(statistics);
 
-    const Rope rope = aggregator ? Rope{2, global ? w->global_positions.get() : w->frame_positions.get(),
-                                        w->rope_table.get(), w->rope_positions}
-                                 : Rope{};
+    const Rope rope = aggregator
+                          ? Rope{2, global ? w->global_positions.get() : w->frame_positions.get(), {kRopeTable.data()}}
+                          : Rope{};
     runtime::Status status =
         qkv(session, layer, w, global ? w->global_rows.get() : w->frame_rows.get(), layout_rows,
             aggregator ? layer.part<float>(block_part::kQkNorm) : nullptr, rope, aggregator ? 1e-5f : 1e-6f);
@@ -1262,12 +1246,9 @@ template <int kH, int kM>
 runtime::Status mlp(runtime::Session & session, const MlpBuffers & b, const MlpWeights & mlp, float epsilon,
                     vector_math::GeluForm form, int32_t * statistics) {
     runtime::StageTimer timer(statistics);
-    const runtime::Int8Scale * int8_scales = runtime::int8_scales(session);
     schedule::Frame<activations::GeluTable, Smoothing<kM>> frame(session);
     if (const runtime::Status placed = frame.status(); !placed) return placed;
-    if (!vector_math::place_gelu_table(*b.gelu_table, frame.template get<activations::GeluTable>(), form)) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
+    vector_math::place_gelu_table(frame.template get<activations::GeluTable>(), form);
     Vector<_Float16> * smoothing = frame.template get<Smoothing<kM>>();
     for (int block = 0; block < kM / 32; block++) {
         const Vector<float> scale = hvx::load(mlp.fc2_inverse_scale + 32 * block);
@@ -1277,9 +1258,18 @@ runtime::Status mlp(runtime::Session & session, const MlpBuffers & b, const MlpW
     const int chunk = (b.tokens + 64 * chunks - 1) / (64 * chunks) * 64;
     for (int first = 0; first < b.tokens; first += chunk) {
         const int tokens = b.tokens - first < chunk ? b.tokens - first : chunk;
-        const Fc1Arguments fc1{b.x,          first,          tokens,         mlp.norm_gamma, mlp.norm_beta,
-                               epsilon,      int8_scales,    b.row_scales,   mlp.fc1.stream, mlp.fc1.column_scales,
-                               mlp.fc1_bias, b.hidden_tiles, b.hidden_scales};
+        const Fc1Arguments fc1{b.x,
+                               first,
+                               tokens,
+                               mlp.norm_gamma,
+                               mlp.norm_beta,
+                               epsilon,
+                               b.row_scales,
+                               mlp.fc1.stream,
+                               mlp.fc1.column_scales,
+                               mlp.fc1_bias,
+                               b.hidden_tiles,
+                               b.hidden_scales};
         runtime::Status status = Fc1Schedule<kH, kM>::run(frame, fc1, row_units(tokens));
         if (!status) return status;
         if (statistics != nullptr) timer.lap(block_stat::kFc1Microseconds);
@@ -1302,8 +1292,7 @@ template runtime::Status mlp<kNarrowWidth, 4 * kNarrowWidth>(runtime::Session &,
 
 runtime::Status run_mlp(runtime::Session & session, Workspace * w, const MlpWeights & weights, float epsilon,
                         int32_t * statistics) {
-    const MlpBuffers buffers{
-        w->x.get(), w->tokens, w->row_scales.get(), w->hidden_tiles.get(), w->hidden_scales.get(), &w->gelu_table};
+    const MlpBuffers buffers{w->x.get(), w->tokens, w->row_scales.get(), w->hidden_tiles.get(), w->hidden_scales.get()};
     if (w->width == kNarrowWidth) {
         return mlp<kNarrowWidth, 4 * kNarrowWidth>(session, buffers, weights, epsilon, vector_math::GeluForm::kErf,
                                                    statistics);

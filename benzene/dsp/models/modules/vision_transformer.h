@@ -1,11 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
-#include "dsp/hvx/vector.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/int8_scale_table.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
@@ -55,17 +54,14 @@ struct Workspace {
     runtime::HeapArray<_Float16> attention_output;  // [layout rows][width]
     runtime::HeapArray<float> row_scales;           // the GEMM rows' activation scales of the running pass
     // fc1 -> fc2: GELU(fc1) times fc2's inverse smoothing as fc2's activation tiles (per 64-row block 4 width / 32),
-    // their rows' scales; the GELU table built once
+    // their rows' scales
     runtime::HeapArray<uint8_t> hidden_tiles;
     runtime::HeapArray<float> hidden_scales;
-    runtime::HeapArray<hvx::Vector<_Float16>> gelu_table;
     runtime::HeapArray<int> frame_rows;   // frame layout row -> token (-1: padding)
     runtime::HeapArray<int> global_rows;  // global layout row -> token (-1: padding)
     runtime::HeapArray<int> token_frame_rows;
     runtime::HeapArray<int16_t> frame_positions;  // RoPE positions (row, column) per layout row
     runtime::HeapArray<int16_t> global_positions;
-    runtime::HeapArray<float> rope_table;  // per position: cos lanes, -sin / +sin lanes
-    int rope_positions;
     int frame_first_tokens[kMaximumFrames];  // the frame segments of the frame layout
     int frame_token_counts[kMaximumFrames];
 };
@@ -90,14 +86,20 @@ runtime::Status run_block(runtime::Session & session, const LayerWeights & layer
                           protocol::vision_transformer::BlockKind kind, Workspace * w, int32_t * statistics);
 
 // The q / k RoPE: per layout row `axes` positions. axes 2 (VGGT): position t of a row rotates half t of a head by
-// table [position][cos 32, sin 32]; axes 3 (HorizonStream): both halves by table [axis][position][half][cos 32, sin 32]
-// of each axis (the lanes of the other axes cos 1, sin 0). A rotation: v cos + v' sin, v' the half's lanes 16 apart.
+// tables[0] [position][cos 32, sin 32]; axes 3 (HorizonStream, ABot-Recon): both halves by tables[axis]
+// [position][half][cos 32, sin 32] of each axis (the lanes of the other axes cos 1, sin 0). A rotation: v cos + v' sin,
+// v' the half's lanes 16 apart.
 struct Rope {
     int axes;  // 0: none
     const int16_t * positions;
-    const float * table;
-    int table_positions;  // axes 3: per axis
+    const float * tables[3];
 };
+
+// The 2D RoPE table of axes 2, computed at compile time: per position p (patch rows and columns <= 126) its cos lanes,
+// then its -sin / +sin lanes, lanes i and i + 16 of the angle p / 100^(2 i / 32) (f32, i < 16).
+constexpr int kRopeTablePositions = 128;
+constexpr int kRopeTableValues = 64;
+alignas(128) extern const std::array<float, kRopeTablePositions * kRopeTableValues> kRopeTable;
 
 // A block's attention input: norm1 (LayerNorm with epsilon) of layout row r = token rows[r] of w->x (-1: padding), the
 // QKV GEMM, the QK LayerNorm (qk_norm: q gamma, q beta, k gamma, k beta [4][64]; nullptr: none) and the RoPE, into
@@ -145,14 +147,13 @@ struct MlpWeights {
 MlpWeights mlp_weights(const LayerWeights & layer);
 
 // An MLP's buffers: the residual stream x [tokens][kH]; per chunk of kMlpChunkTokens tokens the rows' scales, fc2's
-// activation tiles (per 64-row block kM / 32) and their rows' scales; the GELU table built once.
+// activation tiles (per 64-row block kM / 32) and their rows' scales.
 struct MlpBuffers {
     float * x;
     int tokens;
     float * row_scales;
     uint8_t * hidden_tiles;
     float * hidden_scales;
-    runtime::HeapArray<hvx::Vector<_Float16>> * gelu_table;
 };
 
 // x + MLP(norm2(x)) of kH -> kM -> kH on the rows of x in chunks of kMlpChunkTokens tokens: norm2 (LayerNorm with

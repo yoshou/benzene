@@ -5,7 +5,6 @@
 #include <cstdint>
 
 #include "dsp/primitives/gemv.h"
-#include "dsp/runtime/int8_scale_table.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/lane.h"
@@ -24,8 +23,8 @@ using Schedule =
                        schedule::Chain<schedule::Stage<primitives::gemv::Multiply, schedule::OnWorkers<0>>>>;
 
 // y = the linear layer of x (the format's weight stream; column_scales for int8): a unit per lane.
-inline runtime::Status run(runtime::Session & session, const runtime::Int8Scale * scales, Format format, int k, int n,
-                           const uint8_t * stream, const float * column_scales, const Row & x, const Output & y) {
+inline runtime::Status run(runtime::Session & session, Format format, int k, int n, const uint8_t * stream,
+                           const float * column_scales, const Row & x, const Output & y) {
     using primitives::gemv::Arguments;
     using primitives::gemv::block_bytes;
     using primitives::gemv::Codes;
@@ -39,7 +38,7 @@ inline runtime::Status run(runtime::Session & session, const runtime::Int8Scale 
     codes->ready.store(0, std::memory_order_relaxed);
     const int blocks = n / 32;
     const int per_unit = (blocks + schedule::kLanes - 1) / schedule::kLanes;
-    const Arguments a{format, k, n, stream, column_scales, scales, x, codes, per_unit, slot_bytes, y};
+    const Arguments a{format, k, n, stream, column_scales, x, codes, per_unit, slot_bytes, y};
     return Schedule::run(session, a, (blocks + per_unit - 1) / per_unit);
 }
 
