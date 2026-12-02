@@ -111,35 +111,35 @@ BENZENE_VECTOR_FUNCTION void softmax_exp2(const Vector<_Float16> * scores, Vecto
     return select(masked, Vector<_Float16>::splat_bits(0xFBFF), line);
 }
 
-struct ScoreRun {
+struct ScoreSpan {
     int first;
     int blocks;
     int keys;
     bool causal;
 };
 
-inline void softmax_runs(const Vector<_Float16> * scores, const ScoreRun * runs, int count, int blocks, float scale,
-                         Vector<_Float16> * probabilities, Vector<float> * statistics = nullptr) {
+inline void softmax_spans(const Vector<_Float16> * scores, const ScoreSpan * spans, int count, int blocks, float scale,
+                          Vector<_Float16> * probabilities, Vector<float> * statistics = nullptr) {
     const Vector<_Float16> lowest = Vector<_Float16>::splat_bits(0xFBFF);
     Vector<_Float16> maxima[4] = {lowest, lowest, lowest, lowest};
-    for (int r = 0; r < count; r++) {
-        const int full = runs[r].keys / 32 - (runs[r].causal ? 1 : 0);
-        const int valid = runs[r].keys - 32 * full;
-        for (int block = runs[r].first; block < runs[r].first + full; block++) {
+    for (int s = 0; s < count; s++) {
+        const int full = spans[s].keys / 32 - (spans[s].causal ? 1 : 0);
+        const int valid = spans[s].keys - 32 * full;
+        for (int block = spans[s].first; block < spans[s].first + full; block++) {
             const Vector<_Float16> * tile = scores + static_cast<size_t>(block) * kVectors;
 #pragma clang loop unroll(full)
             for (int line = 0; line < 16; line++) maxima[line % 4] = max(maxima[line % 4], tile[line]);
         }
-        if (runs[r].causal) {
-            const Vector<_Float16> * tile = scores + static_cast<size_t>(runs[r].first + full) * kVectors;
-            Vector<_Float16> * last = probabilities + static_cast<size_t>(runs[r].first + full) * kVectors;
+        if (spans[s].causal) {
+            const Vector<_Float16> * tile = scores + static_cast<size_t>(spans[s].first + full) * kVectors;
+            Vector<_Float16> * last = probabilities + static_cast<size_t>(spans[s].first + full) * kVectors;
             for (int line = 0; line < 16; line++) {
                 last[line] = causal_line(tile[line], line);
                 maxima[line % 4] = max(maxima[line % 4], last[line]);
             }
         } else if (valid != 0) {
-            const Vector<_Float16> * tile = scores + static_cast<size_t>(runs[r].first + full) * kVectors;
-            Vector<_Float16> * last = probabilities + static_cast<size_t>(runs[r].first + full) * kVectors;
+            const Vector<_Float16> * tile = scores + static_cast<size_t>(spans[s].first + full) * kVectors;
+            Vector<_Float16> * last = probabilities + static_cast<size_t>(spans[s].first + full) * kVectors;
             for (int line = 0; line < 16; line++) {
                 last[line] = mask_line(tile[line], line, valid);
                 maxima[line % 4] = max(maxima[line % 4], last[line]);
@@ -156,11 +156,11 @@ inline void softmax_runs(const Vector<_Float16> * scores, const ScoreRun * runs,
 
     Vector<float> sums[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
                              Vector<float>::zero()};
-    for (int r = 0; r < count; r++) {
-        const int full = runs[r].keys / 32 - (runs[r].causal ? 1 : 0);
-        const size_t first = static_cast<size_t>(runs[r].first) * kVectors;
+    for (int s = 0; s < count; s++) {
+        const int full = spans[s].keys / 32 - (spans[s].causal ? 1 : 0);
+        const size_t first = static_cast<size_t>(spans[s].first) * kVectors;
         softmax_exp2(scores + first, probabilities + first, full, low_clamp, exponent_bias, sums);
-        if (runs[r].causal || runs[r].keys - 32 * full != 0) {
+        if (spans[s].causal || spans[s].keys - 32 * full != 0) {
             Vector<_Float16> * last = probabilities + first + static_cast<size_t>(full) * kVectors;
             softmax_exp2(last, last, 1, low_clamp, exponent_bias, sums);
         }

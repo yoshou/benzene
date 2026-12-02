@@ -127,19 +127,19 @@ constexpr int kRowBlocks = kChannels * kTaps / 32 >= 144  ? 1
                            : kChannels * kTaps / 32 >= 64 ? 2
                                                           : 4;
 
-template <class L>
+template <Layer L>
 inline constexpr bool kStaged =
     L::kTaps == 1 && L::kStride == 1 && !L::kPool && L::kChannels >= 256 && kPairChannels<L::kChannels>;
-template <class L>
+template <Layer L>
 inline constexpr size_t kStageBytes = static_cast<size_t>(64) * L::kChannels;
-template <class L>
+template <Layer L>
 struct StageSlots : schedule::LaneSlots<kStageBytes<L>> {};
 
-template <class L>
+template <Layer L>
 [[gnu::always_inline]] inline int output_height(const typename L::Arguments & a) {
     return L::height(a) / L::kStride / (L::kPool ? 2 : 1);
 }
-template <class L>
+template <Layer L>
 [[gnu::always_inline]] inline int output_width(const typename L::Arguments & a) {
     return L::width(a) / L::kStride / (L::kPool ? 2 : 1);
 }
@@ -192,7 +192,7 @@ struct StripTiles {
     }
 };
 
-template <class L>
+template <Layer L>
 [[gnu::always_inline]] inline bool tile_pixel(const typename L::Arguments & a, int block, int row, int & y, int & x) {
     const int width = output_width<L>(a);
     const int pixel = block * L::kTilePixels + (L::kPool ? row / 4 : row);
@@ -206,7 +206,7 @@ template <class L>
     return true;
 }
 
-template <class L>
+template <InputLayer L>
 [[gnu::always_inline]] inline const uint8_t * tap_pixel(const typename L::Arguments & a, int y, int x, int tap) {
     int row = L::kStride * y;
     int column = L::kStride * x;
@@ -218,7 +218,7 @@ template <class L>
     return L::input(a) + (static_cast<size_t>(row) * L::width(a) + column) * L::kChannels;
 }
 
-template <class L>
+template <InputLayer L>
 inline bool single_channel_row(const typename L::Arguments & a, int block, Vector<uint8_t> * tile) {
     const int width = L::width(a);
     const int height = L::height(a);
@@ -322,7 +322,7 @@ template <int kChannels>
     return pairs;
 }
 
-template <class L>
+template <InputLayer L>
 [[gnu::always_inline]] inline Pairs<L::kChannels> padding_pairs(const typename L::Arguments & a) {
     Pairs<L::kChannels> pairs;
     if constexpr (L::kChannels == 64) {
@@ -934,9 +934,8 @@ struct Im2col {
 
 template <InputLayer L, Tiling<L> G>
 struct StagedIm2col : Im2col<L, G> {
-    static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::Out<typename G::Activations> activations, schedule::Local<schedule::LaneRing> lane_ring,
-                    schedule::Local<StageSlots<L>> slots) {
+    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
+                    schedule::Local<StageSlots<L>> slots, schedule::Out<typename G::Activations> activations) {
         Im2col<L, G>::staged_row_blocks(a, unit.index, activations.data, *lane_ring.data, slots.data);
     }
 };
@@ -981,10 +980,10 @@ struct Multiply {
     return deinterleave(deinterleave(v[3], v[2]).low(), deinterleave(v[1], v[0]).low()).low();
 }
 
-template <class S>
+template <Layer L>
 [[gnu::always_inline]] inline const float * stream_constants(const uint8_t * stream, int cb) {
-    return reinterpret_cast<const float *>(stream + static_cast<size_t>(cb) * S::kColumnBlockBytes +
-                                           static_cast<size_t>(S::kKTiles) * kBytes + 1024);
+    return reinterpret_cast<const float *>(stream + static_cast<size_t>(cb) * L::kColumnBlockBytes +
+                                           static_cast<size_t>(L::kKTiles) * kBytes + 1024);
 }
 
 enum class StoreLayout : uint8_t { kWhole, kHalves, kMasked };

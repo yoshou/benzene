@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "dsp/kernels/convolution_fp16.h"
+#include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/abot_recon/abot_recon.h"
 #include "dsp/models/abot_recon/state.h"
 #include "dsp/runtime/stage_timer.h"
@@ -70,14 +71,15 @@ runtime::Status run_head_decoder(runtime::Session & session, State & state, cons
         auto * row = vector::vectors(state.head_rows.get() + static_cast<size_t>(token) * kHidden);
         for (int k = 0; k < kHidden / 64; k++) row[k] = to_float16(x[2 * k], x[2 * k + 1]);
     }
-    const conv::Pixels rows{state.head_rows.get(), 1, state.tokens, kHidden};
+    const _Float16 * rows = state.head_rows.get();
     const uint8_t * weights = head->part<uint8_t>(head_part::kOutputWeights);
     const runtime::Status status =
         width == kHidden
-            ? conv::run<conv::Shape<kHidden, 1, 1, 1, kHidden, 4, false, true>, conv::ToRows<kHidden>>(
-                  session, rows, 1, state.tokens, weights, {state.head_output.get(), nullptr, nullptr})
-            : conv::run<conv::Shape<kHidden, 1, 1, 1, kCameraWidth, 4, false, true>, conv::ToRows<kCameraWidth>>(
-                  session, rows, 1, state.tokens, weights, {state.head_output.get(), nullptr, nullptr});
+            ? fp16_maps::convolve<conv::Shape<kHidden, 1, 1, 1, kHidden, 4, false, true>, conv::ToRows<kHidden>>(
+                  session, weights, rows, 1, state.tokens, 1, state.tokens, {state.head_output.get(), nullptr, nullptr})
+            : fp16_maps::convolve<conv::Shape<kHidden, 1, 1, 1, kCameraWidth, 4, false, true>,
+                                  conv::ToRows<kCameraWidth>>(session, weights, rows, 1, state.tokens, 1, state.tokens,
+                                                              {state.head_output.get(), nullptr, nullptr});
     if (!status) return status;
     output_timer.lap(head_stat::kProjectionsMicroseconds);
     return {};
@@ -86,17 +88,17 @@ runtime::Status run_head_decoder(runtime::Session & session, State & state, cons
 runtime::Status project_patches(runtime::Session & session, State & state, const int32_t * references, int channels) {
     const runtime::Result<LayerWeights> head = layer_in_model(session, references + kHeadBlocks * kBlockReferences);
     if (!head) return std::unexpected(head.error());
-    const conv::Pixels rows{state.head_output.get() + static_cast<size_t>(kRegisterTokens) * kHidden, 1, state.patches,
-                            kHidden};
+    const _Float16 * rows = state.head_output.get() + static_cast<size_t>(kRegisterTokens) * kHidden;
     const uint8_t * weights = head->part<uint8_t>(head_part::kPredictionWeights);
     constexpr int kPointColumns = (kPointChannels * kPixels + 31) / 32 * 32;
     constexpr int kConfidenceColumns = (kPixels + 31) / 32 * 32;
-    return channels == kPointChannels ? conv::run<conv::Shape<kHidden, 1, 1, 1, kPointColumns, 4, false, true>,
-                                                  conv::ToF32Rows<kPointColumns>>(session, rows, 1, state.patches,
-                                                                                  weights, {state.prediction.get()})
-                                      : conv::run<conv::Shape<kHidden, 1, 1, 1, kConfidenceColumns, 4, false, true>,
-                                                  conv::ToF32Rows<kConfidenceColumns>>(
-                                            session, rows, 1, state.patches, weights, {state.prediction.get()});
+    return channels == kPointChannels
+               ? fp16_maps::convolve<conv::Shape<kHidden, 1, 1, 1, kPointColumns, 4, false, true>,
+                                     conv::ToF32Rows<kPointColumns>>(session, weights, rows, 1, state.patches, 1,
+                                                                     state.patches, {state.prediction.get()})
+               : fp16_maps::convolve<conv::Shape<kHidden, 1, 1, 1, kConfidenceColumns, 4, false, true>,
+                                     conv::ToF32Rows<kConfidenceColumns>>(session, weights, rows, 1, state.patches, 1,
+                                                                          state.patches, {state.prediction.get()});
 }
 
 struct PixelJob {

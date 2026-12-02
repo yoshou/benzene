@@ -602,7 +602,7 @@ void output_row(void * context, int y, int) {
 
 struct Refiner {
     const uint8_t * proj;
-    kernels::depthwise_int8::Layer depthwise[rv::kRefinerBlocks];
+    kernels::depthwise_int8::Filter depthwise[rv::kRefinerBlocks];
     const uint8_t * pointwise[rv::kRefinerBlocks];
     const uint8_t * head;
     LayerWeights own;
@@ -687,7 +687,7 @@ runtime::Status run_convolutions(runtime::Session & session, const Refiner & r, 
     uint8_t * y = m->codes[2].get();
     for (int block = 0; block < rv::kRefinerBlocks; block++) {
         runtime::StageTimer depthwise_timer(statistics);
-        status = depthwise_int8::run<kHidden>(session, r.depthwise[block], x, height, width, kHidden, middle);
+        status = int8_maps::depthwise<kHidden>(session, r.depthwise[block], x, height, width, kHidden, middle);
         if (!status) return status;
         depthwise_timer.lap(refine_stat::kDepthwiseMicroseconds);
         status = codes<Layer<kHidden, 1, kHidden>>(session, r.pointwise[block], middle, height, width, 0, y, kHidden);

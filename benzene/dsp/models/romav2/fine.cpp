@@ -134,7 +134,7 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     status = codes<Layer<64, 9, 64>>(session, weights[1], first, H, W, 0, map1, 64);
     if (!status) return status;
     timer.lap(fine_stat::kConvolutionsMicroseconds);
-    status = max_pool_int8::run(session, map1, H, W, 64, 64, pooled);
+    status = max_pool_int8::run(session, {map1, H, W, 64, 64, pooled});
     if (!status) return status;
     timer.lap(fine_stat::kPoolsMicroseconds);
     status = codes<Layer<64, 9, 128>>(session, weights[2], pooled, H / 2, W / 2, 0, second, 128);
@@ -142,7 +142,7 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     status = codes<Layer<128, 9, 128>>(session, weights[3], second, H / 2, W / 2, 0, map2, 128);
     if (!status) return status;
     timer.lap(fine_stat::kConvolutionsMicroseconds);
-    status = max_pool_int8::run(session, map2, H / 2, W / 2, 128, 128, pooled);
+    status = max_pool_int8::run(session, {map2, H / 2, W / 2, 128, 128, pooled});
     if (!status) return status;
     timer.lap(fine_stat::kPoolsMicroseconds);
     status = codes<Layer<128, 9, 256>>(session, weights[4], pooled, H / 4, W / 4, 0, second, 256);

@@ -174,21 +174,21 @@ using NormSchedule =
     schedule::Pipeline<NormArguments<kK, Norm>,
                        schedule::Chain<schedule::Stage<NormTiles<kK, Norm, Tiles>, schedule::OnWorkers<0>>>>;
 
-template <class L, class Norm, class Parent>
+template <class L, class Write, class Norm, class Parent>
 runtime::Status normalize_and_multiply(Parent & parent, const float * x, const int * rows, int count, int layout_rows,
                                        const Norm & norm, float * row_scales, const typename L::Arguments & gemm,
                                        runtime::StageTimer & timer, int norm_stat, int gemm_stat) {
     kernels::gemm_w8a8::StreamFrame<Parent, L> frame(parent);
     if (const runtime::Status placed = frame.status(); !placed) return placed;
     const int row_blocks = (layout_rows + 63) / 64;
-    frame.template start<gemm_w8a8::RunStream<L>>(gemm, kernels::gemm_w8a8::stream_segments<L>(row_blocks));
+    frame.template start<gemm_w8a8::SliceStream<L>>(gemm, kernels::gemm_w8a8::stream_segments<L>(row_blocks));
     for (int chunk = 0, first = 0; first < row_blocks; chunk++, first += L::kChunkBlocks) {
         const int blocks = row_blocks - first < L::kChunkBlocks ? row_blocks - first : L::kChunkBlocks;
         const NormArguments<L::kK, Norm> a{x, rows, count, norm, first, row_scales};
         runtime::Status status = NormSchedule<L::kK, Norm, gemm_w8a8::ChunkTiles<L>>::run(frame, a, blocks);
         if (!status) return status;
         timer.lap(norm_stat);
-        status = kernels::gemm_w8a8::run_chunk<L>(frame, gemm, chunk, first, blocks);
+        status = kernels::gemm_w8a8::run_chunk<L, Write>(frame, gemm, chunk, first, blocks);
         if (!status) return status;
         timer.lap(gemm_stat);
     }
@@ -301,12 +301,11 @@ struct WriteHidden {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void write(const gemm_w8a8::StreamArguments<L> & args, schedule::Unit unit, schedule::Part<kParts> part,
+    static void write(const gemm_w8a8::StreamArguments<L> & a, schedule::Unit unit, schedule::Part<kParts> part,
                       schedule::In<gemm_w8a8::StreamSums<L>> in, const _Float16 * table) {
-        const typename L::Arguments & a = *args.arguments;
         const Handover & h = a.handover;
-        const int block = gemm_w8a8::stream_row_block(args, unit.index);
-        const int column_block = gemm_w8a8::stream_column_block(args, unit.index);
+        const int block = gemm_w8a8::stream_row_block(a, unit.index);
+        const int column_block = gemm_w8a8::stream_column_block(a, unit.index);
         const int column = 32 * column_block;
         uint16_t * maxima = h.maxima + static_cast<size_t>(column_block / L::kGroup) * h.rows + 64 * block;
         const int first_quad = 16 * part.index / kParts;
@@ -388,14 +387,13 @@ struct GemmArguments {
     const float * smoothing;
 };
 
-template <int kKValue, int kNValue, int kGroupValue, int kRunBlocksValue, int kChunkBlocksValue,
-          template <class> class Writer>
+template <int kKValue, int kNValue, int kGroupValue, int kSliceBlocksValue, int kChunkBlocksValue>
 struct Gemm {
     using Arguments = GemmArguments;
     static constexpr int kK = kKValue;
     static constexpr int kN = kNValue;
     static constexpr int kGroup = kGroupValue;
-    static constexpr int kRunBlocks = kRunBlocksValue;
+    static constexpr int kSliceBlocks = kSliceBlocksValue;
     static constexpr int kChunkBlocks = kChunkBlocksValue;
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
     static int rows(const Arguments & a) { return a.rows; }
@@ -409,7 +407,6 @@ struct Gemm {
     static runtime::Status load(F & frame, const Arguments & a, int first_row_block, int row_blocks) {
         return load_handover<Gemm>(frame, *a.input, a.rows, first_row_block, row_blocks, a.row_scales);
     }
-    using Write = Writer<Gemm>;
 };
 
 template <class L>
@@ -419,24 +416,24 @@ using Assign = gemm_w8a8::StreamWriteRows<L, false>;
 template <class L>
 struct ReluSquared : WriteHidden<L, Activation::kReluSquared> {
     template <int kParts>
-    static void run(const gemm_w8a8::StreamArguments<L> & args, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const gemm_w8a8::StreamArguments<L> & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<gemm_w8a8::StreamSums<L>> in) {
-        WriteHidden<L, Activation::kReluSquared>::write(args, unit, part, in, nullptr);
+        WriteHidden<L, Activation::kReluSquared>::write(a, unit, part, in, nullptr);
     }
 };
 
 template <class L>
 struct Gelu : WriteHidden<L, Activation::kGelu> {
     template <int kParts>
-    static void run(const gemm_w8a8::StreamArguments<L> & args, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const gemm_w8a8::StreamArguments<L> & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<gemm_w8a8::StreamSums<L>> in, schedule::Held<activations::GeluTable> table) {
-        WriteHidden<L, Activation::kGelu>::write(args, unit, part, in, table.data);
+        WriteHidden<L, Activation::kGelu>::write(a, unit, part, in, table.data);
     }
 };
 
-template <class L>
+template <class L, class Write>
 runtime::Status streamed(runtime::Session & session, const GemmArguments & a) {
-    return kernels::gemm_w8a8::run_streamed<L>(session, a);
+    return kernels::gemm_w8a8::run_streamed<L, Write>(session, a);
 }
 
 struct QkvArguments {
@@ -454,25 +451,22 @@ struct QkvArguments {
     int blocks;
 };
 
-struct QkvLayout;
-
-struct WriteQkv {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    template <int kParts>
-    static void run(const gemm_w8a8::StreamArguments<QkvLayout> & args, schedule::Unit unit,
-                    schedule::Part<kParts> part, schedule::In<gemm_w8a8::StreamSums<QkvLayout>> sums);
-};
-
 struct QkvLayout {
     using Arguments = QkvArguments;
     static constexpr int kK = kLlmHidden;
     static constexpr int kN = kQkvColumns;
     static constexpr int kGroup = kHeadTiles;
-    static constexpr int kRunBlocks = 32;
+    static constexpr int kSliceBlocks = 32;
     static constexpr int kChunkBlocks = 24;
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    using Write = WriteQkv;
+};
+
+struct WriteQkv {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    template <int kParts>
+    static void run(const gemm_w8a8::StreamArguments<QkvLayout> & a, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::In<gemm_w8a8::StreamSums<QkvLayout>> sums);
 };
 
 inline void row_pair_lines(const Words (&rows)[32], Vector<_Float16> * first, Vector<_Float16> * second) {
@@ -485,14 +479,13 @@ inline void row_pair_lines(const Words (&rows)[32], Vector<_Float16> * first, Ve
 }
 
 template <int kParts>
-void WriteQkv::run(const gemm_w8a8::StreamArguments<QkvLayout> & args, schedule::Unit unit, schedule::Part<kParts> part,
+void WriteQkv::run(const gemm_w8a8::StreamArguments<QkvLayout> & a, schedule::Unit unit, schedule::Part<kParts> part,
                    schedule::In<gemm_w8a8::StreamSums<QkvLayout>> sums) {
     static_assert(kParts == 4);
-    const QkvArguments & a = *args.arguments;
-    const int block = 2 * gemm_w8a8::stream_row_block(args, unit.index) + part.index / 2;
+    const int block = 2 * gemm_w8a8::stream_row_block(a, unit.index) + part.index / 2;
     if (block >= a.blocks) return;
     const int pair = part.index % 2;
-    const int column_block = gemm_w8a8::stream_column_block(args, unit.index);
+    const int column_block = gemm_w8a8::stream_column_block(a, unit.index);
     const int section = column_block < kQueryWidth / 32 ? 0 : column_block < (kQueryWidth + kKvWidth) / 32 ? 1 : 2;
     const int head =
         (section == 0 ? column_block : column_block - kQueryWidth / 32 - (section - 1) * kKvWidth / 32) / kHeadTiles;
@@ -596,13 +589,13 @@ struct CausalLayout {
     struct Probabilities : fp16::Buffer<kMaximumKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
     using KeyValues = HeadKeyValues<CausalArguments, &CausalArguments::kv_head>;
-    static attention::KeyRuns runs(const Arguments & a, int unit, const uint8_t * slot) {
+    static attention::KeySpans spans(const Arguments & a, int unit, const uint8_t * slot) {
         const int block = unit % a.blocks;
         const size_t value_tiles = static_cast<size_t>(a.blocks) * kHeadTiles;
-        attention::KeyRuns k;
+        attention::KeySpans k;
         k.count = 1;
         k.scale = 1.0f;
-        k.runs[0] = {tiles_at(slot, 0), tiles_at(slot, value_tiles), a.blocks, block + 1, 32 * (block + 1), true};
+        k.spans[0] = {tiles_at(slot, 0), tiles_at(slot, value_tiles), a.blocks, block + 1, 32 * (block + 1), true};
         return k;
     }
     static float * statistics(const Arguments &, int) { return nullptr; }
@@ -642,9 +635,9 @@ struct WriteCausalRows {
 using CausalSchedule = schedule::Pipeline<
     CausalArguments,
     schedule::Chain<schedule::Stage<LoadCausalQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::RunScores<CausalLayout>, schedule::OnDriver<0>, schedule::Ring<6>>,
-                    schedule::Stage<attention::RunSoftmax<CausalLayout>, schedule::OnWorkers<1>, schedule::Ring<6>>,
-                    schedule::Stage<attention::RunValues<CausalLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
+                    schedule::Stage<attention::SpanScores<CausalLayout>, schedule::OnDriver<0>, schedule::Ring<6>>,
+                    schedule::Stage<attention::SpanSoftmax<CausalLayout>, schedule::OnWorkers<1>, schedule::Ring<6>>,
+                    schedule::Stage<attention::SpanValues<CausalLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<WriteCausalRows, schedule::OnWorkers<2>>>>;
 
 runtime::Status causal_attention(runtime::Session & session, const _Float16 * queries, const _Float16 * keys,
@@ -716,8 +709,8 @@ runtime::Status allocate_decoder(DecoderWorkspace * w, int tokens) {
     return {};
 }
 
-using LlmFc1 = Gemm<kLlmHidden, kLlmMlpHidden, 32, 32, 24, ReluSquared>;
-using LlmFc2 = Gemm<kLlmMlpHidden, kLlmHidden, 2, 6, 6, Accumulate>;
+using LlmFc1 = Gemm<kLlmHidden, kLlmMlpHidden, 32, 32, 24>;
+using LlmFc2 = Gemm<kLlmMlpHidden, kLlmHidden, 2, 6, 6>;
 static_assert(kMlpChunkRows == 64 * LlmFc1::kChunkBlocks && kMlpChunkRows % (64 * LlmFc2::kChunkBlocks) == 0);
 
 struct KvCache {
@@ -746,7 +739,7 @@ runtime::Status run_decoder_layer(runtime::Session & session, const LayerWeights
                            cache_values,
                            cache_capacity,
                            blocks};
-    runtime::Status status = normalize_and_multiply<QkvLayout>(
+    runtime::Status status = normalize_and_multiply<QkvLayout, WriteQkv>(
         session, w->x.get(), nullptr, tokens, layout_rows,
         RmsNorm{layer.part<float>(layer_part::kInputNormGamma), 1e-5f}, w->row_scales.get(), qkv, timer,
         block_stat::kNorm1Microseconds, block_stat::kQkvMicroseconds);
@@ -776,7 +769,7 @@ runtime::Status run_decoder_layer(runtime::Session & session, const LayerWeights
         fc1.column_scales = layer.part<float>(layer_part::kFc1Scales);
         fc1.handover = handover;
         fc1.smoothing = layer.part<float>(layer_part::kFc2InverseScale);
-        status = normalize_and_multiply<LlmFc1>(
+        status = normalize_and_multiply<LlmFc1, ReluSquared<LlmFc1>>(
             session, w->x.get() + static_cast<size_t>(first) * kLlmHidden, nullptr, rows, (rows + 63) / 64 * 64,
             RmsNorm{layer.part<float>(layer_part::kPostAttentionNormGamma), 1e-5f}, fc1.row_scales, fc1, timer,
             block_stat::kNorm2Microseconds, block_stat::kFc1Microseconds);
@@ -790,7 +783,7 @@ runtime::Status run_decoder_layer(runtime::Session & session, const LayerWeights
         fc2.column_scales = layer.part<float>(layer_part::kFc2Scales);
         fc2.out = w->x.get() + static_cast<size_t>(first) * kLlmHidden;
         fc2.stride = kLlmHidden;
-        status = streamed<LlmFc2>(session, fc2);
+        status = streamed<LlmFc2, Accumulate<LlmFc2>>(session, fc2);
         if (!status) return status;
         timer.lap(block_stat::kFc2Microseconds);
     }
@@ -1084,10 +1077,10 @@ struct DecodeLayer {
     runtime::Status linear(runtime::Session & session, int stream_part, int scales_part, int part_4bit,
                            const gemv::Row & x, const gemv::Output & y, int k, int n) const {
         if (blob_4bit != nullptr) {
-            return gemv::run(session, gemv::Format::kQ4, k, n, blob_4bit + offsets_4bit[part_4bit], nullptr, x, y);
+            return gemv::run(session, {gemv::Format::kQ4, k, n, blob_4bit + offsets_4bit[part_4bit], nullptr, x, y});
         }
-        return gemv::run(session, gemv::Format::kInt8, k, n, weights.part<uint8_t>(stream_part),
-                         weights.part<float>(scales_part), x, y);
+        return gemv::run(session, {gemv::Format::kInt8, k, n, weights.part<uint8_t>(stream_part),
+                                   weights.part<float>(scales_part), x, y});
     }
 };
 
@@ -1181,14 +1174,15 @@ runtime::Status decode(runtime::Session & session, LanguageModelState & state, c
     const gemv::Output out{state.logits.get(), gemv::Epilogue::kStore, nullptr};
     if (references_4bit != nullptr) {
         const int32_t * lm_head = references_4bit + layers_4bit * kLlmLayer4BitReferences;
-        status = gemv::run(session, gemv::Format::kQ4, kLlmHidden, columns, session.model_base(lm_head[0]) + lm_head[1],
-                           nullptr, row, out);
+        status = gemv::run(session, {gemv::Format::kQ4, kLlmHidden, columns,
+                                     session.model_base(lm_head[0]) + lm_head[1], nullptr, row, out});
     } else {
-        status = gemv::run(session, gemv::Format::kInt8, kLlmHidden, columns,
-                           session.model_base(head[head_reference::kLmHeadSlot]) + head[head_reference::kLmHeadOffset],
-                           reinterpret_cast<const float *>(session.model_base(head[head_reference::kScalesSlot]) +
-                                                           head[head_reference::kScalesOffset]),
-                           row, out);
+        status = gemv::run(session,
+                           {gemv::Format::kInt8, kLlmHidden, columns,
+                            session.model_base(head[head_reference::kLmHeadSlot]) + head[head_reference::kLmHeadOffset],
+                            reinterpret_cast<const float *>(session.model_base(head[head_reference::kScalesSlot]) +
+                                                            head[head_reference::kScalesOffset]),
+                            row, out});
     }
     timer.lap(decode_stat::kHeadMicroseconds);
     if (!status) return status;
@@ -1279,36 +1273,32 @@ struct VisionQkvArguments {
     VisionWorkspace * w;
 };
 
-struct VisionQkvLayout;
-
-struct WriteVisionQkv {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    template <int kParts>
-    static void run(const gemm_w8a8::StreamArguments<VisionQkvLayout> & args, schedule::Unit unit,
-                    schedule::Part<kParts> part, schedule::In<gemm_w8a8::StreamSums<VisionQkvLayout>> sums);
-};
-
 struct VisionQkvLayout {
     using Arguments = VisionQkvArguments;
     static constexpr int kK = kVisionHidden;
     static constexpr int kN = 3 * kVisionHidden;
     static constexpr int kGroup = 4;
-    static constexpr int kRunBlocks = kVisionHidden / 32;
+    static constexpr int kSliceBlocks = kVisionHidden / 32;
     static constexpr int kChunkBlocks = kGroupRows / 64;
     static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    using Write = WriteVisionQkv;
+};
+
+struct WriteVisionQkv {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    template <int kParts>
+    static void run(const gemm_w8a8::StreamArguments<VisionQkvLayout> & a, schedule::Unit unit,
+                    schedule::Part<kParts> part, schedule::In<gemm_w8a8::StreamSums<VisionQkvLayout>> sums);
 };
 
 template <int kParts>
-void WriteVisionQkv::run(const gemm_w8a8::StreamArguments<VisionQkvLayout> & args, schedule::Unit unit,
+void WriteVisionQkv::run(const gemm_w8a8::StreamArguments<VisionQkvLayout> & a, schedule::Unit unit,
                          schedule::Part<kParts> part, schedule::In<gemm_w8a8::StreamSums<VisionQkvLayout>> sums) {
     static_assert(kParts == 4 && kVisionHeads == 16);
-    const VisionQkvArguments & a = *args.arguments;
     const VisionWorkspace & w = *a.w;
     const int blocks = w.layout_rows / 32;
-    const int row_block = gemm_w8a8::stream_row_block(args, unit.index);
-    const int column_block = gemm_w8a8::stream_column_block(args, unit.index);
+    const int row_block = gemm_w8a8::stream_row_block(a, unit.index);
+    const int column_block = gemm_w8a8::stream_column_block(a, unit.index);
     const int section = column_block / (kVisionHidden / 32);
     const int group = column_block % (kVisionHidden / 32) / 4;
     const auto values = [&](int b, int block, int quad, Vector<float>(&v)[4]) {
@@ -1396,20 +1386,20 @@ struct VisionLayout {
     struct Probabilities : fp16::Buffer<kVisionKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kVisionHeadTiles> {};
     using KeyValues = HeadKeyValues<VisionAttentionArguments, &VisionAttentionArguments::head>;
-    static attention::KeyRuns runs(const Arguments & a, int unit, const uint8_t * slot) {
+    static attention::KeySpans spans(const Arguments & a, int unit, const uint8_t * slot) {
         const int image = a.unit_images[unit];
         const int first = a.w->image_first_rows[image] / 32;
         const int keys = a.w->image_patches[image];
         const size_t value_tiles = static_cast<size_t>(a.w->layout_rows / 32) * kVisionHeadTiles;
-        attention::KeyRuns k;
+        attention::KeySpans k;
         k.count = 1;
         k.scale = 1.0f;
-        k.runs[0] = {tiles_at(slot, static_cast<size_t>(first) * kVisionHeadTiles),
-                     tiles_at(slot, value_tiles + first),
-                     a.w->layout_rows / 32,
-                     (keys + 31) / 32,
-                     keys,
-                     false};
+        k.spans[0] = {tiles_at(slot, static_cast<size_t>(first) * kVisionHeadTiles),
+                      tiles_at(slot, value_tiles + first),
+                      a.w->layout_rows / 32,
+                      (keys + 31) / 32,
+                      keys,
+                      false};
         return k;
     }
     static float * statistics(const Arguments &, int) { return nullptr; }
@@ -1456,9 +1446,9 @@ struct WriteVisionRows {
 using VisionAttentionSchedule = schedule::Pipeline<
     VisionAttentionArguments,
     schedule::Chain<schedule::Stage<LoadVisionQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::RunScores<VisionLayout>, schedule::OnDriver<0>, schedule::Ring<6>>,
-                    schedule::Stage<attention::RunSoftmax<VisionLayout>, schedule::OnWorkers<1>, schedule::Ring<6>>,
-                    schedule::Stage<attention::RunValues<VisionLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
+                    schedule::Stage<attention::SpanScores<VisionLayout>, schedule::OnDriver<0>, schedule::Ring<6>>,
+                    schedule::Stage<attention::SpanSoftmax<VisionLayout>, schedule::OnWorkers<1>, schedule::Ring<6>>,
+                    schedule::Stage<attention::SpanValues<VisionLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
                     schedule::Stage<WriteVisionRows, schedule::OnWorkers<2>>>>;
 
 struct VisionUnits {
@@ -1499,7 +1489,7 @@ runtime::Status run_vision_attention(runtime::Session & session, const LayerWeig
                                  layer.part<float>(vision_part::kQkvScales),
                                  layer.part<float>(vision_part::kQkvBias),
                                  w};
-    runtime::Status status = normalize_and_multiply<VisionQkvLayout>(
+    runtime::Status status = normalize_and_multiply<VisionQkvLayout, WriteVisionQkv>(
         session, w->x.get() + static_cast<size_t>(w->first_patch) * kVisionHidden, w->patch_of_row.get(),
         w->layout_rows, w->layout_rows,
         LayerNorm{layer.part<float>(vision_part::kNorm1Gamma), layer.part<float>(vision_part::kNorm1Beta), 1e-6f},
@@ -1562,8 +1552,8 @@ struct TailNorm {
     }
 };
 
-using TailFc1 = Gemm<kTokenWidth, kProjectorHidden, 8, 8, 8, Gelu>;
-using TailFc2 = Gemm<kProjectorHidden, kOutputWidth, 2, 4, 5, Assign>;
+using TailFc1 = Gemm<kTokenWidth, kProjectorHidden, 8, 8, 8>;
+using TailFc2 = Gemm<kProjectorHidden, kOutputWidth, 2, 4, 5>;
 
 runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights & layer, VisionWorkspace * w,
                                 const float * x, int patches, float * y, int32_t * statistics) {
@@ -1587,7 +1577,7 @@ runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights &
         const TailNorm norm{layer.part<float>(tail_part::kPostNormGamma), layer.part<float>(tail_part::kPostNormBeta),
                             layer.part<float>(tail_part::kMergerNormGamma),
                             layer.part<float>(tail_part::kMergerNormBeta)};
-        const runtime::Status status = normalize_and_multiply<TailFc1>(
+        const runtime::Status status = normalize_and_multiply<TailFc1, Gelu<TailFc1>>(
             table, x, nullptr, tokens, (tokens + 63) / 64 * 64, norm, w->row_scales.get(), fc1, timer,
             vision_stat::kTailMicroseconds, vision_stat::kTailMicroseconds);
         if (!status) return status;
@@ -1601,7 +1591,7 @@ runtime::Status run_vision_tail(runtime::Session & session, const LayerWeights &
     fc2.bias = layer.part<float>(tail_part::kFc2Bias);
     fc2.out = y;
     fc2.stride = kOutputWidth;
-    const runtime::Status status = streamed<TailFc2>(session, fc2);
+    const runtime::Status status = streamed<TailFc2, Assign<TailFc2>>(session, fc2);
     if (!status) return status;
     timer.lap(vision_stat::kTailMicroseconds);
     return {};

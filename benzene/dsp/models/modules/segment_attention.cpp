@@ -125,7 +125,7 @@ struct Layout {
 
     using KeyValues = GroupKeyValues;
 
-    static attention::KeyRuns runs(const Arguments & a, int unit, const uint8_t * slot) {
+    static attention::KeySpans spans(const Arguments & a, int unit, const uint8_t * slot) {
         const Segments & s = *a.segments;
         const UnitOf u = unit_of(a, unit);
         const uintptr_t keys =
@@ -134,7 +134,7 @@ struct Layout {
                                          {keys + a.part_bytes, keys + a.part_bytes + a.block_bytes}};
         const int segment = a.units->segments[u.index];
         const int window = a.pass * kPassBlocks;
-        attention::KeyRuns k;
+        attention::KeySpans k;
         k.count = 0;
         k.scale = s.scales != nullptr ? s.scales[segment * kHeads + u.head] : 1.0f;
         int first = 0;
@@ -147,14 +147,14 @@ struct Layout {
             if (begin < end) {
                 const int block = range.first / 32 + begin - first;
                 const int keys = end == first + blocks ? range.keys - 32 * (begin - first) : 32 * (end - begin);
-                k.runs[k.count++] = {reinterpret_cast<const Vector<_Float16> *>(sources[0][range.source]) +
-                                         static_cast<size_t>(block) * kHeadTiles * 16,
-                                     reinterpret_cast<const Vector<_Float16> *>(sources[1][range.source]) +
-                                         static_cast<size_t>(block) * 16,
-                                     a.blocks[range.source],
-                                     end - begin,
-                                     keys,
-                                     false};
+                k.spans[k.count++] = {reinterpret_cast<const Vector<_Float16> *>(sources[0][range.source]) +
+                                          static_cast<size_t>(block) * kHeadTiles * 16,
+                                      reinterpret_cast<const Vector<_Float16> *>(sources[1][range.source]) +
+                                          static_cast<size_t>(block) * 16,
+                                      a.blocks[range.source],
+                                      end - begin,
+                                      keys,
+                                      false};
             }
             first += blocks;
         }
@@ -224,9 +224,10 @@ using Schedule = schedule::Pipeline<
     Arguments,
     schedule::Chain<
         schedule::Stage<LoadQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::RunScores<Layout<kPassBlocks>>, schedule::OnDriver<0>, schedule::Ring<kScoreRing>>,
-        schedule::Stage<attention::RunSoftmax<Layout<kPassBlocks>>, schedule::OnWorkers<1>, schedule::Ring<kScoreRing>>,
-        schedule::Stage<attention::RunValues<Layout<kPassBlocks>>, schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<attention::SpanScores<Layout<kPassBlocks>>, schedule::OnDriver<0>, schedule::Ring<kScoreRing>>,
+        schedule::Stage<attention::SpanSoftmax<Layout<kPassBlocks>>, schedule::OnWorkers<1>,
+                        schedule::Ring<kScoreRing>>,
+        schedule::Stage<attention::SpanValues<Layout<kPassBlocks>>, schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<WriteRows, schedule::OnWorkers<2>>>>;
 
 constexpr size_t schedule_bytes(int pass_blocks, int ring) {
@@ -321,7 +322,7 @@ runtime::Status attend(runtime::Session & session, vision_transformer::Workspace
                 cache_blocks = end > cache_blocks ? end : cache_blocks;
             }
         }
-        if (s.range_count[segment] > attention::kMaximumRuns || s.first[segment] % 32 != 0) {
+        if (s.range_count[segment] > attention::kMaximumSpans || s.first[segment] % 32 != 0) {
             return std::unexpected(runtime::Error::kBadParameter);
         }
         most_keys = keys > most_keys ? keys : most_keys;

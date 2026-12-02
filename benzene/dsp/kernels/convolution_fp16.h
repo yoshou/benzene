@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cstdint>
+#include <cstddef>
 
 #include "dsp/primitives/convolution_fp16.h"
 #include "dsp/runtime/session.h"
@@ -9,49 +9,47 @@
 
 namespace benzene::kernels::convolution_fp16 {
 
-using primitives::convolution_fp16::Pixels;
+using primitives::convolution_fp16::Layer;
+using primitives::convolution_fp16::Position;
 using primitives::convolution_fp16::Shape;
 using primitives::convolution_fp16::ToF32Relu;
 using primitives::convolution_fp16::ToF32Rows;
 using primitives::convolution_fp16::ToRows;
 using primitives::convolution_fp16::ToTransposed;
+using primitives::convolution_fp16::Writer;
 
-constexpr size_t kVtcmBudget = size_t{7} << 20;
+constexpr size_t kRunBytes = size_t{7} << 20;
 constexpr int kRing = 3;
 
-template <class S>
-struct Runs : S {
+template <Layer L>
+struct Runs : L {
     static constexpr int kRunBlocks = [] {
-        const size_t room = kVtcmBudget - kRing * S::kActivationBytes;
-        int blocks = static_cast<int>(room / (S::kColumnBlockBytes + kRing * S::kRows * tile::fp16::kBytes));
-        return blocks >= S::kColumns / 32 ? S::kColumns / 32 : blocks / 2 * 2;
+        const size_t room = kRunBytes - kRing * L::kActivationBytes;
+        int blocks = static_cast<int>(room / (L::kColumnBlockBytes + kRing * L::kRows * tile::fp16::kBytes));
+        return blocks >= L::kColumns / 32 ? L::kColumns / 32 : blocks / 2 * 2;
     }();
     static_assert(kRunBlocks > 0);
 };
 
-template <class S, class Writer>
+template <Layer L>
 using Schedule = schedule::Pipeline<
-    primitives::convolution_fp16::Arguments<Runs<S>, Writer>,
-    schedule::Chain<schedule::Stage<primitives::convolution_fp16::Im2col<Runs<S>, Writer>, schedule::OnWorkers<0>,
-                                    schedule::Split<4>, schedule::Ring<kRing>>,
-                    schedule::Stage<primitives::convolution_fp16::Multiply<Runs<S>, Writer>, schedule::OnDriver<0>,
-                                    schedule::Ring<kRing>>,
-                    schedule::Stage<primitives::convolution_fp16::Write<Runs<S>, Writer>, schedule::OnWorkers<1>>>>;
+    primitives::convolution_fp16::RunArguments<Runs<L>>,
+    schedule::Chain<
+        schedule::Stage<primitives::convolution_fp16::Im2col<Runs<L>>, schedule::OnWorkers<0>, schedule::Split<4>,
+                        schedule::Ring<kRing>>,
+        schedule::Stage<primitives::convolution_fp16::Multiply<Runs<L>>, schedule::OnDriver<0>, schedule::Ring<kRing>>,
+        schedule::Stage<primitives::convolution_fp16::Write<Runs<L>>, schedule::OnWorkers<1>>>>;
 
-template <class S, class Writer>
-runtime::Status run(runtime::Session & session, const Pixels & input, int output_height, int output_width,
-                    const uint8_t * stream, const typename Writer::Arguments & out) {
-    if (input.stride != S::kChannels) return std::unexpected(runtime::Error::kBadParameter);
-    const int segments = (output_width + 31) / 32;
-    const int units = S::kFlat ? (output_height * output_width + 32 * S::kRows - 1) / (32 * S::kRows)
-                               : (output_height + S::kRows - 1) / S::kRows * segments;
-    using R = Runs<S>;
-    for (int first_block = 0; first_block < S::kColumns / 32; first_block += R::kRunBlocks) {
-        const int blocks =
-            S::kColumns / 32 - first_block < R::kRunBlocks ? S::kColumns / 32 - first_block : R::kRunBlocks;
-        const primitives::convolution_fp16::Arguments<R, Writer> args{input,  output_height, output_width, segments,
-                                                                      stream, out,           first_block,  blocks};
-        if (const runtime::Status status = Schedule<S, Writer>::run(session, args, units); !status) return status;
+template <Layer L>
+runtime::Status run(runtime::Session & session, const typename L::Arguments & a) {
+    constexpr int kRunBlocks = Runs<L>::kRunBlocks;
+    const int segments = (L::output_width(a) + 31) / 32;
+    const int units = L::kFlat ? (L::output_height(a) * L::output_width(a) + 32 * L::kRows - 1) / (32 * L::kRows)
+                               : (L::output_height(a) + L::kRows - 1) / L::kRows * segments;
+    for (int first_block = 0; first_block < L::kColumns / 32; first_block += kRunBlocks) {
+        const int blocks = L::kColumns / 32 - first_block < kRunBlocks ? L::kColumns / 32 - first_block : kRunBlocks;
+        const primitives::convolution_fp16::RunArguments<Runs<L>> arguments{a, segments, first_block, blocks};
+        if (const runtime::Status status = Schedule<L>::run(session, arguments, units); !status) return status;
     }
     return {};
 }

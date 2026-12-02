@@ -60,14 +60,17 @@ struct Arguments {
     const uint8_t * stream;
     const float * column_scales;
     Row row;
-    Codes * codes;
-    int blocks_per_unit;
-    size_t slot_bytes;
     Output out;
 };
 
+struct RunArguments : Arguments {
+    Codes * codes;
+    int blocks_per_unit;
+    size_t slot_bytes;
+};
+
 struct ColumnSlots : schedule::Staging<uint8_t> {
-    static size_t count(const Arguments & a) { return kSlots * a.slot_bytes; }
+    static size_t count(const RunArguments & a) { return kSlots * a.slot_bytes; }
 };
 
 inline size_t block_bytes(Format format, int k) {
@@ -78,7 +81,7 @@ inline size_t block_bytes(Format format, int k) {
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const Arguments & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
+    static void run(const RunArguments & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
                     schedule::Local<ColumnSlots> slots) {
         const int first = unit.index * a.blocks_per_unit;
         const int end = first + a.blocks_per_unit < a.n / 32 ? first + a.blocks_per_unit : a.n / 32;
@@ -102,7 +105,7 @@ struct Multiply {
         }
     }
 
-    static void quantize_row(const Arguments & a) {
+    static void quantize_row(const RunArguments & a) {
         const Row & row = a.row;
         const int k = a.k;
         const Format format = a.format;
@@ -157,7 +160,7 @@ struct Multiply {
         codes->row_scale = scale.scale;
     }
 
-    static void await_codes(const Arguments & a, int unit) {
+    static void await_codes(const RunArguments & a, int unit) {
         if (unit == 0) {
             quantize_row(a);
             a.codes->ready.store(1, std::memory_order_release);
@@ -166,7 +169,7 @@ struct Multiply {
         while (a.codes->ready.load(std::memory_order_acquire) == 0) {}
     }
 
-    static void int8_unit(const Arguments & a, int unit, int first, int end, schedule::Lane & lane) {
+    static void int8_unit(const RunArguments & a, int unit, int first, int end, schedule::Lane & lane) {
         const size_t block = block_bytes(Format::kInt8, a.k);
         const size_t tiles = block - 1024;
         const size_t total = static_cast<size_t>(end - first) * tiles;
@@ -241,7 +244,7 @@ struct Multiply {
         }
     }
 
-    static void q4_unit(const Arguments & a, int unit, int first, int end, schedule::Lane & lane) {
+    static void q4_unit(const RunArguments & a, int unit, int first, int end, schedule::Lane & lane) {
         const size_t bytes = block_bytes(Format::kQ4, a.k);
         const int per_group = static_cast<int>(a.slot_bytes / bytes);
         const int groups = (end - first + per_group - 1) / per_group;
@@ -266,7 +269,7 @@ struct Multiply {
         }
     }
 
-    static Vector<float> q4_block(const Arguments & a, const uint8_t * __restrict weights) {
+    static Vector<float> q4_block(const RunArguments & a, const uint8_t * __restrict weights) {
         const Vector<uint8_t> * codes = vector::vectors(weights);
         const Vector<_Float16> * scales =
             vector::vectors(reinterpret_cast<const _Float16 *>(weights + static_cast<size_t>(a.k) * 16));

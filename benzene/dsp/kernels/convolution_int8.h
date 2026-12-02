@@ -30,7 +30,7 @@ bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
     return runtime::allocate_bytes(buffer, bytes + kSlack);
 }
 
-template <class L, class G, class Write, bool kStagedInput = false>
+template <InputLayer L, Tiling<L> G, class Write, bool kStagedInput = false>
 using Schedule = schedule::Pipeline<
     typename L::Arguments,
     schedule::Chain<

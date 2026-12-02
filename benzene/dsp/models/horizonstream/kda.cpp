@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "dsp/kernels/convolution_fp16.h"
+#include "dsp/models/modules/fp16_maps.h"
 #include "dsp/kernels/gated_delta_rule.h"
 #include "dsp/models/horizonstream/state.h"
 #include "dsp/runtime/heap.h"
@@ -160,8 +161,8 @@ void normalize_quad(void * context, int quad, int) {
 template <int kK, int kN>
 runtime::Status gemm_f16(runtime::Session & session, const _Float16 * input, int rows, const uint8_t * weights,
                          float * out) {
-    return conv::run<conv::Shape<kK, 1, 1, 1, kN, 4, false, true>, conv::ToF32Rows<kN>>(session, {input, 1, rows, kK},
-                                                                                        1, rows, weights, {out});
+    return fp16_maps::convolve<conv::Shape<kK, 1, 1, 1, kN, 4, false, true>, conv::ToF32Rows<kN>>(
+        session, weights, input, 1, rows, 1, rows, {out});
 }
 
 runtime::Status run_chunk(runtime::Session & session, Buffers & b, vision_transformer::Workspace * w,

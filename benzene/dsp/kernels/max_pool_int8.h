@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cstdint>
-
 #include "dsp/primitives/max_pool_int8.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
@@ -9,17 +7,17 @@
 
 namespace benzene::kernels::max_pool_int8 {
 
+using primitives::max_pool_int8::Arguments;
+
 using Schedule =
-    schedule::Pipeline<primitives::max_pool_int8::Arguments,
+    schedule::Pipeline<Arguments,
                        schedule::Chain<schedule::Stage<primitives::max_pool_int8::Pool, schedule::OnWorkers<0>>>>;
 
-inline runtime::Status run(runtime::Session & session, const uint8_t * input, int height, int width, int channels,
-                           int input_stride, uint8_t * out) {
-    if (height < 2 || width < 2 || channels % 64 != 0 || input_stride < channels) {
+inline runtime::Status run(runtime::Session & session, const Arguments & a) {
+    if (a.height < 2 || a.width < 2 || a.channels % 64 != 0 || a.input_stride < a.channels) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
-    const primitives::max_pool_int8::Arguments a{input, width, channels, input_stride, out};
-    return Schedule::run(session, a, height / 2);
+    return Schedule::run(session, a, a.height / 2);
 }
 
 }

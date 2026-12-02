@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "dsp/kernels/convolution_fp16.h"
+#include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/dpt_head.h"
 #include "dsp/models/vggt/vggt.h"
@@ -134,24 +135,24 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     status = runtime::parallel_for(session, runtime::kHvxThreads, H, make_strips, &strip_job);
     if (!status) return status;
     static_assert(kMergerInputs == kMergerKernel * kMergerStrip);
-    status = conv::run<conv::Shape<kMergerStrip, kMergerKernel, 1, 1, dpt_head::kHeadFeatures, 8>,
-                       conv::ToRows<dpt_head::kHeadFeatures, false, true>>(
-        session, {g->strips.get(), H, W, kMergerStrip}, H, W, own.part<uint8_t>(head_part::kMergerWeights),
+    status = fp16_maps::convolve<conv::Shape<kMergerStrip, kMergerKernel, 1, 1, dpt_head::kHeadFeatures, 8>,
+                                 conv::ToRows<dpt_head::kHeadFeatures, false, true>>(
+        session, own.part<uint8_t>(head_part::kMergerWeights), g->strips.get(), H, W, H, W,
         {w->image_features.get(), nullptr, nullptr});
     if (!status) return status;
     timer.lap(gaussian_stat::kMergerMicroseconds);
     status = dpt_head::upsample_to_image(session, w, true);
     if (!status) return status;
     timer.lap(dpt_stat::kElementwiseMicroseconds);
-    status = conv::run<conv::Shape<dpt_head::kHeadFeatures, 3, 3, 1, dpt_head::kHeadFeatures, 8>,
-                       conv::ToRows<dpt_head::kHeadFeatures, false, true>>(
-        session, {w->image_features.get(), H, W, dpt_head::kHeadFeatures}, H, W,
-        dpt_head::convolution_weights(head, convolution::kOutputConv2), {g->hidden.get(), nullptr, nullptr});
+    status = fp16_maps::convolve<conv::Shape<dpt_head::kHeadFeatures, 3, 3, 1, dpt_head::kHeadFeatures, 8>,
+                                 conv::ToRows<dpt_head::kHeadFeatures, false, true>>(
+        session, dpt_head::convolution_weights(head, convolution::kOutputConv2), w->image_features.get(), H, W, H, W,
+        {g->hidden.get(), nullptr, nullptr});
     if (!status) return status;
-    status = conv::run<conv::Shape<dpt_head::kHeadFeatures, 1, 1, 1, kGaussianOutputChannels, 4, false, true>,
-                       conv::ToRows<kGaussianOutputChannels>>(session, {g->hidden.get(), H, W, dpt_head::kHeadFeatures},
-                                                              H, W, own.part<uint8_t>(head_part::kOutputWeights),
-                                                              {arguments.out, nullptr, nullptr});
+    status = fp16_maps::convolve<conv::Shape<dpt_head::kHeadFeatures, 1, 1, 1, kGaussianOutputChannels, 4, false, true>,
+                                 conv::ToRows<kGaussianOutputChannels>>(
+        session, own.part<uint8_t>(head_part::kOutputWeights), g->hidden.get(), H, W, H, W,
+        {arguments.out, nullptr, nullptr});
     if (!status) return status;
     timer.lap(dpt_stat::kOutputConvolutionsMicroseconds);
     call_timer.lap(dpt_stat::kTotalMicroseconds);

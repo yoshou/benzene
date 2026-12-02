@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "dsp/models/modules/fp16_maps.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/tile/layer_norm.h"
@@ -152,8 +153,8 @@ template <class S, class W>
 runtime::Status convolve(runtime::Session & session, const HeadWeights & head, int which, const _Float16 * input,
                          int rows, int columns, int output_rows, int output_columns,
                          const typename W::Arguments & out) {
-    return conv::run<S, W>(session, {input, rows, columns, S::kChannels}, output_rows, output_columns,
-                           convolution_weights(head, which), out);
+    return fp16_maps::convolve<S, W>(session, convolution_weights(head, which), input, rows, columns, output_rows,
+                                     output_columns, out);
 }
 
 template <int kTaps, int kRows, bool kReluInput = false>

@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "dsp/kernels/convolution_int8.h"
+#include "dsp/kernels/depthwise_int8.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
 #include "dsp/vector/vector.h"
@@ -10,6 +11,7 @@
 namespace benzene::models::int8_maps {
 
 namespace convolution_int8 = kernels::convolution_int8;
+namespace depthwise_int8 = kernels::depthwise_int8;
 
 struct ConvolutionArguments {
     const uint8_t * input;
@@ -53,6 +55,33 @@ runtime::Status float_rows(runtime::Session & session, const uint8_t * weights, 
                            int width, float * rows, int row_stride, int row_columns) {
     const ConvolutionArguments a{input, height, width, weights, 0, nullptr, 0, rows, row_stride, row_columns};
     return convolution_int8::run_rows<L>(session, a);
+}
+
+struct DepthwiseArguments {
+    depthwise_int8::Filter filter;
+    const uint8_t * input;
+    int height;
+    int width;
+    int input_stride;
+    uint8_t * output;
+};
+
+template <int kChannels>
+struct Depthwise : depthwise_int8::Shape<kChannels> {
+    using Arguments = DepthwiseArguments;
+    static const depthwise_int8::Filter & filter(const Arguments & a) { return a.filter; }
+    static const uint8_t * input(const Arguments & a) { return a.input; }
+    static int height(const Arguments & a) { return a.height; }
+    static int width(const Arguments & a) { return a.width; }
+    static int input_stride(const Arguments & a) { return a.input_stride; }
+    static uint8_t * out(const Arguments & a) { return a.output; }
+};
+
+template <int kChannels>
+runtime::Status depthwise(runtime::Session & session, const depthwise_int8::Filter & filter, const uint8_t * input,
+                          int height, int width, int input_stride, uint8_t * output) {
+    const DepthwiseArguments a{filter, input, height, width, input_stride, output};
+    return depthwise_int8::run<Depthwise<kChannels>>(session, a);
 }
 
 }

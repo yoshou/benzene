@@ -561,11 +561,11 @@ runtime::Status pointwise_rows(runtime::Session & session, const LayerWeights & 
 template <int kChannels>
 runtime::Status depthwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input,
                           int input_stride, int height, int width, uint8_t * output) {
-    const depthwise_int8::Layer layer{
+    const depthwise_int8::Filter filter{
         weights.part<int8_t>(depthwise_part::kWeights), weights.part<int32_t>(depthwise_part::kInitial),
         weights.part<float>(depthwise_part::kMultipliers), weights.part<float>(depthwise_part::kBiases),
         weights.part<uint8_t>(depthwise_part::kZeroPoints)};
-    return depthwise_int8::run<kChannels>(session, layer, input, height, width, input_stride, output);
+    return int8_maps::depthwise<kChannels>(session, filter, input, height, width, input_stride, output);
 }
 
 template <int kInput, int kHidden, int kContext, int kDeltas, bool kLogit>
@@ -737,17 +737,17 @@ runtime::Status run_detector(runtime::Session & session, const int32_t * referen
     status = encoder_convolution<1, 64>(session, references, loma::detector_encoder(0), gray, height, width,
                                         image_zero_point, e0, 64);
     if (!status) return status;
-    status = max_pool_int8::run(session, e0, height, width, 64, 64, pooled);
+    status = max_pool_int8::run(session, {e0, height, width, 64, 64, pooled});
     if (!status) return status;
     status = encoder_convolution<64, 128>(session, references, loma::detector_encoder(1), pooled, h2, w2, 0, in2, 256);
     if (!status) return status;
-    status = max_pool_int8::run(session, in2, h2, w2, 128, 256, pooled);
+    status = max_pool_int8::run(session, {in2, h2, w2, 128, 256, pooled});
     if (!status) return status;
     status = encoder_convolution<128, 256>(session, references, loma::detector_encoder(2), pooled, h4, w4, 0, e2, 256);
     if (!status) return status;
     status = encoder_convolution<256, 256>(session, references, loma::detector_encoder(3), e2, h4, w4, 0, in4, 512);
     if (!status) return status;
-    status = max_pool_int8::run(session, in4, h4, w4, 256, 512, pooled);
+    status = max_pool_int8::run(session, {in4, h4, w4, 256, 512, pooled});
     if (!status) return status;
     status = encoder_convolution<256, 512>(session, references, loma::detector_encoder(4), pooled, h8, w8, 0, e4, 512);
     if (!status) return status;
@@ -1573,13 +1573,13 @@ runtime::Status run_descriptor(runtime::Session & session, const int32_t * refer
     status =
         encoder_convolution<64, 64>(session, references, loma::descriptor_encoder(1), e0, height, width, 0, f1, 64);
     if (!status) return status;
-    status = max_pool_int8::run(session, f1, height, width, 64, 64, pooled);
+    status = max_pool_int8::run(session, {f1, height, width, 64, 64, pooled});
     if (!status) return status;
     status = encoder_convolution<64, 128>(session, references, loma::descriptor_encoder(2), pooled, h2, w2, 0, t2, 128);
     if (!status) return status;
     status = encoder_convolution<128, 128>(session, references, loma::descriptor_encoder(3), t2, h2, w2, 0, in2, 256);
     if (!status) return status;
-    status = max_pool_int8::run(session, in2, h2, w2, 128, 256, pooled);
+    status = max_pool_int8::run(session, {in2, h2, w2, 128, 256, pooled});
     if (!status) return status;
     status =
         encoder_convolution<128, 256>(session, references, loma::descriptor_encoder(4), pooled, h4, w4, 0, t4a, 256);
@@ -1590,7 +1590,7 @@ runtime::Status run_descriptor(runtime::Session & session, const int32_t * refer
     if (!status) return status;
     status = encoder_convolution<256, 256>(session, references, loma::descriptor_encoder(7), t4a, h4, w4, 0, in4, 512);
     if (!status) return status;
-    status = max_pool_int8::run(session, in4, h4, w4, 256, 512, pooled);
+    status = max_pool_int8::run(session, {in4, h4, w4, 256, 512, pooled});
     if (!status) return status;
     status =
         encoder_convolution<256, 512>(session, references, loma::descriptor_encoder(8), pooled, h8, w8, 0, t8a, 512);

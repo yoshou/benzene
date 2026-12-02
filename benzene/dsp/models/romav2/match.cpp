@@ -2,6 +2,7 @@
 #include <cstdint>
 
 #include "dsp/kernels/convolution_fp16.h"
+#include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/dpt_head.h"
 #include "dsp/models/modules/vision_transformer.h"
@@ -528,9 +529,9 @@ runtime::Status run_match(runtime::Session & session, const MatchArguments & a) 
         const int columns = kCoarseScale * patch_columns;
         status = dpt_head::resample_head_features(session, dpt, rows, columns);
         if (!status) return status;
-        status = conv::run<conv::Shape<dpt_head::kHeadFeatures, 3, 3, 1, 32, 8>, conv::ToF32Relu>(
-            session, {dpt->image_features.get(), rows, columns, dpt_head::kHeadFeatures}, rows, columns,
-            dpt_head::convolution_weights(head, convolution::kOutputConv2), {state->hidden_rows.get()});
+        status = fp16_maps::convolve<conv::Shape<dpt_head::kHeadFeatures, 3, 3, 1, 32, 8>, conv::ToF32Relu>(
+            session, dpt_head::convolution_weights(head, convolution::kOutputConv2), dpt->image_features.get(), rows,
+            columns, rows, columns, {state->hidden_rows.get()});
         if (!status) return status;
         LastConvolutionJob job{state->hidden_rows.get(), misc.part<float>(prediction_part::kLastConvWeights),
                                misc.part<float>(prediction_part::kLastConvBias), state->coarse.get(), rows * columns};
