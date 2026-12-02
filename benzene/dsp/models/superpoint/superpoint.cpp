@@ -111,8 +111,8 @@ struct HeadB : convolution_int8::Shape<256, 1, 1, 96, false, 1> {
     static int out_columns(const Arguments &) { return 96; }
 };
 
-using HeadTiles = convolution_int8::Flat<HeadA>;
-using DetectorTiles = convolution_int8::Flat<HeadB>;
+using HeadTiles = convolution_int8::RasterTiles<HeadA>;
+using DetectorTiles = convolution_int8::RasterTiles<HeadB>;
 
 struct HeadWrite {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
