@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstddef>
-#include <type_traits>
 
 #include "dsp/primitives/convolution_int8.h"
 #include "dsp/runtime/heap.h"
@@ -30,23 +29,21 @@ bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
     return runtime::allocate_bytes(buffer, bytes + kSlack);
 }
 
-template <InputLayer L, Tiling<L> G, class Write, bool kStagedInput = false>
-using Schedule = schedule::Pipeline<
-    typename L::Arguments,
-    schedule::Chain<
-        schedule::Stage<std::conditional_t<kStagedInput, primitives::convolution_int8::StagedIm2col<L, G>,
-                                           primitives::convolution_int8::Im2col<L, G>>,
-                        schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<primitives::convolution_int8::Multiply<L, G>, schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<Write, schedule::OnWorkers<1>>>>;
+template <InputLayer L, Tiling<L> G, class Write, class Im2col = primitives::convolution_int8::Im2col<L, G>>
+using Schedule = schedule::Pipeline<typename L::Arguments,
+                                    schedule::Chain<schedule::Stage<Im2col, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                                    schedule::Stage<primitives::convolution_int8::Multiply<L, G>,
+                                                                    schedule::OnDriver<0>, schedule::Ring<3>>,
+                                                    schedule::Stage<Write, schedule::OnWorkers<1>>>>;
 
 template <InputLayer L, Tiling<L> G, class Write>
 runtime::Status run_units(runtime::Session & session, const typename L::Arguments & a) {
     using primitives::convolution_int8::kStageBytes;
-    using primitives::convolution_int8::kStaged;
-    if constexpr (kStaged<L>) {
+    using primitives::convolution_int8::PointwiseLayer;
+    using primitives::convolution_int8::StagedIm2col;
+    if constexpr (PointwiseLayer<L> && L::kChannels >= 256) {
         if (schedule::lane_slots_bytes(kStageBytes<L>) <= session.vtcm_bytes() / 4) {
-            return Schedule<L, G, Write, true>::run(session, a, G::units(a));
+            return Schedule<L, G, Write, StagedIm2col<L, G>>::run(session, a, G::units(a));
         }
     }
     return Schedule<L, G, Write>::run(session, a, G::units(a));

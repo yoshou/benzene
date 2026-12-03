@@ -67,6 +67,10 @@ concept InputLayer = Layer<L> && requires(const typename L::Arguments & a, int g
 };
 
 template <class L>
+concept PointwiseLayer = InputLayer<L> && L::kTaps == 1 && L::kStride == 1 && !L::kPool &&
+                         (L::kChannels == 32 || kPairChannels<L::kChannels>);
+
+template <class L>
 concept CodesLayer = Layer<L> && requires(const typename L::Arguments & a, int column_block) {
     { L::maps(a, column_block) } -> std::convertible_to<uint8_t *>;
     { L::map_stride(a) } -> std::convertible_to<int>;
@@ -127,9 +131,6 @@ constexpr int kRowBlocks = kChannels * kTaps / 32 >= 144  ? 1
                            : kChannels * kTaps / 32 >= 64 ? 2
                                                           : 4;
 
-template <Layer L>
-inline constexpr bool kStaged =
-    L::kTaps == 1 && L::kStride == 1 && !L::kPool && L::kChannels >= 256 && kPairChannels<L::kChannels>;
 template <Layer L>
 inline constexpr size_t kStageBytes = static_cast<size_t>(64) * L::kChannels;
 
@@ -426,8 +427,7 @@ struct Im2col {
             Vector<uint8_t> * tiles = activations + static_cast<size_t>(rb) * L::kKTiles * kVectors;
             if constexpr (L::kChannels == 1) {
                 if (!single_channel_row(a, block, tiles)) single_channel_pixels(a, block, tiles);
-            } else if constexpr (L::kTaps == 1 && (L::kChannels == 32 || kPairChannels<L::kChannels>) &&
-                                 L::kStride == 1 && !L::kPool) {
+            } else if constexpr (PointwiseLayer<L>) {
                 if (reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0) {
                     pointwise(a, block, tiles, L::input(a), 0);
                 } else {
@@ -910,7 +910,7 @@ struct Im2col {
     }
 };
 
-template <InputLayer L, Tiling<L> G>
+template <PointwiseLayer L, Tiling<L> G>
 struct StagedIm2col : Im2col<L, G> {
     struct StageSlots : schedule::LaneSlots<kStageBytes<L>> {};
 
