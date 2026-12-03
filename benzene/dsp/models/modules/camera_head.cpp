@@ -301,14 +301,16 @@ struct WriteRows {
     }
 };
 
-using AttentionSchedule = schedule::Pipeline<
-    AttentionArguments,
-    schedule::Chain<
-        schedule::Stage<LoadQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::StreamedScores<AttentionLayout>, schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::Softmax<AttentionLayout>, schedule::OnWorkers<1>, schedule::Ring<3>>,
-        schedule::Stage<attention::StreamedValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteRows, schedule::OnWorkers<2>>>>;
+using AttentionSchedule =
+    schedule::Pipeline<AttentionArguments,
+                       schedule::Chain<schedule::Stage<LoadQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                       schedule::Stage<attention::StreamedScores<AttentionArguments, AttentionLayout>,
+                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
+                                       schedule::Stage<attention::Softmax<AttentionArguments, AttentionLayout>,
+                                                       schedule::OnWorkers<1>, schedule::Ring<3>>,
+                                       schedule::Stage<attention::StreamedValues<AttentionArguments, AttentionLayout>,
+                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
+                                       schedule::Stage<WriteRows, schedule::OnWorkers<2>>>>;
 
 struct KeyValueJob {
     Workspace * w;

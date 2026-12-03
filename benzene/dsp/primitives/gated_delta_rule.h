@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -12,33 +13,36 @@ using vector::Vector;
 
 constexpr int kDimensions = 64;
 
-struct Arguments {
-    int tokens;
-    int stride;
-    const float * q;
-    const float * k;
-    const float * v;
-    const float * decay;
-    const float * beta;
-    int heads;
-    float * state;
-    float * o;
+template <class L, class A>
+concept Layout = requires(const A & a) {
+    { L::tokens(a) } -> std::convertible_to<int>;
+    { L::stride(a) } -> std::convertible_to<int>;
+    { L::q(a) } -> std::convertible_to<const float *>;
+    { L::k(a) } -> std::convertible_to<const float *>;
+    { L::v(a) } -> std::convertible_to<const float *>;
+    { L::decay(a) } -> std::convertible_to<const float *>;
+    { L::beta(a) } -> std::convertible_to<const float *>;
+    { L::heads(a) } -> std::convertible_to<int>;
+    { L::state(a) } -> std::convertible_to<float *>;
+    { L::o(a) } -> std::convertible_to<float *>;
 };
 
+template <class A, Layout<A> L>
 struct Recurrence {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     struct State : schedule::Scratch<Vector<float>, 2 * kDimensions> {};
 
-    static void run(const Arguments & a, schedule::Unit unit, schedule::Local<State> scratch) {
+    static void run(const A & a, schedule::Unit unit, schedule::Local<State> scratch) {
         Vector<float> * s = scratch.data;
-        Vector<float> * state = vector::vectors(a.state + static_cast<size_t>(unit.index) * kDimensions * kDimensions);
+        Vector<float> * state =
+            vector::vectors(L::state(a) + static_cast<size_t>(unit.index) * kDimensions * kDimensions);
         for (int i = 0; i < 2 * kDimensions; i++) s[i] = state[i];
 
-        for (int t = 0; t < a.tokens; t++) {
-            const size_t row = static_cast<size_t>(t) * a.stride + static_cast<size_t>(unit.index) * kDimensions;
-            const float * q = a.q + row;
-            const float * k = a.k + row;
-            const float * decay = a.decay + row;
+        for (int t = 0; t < L::tokens(a); t++) {
+            const size_t row = static_cast<size_t>(t) * L::stride(a) + static_cast<size_t>(unit.index) * kDimensions;
+            const float * q = L::q(a) + row;
+            const float * k = L::k(a) + row;
+            const float * decay = L::decay(a) + row;
             Vector<float> projected[2] = {Vector<float>::zero(), Vector<float>::zero()};
             for (int d = 0; d < kDimensions; d++) {
                 const Vector<float> factor = Vector<float>::splat(decay[d]);
@@ -49,9 +53,10 @@ struct Recurrence {
                     projected[h] = projected[h] + s[2 * d + h] * key;
                 }
             }
-            const Vector<float> beta = Vector<float>::splat(a.beta[static_cast<size_t>(t) * a.heads + unit.index]);
-            const Vector<float> delta[2] = {(vector::load(a.v + row) - projected[0]) * beta,
-                                            (vector::load(a.v + row + 32) - projected[1]) * beta};
+            const Vector<float> beta =
+                Vector<float>::splat(L::beta(a)[static_cast<size_t>(t) * L::heads(a) + unit.index]);
+            const Vector<float> delta[2] = {(vector::load(L::v(a) + row) - projected[0]) * beta,
+                                            (vector::load(L::v(a) + row + 32) - projected[1]) * beta};
             Vector<float> out[2] = {Vector<float>::zero(), Vector<float>::zero()};
             for (int d = 0; d < kDimensions; d++) {
                 const Vector<float> key = Vector<float>::splat(k[d]);
@@ -62,8 +67,8 @@ struct Recurrence {
                     out[h] = out[h] + s[2 * d + h] * query;
                 }
             }
-            vector::store(a.o + row, out[0]);
-            vector::store(a.o + row + 32, out[1]);
+            vector::store(L::o(a) + row, out[0]);
+            vector::store(L::o(a) + row + 32, out[1]);
         }
 
         for (int i = 0; i < 2 * kDimensions; i++) state[i] = s[i];

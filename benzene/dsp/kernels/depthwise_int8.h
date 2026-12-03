@@ -6,37 +6,37 @@
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
-#include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/vector/vector.h"
 
 namespace benzene::kernels::depthwise_int8 {
 
 using primitives::depthwise_int8::Filter;
-using primitives::depthwise_int8::Layer;
+using primitives::depthwise_int8::Layout;
 using primitives::depthwise_int8::Shape;
 
-template <Layer L>
-using Schedule = schedule::Pipeline<
-    primitives::depthwise_int8::RunArguments<L>,
-    schedule::Chain<schedule::Stage<primitives::depthwise_int8::Convolution<L>, schedule::OnWorkers<0>>>>;
+template <class L>
+    requires Layout<L, typename L::Arguments>
+using Schedule =
+    schedule::Pipeline<typename L::Arguments,
+                       schedule::Chain<schedule::Stage<
+                           primitives::depthwise_int8::Convolution<typename L::Arguments, L>, schedule::OnWorkers<0>>>>;
 
-template <Layer L>
+template <class L>
+    requires Layout<L, typename L::Arguments>
 runtime::Status run(runtime::Session & session, const typename L::Arguments & a) {
-    using primitives::depthwise_int8::band_memory;
+    using primitives::depthwise_int8::Convolution;
     using primitives::depthwise_int8::pack;
     using primitives::depthwise_int8::PackedFilter;
     using primitives::depthwise_int8::PackedFilterRegion;
-    using primitives::depthwise_int8::RunArguments;
     using vector::Vector;
     if (L::kChannels < 128 && L::input_stride(a) != L::kChannels) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
-    const size_t slot_bytes = (band_memory<L::kChannels>(L::width(a)).bytes() + 3 * 128 - 1) / (3 * 128) * 128;
+    const size_t slot_bytes = Convolution<typename L::Arguments, L>::slot_bytes(a);
     constexpr size_t kRunBytes = size_t{7} << 20;
     constexpr size_t kPackedBytes = (sizeof(PackedFilter<L::kChannels>) + 127) / 128 * 128;
-    const int blocks = (L::height(a) + 3) / 4;
-    const int bands = blocks < schedule::kLanes ? blocks : schedule::kLanes;
+    const int bands = Convolution<typename L::Arguments, L>::bands(a);
     if (3 * slot_bytes * static_cast<size_t>(bands) + kPackedBytes > kRunBytes) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
@@ -49,8 +49,7 @@ runtime::Status run(runtime::Session & session, const typename L::Arguments & a)
     const auto * from = reinterpret_cast<const Vector<uint8_t> *>(packed.get());
     auto * to = reinterpret_cast<Vector<uint8_t> *>(frame.template get<PackedFilterRegion<L::kChannels>>());
     for (size_t v = 0; v < kPackedBytes / 128; v++) to[v] = from[v];
-    const RunArguments<L> arguments{a, slot_bytes, bands};
-    return Schedule<L>::run(frame, arguments, bands);
+    return Schedule<L>::run(frame, a, bands);
 }
 
 }

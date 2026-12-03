@@ -23,16 +23,24 @@ using tile::int8::quad_values;
 using vector::Vector;
 
 template <class L>
-concept Layout = requires(const typename L::Arguments & a) {
+concept Shaped = requires {
     { L::kK } -> std::convertible_to<int>;
     { L::kN } -> std::convertible_to<int>;
+};
+
+template <class L, class A>
+concept Layout = Shaped<L> && requires(const A & a) {
     { L::stream(a) } -> std::convertible_to<const uint8_t *>;
 };
 
 template <class L>
-concept GroupLayout = Layout<L> && requires(const typename L::Arguments & a, int row, int column, Vector<float> v) {
+concept GroupShaped = Shaped<L> && requires {
     { L::kGroup } -> std::convertible_to<int>;
     { L::kRowBlocks } -> std::convertible_to<int>;
+};
+
+template <class L, class A>
+concept GroupLayout = GroupShaped<L> && Layout<L, A> && requires(const A & a, int row, int column, Vector<float> v) {
     { L::tiles(a) } -> std::convertible_to<const uint8_t *>;
     { L::rows(a) } -> std::convertible_to<int>;
     { L::row_scales(a) } -> std::convertible_to<const float *>;
@@ -42,20 +50,23 @@ concept GroupLayout = Layout<L> && requires(const typename L::Arguments & a, int
 };
 
 template <class L>
-concept StreamLayout = Layout<L> && requires {
+concept StreamShaped = Shaped<L> && requires {
     { L::kGroup } -> std::convertible_to<int>;
     { L::kSliceBlocks } -> std::convertible_to<int>;
     { L::kChunkBlocks } -> std::convertible_to<int>;
 };
 
-template <class L>
-concept DeepLayout = Layout<L> && requires {
+template <class L, class S>
+concept StreamLayout = StreamShaped<L> && Layout<L, S>;
+
+template <class L, class A>
+concept DeepLayout = Layout<L, A> && requires {
     typename L::Tiles;
     typename L::Sums;
 };
 
-template <class L>
-concept OutputLayout = Layout<L> && requires(const typename L::Arguments & a) {
+template <class L, class A>
+concept OutputLayout = Layout<L, A> && requires(const A & a) {
     { L::row_scales(a) } -> std::convertible_to<const float *>;
     { L::column_scales(a) } -> std::convertible_to<const float *>;
     { L::bias(a) } -> std::convertible_to<const float *>;
@@ -63,45 +74,45 @@ concept OutputLayout = Layout<L> && requires(const typename L::Arguments & a) {
     { L::out_stride(a) } -> std::convertible_to<int>;
 };
 
-template <class L>
-concept RowsLayout = OutputLayout<L> && requires(const typename L::Arguments & a) {
+template <class L, class A>
+concept RowsLayout = OutputLayout<L, A> && requires(const A & a) {
     { L::rows(a) } -> std::convertible_to<int>;
 };
 
-template <class L>
-concept TokensLayout = OutputLayout<L> && requires(const typename L::Arguments & a, int row) {
+template <class L, class A>
+concept TokensLayout = OutputLayout<L, A> && requires(const A & a, int row) {
     { L::token(a, row) } -> std::convertible_to<int>;
 };
 
-template <GroupLayout L>
-struct GroupArguments : L::Arguments {
-    int first_block;
-    int blocks;
+template <class L, class A>
+concept GroupRunLayout = GroupLayout<L, A> && requires(const A & a) {
+    { L::first_block(a) } -> std::convertible_to<int>;
+    { L::blocks(a) } -> std::convertible_to<int>;
 };
 
-template <GroupLayout L>
+template <GroupShaped L>
 struct GroupSums : tile::int8::SumBuffer<L::kRowBlocks * L::kGroup> {};
 
-template <GroupLayout L>
+template <class A, GroupRunLayout<A> L>
     requires(L::kRunBlocks > 0)
 struct GroupMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     struct RowTiles : schedule::Weights<static_cast<size_t>(L::kRowBlocks) * (L::kK / 32) * kBytes> {
-        static const uint8_t * source(const GroupArguments<L> & a) { return L::tiles(a); }
-        static uint32_t bytes(const GroupArguments<L> & a) {
+        static const uint8_t * source(const A & a) { return L::tiles(a); }
+        static uint32_t bytes(const A & a) {
             return static_cast<uint32_t>((L::rows(a) + 63) / 64 * (L::kK / 32) * kBytes);
         }
     };
     struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * column_block_bytes<L::kK>()> {
-        static const uint8_t * source(const GroupArguments<L> & a) {
-            return L::stream(a) + static_cast<size_t>(a.first_block) * column_block_bytes<L::kK>();
+        static const uint8_t * source(const A & a) {
+            return L::stream(a) + static_cast<size_t>(L::first_block(a)) * column_block_bytes<L::kK>();
         }
-        static uint32_t bytes(const GroupArguments<L> & a) {
-            return static_cast<uint32_t>(static_cast<size_t>(a.blocks) * column_block_bytes<L::kK>());
+        static uint32_t bytes(const A & a) {
+            return static_cast<uint32_t>(static_cast<size_t>(L::blocks(a)) * column_block_bytes<L::kK>());
         }
     };
 
-    static void run(const GroupArguments<L> & a, schedule::Unit unit, schedule::Resident<RowTiles> tiles,
+    static void run(const A & a, schedule::Unit unit, schedule::Resident<RowTiles> tiles,
                     schedule::Resident<ColumnWeights> weights, schedule::Out<GroupSums<L>> sums) {
         tile::clear_integer_accumulator();
         const int row_blocks = (L::rows(a) + 63) / 64;
@@ -115,14 +126,14 @@ struct GroupMultiply {
     }
 };
 
-template <GroupLayout L>
+template <class A, GroupRunLayout<A> L>
 struct GroupWrite {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const GroupArguments<L> & a, schedule::Unit unit, schedule::In<GroupSums<L>> sums) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<GroupSums<L>> sums) {
         const int rows = L::rows(a);
         for (int block = 0; block < L::kGroup; block++) {
-            const int column = 32 * (a.first_block + unit.index * L::kGroup + block);
+            const int column = 32 * (L::first_block(a) + unit.index * L::kGroup + block);
             const Vector<float> scale = vector::load(L::column_scales(a) + column);
             const Vector<float> bias =
                 L::bias(a) != nullptr ? vector::load(L::bias(a) + column) : Vector<float>::zero();
@@ -136,31 +147,31 @@ struct GroupWrite {
     }
 };
 
-template <StreamLayout L>
+template <StreamShaped L>
 constexpr int kStreamBlocks = L::kN / 32;
-template <StreamLayout L>
+template <StreamShaped L>
 constexpr int kSlices = (kStreamBlocks<L> + L::kSliceBlocks - 1) / L::kSliceBlocks;
 
-template <StreamLayout L>
+template <StreamShaped L>
 inline int slice_blocks(int slice) {
     return kStreamBlocks<L> - slice * L::kSliceBlocks < L::kSliceBlocks ? kStreamBlocks<L> - slice * L::kSliceBlocks
                                                                         : L::kSliceBlocks;
 }
 
-template <StreamLayout L>
+template <StreamShaped L>
 struct ChunkTiles : schedule::Region<Vector<uint8_t>, static_cast<size_t>(L::kChunkBlocks) * (L::kK / 32) * kVectors> {
 };
 
-template <StreamLayout L>
-struct StreamArguments : L::Arguments {
-    int first_row_block;
-    int row_blocks;
-    int first_segment;
+template <class L, class A>
+concept ChunkLayout = StreamShaped<L> && requires(const A & a) {
+    { L::first_row_block(a) } -> std::convertible_to<int>;
+    { L::row_blocks(a) } -> std::convertible_to<int>;
+    { L::first_segment(a) } -> std::convertible_to<int>;
 };
 
-template <StreamLayout L>
+template <class S, StreamLayout<S> L>
 struct SliceStream : schedule::Stream {
-    using Source = typename L::Arguments;
+    using Source = S;
     static constexpr int kSlots = kSlices<L> > 1 ? 2 : 1;
     static constexpr size_t kSlotBytes = static_cast<size_t>(L::kSliceBlocks + 1) / 2 * 2 * column_block_bytes<L::kK>();
     static int transfers(const Source &, int segment) { return slice_blocks<L>(segment % kSlices<L>); }
@@ -169,10 +180,12 @@ struct SliceStream : schedule::Stream {
         return deep_transfer<L::kK>(
             L::stream(a) + static_cast<size_t>(slice) * L::kSliceBlocks * column_block_bytes<L::kK>(), block);
     }
-    static int segment(const StreamArguments<L> & a, int unit);
+    template <class A>
+        requires ChunkLayout<L, A>
+    static int segment(const A & a, int unit);
 };
 
-template <StreamLayout L>
+template <StreamShaped L>
 struct StreamSums : tile::int8::SumBuffer<L::kGroup> {};
 
 struct StreamUnit {
@@ -181,53 +194,58 @@ struct StreamUnit {
     int column_block;
 };
 
-template <StreamLayout L>
-inline StreamUnit stream_unit(const StreamArguments<L> & a, int unit) {
-    const int per_slice = a.row_blocks * (L::kSliceBlocks / L::kGroup);
+template <class L, class A>
+    requires ChunkLayout<L, A>
+inline StreamUnit stream_unit(const A & a, int unit) {
+    const int per_slice = L::row_blocks(a) * (L::kSliceBlocks / L::kGroup);
     const int slice = unit / per_slice;
     const int local = unit - slice * per_slice;
     const int groups = slice_blocks<L>(slice) / L::kGroup;
-    return {slice, a.first_row_block + local / groups, slice * L::kSliceBlocks + local % groups * L::kGroup};
+    return {slice, L::first_row_block(a) + local / groups, slice * L::kSliceBlocks + local % groups * L::kGroup};
 }
 
-template <StreamLayout L>
-int SliceStream<L>::segment(const StreamArguments<L> & a, int unit) {
-    return kSlices<L> > 1 ? a.first_segment + stream_unit(a, unit).slice : 0;
+template <class S, StreamLayout<S> L>
+template <class A>
+    requires ChunkLayout<L, A>
+int SliceStream<S, L>::segment(const A & a, int unit) {
+    return kSlices<L> > 1 ? L::first_segment(a) + stream_unit<L>(a, unit).slice : 0;
 }
 
-template <StreamLayout L>
-inline int stream_row_block(const StreamArguments<L> & a, int unit) {
-    return stream_unit(a, unit).row_block;
+template <class L, class A>
+    requires ChunkLayout<L, A>
+inline int stream_row_block(const A & a, int unit) {
+    return stream_unit<L>(a, unit).row_block;
 }
-template <StreamLayout L>
-inline int stream_column_block(const StreamArguments<L> & a, int unit) {
-    return stream_unit(a, unit).column_block;
+template <class L, class A>
+    requires ChunkLayout<L, A>
+inline int stream_column_block(const A & a, int unit) {
+    return stream_unit<L>(a, unit).column_block;
 }
 
-template <StreamLayout L>
+template <class A, class S, ChunkLayout<A> L>
+    requires StreamLayout<L, S>
 struct StreamMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const StreamArguments<L> & a, schedule::Unit unit, schedule::Held<ChunkTiles<L>> tiles,
-                    schedule::Streamed<SliceStream<L>> weights, schedule::Out<StreamSums<L>> sums) {
-        const StreamUnit u = stream_unit(a, unit.index);
+    static void run(const A & a, schedule::Unit unit, schedule::Held<ChunkTiles<L>> tiles,
+                    schedule::Streamed<SliceStream<S, L>> weights, schedule::Out<StreamSums<L>> sums) {
+        const StreamUnit u = stream_unit<L>(a, unit.index);
         tile::clear_integer_accumulator();
         multiply_deep<L::kK>(
-            tiles.data + static_cast<size_t>(u.row_block - a.first_row_block) * (L::kK / 32) * kVectors, weights.data,
-            u.column_block - u.slice * L::kSliceBlocks, L::kGroup, sums.data);
+            tiles.data + static_cast<size_t>(u.row_block - L::first_row_block(a)) * (L::kK / 32) * kVectors,
+            weights.data, u.column_block - u.slice * L::kSliceBlocks, L::kGroup, sums.data);
     }
 };
 
-template <StreamLayout L, bool kAccumulate>
-    requires RowsLayout<L>
+template <class A, ChunkLayout<A> L, bool kAccumulate>
+    requires RowsLayout<L, A>
 struct StreamWriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const StreamArguments<L> & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<StreamSums<L>> sums) {
-        const int block = stream_row_block(a, unit.index);
-        const int column = 32 * stream_column_block(a, unit.index);
+    static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part, schedule::In<StreamSums<L>> sums) {
+        const int block = stream_row_block<L>(a, unit.index);
+        const int column = 32 * stream_column_block<L>(a, unit.index);
         const int first_quad = 16 * part.index / kParts;
         const int end_quad = 16 * (part.index + 1) / kParts;
         if (kAccumulate) {
@@ -262,16 +280,14 @@ inline int next_quad_row(int unit, int quad, int first_quad, int end_quad) {
     return quad + 1 < end_quad ? 64 * unit + 4 * (quad + 1) : 64 * (unit + 1) + 4 * first_quad;
 }
 
-template <DeepLayout L>
+template <class A, DeepLayout<A> L>
 struct DeepMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     static constexpr int kBlocks = L::kN / 32;
     struct DeepWeights : schedule::Weights<static_cast<size_t>(L::kN / 32 + 1) / 2 * 2 * column_block_bytes<L::kK>()> {
         static constexpr bool kProgressive = true;
-        static int transfers(const typename L::Arguments &) { return L::kN / 32; }
-        static schedule::Transfer transfer(const typename L::Arguments & a, int block) {
-            return deep_transfer<L::kK>(L::stream(a), block);
-        }
+        static int transfers(const A &) { return L::kN / 32; }
+        static schedule::Transfer transfer(const A & a, int block) { return deep_transfer<L::kK>(L::stream(a), block); }
     };
 
     static void run(schedule::Unit unit, schedule::In<typename L::Tiles> tiles, schedule::Resident<DeepWeights> weights,
@@ -290,18 +306,18 @@ struct DeepMultiply {
     }
 };
 
-template <DeepLayout L, bool kAccumulate>
-    requires TokensLayout<L>
+template <class A, DeepLayout<A> L, bool kAccumulate>
+    requires TokensLayout<L, A>
 struct DeepWriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<typename L::Sums> sums) {
         write_quads(a, unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts, sums.data);
     }
 
-    static inline void write_quads(const typename L::Arguments & a, int unit, int first_quad, int end_quad,
+    static inline void write_quads(const A & a, int unit, int first_quad, int end_quad,
                                    const Vector<uint8_t> * __restrict sums) {
         for (int quad = first_quad; quad < end_quad; quad++) {
             const int next = L::token(a, next_quad_row(unit, quad, first_quad, end_quad));

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -13,26 +14,27 @@ namespace benzene::primitives::max_pool_int8 {
 using vector::Mask;
 using vector::Vector;
 
-struct Arguments {
-    const uint8_t * input;
-    int height;
-    int width;
-    int channels;
-    int input_stride;
-    uint8_t * out;
+template <class L, class A>
+concept Layout = requires(const A & a) {
+    { L::input(a) } -> std::convertible_to<const uint8_t *>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::channels(a) } -> std::convertible_to<int>;
+    { L::input_stride(a) } -> std::convertible_to<int>;
+    { L::out(a) } -> std::convertible_to<uint8_t *>;
 };
 
+template <class A, Layout<A> L>
 struct Pool {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const Arguments & a, schedule::Unit unit) {
+    static void run(const A & a, schedule::Unit unit) {
         const int y = unit.index;
-        const int output_width = a.width / 2;
-        const int channels = a.channels;
-        const size_t stride = a.input_stride;
-        const uint8_t * top = a.input + static_cast<size_t>(2 * y) * a.width * stride;
-        const uint8_t * bottom = top + static_cast<size_t>(a.width) * stride;
-        uint8_t * out = a.out + static_cast<size_t>(y) * output_width * channels;
+        const int output_width = L::width(a) / 2;
+        const int channels = L::channels(a);
+        const size_t stride = L::input_stride(a);
+        const uint8_t * top = L::input(a) + static_cast<size_t>(2 * y) * L::width(a) * stride;
+        const uint8_t * bottom = top + static_cast<size_t>(L::width(a)) * stride;
+        uint8_t * out = L::out(a) + static_cast<size_t>(y) * output_width * channels;
 
         int x = 0;
         if (channels == 64) {
@@ -58,10 +60,10 @@ struct Pool {
         }
 
         for (; x < output_width; x++) {
-            const uint8_t * top_left = top + static_cast<size_t>(2 * x) * a.input_stride;
-            const uint8_t * top_right = top_left + a.input_stride;
-            const uint8_t * bottom_left = bottom + static_cast<size_t>(2 * x) * a.input_stride;
-            const uint8_t * bottom_right = bottom_left + a.input_stride;
+            const uint8_t * top_left = top + static_cast<size_t>(2 * x) * L::input_stride(a);
+            const uint8_t * top_right = top_left + L::input_stride(a);
+            const uint8_t * bottom_left = bottom + static_cast<size_t>(2 * x) * L::input_stride(a);
+            const uint8_t * bottom_right = bottom_left + L::input_stride(a);
             uint8_t * o = out + static_cast<size_t>(x) * channels;
             for (int k = 0; k < channels; k += 64) {
                 const Vector<uint8_t> m =

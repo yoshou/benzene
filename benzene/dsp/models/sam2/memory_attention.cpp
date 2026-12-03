@@ -392,14 +392,17 @@ struct AccumulateProjection {
 
 using SelfAttentionSchedule = schedule::Pipeline<
     LayerArguments,
-    schedule::Chain<schedule::Stage<CopyQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::HeldScores<AttentionLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<attention::Softmax<AttentionLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
-                    schedule::Stage<attention::HeldValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
-                    schedule::Stage<OutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<2>>,
-                    schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>,
-                                    schedule::OnDriver<2>, schedule::Ring<2>>,
-                    schedule::Stage<AccumulateProjection, schedule::OnWorkers<3>>>>;
+    schedule::Chain<
+        schedule::Stage<CopyQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::HeldScores<LayerArguments, AttentionLayout>, schedule::OnDriver<0>,
+                        schedule::Ring<2>>,
+        schedule::Stage<attention::Softmax<LayerArguments, AttentionLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
+        schedule::Stage<attention::HeldValues<LayerArguments, AttentionLayout>, schedule::OnDriver<1>,
+                        schedule::Ring<2>>,
+        schedule::Stage<OutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<2>>,
+        schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>, schedule::OnDriver<2>,
+                        schedule::Ring<2>>,
+        schedule::Stage<AccumulateProjection, schedule::OnWorkers<3>>>>;
 
 struct GatherMemory {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -474,13 +477,15 @@ struct MergePass {
     }
 };
 
-using PassSchedule = schedule::Pipeline<
-    LayerArguments,
-    schedule::Chain<schedule::Stage<CopyQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::HeldScores<AttentionLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<PassSoftmax, schedule::OnWorkers<1>, schedule::Ring<2>>,
-                    schedule::Stage<attention::HeldValues<AttentionLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
-                    schedule::Stage<MergePass, schedule::OnWorkers<2>>>>;
+using PassSchedule =
+    schedule::Pipeline<LayerArguments,
+                       schedule::Chain<schedule::Stage<CopyQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                       schedule::Stage<attention::HeldScores<LayerArguments, AttentionLayout>,
+                                                       schedule::OnDriver<0>, schedule::Ring<2>>,
+                                       schedule::Stage<PassSoftmax, schedule::OnWorkers<1>, schedule::Ring<2>>,
+                                       schedule::Stage<attention::HeldValues<LayerArguments, AttentionLayout>,
+                                                       schedule::OnDriver<1>, schedule::Ring<2>>,
+                                       schedule::Stage<MergePass, schedule::OnWorkers<2>>>>;
 
 struct StateTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;

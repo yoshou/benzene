@@ -576,14 +576,15 @@ struct TokenOutputs {
 template <int kDimensions, int kWidth, class Keys, class Values>
 using TokenSchedule = schedule::Pipeline<
     TokenArguments,
-    schedule::Chain<schedule::Stage<TokenQueries<kDimensions, kWidth>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::HeldScores<TokenLayout<kDimensions, kWidth, Keys, Values>>,
-                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::Softmax<TokenLayout<kDimensions, kWidth, Keys, Values>>,
-                                    schedule::OnWorkers<1>, schedule::Ring<3>>,
-                    schedule::Stage<attention::HeldValues<TokenLayout<kDimensions, kWidth, Keys, Values>>,
-                                    schedule::OnDriver<1>, schedule::Ring<3>>,
-                    schedule::Stage<TokenOutputs<kDimensions, kWidth>, schedule::OnWorkers<2>>>>;
+    schedule::Chain<
+        schedule::Stage<TokenQueries<kDimensions, kWidth>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::HeldScores<TokenArguments, TokenLayout<kDimensions, kWidth, Keys, Values>>,
+                        schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::Softmax<TokenArguments, TokenLayout<kDimensions, kWidth, Keys, Values>>,
+                        schedule::OnWorkers<1>, schedule::Ring<3>>,
+        schedule::Stage<attention::HeldValues<TokenArguments, TokenLayout<kDimensions, kWidth, Keys, Values>>,
+                        schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<TokenOutputs<kDimensions, kWidth>, schedule::OnWorkers<2>>>>;
 
 struct ImageToTokenArguments {
     const _Float16 * queries;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -22,8 +23,6 @@ using vector::VectorPair;
 enum class Format : uint8_t { kInt8, kQ4 };
 
 constexpr int kMaximumK = 16384;
-constexpr size_t kPieceBytes = size_t{96} << 10;
-constexpr int kSlots = 4;
 
 struct Codes {
     alignas(128) int32_t words[kMaximumK / 4];
@@ -52,44 +51,54 @@ struct Output {
     const float * smoothing;
 };
 
-struct Arguments {
-    Format format;
-    int k;
-    int n;
-    const uint8_t * stream;
-    const float * column_scales;
-    Row row;
-    Output out;
+template <class L, class A>
+concept Layout = requires(const A & a) {
+    { L::format(a) } -> std::convertible_to<Format>;
+    { L::k(a) } -> std::convertible_to<int>;
+    { L::n(a) } -> std::convertible_to<int>;
+    { L::stream(a) } -> std::convertible_to<const uint8_t *>;
+    { L::column_scales(a) } -> std::convertible_to<const float *>;
+    { L::row(a) } -> std::convertible_to<const Row &>;
+    { L::out(a) } -> std::convertible_to<const Output &>;
+    { L::codes(a) } -> std::convertible_to<Codes *>;
 };
 
-struct RunArguments : Arguments {
-    Codes * codes;
-    int blocks_per_unit;
-    size_t slot_bytes;
-};
-
-inline size_t block_bytes(Format format, int k) {
-    return format == Format::kInt8 ? static_cast<size_t>(k / 32) * tile::int8::kWeightBytes + 1024
-                                   : static_cast<size_t>(k) * 16 + static_cast<size_t>(k / 64) * 128;
-}
-
+template <class A, Layout<A> L>
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr size_t kPieceBytes = size_t{96} << 10;
     static constexpr size_t kFirstPieceBytes = size_t{16} << 10;
+    static constexpr int kSlots = 4;
     struct ColumnSlots : schedule::Staging<uint8_t> {
-        static size_t count(const RunArguments & a) { return kSlots * a.slot_bytes; }
+        static size_t count(const A & a) { return kSlots * slot_bytes(a); }
     };
 
-    static void run(const RunArguments & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
+    static void run(const A & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
                     schedule::Local<ColumnSlots> slots) {
-        const int first = unit.index * a.blocks_per_unit;
-        const int end = first + a.blocks_per_unit < a.n / 32 ? first + a.blocks_per_unit : a.n / 32;
-        schedule::Lane lane(*lane_ring.data, slots.data, a.slot_bytes, runtime::DmaBypass::kBoth, kSlots);
-        if (a.format == Format::kInt8) {
+        const int per_unit = blocks_per_unit(a);
+        const int first = unit.index * per_unit;
+        const int end = first + per_unit < L::n(a) / 32 ? first + per_unit : L::n(a) / 32;
+        schedule::Lane lane(*lane_ring.data, slots.data, slot_bytes(a), runtime::DmaBypass::kBoth, kSlots);
+        if (L::format(a) == Format::kInt8) {
             int8_unit(a, unit.index, first, end, lane);
         } else {
             q4_unit(a, unit.index, first, end, lane);
         }
+    }
+
+    static int units(const A & a) { return (L::n(a) / 32 + blocks_per_unit(a) - 1) / blocks_per_unit(a); }
+
+    static int blocks_per_unit(const A & a) { return (L::n(a) / 32 + schedule::kLanes - 1) / schedule::kLanes; }
+
+    static size_t slot_bytes(const A & a) {
+        return L::format(a) == Format::kInt8 || block_bytes(L::format(a), L::k(a)) <= kPieceBytes
+                   ? kPieceBytes
+                   : block_bytes(L::format(a), L::k(a));
+    }
+
+    static inline size_t block_bytes(Format format, int k) {
+        return format == Format::kInt8 ? static_cast<size_t>(k / 32) * tile::int8::kWeightBytes + 1024
+                                       : static_cast<size_t>(k) * 16 + static_cast<size_t>(k / 64) * 128;
     }
 
     [[gnu::always_inline]] static void write(const Output & out, int block, Vector<float> v) {
@@ -104,11 +113,11 @@ struct Multiply {
         }
     }
 
-    static void quantize_row(const RunArguments & a) {
-        const Row & row = a.row;
-        const int k = a.k;
-        const Format format = a.format;
-        Codes * codes = a.codes;
+    static void quantize_row(const A & a) {
+        const Row & row = L::row(a);
+        const int k = L::k(a);
+        const Format format = L::format(a);
+        Codes * codes = L::codes(a);
         Vector<_Float16> * h = vector::vectors(codes->halves);
         const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
         Vector<int16_t> maximum = Vector<int16_t>::zero();
@@ -159,20 +168,20 @@ struct Multiply {
         codes->row_scale = scale.scale;
     }
 
-    static void await_codes(const RunArguments & a, int unit) {
+    static void await_codes(const A & a, int unit) {
         if (unit == 0) {
             quantize_row(a);
-            a.codes->ready.store(1, std::memory_order_release);
+            L::codes(a)->ready.store(1, std::memory_order_release);
             return;
         }
-        while (a.codes->ready.load(std::memory_order_acquire) == 0) {}
+        while (L::codes(a)->ready.load(std::memory_order_acquire) == 0) {}
     }
 
-    static void int8_unit(const RunArguments & a, int unit, int first, int end, schedule::Lane & lane) {
-        const size_t block = block_bytes(Format::kInt8, a.k);
+    static void int8_unit(const A & a, int unit, int first, int end, schedule::Lane & lane) {
+        const size_t block = block_bytes(Format::kInt8, L::k(a));
         const size_t tiles = block - 1024;
         const size_t total = static_cast<size_t>(end - first) * tiles;
-        const uint8_t * stream = a.stream + static_cast<size_t>(first) * block;
+        const uint8_t * stream = L::stream(a) + static_cast<size_t>(first) * block;
         const size_t whole = tiles <= kPieceBytes ? kPieceBytes / tiles : 0;
         const auto next = [&](size_t at) {
             const size_t block_end = at - at % tiles + tiles;
@@ -204,7 +213,7 @@ struct Multiply {
         };
         for (int p = 0; p < kSlots - 1 && push_at < total; p++) push();
         await_codes(a, unit);
-        const Vector<float> row_scale = Vector<float>::splat(a.codes->row_scale);
+        const Vector<float> row_scale = Vector<float>::splat(L::codes(a)->row_scale);
 
         Vector<int32_t> sums[4];
         for (size_t at = 0, p = 0; at < total; p++) {
@@ -215,18 +224,18 @@ struct Multiply {
             for (size_t x = at; x < to;) {
                 const size_t offset = x % tiles;
                 if (offset == 0) {
-                    sums[0] = Vector<int32_t>::splat(-128 * a.codes->total);
+                    sums[0] = Vector<int32_t>::splat(-128 * L::codes(a)->total);
                     sums[1] = sums[2] = sums[3] = Vector<int32_t>::zero();
                 }
                 const size_t bytes = tiles - offset < to - x ? tiles - offset : to - x;
-                accumulate(vectors + (x - at) / 128, a.codes->words + offset / 128, static_cast<int>(bytes / 128),
+                accumulate(vectors + (x - at) / 128, L::codes(a)->words + offset / 128, static_cast<int>(bytes / 128),
                            sums);
                 x += bytes;
                 if (offset + bytes == tiles) {
                     const int column_block = first + static_cast<int>((x - 1) / tiles);
                     const Vector<int32_t> sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
-                    write(a.out, column_block,
-                          to_float(sum) * vector::load(a.column_scales + 32 * column_block) * row_scale);
+                    write(L::out(a), column_block,
+                          to_float(sum) * vector::load(L::column_scales(a) + 32 * column_block) * row_scale);
                 }
             }
             at = to;
@@ -243,9 +252,9 @@ struct Multiply {
         }
     }
 
-    static void q4_unit(const RunArguments & a, int unit, int first, int end, schedule::Lane & lane) {
-        const size_t bytes = block_bytes(Format::kQ4, a.k);
-        const int per_group = static_cast<int>(a.slot_bytes / bytes);
+    static void q4_unit(const A & a, int unit, int first, int end, schedule::Lane & lane) {
+        const size_t bytes = block_bytes(Format::kQ4, L::k(a));
+        const int per_group = static_cast<int>(slot_bytes(a) / bytes);
         const int groups = (end - first + per_group - 1) / per_group;
         const auto group_end = [&](int g) {
             return first + (g + 1) * per_group < end ? first + (g + 1) * per_group : end;
@@ -253,7 +262,7 @@ struct Multiply {
         runtime::DmaRing & ring = lane.ring();
         const auto push = [&](int g) {
             const int b0 = first + g * per_group;
-            ring.push_contiguous(lane.slot(g), a.stream + static_cast<size_t>(b0) * bytes,
+            ring.push_contiguous(lane.slot(g), L::stream(a) + static_cast<size_t>(b0) * bytes,
                                  static_cast<uint32_t>(static_cast<size_t>(group_end(g) - b0) * bytes));
         };
         for (int g = 0; g < kSlots - 1 && g < groups; g++) push(g);
@@ -263,20 +272,20 @@ struct Multiply {
             ring.pop();
             for (int block = first + g * per_group; block < group_end(g); block++) {
                 const uint8_t * weights = lane.slot(g) + static_cast<size_t>(block - first - g * per_group) * bytes;
-                write(a.out, block, q4_block(a, weights));
+                write(L::out(a), block, q4_block(a, weights));
             }
         }
     }
 
-    static Vector<float> q4_block(const RunArguments & a, const uint8_t * __restrict weights) {
+    static Vector<float> q4_block(const A & a, const uint8_t * __restrict weights) {
         const Vector<uint8_t> * codes = vector::vectors(weights);
         const Vector<_Float16> * scales =
-            vector::vectors(reinterpret_cast<const _Float16 *>(weights + static_cast<size_t>(a.k) * 16));
-        const int32_t * __restrict words = a.codes->words;
+            vector::vectors(reinterpret_cast<const _Float16 *>(weights + static_cast<size_t>(L::k(a)) * 16));
+        const int32_t * __restrict words = L::codes(a)->words;
         const Vector<uint8_t> low_nibbles = Vector<uint8_t>::splat(0x0F);
         Vector<float> y = Vector<float>::zero();
-        for (int b = 0; b < a.k / 32; b++) {
-            Vector<int32_t> sum = Vector<int32_t>::splat(-8 * a.codes->block_sums[b]);
+        for (int b = 0; b < L::k(a) / 32; b++) {
+            Vector<int32_t> sum = Vector<int32_t>::splat(-8 * L::codes(a)->block_sums[b]);
 
 #pragma clang loop unroll(full)
             for (int h = 0; h < 4; h++) {
@@ -287,7 +296,7 @@ struct Multiply {
             const VectorPair<float> both = to_float32_deinterleaved(scales[b / 2]);
             y = y + to_float(sum) * (b % 2 == 0 ? both.low() : both.high());
         }
-        return y * Vector<float>::splat(a.codes->row_scale);
+        return y * Vector<float>::splat(L::codes(a)->row_scale);
     }
 };
 

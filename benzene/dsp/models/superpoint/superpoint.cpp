@@ -157,14 +157,17 @@ struct HeadWrite {
     }
 };
 
-using HeadSchedule = schedule::Pipeline<
-    HeadArguments,
-    schedule::Chain<
-        schedule::Stage<convolution_int8::Im2col<HeadA, HeadTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<convolution_int8::Multiply<HeadA, HeadTiles>, schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<HeadWrite, schedule::OnWorkers<1>, schedule::Ring<3>>,
-        schedule::Stage<convolution_int8::Multiply<HeadB, DetectorTiles>, schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<convolution_int8::WriteRows<HeadB, DetectorTiles>, schedule::OnWorkers<2>>>>;
+using HeadSchedule =
+    schedule::Pipeline<HeadArguments,
+                       schedule::Chain<schedule::Stage<convolution_int8::Im2col<HeadArguments, HeadA, HeadTiles>,
+                                                       schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                       schedule::Stage<convolution_int8::Multiply<HeadArguments, HeadA, HeadTiles>,
+                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
+                                       schedule::Stage<HeadWrite, schedule::OnWorkers<1>, schedule::Ring<3>>,
+                                       schedule::Stage<convolution_int8::Multiply<HeadArguments, HeadB, DetectorTiles>,
+                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
+                                       schedule::Stage<convolution_int8::WriteRows<HeadArguments, HeadB, DetectorTiles>,
+                                                       schedule::OnWorkers<2>>>>;
 
 runtime::Status heads(runtime::Session & session, const HeadArguments & a) {
     return HeadSchedule::run(session, a, HeadTiles::units(a));

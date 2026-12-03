@@ -48,45 +48,60 @@ struct Position {
 };
 
 template <class L>
-concept Layer = std::derived_from<L, Shape<L::kChannels, L::kTapRows, L::kTapColumns, L::kStride, L::kColumns, L::kRows,
-                                           L::kReluInput, L::kFlat>> &&
-                requires(const typename L::Arguments & a, const Position & position, Vector<_Float16> row) {
-                    { L::input(a) } -> std::convertible_to<const _Float16 *>;
-                    { L::height(a) } -> std::convertible_to<int>;
-                    { L::width(a) } -> std::convertible_to<int>;
-                    { L::output_height(a) } -> std::convertible_to<int>;
-                    { L::output_width(a) } -> std::convertible_to<int>;
-                    { L::stream(a) } -> std::convertible_to<const uint8_t *>;
-                    L::write(a, position, 0, row, 64);
-                };
+concept Shaped = std::derived_from<
+    L, Shape<L::kChannels, L::kTapRows, L::kTapColumns, L::kStride, L::kColumns, L::kRows, L::kReluInput, L::kFlat>>;
+
+template <class L, class A>
+concept Layout = Shaped<L> && requires(const A & a, const Position & position, Vector<_Float16> row) {
+    { L::input(a) } -> std::convertible_to<const _Float16 *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::output_height(a) } -> std::convertible_to<int>;
+    { L::output_width(a) } -> std::convertible_to<int>;
+    { L::stream(a) } -> std::convertible_to<const uint8_t *>;
+    L::write(a, position, 0, row, 64);
+};
 
 template <class W>
 concept Writer = requires(const typename W::Arguments & out, const Position & position, Vector<_Float16> row) {
     W::write(out, position, 0, row, 64);
 };
 
-template <Layer L>
-struct RunArguments : L::Arguments {
-    int segments;
-    int first_block;
-    int blocks;
+template <class L, class A>
+concept RunLayout = Layout<L, A> && requires(const A & a) {
+    { L::first_block(a) } -> std::convertible_to<int>;
+    { L::blocks(a) } -> std::convertible_to<int>;
 };
 
-template <Layer L>
+template <Shaped L>
 struct Activations : fp16::Buffer<L::kTileSets * L::kChannelTiles> {};
-template <Layer L>
+template <Shaped L>
     requires(L::kRunBlocks > 0)
 struct Outputs : fp16::Buffer<L::kRows * L::kRunBlocks> {};
 
-template <Layer L>
-[[gnu::always_inline]] inline Position unit_origin(const RunArguments<L> & a, int unit) {
+template <class L, class A>
+    requires Layout<L, A>
+int segments(const A & a) {
+    return (L::output_width(a) + 31) / 32;
+}
+
+template <class L, class A>
+    requires Layout<L, A>
+int units(const A & a) {
+    return L::kFlat ? (L::output_height(a) * L::output_width(a) + 32 * L::kRows - 1) / (32 * L::kRows)
+                    : (L::output_height(a) + L::kRows - 1) / L::kRows * segments<L>(a);
+}
+
+template <class L, class A>
+    requires Layout<L, A>
+[[gnu::always_inline]] inline Position unit_origin(const A & a, int unit) {
     if constexpr (L::kFlat) {
         const int pixel = unit * L::kRows * 32;
         const int y = pixel / L::output_width(a);
         return {pixel, y, pixel - y * L::output_width(a)};
     }
-    const int y = unit / a.segments * L::kRows;
-    const int x = unit % a.segments * 32;
+    const int y = unit / segments<L>(a) * L::kRows;
+    const int x = unit % segments<L>(a) * 32;
     return {y * L::output_width(a) + x, y, x};
 }
 
@@ -104,12 +119,12 @@ template <Layer L>
     return {pixel, y, pixel - y * width};
 }
 
-template <Layer L>
+template <class A, Layout<A> L>
 struct Im2col {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const RunArguments<L> & a, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::Out<Activations<L>> activations) {
         const Position origin = unit_origin<L>(a, unit.index);
         const int first_set = L::kTileSets * part.index / kParts;
@@ -162,7 +177,7 @@ struct Im2col {
         }
     }
 
-    static void prefetch_sets(const RunArguments<L> & a, const Position & origin, int first_set, int end_set) {
+    static void prefetch_sets(const A & a, const Position & origin, int first_set, int end_set) {
         const int pixels = L::output_height(a) * L::output_width(a);
         if (origin.pixel >= pixels || first_set >= end_set) return;
         const uint32_t pixel_bytes = static_cast<uint32_t>(L::kChannels) * sizeof(_Float16);
@@ -221,24 +236,24 @@ struct Im2col {
         }
     }
 
-    [[gnu::always_inline]] static const Vector<_Float16> * source(const RunArguments<L> & a, bool valid, int y, int x) {
+    [[gnu::always_inline]] static const Vector<_Float16> * source(const A & a, bool valid, int y, int x) {
         return vector::vectors(valid && y >= 0 && y < L::height(a) && x >= 0 && x < L::width(a)
                                    ? L::input(a) + (static_cast<size_t>(y) * L::width(a) + x) * L::kChannels
                                    : kZeroPixel);
     }
 };
 
-template <Layer L>
+template <class A, RunLayout<A> L>
     requires(L::kRunBlocks > 0)
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * L::kColumnBlockBytes> {
         static constexpr bool kProgressive = true;
-        static int transfers(const RunArguments<L> & a) { return a.blocks; }
-        static schedule::Transfer transfer(const RunArguments<L> & a, int block) {
+        static int transfers(const A & a) { return L::blocks(a); }
+        static schedule::Transfer transfer(const A & a, int block) {
             constexpr uint32_t kBytes = static_cast<uint32_t>(L::kColumnBlockBytes);
             return {static_cast<size_t>(block) * kBytes,
-                    L::stream(a) + (static_cast<size_t>(a.first_block) + block) * kBytes,
+                    L::stream(a) + (static_cast<size_t>(L::first_block(a)) + block) * kBytes,
                     kBytes,
                     1,
                     kBytes,
@@ -246,11 +261,11 @@ struct Multiply {
         }
     };
 
-    static void run(const RunArguments<L> & a, schedule::Unit unit, schedule::In<Activations<L>> activations,
+    static void run(const A & a, schedule::Unit unit, schedule::In<Activations<L>> activations,
                     schedule::Resident<ColumnWeights> weights, schedule::Out<Outputs<L>> outputs) {
         tile::clear_fp16_accumulator();
         constexpr int kPerLoad = tile::tiles_per_load(L::kChannelTiles);
-        const int blocks = a.blocks;
+        const int blocks = L::blocks(a);
         const bool placing = unit.index == 0;
         int rows = L::kRows;
         if constexpr (L::kFlat) {
@@ -284,12 +299,12 @@ struct Multiply {
     }
 };
 
-template <Layer L>
+template <class A, RunLayout<A> L>
     requires(L::kRunBlocks > 0)
 struct Write {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const RunArguments<L> & a, schedule::Unit unit, schedule::In<Outputs<L>> outputs) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<Outputs<L>> outputs) {
         const Position origin = unit_origin<L>(a, unit.index);
         const int pixels = L::output_height(a) * L::output_width(a);
         for (int row = 0; row < L::kRows; row++) {
@@ -306,10 +321,10 @@ struct Write {
             }
             if (count <= 0) break;
             const Vector<_Float16> * tiles = outputs.data + static_cast<size_t>(row) * L::kRunBlocks * fp16::kVectors;
-            for (int column = 0; column < a.blocks; column += 2) {
+            for (int column = 0; column < L::blocks(a); column += 2) {
                 const Vector<_Float16> * left = tiles + static_cast<size_t>(column) * fp16::kVectors;
-                const Vector<_Float16> * right = column + 1 < a.blocks ? left + fp16::kVectors : nullptr;
-                const int channel = 32 * (a.first_block + column);
+                const Vector<_Float16> * right = column + 1 < L::blocks(a) ? left + fp16::kVectors : nullptr;
+                const int channel = 32 * (L::first_block(a) + column);
                 const int columns = right != nullptr ? 64 : 32;
                 Position at = first;
                 for (int line = 0; 2 * line < count; line++) {

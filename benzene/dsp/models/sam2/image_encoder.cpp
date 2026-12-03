@@ -646,14 +646,16 @@ struct GlobalWrite {
 };
 
 template <class B>
-using GlobalAttentionSchedule = schedule::Pipeline<
-    GlobalArguments,
-    schedule::Chain<
-        schedule::Stage<GlobalQueries<B>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::ResidentScores<GlobalLayout<B>>, schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::Softmax<GlobalLayout<B>>, schedule::OnWorkers<1>, schedule::Ring<3>>,
-        schedule::Stage<attention::ResidentValues<GlobalLayout<B>>, schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<GlobalWrite<B>, schedule::OnWorkers<2>>>>;
+using GlobalAttentionSchedule =
+    schedule::Pipeline<GlobalArguments,
+                       schedule::Chain<schedule::Stage<GlobalQueries<B>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                       schedule::Stage<attention::ResidentScores<GlobalArguments, GlobalLayout<B>>,
+                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
+                                       schedule::Stage<attention::Softmax<GlobalArguments, GlobalLayout<B>>,
+                                                       schedule::OnWorkers<1>, schedule::Ring<3>>,
+                                       schedule::Stage<attention::ResidentValues<GlobalArguments, GlobalLayout<B>>,
+                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
+                                       schedule::Stage<GlobalWrite<B>, schedule::OnWorkers<2>>>>;
 
 struct MlpArguments {
     const _Float16 * attended;

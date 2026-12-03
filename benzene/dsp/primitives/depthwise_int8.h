@@ -33,8 +33,8 @@ struct Shape {
     static_assert(kChannels == 32 || kChannels == 64 || kChannels % 128 == 0);
 };
 
-template <class L>
-concept Layer = std::derived_from<L, Shape<L::kChannels>> && requires(const typename L::Arguments & a) {
+template <class L, class A>
+concept Layout = std::derived_from<L, Shape<L::kChannels>> && requires(const A & a) {
     { L::filter(a) } -> std::convertible_to<const Filter &>;
     { L::input(a) } -> std::convertible_to<const uint8_t *>;
     { L::height(a) } -> std::convertible_to<int>;
@@ -52,12 +52,6 @@ struct PackedFilter {
     alignas(128) float biases[kChunks][32];
     alignas(128) uint8_t padding[kChunks][128];
     alignas(128) uint8_t padding_row[kChannels >= 128 ? kChannels : 128];
-};
-
-template <Layer L>
-struct RunArguments : L::Arguments {
-    size_t slot_bytes;
-    int bands;
 };
 
 template <int kChannels>
@@ -96,44 +90,31 @@ void pack(const Filter & filter, PackedFilter<kChannels> * p) {
     }
 }
 
-struct BandMemory {
-    size_t group_bytes;
-    size_t row_bytes;
-    size_t scratch_bytes;
-    size_t bytes() const { return 2 * group_bytes + 8 * row_bytes + scratch_bytes; }
-};
-
-template <int kChannels>
-inline BandMemory band_memory(int width) {
-    constexpr int kChunks = kChannels / 32;
-    constexpr int kMaximumRowBytes = 72 << 10;
-    const size_t scratch = static_cast<size_t>(kChunks) * ((width + 3) / 4) * vector::kVectorBytes;
-    return {static_cast<size_t>(width + 8) * kChunks * vector::kVectorBytes,
-            (static_cast<size_t>(width) * kChannels + vector::kVectorBytes - 1) / vector::kVectorBytes *
-                vector::kVectorBytes,
-            scratch > kMaximumRowBytes ? scratch : static_cast<size_t>(kMaximumRowBytes)};
-}
-
-template <Layer L>
+template <class A, Layout<A> L>
 struct Convolution {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kSpanPixels = L::kChannels >= 128 ? 1 : 128 / L::kChannels;
     static constexpr int kSpanGroups = L::kChannels >= 128 ? L::kChannels / 128 : 1;
+    struct BandMemory {
+        size_t group_bytes;
+        size_t row_bytes;
+        size_t scratch_bytes;
+        size_t bytes() const { return 2 * group_bytes + 8 * row_bytes + scratch_bytes; }
+    };
     struct BandSlots : schedule::Staging<uint8_t> {
-        static size_t count(const RunArguments<L> & a) { return 3 * a.slot_bytes; }
+        static size_t count(const A & a) { return 3 * slot_bytes(a); }
     };
 
-    static void run(const RunArguments<L> & a, schedule::Unit unit,
-                    schedule::Held<PackedFilterRegion<L::kChannels>> packed,
+    static void run(const A & a, schedule::Unit unit, schedule::Held<PackedFilterRegion<L::kChannels>> packed,
                     schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<BandSlots> slots) {
         const int blocks = (L::height(a) + 3) / 4;
         const int band = unit.index;
-        const int first = blocks * band / a.bands;
-        const int end = blocks * (band + 1) / a.bands;
+        const int first = blocks * band / bands(a);
+        const int end = blocks * (band + 1) / bands(a);
         if (first >= end) return;
         const PackedFilter<L::kChannels> & p = *packed.data;
-        const BandMemory m = band_memory<L::kChannels>(L::width(a));
-        schedule::Lane lane(*lane_ring.data, slots.data, a.slot_bytes, runtime::DmaBypass::kDestination);
+        const BandMemory m = band_memory(L::width(a));
+        schedule::Lane lane(*lane_ring.data, slots.data, slot_bytes(a), runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
         uint8_t * memory = lane.slot(0);
         Vector<uint8_t> * groups[2] = {vector::vectors(memory), vector::vectors(memory + m.group_bytes)};
@@ -156,8 +137,23 @@ struct Convolution {
         }
     }
 
-    static int stage(const RunArguments<L> & a, runtime::DmaRing & ring, uint8_t * staging, size_t row_bytes,
-                     int first_row) {
+    static int bands(const A & a) {
+        const int blocks = (L::height(a) + 3) / 4;
+        return blocks < schedule::kLanes ? blocks : schedule::kLanes;
+    }
+
+    static size_t slot_bytes(const A & a) { return (band_memory(L::width(a)).bytes() + 3 * 128 - 1) / (3 * 128) * 128; }
+
+    static inline BandMemory band_memory(int width) {
+        constexpr int kMaximumRowBytes = 72 << 10;
+        const size_t scratch = static_cast<size_t>(L::kChunks) * ((width + 3) / 4) * vector::kVectorBytes;
+        return {static_cast<size_t>(width + 8) * L::kChunks * vector::kVectorBytes,
+                (static_cast<size_t>(width) * L::kChannels + vector::kVectorBytes - 1) / vector::kVectorBytes *
+                    vector::kVectorBytes,
+                scratch > kMaximumRowBytes ? scratch : static_cast<size_t>(kMaximumRowBytes)};
+    }
+
+    static int stage(const A & a, runtime::DmaRing & ring, uint8_t * staging, size_t row_bytes, int first_row) {
         int pushed = 0;
         for (int r = 0; r < 4; r++) {
             const int row = first_row + r;
@@ -175,8 +171,8 @@ struct Convolution {
         return pushed;
     }
 
-    static void build(const RunArguments<L> & a, const PackedFilter<L::kChannels> & p, const uint8_t * staging,
-                      size_t row_bytes, int first_row, Vector<uint8_t> * group) {
+    static void build(const A & a, const PackedFilter<L::kChannels> & p, const uint8_t * staging, size_t row_bytes,
+                      int first_row, Vector<uint8_t> * group) {
         const int width = L::width(a);
         const uint8_t * rows[4];
         size_t steps[4];
@@ -276,9 +272,8 @@ struct Convolution {
         }
     }
 
-    static void convolve_row(const RunArguments<L> & a, const PackedFilter<L::kChannels> & p,
-                             const Vector<uint8_t> * group_a, const Vector<uint8_t> * group_b, int y, int j,
-                             Vector<uint8_t> * scratch) {
+    static void convolve_row(const A & a, const PackedFilter<L::kChannels> & p, const Vector<uint8_t> * group_a,
+                             const Vector<uint8_t> * group_b, int y, int j, Vector<uint8_t> * scratch) {
         const int width = L::width(a);
         const int spans = (width + 3) / 4;
         uint8_t * out = L::out(a) + static_cast<size_t>(y) * width * L::kChannels;

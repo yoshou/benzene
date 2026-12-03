@@ -344,11 +344,11 @@ struct QkvTiles {
 template <int kGroups, int kWidth>
 using QkvSchedule = schedule::Pipeline<
     QkvArguments,
-    schedule::Chain<
-        schedule::Stage<NormTiles<QkvLayout<kGroups, kWidth>>, schedule::OnWorkers<1>, schedule::Split<4>,
-                        schedule::Ring<12>>,
-        schedule::Stage<gemm_w8a8::DeepMultiply<QkvLayout<kGroups, kWidth>>, schedule::OnDriver<0>, schedule::Ring<2>>,
-        schedule::Stage<QkvTiles<kGroups, kWidth>, schedule::OnWorkers<0>, schedule::Split<4>>>>;
+    schedule::Chain<schedule::Stage<NormTiles<QkvLayout<kGroups, kWidth>>, schedule::OnWorkers<1>, schedule::Split<4>,
+                                    schedule::Ring<12>>,
+                    schedule::Stage<gemm_w8a8::DeepMultiply<QkvArguments, QkvLayout<kGroups, kWidth>>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<QkvTiles<kGroups, kWidth>, schedule::OnWorkers<0>, schedule::Split<4>>>>;
 
 struct AttentionArguments {
     const _Float16 * queries;
@@ -472,13 +472,13 @@ struct WriteHeadRows {
 template <int kPass, int kRing, int kWidth>
 using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
-    schedule::Chain<
-        schedule::Stage<LoadQueries<AttentionLayout<kPass>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::StreamedScores<AttentionLayout<kPass>>, schedule::OnDriver<0>,
-                        schedule::Ring<kRing>>,
-        schedule::Stage<PassSoftmax<AttentionLayout<kPass>>, schedule::OnWorkers<1>, schedule::Ring<kRing>>,
-        schedule::Stage<attention::StreamedValues<AttentionLayout<kPass>>, schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteHeadRows<AttentionLayout<kPass>, kWidth>, schedule::OnWorkers<2>>>>;
+    schedule::Chain<schedule::Stage<LoadQueries<AttentionLayout<kPass>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<attention::StreamedScores<AttentionArguments, AttentionLayout<kPass>>,
+                                    schedule::OnDriver<0>, schedule::Ring<kRing>>,
+                    schedule::Stage<PassSoftmax<AttentionLayout<kPass>>, schedule::OnWorkers<1>, schedule::Ring<kRing>>,
+                    schedule::Stage<attention::StreamedValues<AttentionArguments, AttentionLayout<kPass>>,
+                                    schedule::OnDriver<1>, schedule::Ring<3>>,
+                    schedule::Stage<WriteHeadRows<AttentionLayout<kPass>, kWidth>, schedule::OnWorkers<2>>>>;
 
 constexpr int kLongPassBlocks = 272;
 
@@ -593,11 +593,12 @@ struct ScaledTiles {
 template <int kK, int kColumns, bool kAccumulate>
 using ProjectionSchedule = schedule::Pipeline<
     ProjectionArguments,
-    schedule::Chain<schedule::Stage<ScaledTiles<kK>, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<ProjectionLayout<kK, kColumns>>, schedule::OnDriver<0>,
-                                    schedule::Ring<3>>,
-                    schedule::Stage<gemm_w8a8::DeepWriteRows<ProjectionLayout<kK, kColumns>, kAccumulate>,
-                                    schedule::OnWorkers<1>, schedule::Split<4>>>>;
+    schedule::Chain<
+        schedule::Stage<ScaledTiles<kK>, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<3>>,
+        schedule::Stage<gemm_w8a8::DeepMultiply<ProjectionArguments, ProjectionLayout<kK, kColumns>>,
+                        schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<gemm_w8a8::DeepWriteRows<ProjectionArguments, ProjectionLayout<kK, kColumns>, kAccumulate>,
+                        schedule::OnWorkers<1>, schedule::Split<4>>>>;
 
 struct Fc1Arguments {
     const float * x;
@@ -730,7 +731,7 @@ using Fc1Schedule = schedule::Pipeline<
     Fc1Arguments,
     schedule::Chain<schedule::Stage<NormTiles<Fc1Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Split<4>,
                                     schedule::Ring<(kM > 4096 ? 3 : 6)>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<Fc1Layout<kH, kM>>, schedule::OnDriver<0>,
+                    schedule::Stage<gemm_w8a8::DeepMultiply<Fc1Arguments, Fc1Layout<kH, kM>>, schedule::OnDriver<0>,
                                     schedule::Ring<(kM > 4096 ? 2 : 3)>>,
                     schedule::Stage<Fc1Hidden<Fc1Layout<kH, kM>, kM>, schedule::OnWorkers<1>, schedule::Split<4>>>>;
 
@@ -775,11 +776,11 @@ struct LoadHiddenTiles {
 template <int kH, int kM>
 using Fc2Schedule = schedule::Pipeline<
     Fc2Arguments,
-    schedule::Chain<
-        schedule::Stage<LoadHiddenTiles<Fc2Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_w8a8::DeepMultiply<Fc2Layout<kH, kM>>, schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_w8a8::DeepWriteRows<Fc2Layout<kH, kM>, true>, schedule::OnWorkers<1>,
-                        schedule::Split<4>>>>;
+    schedule::Chain<schedule::Stage<LoadHiddenTiles<Fc2Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<gemm_w8a8::DeepMultiply<Fc2Arguments, Fc2Layout<kH, kM>>, schedule::OnDriver<0>,
+                                    schedule::Ring<3>>,
+                    schedule::Stage<gemm_w8a8::DeepWriteRows<Fc2Arguments, Fc2Layout<kH, kM>, true>,
+                                    schedule::OnWorkers<1>, schedule::Split<4>>>>;
 
 struct NormArguments {
     const float * x;

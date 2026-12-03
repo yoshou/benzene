@@ -51,64 +51,65 @@ struct Shape {
 };
 
 template <class L>
-concept Layer =
+concept Shaped =
     std::derived_from<L,
-                      Shape<L::kChannels, L::kTaps, L::kStride, L::kColumns, L::kPool, L::kRowBlocks, L::kStripRows>> &&
-    requires(const typename L::Arguments & a) {
-        { L::height(a) } -> std::convertible_to<int>;
-        { L::width(a) } -> std::convertible_to<int>;
-        { L::stream(a) } -> std::convertible_to<const uint8_t *>;
-    };
+                      Shape<L::kChannels, L::kTaps, L::kStride, L::kColumns, L::kPool, L::kRowBlocks, L::kStripRows>>;
 
-template <class L>
-concept InputLayer = Layer<L> && requires(const typename L::Arguments & a, int group) {
+template <class L, class A>
+concept Layout = Shaped<L> && requires(const A & a) {
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::stream(a) } -> std::convertible_to<const uint8_t *>;
+};
+
+template <class L, class A>
+concept InputLayout = Layout<L, A> && requires(const A & a, int group) {
     { L::input(a) } -> std::convertible_to<const uint8_t *>;
     { L::padding(a, group) } -> std::convertible_to<Vector<uint8_t>>;
 };
 
-template <class L>
-concept PointwiseLayer = InputLayer<L> && L::kTaps == 1 && L::kStride == 1 && !L::kPool &&
-                         (L::kChannels == 32 || kPairChannels<L::kChannels>);
+template <class L, class A>
+concept PointwiseLayout = InputLayout<L, A> && L::kTaps == 1 && L::kStride == 1 && !L::kPool &&
+                          (L::kChannels == 32 || kPairChannels<L::kChannels>);
 
-template <class L>
-concept CodesLayer = Layer<L> && requires(const typename L::Arguments & a, int column_block) {
+template <class L, class A>
+concept CodesLayout = Layout<L, A> && requires(const A & a, int column_block) {
     { L::maps(a, column_block) } -> std::convertible_to<uint8_t *>;
     { L::map_stride(a) } -> std::convertible_to<int>;
 };
 
-template <class L>
-concept RowsLayer = Layer<L> && (!L::kPool) && requires(const typename L::Arguments & a) {
+template <class L, class A>
+concept RowsLayout = Layout<L, A> && (!L::kPool) && requires(const A & a) {
     { L::out(a) } -> std::convertible_to<float *>;
     { L::out_stride(a) } -> std::convertible_to<int>;
     { L::out_columns(a) } -> std::convertible_to<int>;
 };
 
-template <class L>
-concept OverriddenLayer = Layer<L> && requires(const typename L::Arguments & a) {
+template <class L, class A>
+concept OverriddenLayout = Layout<L, A> && requires(const A & a) {
     { L::multipliers(a) } -> std::convertible_to<const float *>;
     { L::biases(a) } -> std::convertible_to<const float *>;
 };
 
-template <class L>
-concept SeluLayer = Layer<L> && requires(const typename L::Arguments & a) {
+template <class L, class A>
+concept SeluLayout = Layout<L, A> && requires(const A & a) {
     { L::selu(a) } -> std::convertible_to<const float *>;
 };
 
-template <class R, class L>
-concept Requantization =
-    requires(const typename L::Arguments & a, typename R::Constants & constants, Vector<float> (&rows)[4]) {
-        R::prepare(a, 0, constants);
-        R::codes(constants, rows);
-        { R::increasing(constants) } -> std::convertible_to<bool>;
-    };
+template <class R, class A>
+concept Requantization = requires(const A & a, typename R::Constants & constants, Vector<float> (&rows)[4]) {
+    R::prepare(a, 0, constants);
+    R::codes(constants, rows);
+    { R::increasing(constants) } -> std::convertible_to<bool>;
+};
 
 struct GridPixel {
     int y;
     int x;
 };
 
-template <class G, class L>
-concept Tiling = Layer<L> && requires(const typename L::Arguments & a, int unit) {
+template <class G, class A>
+concept Tiling = requires(const A & a, int unit) {
     typename G::Activations;
     typename G::Sums;
     { G::kOutputTiles } -> std::convertible_to<int>;
@@ -117,8 +118,8 @@ concept Tiling = Layer<L> && requires(const typename L::Arguments & a, int unit)
     { G::output_tiles(a, unit) } -> std::convertible_to<int>;
 };
 
-template <class G, class L>
-concept StripTiling = Tiling<G, L> && requires(const typename L::Arguments & a, int unit) {
+template <class G, class A>
+concept StripTiling = Tiling<G, A> && requires(const A & a, int unit) {
     { G::kRowTiles } -> std::convertible_to<int>;
     { G::usable(a) } -> std::convertible_to<bool>;
     { G::origin(a, unit) } -> std::convertible_to<GridPixel>;
@@ -131,36 +132,43 @@ constexpr int kRowBlocks = kChannels * kTaps / 32 >= 144  ? 1
                            : kChannels * kTaps / 32 >= 64 ? 2
                                                           : 4;
 
-template <Layer L>
+template <Shaped L>
 inline constexpr size_t kStageBytes = static_cast<size_t>(64) * L::kChannels;
 
-template <Layer L>
-[[gnu::always_inline]] inline int output_height(const typename L::Arguments & a) {
+template <class L, class A>
+    requires Layout<L, A>
+[[gnu::always_inline]] inline int output_height(const A & a) {
     return L::height(a) / L::kStride / (L::kPool ? 2 : 1);
 }
-template <Layer L>
-[[gnu::always_inline]] inline int output_width(const typename L::Arguments & a) {
+template <class L, class A>
+    requires Layout<L, A>
+[[gnu::always_inline]] inline int output_width(const A & a) {
     return L::width(a) / L::kStride / (L::kPool ? 2 : 1);
 }
 
-template <Layer L>
+template <Shaped L>
 struct RasterTiles {
     static constexpr int kOutputTiles = L::kRowBlocks;
     static constexpr int kTileStride = L::kKTiles;
     struct Activations : tile::int8::Buffer<kOutputTiles * L::kKTiles> {};
     struct Sums : tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
 
-    static int units(const typename L::Arguments & a) {
+    template <class A>
+        requires Layout<L, A>
+    static int units(const A & a) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
         return (pixels + L::kTilePixels * L::kRowBlocks - 1) / (L::kTilePixels * L::kRowBlocks);
     }
-    static int output_tiles(const typename L::Arguments & a, int unit) {
+    template <class A>
+        requires Layout<L, A>
+    static int output_tiles(const A & a, int unit) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
         const int tiles = (pixels - unit * L::kRowBlocks * L::kTilePixels + L::kTilePixels - 1) / L::kTilePixels;
         return tiles < kOutputTiles ? tiles : kOutputTiles;
     }
-    [[gnu::always_inline]] static bool tile_pixel(const typename L::Arguments & a, int block, int row, int & y,
-                                                  int & x) {
+    template <class A>
+        requires Layout<L, A>
+    [[gnu::always_inline]] static bool tile_pixel(const A & a, int block, int row, int & y, int & x) {
         const int width = output_width<L>(a);
         const int pixel = block * L::kTilePixels + (L::kPool ? row / 4 : row);
         if (pixel >= output_height<L>(a) * width) return false;
@@ -174,7 +182,7 @@ struct RasterTiles {
     }
 };
 
-template <InputLayer L>
+template <Shaped L>
     requires(L::kStripRows > 0)
 struct StripTiles {
     static constexpr int kOutputTiles = L::kStripRows;
@@ -183,28 +191,40 @@ struct StripTiles {
     struct Activations : tile::int8::Buffer<(kOutputTiles + 2) * kRowTiles> {};
     struct Sums : tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
 
-    static bool usable(const typename L::Arguments & a) {
+    template <class A>
+        requires InputLayout<L, A>
+    static bool usable(const A & a) {
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
         return L::width(a) >= 64 && L::width(a) % 4 == 0 && (!L::kPool || L::height(a) % 2 == 0) &&
                reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0 && row_bytes % 128 == 0;
     }
-    static int segments(const typename L::Arguments & a) { return (L::width(a) + 63) / 64; }
-    static int units(const typename L::Arguments & a) {
+    template <class A>
+        requires InputLayout<L, A>
+    static int segments(const A & a) {
+        return (L::width(a) + 63) / 64;
+    }
+    template <class A>
+        requires InputLayout<L, A>
+    static int units(const A & a) {
         return (L::height(a) + kOutputTiles - 1) / kOutputTiles * segments(a);
     }
-    static GridPixel origin(const typename L::Arguments & a, int unit) {
+    template <class A>
+        requires InputLayout<L, A>
+    static GridPixel origin(const A & a, int unit) {
         const int count = segments(a);
         GridPixel pixel{unit / count * kOutputTiles, unit % count * 64};
         if (pixel.x > L::width(a) - 64) pixel.x = L::width(a) - 64;
         return pixel;
     }
-    static int output_tiles(const typename L::Arguments & a, int unit) {
+    template <class A>
+        requires InputLayout<L, A>
+    static int output_tiles(const A & a, int unit) {
         const int y = origin(a, unit).y;
         return L::height(a) - y < kOutputTiles ? L::height(a) - y : kOutputTiles;
     }
 };
 
-template <InputLayer L, Tiling<L> G>
+template <class A, InputLayout<A> L, Tiling<A> G>
 struct Im2col {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kTapTiles = L::kChannels / 32;
@@ -216,16 +236,15 @@ struct Im2col {
         Vector<uint8_t> v[kCount > 0 ? kCount : 1];
     };
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::Out<typename G::Activations> activations) {
-        if constexpr (StripTiling<G, L>) {
+    static void run(const A & a, schedule::Unit unit, schedule::Out<typename G::Activations> activations) {
+        if constexpr (StripTiling<G, A>) {
             strip(a, unit.index, activations.data);
         } else {
             row_blocks(a, unit.index, activations.data);
         }
     }
 
-    [[gnu::always_inline]] static Pairs padding_pairs(const typename L::Arguments & a) {
+    [[gnu::always_inline]] static Pairs padding_pairs(const A & a) {
         Pairs pairs;
         if constexpr (L::kChannels == 64) {
             const Vector<uint8_t> padding = L::padding(a, 0);
@@ -241,13 +260,13 @@ struct Im2col {
         return pairs;
     }
 
-    [[gnu::always_inline]] static Vector<uint8_t> padding_quad(const typename L::Arguments & a) {
+    [[gnu::always_inline]] static Vector<uint8_t> padding_quad(const A & a) {
         const Vector<uint8_t> padding = L::padding(a, 0);
         const Vector<uint8_t> doubled = interleave_chunks<32>(padding, padding).low();
         return interleave_chunks<64>(doubled, doubled).low();
     }
 
-    [[gnu::always_inline]] static const uint8_t * tap_pixel(const typename L::Arguments & a, int y, int x, int tap) {
+    [[gnu::always_inline]] static const uint8_t * tap_pixel(const A & a, int y, int x, int tap) {
         int row = L::kStride * y;
         int column = L::kStride * x;
         if constexpr (L::kTaps == 9) {
@@ -383,7 +402,7 @@ struct Im2col {
         }
     }
 
-    static void strip(const typename L::Arguments & a, int unit, Vector<uint8_t> * __restrict activations) {
+    static void strip(const A & a, int unit, Vector<uint8_t> * __restrict activations) {
         prefetch_strip(a, unit + runtime::kHvxThreads);
         const auto [y, x] = G::origin(a, unit);
         const int height = L::height(a);
@@ -400,7 +419,7 @@ struct Im2col {
         }
     }
 
-    static void prefetch_strip(const typename L::Arguments & a, int unit) {
+    static void prefetch_strip(const A & a, int unit) {
         if (unit >= G::units(a)) return;
         const auto [y, x] = G::origin(a, unit);
         const int first_row = y > 0 ? y - 1 : 0;
@@ -420,14 +439,14 @@ struct Im2col {
             static_cast<uint32_t>(end_row - first_row));
     }
 
-    static void row_blocks(const typename L::Arguments & a, int unit, Vector<uint8_t> * activations) {
+    static void row_blocks(const A & a, int unit, Vector<uint8_t> * activations) {
         prefetch(a, unit + runtime::kHvxThreads);
         for (int rb = 0; rb < L::kRowBlocks; rb++) {
             const int block = unit * L::kRowBlocks + rb;
             Vector<uint8_t> * tiles = activations + static_cast<size_t>(rb) * L::kKTiles * kVectors;
             if constexpr (L::kChannels == 1) {
                 if (!single_channel_row(a, block, tiles)) single_channel_pixels(a, block, tiles);
-            } else if constexpr (PointwiseLayer<L>) {
+            } else if constexpr (PointwiseLayout<L, A>) {
                 if (reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0) {
                     pointwise(a, block, tiles, L::input(a), 0);
                 } else {
@@ -451,7 +470,7 @@ struct Im2col {
         }
     }
 
-    static bool rows_aligned(const typename L::Arguments & a) {
+    static bool rows_aligned(const A & a) {
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
         const int columns = output_width<L>(a);
         const bool quads =
@@ -461,8 +480,8 @@ struct Im2col {
         return reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0 && row_bytes % 128 == 0 && quads;
     }
 
-    static void staged_row_blocks(const typename L::Arguments & a, int unit, Vector<uint8_t> * activations,
-                                  runtime::DmaRing & lane_ring, uint8_t * slots) {
+    static void staged_row_blocks(const A & a, int unit, Vector<uint8_t> * activations, runtime::DmaRing & lane_ring,
+                                  uint8_t * slots) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
         const int first_block = unit * L::kRowBlocks;
         int blocks = (pixels + 63) / 64 - first_block;
@@ -484,8 +503,8 @@ struct Im2col {
         }
     }
 
-    static void pointwise(const typename L::Arguments & a, int block, Vector<uint8_t> * __restrict tiles,
-                          const uint8_t * __restrict source, int origin) {
+    static void pointwise(const A & a, int block, Vector<uint8_t> * __restrict tiles, const uint8_t * __restrict source,
+                          int origin) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
         const int first = block * 64;
         int quads = (pixels - first) / 4;
@@ -506,7 +525,7 @@ struct Im2col {
         }
     }
 
-    static void grid_rows(const typename L::Arguments & a, int block, Vector<uint8_t> * __restrict tiles) {
+    static void grid_rows(const A & a, int block, Vector<uint8_t> * __restrict tiles) {
         const int height = L::height(a);
         const int width = L::width(a);
         const size_t row_bytes = static_cast<size_t>(width) * L::kChannels;
@@ -608,7 +627,7 @@ struct Im2col {
         }
     }
 
-    static void pooled_rows(const typename L::Arguments & a, int block, Vector<uint8_t> * __restrict tiles) {
+    static void pooled_rows(const A & a, int block, Vector<uint8_t> * __restrict tiles) {
         const int height = L::height(a);
         const int width = L::width(a);
         const size_t row_bytes = static_cast<size_t>(width) * L::kChannels;
@@ -641,7 +660,7 @@ struct Im2col {
         }
     }
 
-    static void prefetch(const typename L::Arguments & a, int unit) {
+    static void prefetch(const A & a, int unit) {
         const int output_columns = output_width<L>(a);
         const int pixels = output_height<L>(a) * output_columns;
         const int first = unit * L::kRowBlocks * L::kTilePixels;
@@ -669,7 +688,7 @@ struct Im2col {
                                static_cast<uint32_t>(end_row - first_row));
     }
 
-    static bool single_channel_row(const typename L::Arguments & a, int block, Vector<uint8_t> * tile) {
+    static bool single_channel_row(const A & a, int block, Vector<uint8_t> * tile) {
         const int width = L::width(a);
         const int height = L::height(a);
         const long total = static_cast<long>(height) * width;
@@ -739,7 +758,7 @@ struct Im2col {
         return true;
     }
 
-    static void single_channel_pixels(const typename L::Arguments & a, int block, Vector<uint8_t> * tile) {
+    static void single_channel_pixels(const A & a, int block, Vector<uint8_t> * tile) {
         alignas(128) uint8_t bytes[2048] = {};
         const auto padding = static_cast<uint8_t>(vector::extract_word(L::padding(a, 0), 0) & 0xFF);
         for (int row = 0; row < 64; row++) {
@@ -782,7 +801,7 @@ struct Im2col {
         }
     }
 
-    static void gather(const typename L::Arguments & a, int block, Vector<uint8_t> * tiles) {
+    static void gather(const A & a, int block, Vector<uint8_t> * tiles) {
         if constexpr (L::kChannels >= 128) {
             const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
             if (reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0 && row_bytes % 128 == 0) {
@@ -794,7 +813,7 @@ struct Im2col {
     }
 
     template <bool kAligned>
-    static void gather_from(const typename L::Arguments & a, int block, Vector<uint8_t> * tiles) {
+    static void gather_from(const A & a, int block, Vector<uint8_t> * tiles) {
         constexpr int kGroups = (L::kChannels / 32 + 3) / 4;
         const int height = L::height(a);
         const int width = L::width(a);
@@ -888,7 +907,7 @@ struct Im2col {
         }
     }
 
-    static void border_quad(const typename L::Arguments & a, int block, int quad, Vector<uint8_t> * tiles) {
+    static void border_quad(const A & a, int block, int quad, Vector<uint8_t> * tiles) {
         constexpr int kGroups = (L::kChannels / 32 + 3) / 4;
         Vector<uint8_t> padding[kGroups];
         for (int g = 0; g < kGroups; g++) padding[g] = L::padding(a, g);
@@ -910,26 +929,25 @@ struct Im2col {
     }
 };
 
-template <PointwiseLayer L, Tiling<L> G>
-struct StagedIm2col : Im2col<L, G> {
+template <class A, PointwiseLayout<A> L, Tiling<A> G>
+struct StagedIm2col : Im2col<A, L, G> {
     struct StageSlots : schedule::LaneSlots<kStageBytes<L>> {};
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
+    static void run(const A & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
                     schedule::Local<StageSlots> slots, schedule::Out<typename G::Activations> activations) {
-        Im2col<L, G>::staged_row_blocks(a, unit.index, activations.data, *lane_ring.data, slots.data);
+        Im2col<A, L, G>::staged_row_blocks(a, unit.index, activations.data, *lane_ring.data, slots.data);
     }
 };
 
-template <Layer L, Tiling<L> G>
+template <class A, Layout<A> L, Tiling<A> G>
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     struct Weights : schedule::Weights<static_cast<size_t>(L::kColumnBlocks) * L::kColumnBlockBytes> {
-        static const uint8_t * source(const typename L::Arguments & a) { return L::stream(a); }
+        static const uint8_t * source(const A & a) { return L::stream(a); }
     };
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::In<typename G::Activations> activations, schedule::Resident<Weights> weights,
-                    schedule::Out<typename G::Sums> sums) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename G::Activations> activations,
+                    schedule::Resident<Weights> weights, schedule::Out<typename G::Sums> sums) {
         tile::clear_integer_accumulator();
         const int per_load = tile::tiles_per_load(L::kKTiles);
         const int output_tiles = G::output_tiles(a, unit.index);
@@ -953,7 +971,7 @@ struct Multiply {
     }
 };
 
-template <Layer L>
+template <Shaped L>
 [[gnu::always_inline]] inline const float * stream_constants(const uint8_t * stream, int cb) {
     return reinterpret_cast<const float *>(stream + static_cast<size_t>(cb) * L::kColumnBlockBytes +
                                            static_cast<size_t>(L::kKTiles) * kBytes + 1024);
@@ -1000,13 +1018,13 @@ template <int kColumnBlocks, StoreLayout kLayout>
     }
 }
 
-template <CodesLayer L, Tiling<L> G, Requantization<L> R>
+template <class A, CodesLayout<A> L, Tiling<A> G, Requantization<A> R>
 struct WriteCodes {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kColumnBlocks = L::kColumnBlocks;
     using Constants = typename R::Constants;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename G::Sums> sums) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename G::Sums> sums) {
         Constants constants[kColumnBlocks];
         uint8_t * maps[kColumnBlocks];
         for (int cb = 0; cb < kColumnBlocks; cb++) {
@@ -1135,11 +1153,11 @@ struct WriteCodes {
     }
 
     template <StoreLayout kLayout, bool kIncreasing>
-    static void write(const typename L::Arguments & a, int unit, const Vector<uint8_t> * __restrict sums,
+    static void write(const A & a, int unit, const Vector<uint8_t> * __restrict sums,
                       const Constants (&constants)[kColumnBlocks], uint8_t * const (&maps)[kColumnBlocks], int stride) {
         constexpr size_t kTileSums = static_cast<size_t>(kColumnBlocks) * 4 * kVectors;
         constexpr size_t kBlockSums = 4 * kVectors;
-        if constexpr (StripTiling<G, L>) {
+        if constexpr (StripTiling<G, A>) {
             const GridPixel origin = G::origin(a, unit);
             const int y = origin.y;
             const int x = origin.x;
@@ -1225,13 +1243,15 @@ struct WriteCodes {
     }
 };
 
-template <Layer L>
+template <Shaped L>
 struct LinearCodes {
     struct Constants {
         Vector<float> m;
         Vector<float> b;
     };
-    static void prepare(const typename L::Arguments & a, int cb, Constants & c) {
+    template <class A>
+        requires Layout<L, A>
+    static void prepare(const A & a, int cb, Constants & c) {
         const float * line = stream_constants<L>(L::stream(a), cb);
         c.m = column_order(line);
         c.b = column_order(line + 128);
@@ -1254,18 +1274,22 @@ struct LinearCodes {
     }
 };
 
-template <OverriddenLayer L>
+template <Shaped L>
 struct OverriddenCodes : LinearCodes<L> {
-    static void prepare(const typename L::Arguments & a, int cb, typename LinearCodes<L>::Constants & c) {
+    template <class A>
+        requires OverriddenLayout<L, A>
+    static void prepare(const A & a, int cb, typename LinearCodes<L>::Constants & c) {
         c.m = vector::load(L::multipliers(a) + 32 * cb);
         c.b = vector::load(L::biases(a) + 32 * cb);
     }
 };
 
-template <SeluLayer L>
+template <Shaped L>
 struct SeluCodes {
     using Constants = vector::SeluConstants;
-    static void prepare(const typename L::Arguments & a, int cb, Constants & c) {
+    template <class A>
+        requires SeluLayout<L, A>
+    static void prepare(const A & a, int cb, Constants & c) {
         const float * selu = L::selu(a) + 32 * cb;
         Vector<float> * fields = &c.positive_scale;
         for (int k = 0; k < 10; k++) fields[k] = vector::load(selu + static_cast<size_t>(k) * L::kColumns);
@@ -1277,13 +1301,13 @@ struct SeluCodes {
     static bool increasing(const Constants &) { return false; }
 };
 
-template <RowsLayer L, Tiling<L> G>
-    requires(!StripTiling<G, L>)
+template <class A, RowsLayout<A> L, Tiling<A> G>
+    requires(!StripTiling<G, A>)
 struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kColumnBlocks = L::kColumnBlocks;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename G::Sums> sums) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename G::Sums> sums) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
         const int columns = L::out_columns(a);
         const int stride = L::out_stride(a);

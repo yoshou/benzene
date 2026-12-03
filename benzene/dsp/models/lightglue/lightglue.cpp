@@ -1218,16 +1218,18 @@ using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
     schedule::Chain<
         schedule::Stage<HeadQueries<Shape, AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<primitives::attention::HeldScores<AttentionLayout<Shape, kKeys>>, schedule::OnDriver<0>,
+        schedule::Stage<primitives::attention::HeldScores<AttentionArguments, AttentionLayout<Shape, kKeys>>,
+                        schedule::OnDriver<0>,
                         schedule::Ring<kKeys <= 1024   ? 6
                                        : kKeys <= 2048 ? 4
                                                        : 2>>,
-        schedule::Stage<primitives::attention::Softmax<AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<1>,
+        schedule::Stage<primitives::attention::Softmax<AttentionArguments, AttentionLayout<Shape, kKeys>>,
+                        schedule::OnWorkers<1>,
                         schedule::Ring<kKeys <= 1024   ? 6
                                        : kKeys <= 2048 ? 4
                                                        : 2>>,
-        schedule::Stage<primitives::attention::HeldValues<AttentionLayout<Shape, kKeys>>, schedule::OnDriver<1>,
-                        schedule::Ring<2>>,
+        schedule::Stage<primitives::attention::HeldValues<AttentionArguments, AttentionLayout<Shape, kKeys>>,
+                        schedule::OnDriver<1>, schedule::Ring<2>>,
         schedule::Stage<HeadOutputs<Shape, AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<2>>>>;
 
 template <class Shape>

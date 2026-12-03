@@ -278,13 +278,15 @@ struct MatchRows {
     }
 };
 
-using MatchSchedule = schedule::Pipeline<
-    MatchAttentionArguments,
-    schedule::Chain<schedule::Stage<MatchQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::StreamedScores<MatchLayout>, schedule::OnDriver<0>, schedule::Ring<4>>,
-                    schedule::Stage<MatchSoftmax, schedule::OnWorkers<1>, schedule::Ring<4>>,
-                    schedule::Stage<attention::StreamedValues<MatchLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
-                    schedule::Stage<MatchRows, schedule::OnWorkers<2>>>>;
+using MatchSchedule =
+    schedule::Pipeline<MatchAttentionArguments,
+                       schedule::Chain<schedule::Stage<MatchQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                       schedule::Stage<attention::StreamedScores<MatchAttentionArguments, MatchLayout>,
+                                                       schedule::OnDriver<0>, schedule::Ring<4>>,
+                                       schedule::Stage<MatchSoftmax, schedule::OnWorkers<1>, schedule::Ring<4>>,
+                                       schedule::Stage<attention::StreamedValues<MatchAttentionArguments, MatchLayout>,
+                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
+                                       schedule::Stage<MatchRows, schedule::OnWorkers<2>>>>;
 
 runtime::Status match_embedding(runtime::Session & session, State * state, int patches, const float * fourier,
                                 float temperature) {

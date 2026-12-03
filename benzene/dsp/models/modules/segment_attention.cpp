@@ -220,15 +220,16 @@ struct WriteRows {
 };
 
 template <int kPassBlocks, int kScoreRing>
-using Schedule = schedule::Pipeline<
-    Arguments,
-    schedule::Chain<
-        schedule::Stage<LoadQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::SpanScores<Layout<kPassBlocks>>, schedule::OnDriver<0>, schedule::Ring<kScoreRing>>,
-        schedule::Stage<attention::SpanSoftmax<Layout<kPassBlocks>>, schedule::OnWorkers<1>,
-                        schedule::Ring<kScoreRing>>,
-        schedule::Stage<attention::SpanValues<Layout<kPassBlocks>>, schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteRows, schedule::OnWorkers<2>>>>;
+using Schedule =
+    schedule::Pipeline<Arguments,
+                       schedule::Chain<schedule::Stage<LoadQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                       schedule::Stage<attention::SpanScores<Arguments, Layout<kPassBlocks>>,
+                                                       schedule::OnDriver<0>, schedule::Ring<kScoreRing>>,
+                                       schedule::Stage<attention::SpanSoftmax<Arguments, Layout<kPassBlocks>>,
+                                                       schedule::OnWorkers<1>, schedule::Ring<kScoreRing>>,
+                                       schedule::Stage<attention::SpanValues<Arguments, Layout<kPassBlocks>>,
+                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
+                                       schedule::Stage<WriteRows, schedule::OnWorkers<2>>>>;
 
 constexpr size_t schedule_bytes(int pass_blocks, int ring) {
     return (3 * Queries::kCount + static_cast<size_t>(ring) * (2 * pass_blocks + 1) * 16 + 3 * Outputs::kCount) *

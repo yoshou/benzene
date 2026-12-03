@@ -46,8 +46,7 @@ struct KeySpans {
 };
 
 template <class L>
-concept Layout = requires {
-    typename L::Arguments;
+concept Shaped = requires {
     typename L::Queries;
     typename L::Scores;
     typename L::Probabilities;
@@ -55,30 +54,30 @@ concept Layout = requires {
     { L::kDTiles } -> std::convertible_to<int>;
 };
 
-template <class L>
-concept RangeLayout = Layout<L> && requires(const typename L::Arguments & a, int unit) {
+template <class L, class A>
+concept RangeLayout = Shaped<L> && requires(const A & a, int unit) {
     { L::keys(a, unit) } -> std::convertible_to<KeyRange>;
     { L::value_stride(a) } -> std::convertible_to<int>;
 };
 
-template <class L>
-concept StreamedLayout = RangeLayout<L> && requires(const typename L::Arguments & a) {
+template <class L, class A>
+concept StreamedLayout = RangeLayout<L, A> && requires(const A & a) {
     typename L::KeyValues;
     { L::value_offset(a) } -> std::convertible_to<size_t>;
 };
 
-template <class L>
-concept SpanLayout = Layout<L> && requires(const typename L::Arguments & a, int unit, const uint8_t * slot) {
+template <class L, class A>
+concept SpanLayout = Shaped<L> && requires(const A & a, int unit, const uint8_t * slot) {
     typename L::KeyValues;
     { L::spans(a, unit, slot) } -> std::convertible_to<KeySpans>;
     { L::statistics(a, unit) } -> std::convertible_to<float *>;
 };
 
-template <RangeLayout L>
+template <class A, RangeLayout<A> L>
 struct ResidentScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
                     schedule::Resident<typename L::KeyTiles> key_tiles, schedule::Out<typename L::Scores> scores) {
         const KeyRange range = L::keys(a, unit.index);
         tile::clear_fp16_accumulator();
@@ -87,11 +86,11 @@ struct ResidentScores {
     }
 };
 
-template <RangeLayout L>
+template <class A, RangeLayout<A> L>
 struct HeldScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
                     schedule::Held<typename L::KeyTiles> key_tiles, schedule::Out<typename L::Scores> scores) {
         const KeyRange range = L::keys(a, unit.index);
         tile::clear_fp16_accumulator();
@@ -99,11 +98,11 @@ struct HeldScores {
     }
 };
 
-template <StreamedLayout L>
+template <class A, StreamedLayout<A> L>
 struct StreamedScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
                     schedule::Streamed<typename L::KeyValues> key_values, schedule::Out<typename L::Scores> scores) {
         const KeyRange range = L::keys(a, unit.index);
         tile::clear_fp16_accumulator();
@@ -112,22 +111,21 @@ struct StreamedScores {
     }
 };
 
-template <RangeLayout L>
+template <class A, RangeLayout<A> L>
 struct Softmax {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Scores> scores,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Scores> scores,
                     schedule::Out<typename L::Probabilities> probabilities) {
         softmax(scores.data, L::keys(a, unit.index).keys, probabilities.data);
     }
 };
 
-template <RangeLayout L>
+template <class A, RangeLayout<A> L>
 struct ResidentValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::In<typename L::Probabilities> probabilities,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Probabilities> probabilities,
                     schedule::Resident<typename L::ValueTiles> value_tiles,
                     schedule::Out<typename L::Outputs> outputs) {
         const KeyRange range = L::keys(a, unit.index);
@@ -138,12 +136,11 @@ struct ResidentValues {
     }
 };
 
-template <RangeLayout L>
+template <class A, RangeLayout<A> L>
 struct HeldValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::In<typename L::Probabilities> probabilities,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Probabilities> probabilities,
                     schedule::Held<typename L::ValueTiles> value_tiles, schedule::Out<typename L::Outputs> outputs) {
         const KeyRange range = L::keys(a, unit.index);
         tile::clear_fp16_accumulator();
@@ -153,12 +150,11 @@ struct HeldValues {
     }
 };
 
-template <StreamedLayout L>
+template <class A, StreamedLayout<A> L>
 struct StreamedValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::In<typename L::Probabilities> probabilities,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Probabilities> probabilities,
                     schedule::Streamed<typename L::KeyValues> key_values, schedule::Out<typename L::Outputs> outputs) {
         const KeyRange range = L::keys(a, unit.index);
         tile::clear_fp16_accumulator();
@@ -169,11 +165,11 @@ struct StreamedValues {
     }
 };
 
-template <SpanLayout L>
+template <class A, SpanLayout<A> L>
 struct SpanScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
                     schedule::Streamed<typename L::KeyValues> key_values, schedule::Out<typename L::Scores> scores) {
         const KeySpans spans = L::spans(a, unit.index, key_values.data);
         tile::clear_fp16_accumulator();
@@ -186,11 +182,11 @@ struct SpanScores {
     }
 };
 
-template <SpanLayout L>
+template <class A, SpanLayout<A> L>
 struct SpanSoftmax {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::In<typename L::Scores> scores,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Scores> scores,
                     schedule::Out<typename L::Probabilities> probabilities) {
         const KeySpans spans = L::spans(a, unit.index, nullptr);
         ScoreSpan scored[kMaximumSpans];
@@ -210,12 +206,11 @@ struct SpanSoftmax {
     }
 };
 
-template <SpanLayout L>
+template <class A, SpanLayout<A> L>
 struct SpanValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::In<typename L::Probabilities> probabilities,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Probabilities> probabilities,
                     schedule::Streamed<typename L::KeyValues> key_values, schedule::Out<typename L::Outputs> outputs) {
         const KeySpans spans = L::spans(a, unit.index, key_values.data);
         tile::clear_fp16_accumulator();
