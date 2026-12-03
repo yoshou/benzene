@@ -28,19 +28,18 @@ struct ConvolutionArguments {
 
 template <int kChannels, int kTaps, int kColumns, int kRowBlocks = convolution_int8::kRowBlocks<kChannels, kTaps>>
 struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRowBlocks> {
-    using Arguments = ConvolutionArguments;
-    static const uint8_t * input(const Arguments & a) { return a.input; }
-    static int height(const Arguments & a) { return a.height; }
-    static int width(const Arguments & a) { return a.width; }
-    static vector::Vector<uint8_t> padding(const Arguments & a, int) {
+    static const uint8_t * input(const ConvolutionArguments & a) { return a.input; }
+    static int height(const ConvolutionArguments & a) { return a.height; }
+    static int width(const ConvolutionArguments & a) { return a.width; }
+    static vector::Vector<uint8_t> padding(const ConvolutionArguments & a, int) {
         return vector::Vector<uint8_t>::splat(static_cast<uint8_t>(a.zero_point));
     }
-    static const uint8_t * stream(const Arguments & a) { return a.weights; }
-    static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
-    static int map_stride(const Arguments & a) { return a.output_channels; }
-    static float * out(const Arguments & a) { return a.rows; }
-    static int out_stride(const Arguments & a) { return a.row_stride; }
-    static int out_columns(const Arguments & a) { return a.row_columns; }
+    static const uint8_t * stream(const ConvolutionArguments & a) { return a.weights; }
+    static uint8_t * maps(const ConvolutionArguments & a, int cb) { return a.output + 32 * cb; }
+    static int map_stride(const ConvolutionArguments & a) { return a.output_channels; }
+    static float * out(const ConvolutionArguments & a) { return a.rows; }
+    static int out_stride(const ConvolutionArguments & a) { return a.row_stride; }
+    static int out_columns(const ConvolutionArguments & a) { return a.row_columns; }
 };
 
 template <class L>
@@ -68,13 +67,12 @@ struct DepthwiseArguments {
 
 template <int kChannels>
 struct Depthwise : depthwise_int8::Shape<kChannels> {
-    using Arguments = DepthwiseArguments;
-    static const depthwise_int8::Filter & filter(const Arguments & a) { return a.filter; }
-    static const uint8_t * input(const Arguments & a) { return a.input; }
-    static int height(const Arguments & a) { return a.height; }
-    static int width(const Arguments & a) { return a.width; }
-    static int input_stride(const Arguments & a) { return a.input_stride; }
-    static uint8_t * out(const Arguments & a) { return a.output; }
+    static const depthwise_int8::Filter & filter(const DepthwiseArguments & a) { return a.filter; }
+    static const uint8_t * input(const DepthwiseArguments & a) { return a.input; }
+    static int height(const DepthwiseArguments & a) { return a.height; }
+    static int width(const DepthwiseArguments & a) { return a.width; }
+    static int input_stride(const DepthwiseArguments & a) { return a.input_stride; }
+    static uint8_t * out(const DepthwiseArguments & a) { return a.output; }
 };
 
 template <int kChannels>

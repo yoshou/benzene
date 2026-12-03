@@ -203,35 +203,34 @@ struct MlpActivatedTiles : fp16::Buffer<kMlpTiles> {};
 struct MlpOutputTiles : fp16::Buffer<kHiddenTiles> {};
 
 struct LayerLayout {
-    using Arguments = LayerArguments;
     static constexpr int kDTiles = kHiddenTiles;
     struct Queries : fp16::Buffer<kHiddenTiles + 1> {};
     struct Scores : fp16::Buffer<kBlocks> {};
     struct Probabilities : fp16::Buffer<kBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHiddenTiles> {};
-    static attention::KeyRange keys(const Arguments & a, int) { return {(a.keys + 31) / 32, a.keys, 0, 0}; }
+    static attention::KeyRange keys(const LayerArguments & a, int) { return {(a.keys + 31) / 32, a.keys, 0, 0}; }
     using KeyTiles = KeyTileRegion;
     using ValueTiles = ValueTileRegion;
-    static int value_stride(const Arguments &) { return kBlocks; }
-    static float * x(const Arguments & a) { return a.x; }
-    static const float * embedding(const Arguments & a) { return a.embedding; }
-    static const float * positions(const Arguments & a) { return a.positions; }
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
-    static const float * rotations(const Arguments & a) { return a.rotations; }
-    static _Float16 * queries(const Arguments & a) { return a.queries; }
-    static const _Float16 * key_inputs(const Arguments & a) { return a.key_inputs; }
-    static const _Float16 * bank(const Arguments & a) { return a.bank; }
-    static const int * value_rows(const Arguments & a) { return a.value_rows; }
-    static int first_key(const Arguments & a) { return a.first_key; }
-    static int keys(const Arguments & a) { return a.keys; }
-    static int spatial(const Arguments & a) { return a.spatial; }
-    static bool first_pass(const Arguments & a) { return a.first_pass; }
-    static float * state(const Arguments & a) { return a.state; }
-    static float * statistics(const Arguments & a) { return a.statistics; }
-    static float * conditioned(const Arguments & a) { return a.conditioned; }
-    static const float * final_gamma(const Arguments & a) { return a.final_gamma; }
-    static const float * final_beta(const Arguments & a) { return a.final_beta; }
+    static int value_stride(const LayerArguments &) { return kBlocks; }
+    static float * x(const LayerArguments & a) { return a.x; }
+    static const float * embedding(const LayerArguments & a) { return a.embedding; }
+    static const float * positions(const LayerArguments & a) { return a.positions; }
+    static const float * gamma(const LayerArguments & a) { return a.gamma; }
+    static const float * beta(const LayerArguments & a) { return a.beta; }
+    static const float * rotations(const LayerArguments & a) { return a.rotations; }
+    static _Float16 * queries(const LayerArguments & a) { return a.queries; }
+    static const _Float16 * key_inputs(const LayerArguments & a) { return a.key_inputs; }
+    static const _Float16 * bank(const LayerArguments & a) { return a.bank; }
+    static const int * value_rows(const LayerArguments & a) { return a.value_rows; }
+    static int first_key(const LayerArguments & a) { return a.first_key; }
+    static int keys(const LayerArguments & a) { return a.keys; }
+    static int spatial(const LayerArguments & a) { return a.spatial; }
+    static bool first_pass(const LayerArguments & a) { return a.first_pass; }
+    static float * state(const LayerArguments & a) { return a.state; }
+    static float * statistics(const LayerArguments & a) { return a.statistics; }
+    static float * conditioned(const LayerArguments & a) { return a.conditioned; }
+    static const float * final_gamma(const LayerArguments & a) { return a.final_gamma; }
+    static const float * final_beta(const LayerArguments & a) { return a.final_beta; }
 };
 
 template <int kK, int kN>

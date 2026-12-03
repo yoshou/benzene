@@ -227,16 +227,15 @@ struct EncoderArguments {
 };
 
 struct EncoderLayout {
-    using Arguments = EncoderArguments;
-    static const _Float16 * input(const Arguments & a) { return a.input; }
-    static const _Float16 * residual(const Arguments & a) { return a.residual; }
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
-    static const _Float16 * depthwise16(const Arguments & a) { return a.depthwise16; }
-    static const float * depthwise_parameters(const Arguments & a) { return a.depthwise_parameters; }
-    static _Float16 * output(const Arguments & a) { return a.output; }
-    static float * x(const Arguments & a) { return a.x; }
-    static const float * no_object(const Arguments & a) { return a.no_object; }
+    static const _Float16 * input(const EncoderArguments & a) { return a.input; }
+    static const _Float16 * residual(const EncoderArguments & a) { return a.residual; }
+    static const float * gamma(const EncoderArguments & a) { return a.gamma; }
+    static const float * beta(const EncoderArguments & a) { return a.beta; }
+    static const _Float16 * depthwise16(const EncoderArguments & a) { return a.depthwise16; }
+    static const float * depthwise_parameters(const EncoderArguments & a) { return a.depthwise_parameters; }
+    static _Float16 * output(const EncoderArguments & a) { return a.output; }
+    static float * x(const EncoderArguments & a) { return a.x; }
+    static const float * no_object(const EncoderArguments & a) { return a.no_object; }
 };
 
 struct TapTiles : fp16::Buffer<kTapTiles> {};

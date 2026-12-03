@@ -188,30 +188,29 @@ struct MatchKeyValues : schedule::Stream {
 };
 
 struct MatchLayout {
-    using Arguments = MatchAttentionArguments;
     static constexpr int kDTiles = kMatchTiles;
     struct Queries : fp16::Buffer<kMatchTiles + 1> {};
     struct Scores : fp16::Buffer<kPassBlocks> {};
     struct Probabilities : fp16::Buffer<kPassBlocks + 1> {};
     struct Outputs : fp16::Buffer<kMatchTiles> {};
     using KeyValues = MatchKeyValues;
-    static attention::KeyRange keys(const Arguments & a, int) {
+    static attention::KeyRange keys(const MatchAttentionArguments & a, int) {
         int keys = a.key_count - 32 * kPassBlocks * a.pass;
         keys = keys < 32 * kPassBlocks ? keys : 32 * kPassBlocks;
         return {(keys + 31) / 32, keys, 0, 0};
     }
-    static size_t value_offset(const Arguments &) {
+    static size_t value_offset(const MatchAttentionArguments &) {
         return static_cast<size_t>(kPassBlocks) * kMatchTiles * fp16::kVectors;
     }
-    static int value_stride(const Arguments &) { return kPassBlocks; }
-    static const _Float16 * queries(const Arguments & a) { return a.queries; }
-    static float * state(const Arguments & a) { return a.state; }
-    static float * outputs(const Arguments & a) { return a.outputs; }
-    static float score_scale(const Arguments & a) { return a.score_scale; }
-    static int query_count(const Arguments & a) { return a.query_count; }
-    static int pass(const Arguments & a) { return a.pass; }
-    static int passes(const Arguments & a) { return a.passes; }
-    static float * block_statistics(const Arguments & a, int block) {
+    static int value_stride(const MatchAttentionArguments &) { return kPassBlocks; }
+    static const _Float16 * queries(const MatchAttentionArguments & a) { return a.queries; }
+    static float * state(const MatchAttentionArguments & a) { return a.state; }
+    static float * outputs(const MatchAttentionArguments & a) { return a.outputs; }
+    static float score_scale(const MatchAttentionArguments & a) { return a.score_scale; }
+    static int query_count(const MatchAttentionArguments & a) { return a.query_count; }
+    static int pass(const MatchAttentionArguments & a) { return a.pass; }
+    static int passes(const MatchAttentionArguments & a) { return a.passes; }
+    static float * block_statistics(const MatchAttentionArguments & a, int block) {
         return a.state + static_cast<size_t>(a.query_blocks) * 32 * rv::kMatchWidth +
                static_cast<size_t>(block) * kStatisticValues;
     }

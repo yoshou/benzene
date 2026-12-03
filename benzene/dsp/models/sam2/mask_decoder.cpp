@@ -415,10 +415,9 @@ struct ImageArguments {
 };
 
 struct ImageLayout {
-    using Arguments = ImageArguments;
-    static const _Float16 * keys_pe16(const Arguments & a) { return a.keys_pe16; }
-    static const _Float16 * keys16(const Arguments & a) { return a.keys16; }
-    static _Float16 * queries(const Arguments & a) { return a.queries; }
+    static const _Float16 * keys_pe16(const ImageArguments & a) { return a.keys_pe16; }
+    static const _Float16 * keys16(const ImageArguments & a) { return a.keys16; }
+    static _Float16 * queries(const ImageArguments & a) { return a.queries; }
 };
 
 struct ImageInputA : fp16::Buffer<kHidden / 32> {};
@@ -554,18 +553,17 @@ struct TokenBuffers {
 
 template <int kDimensions, int kWidth, class Keys, class Values>
 struct TokenLayout : TokenBuffers<kDimensions, kWidth> {
-    using Arguments = TokenArguments;
     static constexpr int kDTiles = 1;
-    static attention::KeyRange keys(const Arguments & a, int unit) {
+    static attention::KeyRange keys(const TokenArguments & a, int unit) {
         const size_t first = static_cast<size_t>(unit) * a.key_blocks;
         return {(a.keys + 31) / 32, a.keys, first, first};
     }
     using KeyTiles = Keys;
     using ValueTiles = Values;
-    static int value_stride(const Arguments & a) { return a.key_blocks; }
-    static const _Float16 * queries(const Arguments & a) { return a.queries; }
-    static _Float16 * outputs(const Arguments & a) { return a.outputs; }
-    static int count(const Arguments & a) { return a.count; }
+    static int value_stride(const TokenArguments & a) { return a.key_blocks; }
+    static const _Float16 * queries(const TokenArguments & a) { return a.queries; }
+    static _Float16 * outputs(const TokenArguments & a) { return a.outputs; }
+    static int count(const TokenArguments & a) { return a.count; }
 };
 
 template <class L, class A>
@@ -646,15 +644,14 @@ struct ImageToTokenArguments {
 };
 
 struct ImageToTokenLayout {
-    using Arguments = ImageToTokenArguments;
-    static const _Float16 * queries(const Arguments & a) { return a.queries; }
-    static int keys(const Arguments & a) { return a.keys; }
-    static float * keys32(const Arguments & a) { return a.keys32; }
-    static _Float16 * keys16(const Arguments & a) { return a.keys16; }
-    static _Float16 * keys_pe16(const Arguments & a) { return a.keys_pe16; }
-    static const float * positions(const Arguments & a) { return a.positions; }
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
+    static const _Float16 * queries(const ImageToTokenArguments & a) { return a.queries; }
+    static int keys(const ImageToTokenArguments & a) { return a.keys; }
+    static float * keys32(const ImageToTokenArguments & a) { return a.keys32; }
+    static _Float16 * keys16(const ImageToTokenArguments & a) { return a.keys16; }
+    static _Float16 * keys_pe16(const ImageToTokenArguments & a) { return a.keys_pe16; }
+    static const float * positions(const ImageToTokenArguments & a) { return a.positions; }
+    static const float * gamma(const ImageToTokenArguments & a) { return a.gamma; }
+    static const float * beta(const ImageToTokenArguments & a) { return a.beta; }
 };
 
 struct HeadQueries : fp16::Buffer<kHeads * 2> {};
@@ -801,12 +798,11 @@ struct UpscalingArguments {
 };
 
 struct UpscalingLayout {
-    using Arguments = UpscalingArguments;
-    static const _Float16 * input(const Arguments & a) { return a.input; }
-    static const _Float16 * features(const Arguments & a) { return a.features; }
-    static _Float16 * output(const Arguments & a) { return a.output; }
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
+    static const _Float16 * input(const UpscalingArguments & a) { return a.input; }
+    static const _Float16 * features(const UpscalingArguments & a) { return a.features; }
+    static _Float16 * output(const UpscalingArguments & a) { return a.output; }
+    static const float * gamma(const UpscalingArguments & a) { return a.gamma; }
+    static const float * beta(const UpscalingArguments & a) { return a.beta; }
 };
 
 template <int kChannels, int kRowBlocks>

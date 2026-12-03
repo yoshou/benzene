@@ -34,7 +34,6 @@ struct ImageArguments : ConvolutionArguments {
 };
 
 struct ImageLayer : Layer<rv::kImageChannels, 9, rv::kFineChannels[0]> {
-    using Arguments = ImageArguments;
     static vector::Vector<uint8_t> padding(const ImageArguments & a, int) { return vector::load(a.padding_codes); }
 };
 

@@ -54,19 +54,18 @@ struct ConvolutionArguments {
 
 template <int kChannels, int kTaps, int kColumns, bool kPool, int kRowBlocks, int kStripRows = 0>
 struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, kPool, kRowBlocks, kStripRows> {
-    using Arguments = ConvolutionArguments;
-    static const uint8_t * input(const Arguments & a) { return a.input; }
-    static int height(const Arguments & a) { return a.height; }
-    static int width(const Arguments & a) { return a.width; }
-    static Vector<uint8_t> padding(const Arguments &, int) { return Vector<uint8_t>::zero(); }
-    static const uint8_t * stream(const Arguments & a) { return a.weights; }
-    static uint8_t * maps(const Arguments & a, int cb) {
+    static const uint8_t * input(const ConvolutionArguments & a) { return a.input; }
+    static int height(const ConvolutionArguments & a) { return a.height; }
+    static int width(const ConvolutionArguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const ConvolutionArguments &, int) { return Vector<uint8_t>::zero(); }
+    static const uint8_t * stream(const ConvolutionArguments & a) { return a.weights; }
+    static uint8_t * maps(const ConvolutionArguments & a, int cb) {
         return a.maps[32 * cb / a.map_stride] + 32 * cb % a.map_stride;
     }
-    static int map_stride(const Arguments & a) { return a.map_stride; }
-    static float * out(const Arguments & a) { return a.rows; }
-    static int out_stride(const Arguments & a) { return a.row_stride; }
-    static int out_columns(const Arguments & a) { return a.row_columns; }
+    static int map_stride(const ConvolutionArguments & a) { return a.map_stride; }
+    static float * out(const ConvolutionArguments & a) { return a.rows; }
+    static int out_stride(const ConvolutionArguments & a) { return a.row_stride; }
+    static int out_columns(const ConvolutionArguments & a) { return a.row_columns; }
 };
 
 template <class L>
@@ -94,23 +93,21 @@ struct HeadArguments {
 };
 
 struct HeadA : convolution_int8::Shape<128, 9, 1, 512, false, 1> {
-    using Arguments = HeadArguments;
-    static const uint8_t * input(const Arguments & a) { return a.input; }
-    static int height(const Arguments & a) { return a.height; }
-    static int width(const Arguments & a) { return a.width; }
-    static Vector<uint8_t> padding(const Arguments &, int) { return Vector<uint8_t>::zero(); }
-    static const uint8_t * stream(const Arguments & a) { return a.weights; }
-    static uint8_t * descriptors(const Arguments & a) { return a.descriptors; }
+    static const uint8_t * input(const HeadArguments & a) { return a.input; }
+    static int height(const HeadArguments & a) { return a.height; }
+    static int width(const HeadArguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const HeadArguments &, int) { return Vector<uint8_t>::zero(); }
+    static const uint8_t * stream(const HeadArguments & a) { return a.weights; }
+    static uint8_t * descriptors(const HeadArguments & a) { return a.descriptors; }
 };
 
 struct HeadB : convolution_int8::Shape<256, 1, 1, 96, false, 1> {
-    using Arguments = HeadArguments;
-    static int height(const Arguments & a) { return a.height; }
-    static int width(const Arguments & a) { return a.width; }
-    static const uint8_t * stream(const Arguments & a) { return a.detector_weights; }
-    static float * out(const Arguments & a) { return a.logits; }
-    static int out_stride(const Arguments &) { return 96; }
-    static int out_columns(const Arguments &) { return 96; }
+    static int height(const HeadArguments & a) { return a.height; }
+    static int width(const HeadArguments & a) { return a.width; }
+    static const uint8_t * stream(const HeadArguments & a) { return a.detector_weights; }
+    static float * out(const HeadArguments & a) { return a.logits; }
+    static int out_stride(const HeadArguments &) { return 96; }
+    static int out_columns(const HeadArguments &) { return 96; }
 };
 
 using HeadTiles = convolution_int8::RasterTiles<HeadA>;

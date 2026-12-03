@@ -119,14 +119,13 @@ struct NormArguments {
 
 template <int kKValue, class Norm>
 struct NormLayout {
-    using Arguments = NormArguments<kKValue, Norm>;
     static constexpr int kK = kKValue;
-    static const float * x(const Arguments & a) { return a.x; }
-    static const int * rows(const Arguments & a) { return a.rows; }
-    static int count(const Arguments & a) { return a.count; }
-    static const Norm & norm(const Arguments & a) { return a.norm; }
-    static int first_block(const Arguments & a) { return a.first_block; }
-    static float * row_scales(const Arguments & a) { return a.row_scales; }
+    static const float * x(const NormArguments<kKValue, Norm> & a) { return a.x; }
+    static const int * rows(const NormArguments<kKValue, Norm> & a) { return a.rows; }
+    static int count(const NormArguments<kKValue, Norm> & a) { return a.count; }
+    static const Norm & norm(const NormArguments<kKValue, Norm> & a) { return a.norm; }
+    static int first_block(const NormArguments<kKValue, Norm> & a) { return a.first_block; }
+    static float * row_scales(const NormArguments<kKValue, Norm> & a) { return a.row_scales; }
 };
 
 template <class L, class A>
@@ -200,14 +199,16 @@ using NormSchedule =
                        schedule::Chain<schedule::Stage<NormTiles<NormArguments<kK, Norm>, NormLayout<kK, Norm>, Tiles>,
                                                        schedule::OnWorkers<0>>>>;
 
-template <class L, template <class, class> class Write, class Norm, class Parent>
+template <class L, template <class, class> class Write, class Norm, class Parent, class A>
+    requires gemm_w8a8::StreamLayout<L, A>
 runtime::Status normalize_and_multiply(Parent & parent, const float * x, const int * rows, int count, int layout_rows,
-                                       const Norm & norm, float * row_scales, const typename L::Arguments & gemm,
+                                       const Norm & norm, float * row_scales, const A & gemm,
                                        runtime::StageTimer & timer, int norm_stat, int gemm_stat) {
-    kernels::gemm_w8a8::StreamFrame<Parent, L> frame(parent);
+    kernels::gemm_w8a8::StreamFrame<Parent, A, L> frame(parent);
     if (const runtime::Status placed = frame.status(); !placed) return placed;
     const int row_blocks = (layout_rows + 63) / 64;
-    frame.template start<kernels::gemm_w8a8::SliceStream<L>>(gemm, kernels::gemm_w8a8::stream_segments<L>(row_blocks));
+    frame.template start<kernels::gemm_w8a8::SliceStream<A, L>>(gemm,
+                                                                kernels::gemm_w8a8::stream_segments<L>(row_blocks));
     for (int chunk = 0, first = 0; first < row_blocks; chunk++, first += L::kChunkBlocks) {
         const int blocks = row_blocks - first < L::kChunkBlocks ? row_blocks - first : L::kChunkBlocks;
         const NormArguments<L::kK, Norm> a{x, rows, count, norm, first, row_scales};
@@ -290,11 +291,10 @@ struct HandoverArguments {
 };
 
 struct HandoverLayout {
-    using Arguments = HandoverArguments;
-    static const Handover * handover(const Arguments & a) { return a.handover; }
-    static int first_row_block(const Arguments & a) { return a.first_row_block; }
-    static int rows(const Arguments & a) { return a.rows; }
-    static float * row_scales(const Arguments & a) { return a.row_scales; }
+    static const Handover * handover(const HandoverArguments & a) { return a.handover; }
+    static int first_row_block(const HandoverArguments & a) { return a.first_row_block; }
+    static int rows(const HandoverArguments & a) { return a.rows; }
+    static float * row_scales(const HandoverArguments & a) { return a.row_scales; }
 };
 
 struct HandoverSlots : schedule::LaneSlots<kHandoverPieceBytes> {};
@@ -442,24 +442,23 @@ struct GemmArguments {
 
 template <int kKValue, int kNValue, int kGroupValue, int kSliceBlocksValue, int kChunkBlocksValue>
 struct Gemm {
-    using Arguments = GemmArguments;
     static constexpr int kK = kKValue;
     static constexpr int kN = kNValue;
     static constexpr int kGroup = kGroupValue;
     static constexpr int kSliceBlocks = kSliceBlocksValue;
     static constexpr int kChunkBlocks = kChunkBlocksValue;
-    static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static int rows(const Arguments & a) { return a.rows; }
-    static const float * row_scales(const Arguments & a) { return a.row_scales; }
-    static const float * column_scales(const Arguments & a) { return a.column_scales; }
-    static const float * bias(const Arguments & a) { return a.bias; }
-    static float * out(const Arguments & a) { return a.out; }
-    static int out_stride(const Arguments & a) { return a.stride; }
-    static const Handover & handover(const Arguments & a) { return a.handover; }
-    static const float * smoothing(const Arguments & a) { return a.smoothing; }
-    static int row_blocks(const Arguments & a) { return (a.rows + 63) / 64; }
+    static const uint8_t * stream(const GemmArguments & a) { return a.stream; }
+    static int rows(const GemmArguments & a) { return a.rows; }
+    static const float * row_scales(const GemmArguments & a) { return a.row_scales; }
+    static const float * column_scales(const GemmArguments & a) { return a.column_scales; }
+    static const float * bias(const GemmArguments & a) { return a.bias; }
+    static float * out(const GemmArguments & a) { return a.out; }
+    static int out_stride(const GemmArguments & a) { return a.stride; }
+    static const Handover & handover(const GemmArguments & a) { return a.handover; }
+    static const float * smoothing(const GemmArguments & a) { return a.smoothing; }
+    static int row_blocks(const GemmArguments & a) { return (a.rows + 63) / 64; }
     template <class F>
-    static runtime::Status load(F & frame, const Arguments & a, int first_row_block, int row_blocks) {
+    static runtime::Status load(F & frame, const GemmArguments & a, int first_row_block, int row_blocks) {
         return load_handover<Gemm>(frame, *a.input, a.rows, first_row_block, row_blocks, a.row_scales);
     }
 };
@@ -507,24 +506,23 @@ struct QkvArguments {
 };
 
 struct QkvLayout {
-    using Arguments = QkvArguments;
     static constexpr int kK = kLlmHidden;
     static constexpr int kN = kQkvColumns;
     static constexpr int kGroup = kHeadTiles;
     static constexpr int kSliceBlocks = 32;
     static constexpr int kChunkBlocks = 24;
-    static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static float * row_scales(const Arguments & a) { return a.row_scales; }
-    static int rows(const Arguments & a) { return a.rows; }
-    static const float * column_scales(const Arguments & a) { return a.column_scales; }
-    static const float * rope(const Arguments & a) { return a.rope; }
-    static _Float16 * queries(const Arguments & a) { return a.queries; }
-    static _Float16 * keys(const Arguments & a) { return a.keys; }
-    static _Float16 * values(const Arguments & a) { return a.values; }
-    static _Float16 * cache_keys(const Arguments & a) { return a.cache_keys; }
-    static _Float16 * cache_values(const Arguments & a) { return a.cache_values; }
-    static int cache_capacity(const Arguments & a) { return a.cache_capacity; }
-    static int blocks(const Arguments & a) { return a.blocks; }
+    static const uint8_t * stream(const QkvArguments & a) { return a.stream; }
+    static float * row_scales(const QkvArguments & a) { return a.row_scales; }
+    static int rows(const QkvArguments & a) { return a.rows; }
+    static const float * column_scales(const QkvArguments & a) { return a.column_scales; }
+    static const float * rope(const QkvArguments & a) { return a.rope; }
+    static _Float16 * queries(const QkvArguments & a) { return a.queries; }
+    static _Float16 * keys(const QkvArguments & a) { return a.keys; }
+    static _Float16 * values(const QkvArguments & a) { return a.values; }
+    static _Float16 * cache_keys(const QkvArguments & a) { return a.cache_keys; }
+    static _Float16 * cache_values(const QkvArguments & a) { return a.cache_values; }
+    static int cache_capacity(const QkvArguments & a) { return a.cache_capacity; }
+    static int blocks(const QkvArguments & a) { return a.blocks; }
 };
 
 template <class L, class A>
@@ -667,14 +665,13 @@ struct HeadKeyValues : schedule::Stream {
 };
 
 struct CausalLayout {
-    using Arguments = CausalArguments;
     static constexpr int kDTiles = kHeadTiles;
     struct Queries : fp16::Buffer<kHeadTiles + 1> {};
     struct Scores : fp16::Buffer<kMaximumKeyBlocks> {};
     struct Probabilities : fp16::Buffer<kMaximumKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
     using KeyValues = HeadKeyValues<CausalArguments, &CausalArguments::kv_head>;
-    static attention::KeySpans spans(const Arguments & a, int unit, const uint8_t * slot) {
+    static attention::KeySpans spans(const CausalArguments & a, int unit, const uint8_t * slot) {
         const int block = unit % a.blocks;
         const size_t value_tiles = static_cast<size_t>(a.blocks) * kHeadTiles;
         attention::KeySpans k;
@@ -683,12 +680,12 @@ struct CausalLayout {
         k.spans[0] = {tiles_at(slot, 0), tiles_at(slot, value_tiles), a.blocks, block + 1, 32 * (block + 1), true};
         return k;
     }
-    static float * statistics(const Arguments &, int) { return nullptr; }
-    static const _Float16 * queries(const Arguments & a) { return a.queries; }
-    static int blocks(const Arguments & a) { return a.blocks; }
-    static int tokens(const Arguments & a) { return a.tokens; }
-    static int kv_head(const Arguments & a) { return a.kv_head; }
-    static _Float16 * outputs(const Arguments & a) { return a.outputs; }
+    static float * statistics(const CausalArguments &, int) { return nullptr; }
+    static const _Float16 * queries(const CausalArguments & a) { return a.queries; }
+    static int blocks(const CausalArguments & a) { return a.blocks; }
+    static int tokens(const CausalArguments & a) { return a.tokens; }
+    static int kv_head(const CausalArguments & a) { return a.kv_head; }
+    static _Float16 * outputs(const CausalArguments & a) { return a.outputs; }
 };
 
 template <class L, class A>
@@ -976,14 +973,13 @@ struct DecodeAttentionArguments {
 };
 
 struct DecodeAttentionLayout {
-    using Arguments = DecodeAttentionArguments;
-    static const _Float16 * keys(const Arguments & a) { return a.keys; }
-    static const _Float16 * values(const Arguments & a) { return a.values; }
-    static int capacity(const Arguments & a) { return a.capacity; }
-    static int keys_count(const Arguments & a) { return a.keys_count; }
-    static int chunks(const Arguments & a) { return a.chunks; }
-    static const float * queries(const Arguments & a) { return a.queries; }
-    static float * partials(const Arguments & a) { return a.partials; }
+    static const _Float16 * keys(const DecodeAttentionArguments & a) { return a.keys; }
+    static const _Float16 * values(const DecodeAttentionArguments & a) { return a.values; }
+    static int capacity(const DecodeAttentionArguments & a) { return a.capacity; }
+    static int keys_count(const DecodeAttentionArguments & a) { return a.keys_count; }
+    static int chunks(const DecodeAttentionArguments & a) { return a.chunks; }
+    static const float * queries(const DecodeAttentionArguments & a) { return a.queries; }
+    static float * partials(const DecodeAttentionArguments & a) { return a.partials; }
 };
 
 struct DecodeSlots : schedule::LaneSlots<kDecodePieceBytes> {};
@@ -1420,18 +1416,17 @@ struct VisionQkvArguments {
 };
 
 struct VisionQkvLayout {
-    using Arguments = VisionQkvArguments;
     static constexpr int kK = kVisionHidden;
     static constexpr int kN = 3 * kVisionHidden;
     static constexpr int kGroup = 4;
     static constexpr int kSliceBlocks = kVisionHidden / 32;
     static constexpr int kChunkBlocks = kGroupRows / 64;
-    static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static float * row_scales(const Arguments & a) { return a.row_scales; }
-    static int rows(const Arguments & a) { return a.rows; }
-    static const float * column_scales(const Arguments & a) { return a.column_scales; }
-    static const float * bias(const Arguments & a) { return a.bias; }
-    static VisionWorkspace * w(const Arguments & a) { return a.w; }
+    static const uint8_t * stream(const VisionQkvArguments & a) { return a.stream; }
+    static float * row_scales(const VisionQkvArguments & a) { return a.row_scales; }
+    static int rows(const VisionQkvArguments & a) { return a.rows; }
+    static const float * column_scales(const VisionQkvArguments & a) { return a.column_scales; }
+    static const float * bias(const VisionQkvArguments & a) { return a.bias; }
+    static VisionWorkspace * w(const VisionQkvArguments & a) { return a.w; }
 };
 
 template <class L, class A>
@@ -1541,14 +1536,13 @@ struct VisionAttentionArguments {
 };
 
 struct VisionLayout {
-    using Arguments = VisionAttentionArguments;
     static constexpr int kDTiles = kVisionHeadTiles;
     struct Queries : fp16::Buffer<kVisionHeadTiles + 1> {};
     struct Scores : fp16::Buffer<kVisionKeyBlocks> {};
     struct Probabilities : fp16::Buffer<kVisionKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kVisionHeadTiles> {};
     using KeyValues = HeadKeyValues<VisionAttentionArguments, &VisionAttentionArguments::head>;
-    static attention::KeySpans spans(const Arguments & a, int unit, const uint8_t * slot) {
+    static attention::KeySpans spans(const VisionAttentionArguments & a, int unit, const uint8_t * slot) {
         const int image = a.unit_images[unit];
         const int first = a.w->image_first_rows[image] / 32;
         const int keys = a.w->image_patches[image];
@@ -1564,10 +1558,10 @@ struct VisionLayout {
                       false};
         return k;
     }
-    static float * statistics(const Arguments &, int) { return nullptr; }
-    static const VisionWorkspace * w(const Arguments & a) { return a.w; }
-    static const int16_t * unit_blocks(const Arguments & a) { return a.unit_blocks; }
-    static int head(const Arguments & a) { return a.head; }
+    static float * statistics(const VisionAttentionArguments &, int) { return nullptr; }
+    static const VisionWorkspace * w(const VisionAttentionArguments & a) { return a.w; }
+    static const int16_t * unit_blocks(const VisionAttentionArguments & a) { return a.unit_blocks; }
+    static int head(const VisionAttentionArguments & a) { return a.head; }
 };
 
 template <class L, class A>

@@ -1116,19 +1116,18 @@ struct ConvolutionArguments {
 
 template <int kChannels, int kTaps, int kStride, int kColumns, int kRowBlocks>
 struct Layer : convolution_int8::Shape<kChannels, kTaps, kStride, kColumns, false, kRowBlocks> {
-    using Arguments = ConvolutionArguments;
-    static const uint8_t * input(const Arguments & a) { return a.input; }
-    static int height(const Arguments & a) { return a.height; }
-    static int width(const Arguments & a) { return a.width; }
-    static Vector<uint8_t> padding(const Arguments & a, int) { return Vector<uint8_t>::splat(a.zero_point); }
-    static const uint8_t * stream(const Arguments & a) { return a.weights; }
-    static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
-    static int map_stride(const Arguments &) { return kColumns; }
-    static const float * multipliers(const Arguments & a) { return a.multipliers; }
-    static const float * biases(const Arguments & a) { return a.biases; }
-    static float * out(const Arguments & a) { return a.rows; }
-    static int out_stride(const Arguments &) { return kColumns; }
-    static int out_columns(const Arguments &) { return kColumns; }
+    static const uint8_t * input(const ConvolutionArguments & a) { return a.input; }
+    static int height(const ConvolutionArguments & a) { return a.height; }
+    static int width(const ConvolutionArguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const ConvolutionArguments & a, int) { return Vector<uint8_t>::splat(a.zero_point); }
+    static const uint8_t * stream(const ConvolutionArguments & a) { return a.weights; }
+    static uint8_t * maps(const ConvolutionArguments & a, int cb) { return a.output + 32 * cb; }
+    static int map_stride(const ConvolutionArguments &) { return kColumns; }
+    static const float * multipliers(const ConvolutionArguments & a) { return a.multipliers; }
+    static const float * biases(const ConvolutionArguments & a) { return a.biases; }
+    static float * out(const ConvolutionArguments & a) { return a.rows; }
+    static int out_stride(const ConvolutionArguments &) { return kColumns; }
+    static int out_columns(const ConvolutionArguments &) { return kColumns; }
 };
 
 using Pointwise = Layer<64, 1, 1, 64, 1>;

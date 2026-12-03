@@ -182,30 +182,29 @@ struct QkvArguments {
 
 template <int kGroupsValue, int kWidth>
 struct QkvLayout {
-    using Arguments = QkvArguments;
     static constexpr int kGroups = kGroupsValue;
     static constexpr int kHidden = kWidth;
     static constexpr int kK = kWidth;
     static constexpr int kN = kGroups * kWidth;
     struct Tiles : int8::Buffer<kHidden / 32> {};
     struct Sums : int8::SumBuffer<kGroups * kHidden / 32> {};
-    static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
-    static float epsilon(const Arguments & a) { return a.epsilon; }
-    static const float * x(const Arguments & a) { return a.x; }
-    static float * row_scales(const Arguments & a) { return a.row_scales; }
-    static int token(const Arguments & a, int row) { return row < a.layout_rows ? a.rows[row] : -1; }
-    static int layout_rows(const Arguments & a) { return a.layout_rows; }
-    static const float * column_scales(const Arguments & a) { return a.column_scales; }
-    static const float * bias(const Arguments & a) { return a.bias; }
-    static const float * qk_norm(const Arguments & a) { return a.qk_norm; }
-    static const Rope & rope(const Arguments & a) { return a.rope; }
-    static _Float16 * queries(const Arguments & a) { return a.queries; }
-    static _Float16 * keys(const Arguments & a) { return a.keys; }
-    static _Float16 * values(const Arguments & a) { return a.values; }
-    static float * gates(const Arguments & a) { return a.gates; }
-    static int blocks(const Arguments & a) { return a.blocks; }
+    static const uint8_t * stream(const QkvArguments & a) { return a.stream; }
+    static const float * gamma(const QkvArguments & a) { return a.gamma; }
+    static const float * beta(const QkvArguments & a) { return a.beta; }
+    static float epsilon(const QkvArguments & a) { return a.epsilon; }
+    static const float * x(const QkvArguments & a) { return a.x; }
+    static float * row_scales(const QkvArguments & a) { return a.row_scales; }
+    static int token(const QkvArguments & a, int row) { return row < a.layout_rows ? a.rows[row] : -1; }
+    static int layout_rows(const QkvArguments & a) { return a.layout_rows; }
+    static const float * column_scales(const QkvArguments & a) { return a.column_scales; }
+    static const float * bias(const QkvArguments & a) { return a.bias; }
+    static const float * qk_norm(const QkvArguments & a) { return a.qk_norm; }
+    static const Rope & rope(const QkvArguments & a) { return a.rope; }
+    static _Float16 * queries(const QkvArguments & a) { return a.queries; }
+    static _Float16 * keys(const QkvArguments & a) { return a.keys; }
+    static _Float16 * values(const QkvArguments & a) { return a.values; }
+    static float * gates(const QkvArguments & a) { return a.gates; }
+    static int blocks(const QkvArguments & a) { return a.blocks; }
 };
 
 [[gnu::always_inline]] inline Vector<float> quad_sums(const Vector<float> (&s)[4]) {
@@ -433,32 +432,31 @@ struct HeadKeyValues : schedule::Stream {
 
 template <int kPassBlocksValue>
 struct AttentionLayout {
-    using Arguments = AttentionArguments;
     static constexpr int kDTiles = kHeadTiles;
     static constexpr int kPass = kPassBlocksValue;
     struct Queries : fp16::Buffer<kHeadTiles + 1> {};
     struct Scores : fp16::Buffer<kPass> {};
     struct Probabilities : fp16::Buffer<kPass + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
-    static attention::KeyRange keys(const Arguments & a, int unit) {
+    static attention::KeyRange keys(const AttentionArguments & a, int unit) {
         const int first = unit / a.segment_blocks * a.segment_blocks + a.pass_first;
         int keys = a.segment_tokens - 32 * a.pass_first;
         keys = keys < 32 * kPass ? keys : 32 * kPass;
         return {(keys + 31) / 32, keys, static_cast<size_t>(first) * kHeadTiles, static_cast<size_t>(first)};
     }
     using KeyValues = HeadKeyValues;
-    static size_t value_offset(const Arguments & a) { return static_cast<size_t>(a.blocks) * kHeadTiles * 16; }
-    static int value_stride(const Arguments & a) { return a.blocks; }
-    static const _Float16 * queries(const Arguments & a) { return a.queries; }
-    static _Float16 * outputs(const Arguments & a) { return a.outputs; }
-    static float * state(const Arguments & a) { return a.state; }
-    static int head(const Arguments & a) { return a.head; }
-    static int blocks(const Arguments & a) { return a.blocks; }
-    static int segment_blocks(const Arguments & a) { return a.segment_blocks; }
-    static int pass_first(const Arguments & a) { return a.pass_first; }
-    static bool single(const Arguments & a) { return a.single; }
-    static bool first_pass(const Arguments & a) { return a.first_pass; }
-    static float * pass_statistics(const Arguments & a, int block) {
+    static size_t value_offset(const AttentionArguments & a) { return static_cast<size_t>(a.blocks) * kHeadTiles * 16; }
+    static int value_stride(const AttentionArguments & a) { return a.blocks; }
+    static const _Float16 * queries(const AttentionArguments & a) { return a.queries; }
+    static _Float16 * outputs(const AttentionArguments & a) { return a.outputs; }
+    static float * state(const AttentionArguments & a) { return a.state; }
+    static int head(const AttentionArguments & a) { return a.head; }
+    static int blocks(const AttentionArguments & a) { return a.blocks; }
+    static int segment_blocks(const AttentionArguments & a) { return a.segment_blocks; }
+    static int pass_first(const AttentionArguments & a) { return a.pass_first; }
+    static bool single(const AttentionArguments & a) { return a.single; }
+    static bool first_pass(const AttentionArguments & a) { return a.first_pass; }
+    static float * pass_statistics(const AttentionArguments & a, int block) {
         return a.state + static_cast<size_t>(a.blocks) * 32 * kHeadDimensions + static_cast<size_t>(block) * 4 * 32;
     }
 };
@@ -619,22 +617,21 @@ struct ProjectionTiles : int8::Buffer<kK / 32> {};
 
 template <int kKValue, int kNValue>
 struct ProjectionLayout {
-    using Arguments = ProjectionArguments;
     static constexpr int kK = kKValue;
     static constexpr int kN = kNValue;
     using Tiles = ProjectionTiles<kK>;
     struct Sums : int8::SumBuffer<kN / 32> {};
-    static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static float * row_scales(const Arguments & a) { return a.row_scales; }
-    static const float * column_scales(const Arguments & a) { return a.column_scales; }
-    static const float * bias(const Arguments & a) { return a.bias; }
-    static float * out(const Arguments & a) { return a.x; }
-    static int out_stride(const Arguments &) { return kN; }
-    static int token(const Arguments & a, int row) { return row < a.tokens ? row : -1; }
-    static const _Float16 * rows(const Arguments & a) { return a.rows; }
-    static const int * layout_rows(const Arguments & a) { return a.layout_rows; }
-    static int tokens(const Arguments & a) { return a.tokens; }
-    static const float * inverse_scale(const Arguments & a) { return a.inverse_scale; }
+    static const uint8_t * stream(const ProjectionArguments & a) { return a.stream; }
+    static float * row_scales(const ProjectionArguments & a) { return a.row_scales; }
+    static const float * column_scales(const ProjectionArguments & a) { return a.column_scales; }
+    static const float * bias(const ProjectionArguments & a) { return a.bias; }
+    static float * out(const ProjectionArguments & a) { return a.x; }
+    static int out_stride(const ProjectionArguments &) { return kN; }
+    static int token(const ProjectionArguments & a, int row) { return row < a.tokens ? row : -1; }
+    static const _Float16 * rows(const ProjectionArguments & a) { return a.rows; }
+    static const int * layout_rows(const ProjectionArguments & a) { return a.layout_rows; }
+    static int tokens(const ProjectionArguments & a) { return a.tokens; }
+    static const float * inverse_scale(const ProjectionArguments & a) { return a.inverse_scale; }
 };
 
 template <class L, class A>
@@ -720,24 +717,23 @@ struct Smoothing : schedule::Region<Vector<_Float16>, kM / 32> {};
 
 template <int kH, int kM>
 struct Fc1Layout {
-    using Arguments = Fc1Arguments;
     static constexpr int kHidden = kH;
     static constexpr int kK = kH;
     static constexpr int kN = kM;
     struct Tiles : int8::Buffer<kH / 32> {};
     struct Sums : int8::SumBuffer<kM / 32> {};
-    static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
-    static float epsilon(const Arguments & a) { return a.epsilon; }
-    static const float * x(const Arguments & a) { return a.x; }
-    static float * row_scales(const Arguments & a) { return a.row_scales; }
-    static int token(const Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
-    static int tokens(const Arguments & a) { return a.tokens; }
-    static const float * column_scales(const Arguments & a) { return a.column_scales; }
-    static const float * bias(const Arguments & a) { return a.bias; }
-    static uint8_t * hidden_tiles(const Arguments & a) { return a.hidden_tiles; }
-    static float * hidden_scales(const Arguments & a) { return a.hidden_scales; }
+    static const uint8_t * stream(const Fc1Arguments & a) { return a.stream; }
+    static const float * gamma(const Fc1Arguments & a) { return a.gamma; }
+    static const float * beta(const Fc1Arguments & a) { return a.beta; }
+    static float epsilon(const Fc1Arguments & a) { return a.epsilon; }
+    static const float * x(const Fc1Arguments & a) { return a.x; }
+    static float * row_scales(const Fc1Arguments & a) { return a.row_scales; }
+    static int token(const Fc1Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
+    static int tokens(const Fc1Arguments & a) { return a.tokens; }
+    static const float * column_scales(const Fc1Arguments & a) { return a.column_scales; }
+    static const float * bias(const Fc1Arguments & a) { return a.bias; }
+    static uint8_t * hidden_tiles(const Fc1Arguments & a) { return a.hidden_tiles; }
+    static float * hidden_scales(const Fc1Arguments & a) { return a.hidden_scales; }
 };
 
 template <class L, class A>
@@ -864,19 +860,18 @@ struct Fc2Arguments {
 
 template <int kH, int kM>
 struct Fc2Layout {
-    using Arguments = Fc2Arguments;
     static constexpr int kK = kM;
     static constexpr int kN = kH;
     struct Tiles : int8::Buffer<kM / 32> {};
     struct Sums : int8::SumBuffer<kH / 32> {};
-    static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static float * row_scales(const Arguments & a) { return a.hidden_scales; }
-    static const float * column_scales(const Arguments & a) { return a.column_scales; }
-    static const float * bias(const Arguments & a) { return a.bias; }
-    static float * out(const Arguments & a) { return a.x; }
-    static int out_stride(const Arguments &) { return kH; }
-    static int token(const Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
-    static const uint8_t * hidden_tiles(const Arguments & a) { return a.hidden_tiles; }
+    static const uint8_t * stream(const Fc2Arguments & a) { return a.stream; }
+    static float * row_scales(const Fc2Arguments & a) { return a.hidden_scales; }
+    static const float * column_scales(const Fc2Arguments & a) { return a.column_scales; }
+    static const float * bias(const Fc2Arguments & a) { return a.bias; }
+    static float * out(const Fc2Arguments & a) { return a.x; }
+    static int out_stride(const Fc2Arguments &) { return kH; }
+    static int token(const Fc2Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
+    static const uint8_t * hidden_tiles(const Fc2Arguments & a) { return a.hidden_tiles; }
 };
 
 template <class L, class A>
@@ -919,19 +914,18 @@ struct NormArguments {
 };
 
 struct NormLayout {
-    using Arguments = NormArguments;
     static constexpr int kHidden = vision_transformer::kHidden;
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
-    static float epsilon(const Arguments & a) { return a.epsilon; }
-    static const float * x(const Arguments & a) { return a.x; }
-    static float * row_scales(const Arguments & a) { return a.row_scales; }
-    static int token(const Arguments & a, int row) {
+    static const float * gamma(const NormArguments & a) { return a.gamma; }
+    static const float * beta(const NormArguments & a) { return a.beta; }
+    static float epsilon(const NormArguments & a) { return a.epsilon; }
+    static const float * x(const NormArguments & a) { return a.x; }
+    static float * row_scales(const NormArguments & a) { return a.row_scales; }
+    static int token(const NormArguments & a, int row) {
         if (row >= a.layout_rows) return -1;
         if (a.rows != nullptr) return a.rows[row];
         return row < a.tokens ? row : -1;
     }
-    static uint8_t * tiles(const Arguments & a) { return a.tiles; }
+    static uint8_t * tiles(const NormArguments & a) { return a.tiles; }
 };
 
 template <class L, class A>
@@ -966,19 +960,18 @@ struct EmbeddingArguments {
 
 template <int kInputsValue>
 struct EmbeddingLayout {
-    using Arguments = EmbeddingArguments;
     static constexpr int kInputs = kInputsValue;
     static constexpr int kTiles = kInputs / 32;
     struct Input : fp16::Buffer<kTiles> {};
     struct Stream : gemm_fp16::Weights<kTiles, kHidden / 32> {
         static const uint8_t * source(const EmbeddingArguments & a) { return a.stream; }
     };
-    static const _Float16 * patches(const Arguments & a) { return a.patches; }
-    static int patches_per_frame(const Arguments & a) { return a.patches_per_frame; }
-    static int count(const Arguments & a) { return a.count; }
-    static int tokens_per_frame(const Arguments & a) { return a.tokens_per_frame; }
-    static int special_tokens(const Arguments & a) { return a.special_tokens; }
-    static float * x(const Arguments & a) { return a.x; }
+    static const _Float16 * patches(const EmbeddingArguments & a) { return a.patches; }
+    static int patches_per_frame(const EmbeddingArguments & a) { return a.patches_per_frame; }
+    static int count(const EmbeddingArguments & a) { return a.count; }
+    static int tokens_per_frame(const EmbeddingArguments & a) { return a.tokens_per_frame; }
+    static int special_tokens(const EmbeddingArguments & a) { return a.special_tokens; }
+    static float * x(const EmbeddingArguments & a) { return a.x; }
 };
 
 struct EmbeddingOutput : fp16::Buffer<kHidden / 32> {};

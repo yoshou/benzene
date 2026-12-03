@@ -1872,23 +1872,22 @@ struct ConvolutionArguments {
 
 template <int kChannels, int kTaps, int kColumns, int kRowBlocks, int kStripRows = 0>
 struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, kRowBlocks, kStripRows> {
-    using Arguments = ConvolutionArguments;
-    static const uint8_t * input(const Arguments & a) { return a.input; }
-    static int height(const Arguments & a) { return a.height; }
-    static int width(const Arguments & a) { return a.width; }
-    static Vector<uint8_t> padding(const Arguments & a, int g) {
+    static const uint8_t * input(const ConvolutionArguments & a) { return a.input; }
+    static int height(const ConvolutionArguments & a) { return a.height; }
+    static int width(const ConvolutionArguments & a) { return a.width; }
+    static Vector<uint8_t> padding(const ConvolutionArguments & a, int g) {
         alignas(128) uint8_t bytes[128] = {};
         if (a.padding != nullptr)
             memcpy(bytes, a.padding + 128 * g, kChannels - 128 * g < 128 ? kChannels - 128 * g : 128);
         return vector::load<uint8_t>(bytes);
     }
-    static const uint8_t * stream(const Arguments & a) { return a.weights; }
-    static const float * selu(const Arguments & a) { return a.selu; }
-    static uint8_t * maps(const Arguments & a, int cb) { return a.output + 32 * cb; }
-    static int map_stride(const Arguments & a) { return a.output_channels; }
-    static float * out(const Arguments & a) { return a.rows; }
-    static int out_stride(const Arguments & a) { return a.row_stride; }
-    static int out_columns(const Arguments & a) { return a.row_columns; }
+    static const uint8_t * stream(const ConvolutionArguments & a) { return a.weights; }
+    static const float * selu(const ConvolutionArguments & a) { return a.selu; }
+    static uint8_t * maps(const ConvolutionArguments & a, int cb) { return a.output + 32 * cb; }
+    static int map_stride(const ConvolutionArguments & a) { return a.output_channels; }
+    static float * out(const ConvolutionArguments & a) { return a.rows; }
+    static int out_stride(const ConvolutionArguments & a) { return a.row_stride; }
+    static int out_columns(const ConvolutionArguments & a) { return a.row_columns; }
 };
 
 template <class L>

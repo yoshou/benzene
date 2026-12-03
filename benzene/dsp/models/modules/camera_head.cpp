@@ -90,18 +90,17 @@ struct GemmArguments {
 
 template <int kKValue, int kNValue, int kGroupValue>
 struct Gemm {
-    using Arguments = GemmArguments;
     static constexpr int kK = kKValue;
     static constexpr int kN = kNValue;
     static constexpr int kGroup = kGroupValue;
     static constexpr int kRowBlocks = kMaximumTokens / 64;
-    static const uint8_t * stream(const Arguments & a) { return a.stream; }
-    static const uint8_t * tiles(const Arguments & a) { return a.tiles; }
-    static const float * row_scales(const Arguments & a) { return a.row_scales; }
-    static int rows(const Arguments & a) { return a.rows; }
-    static const float * column_scales(const Arguments & a) { return a.column_scales; }
-    static const float * bias(const Arguments & a) { return a.bias; }
-    static void write(const Arguments & a, int row, int column, Vector<float> v) {
+    static const uint8_t * stream(const GemmArguments & a) { return a.stream; }
+    static const uint8_t * tiles(const GemmArguments & a) { return a.tiles; }
+    static const float * row_scales(const GemmArguments & a) { return a.row_scales; }
+    static int rows(const GemmArguments & a) { return a.rows; }
+    static const float * column_scales(const GemmArguments & a) { return a.column_scales; }
+    static const float * bias(const GemmArguments & a) { return a.bias; }
+    static void write(const GemmArguments & a, int row, int column, Vector<float> v) {
         Vector<float> & out = vector::vectors(a.y + static_cast<size_t>(row) * a.stride + column)[0];
         out = a.accumulate ? out + v : v;
     }
@@ -245,24 +244,23 @@ struct HeadKeyValues : schedule::Stream {
 };
 
 struct AttentionLayout {
-    using Arguments = AttentionArguments;
     static constexpr int kDTiles = kHeadTiles;
     struct Queries : fp16::Buffer<kHeadTiles + 1> {};
     struct Scores : fp16::Buffer<kMaximumBlocks> {};
     struct Probabilities : fp16::Buffer<kMaximumBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
     using KeyValues = HeadKeyValues;
-    static size_t value_offset(const Arguments & a) {
+    static size_t value_offset(const AttentionArguments & a) {
         return static_cast<size_t>(a.w->groups) * a.w->key_blocks * kHeadTiles * 16;
     }
-    static attention::KeyRange keys(const Arguments & a, int unit) {
+    static attention::KeyRange keys(const AttentionArguments & a, int unit) {
         const AttentionUnit & u = a.w->units[unit];
         const size_t tiles = static_cast<size_t>(u.group) * a.w->key_blocks * kHeadTiles;
         return {(u.keys + 31) / 32, u.keys, tiles, tiles};
     }
-    static int value_stride(const Arguments & a) { return a.w->key_blocks; }
-    static const Workspace * w(const Arguments & a) { return a.w; }
-    static const float * qkv(const Arguments & a) { return a.qkv; }
+    static int value_stride(const AttentionArguments & a) { return a.w->key_blocks; }
+    static const Workspace * w(const AttentionArguments & a) { return a.w; }
+    static const float * qkv(const AttentionArguments & a) { return a.qkv; }
 };
 
 template <class L, class A>

@@ -15,16 +15,13 @@ using primitives::depthwise_int8::Filter;
 using primitives::depthwise_int8::Layout;
 using primitives::depthwise_int8::Shape;
 
-template <class L>
-    requires Layout<L, typename L::Arguments>
-using Schedule =
-    schedule::Pipeline<typename L::Arguments,
-                       schedule::Chain<schedule::Stage<
-                           primitives::depthwise_int8::Convolution<typename L::Arguments, L>, schedule::OnWorkers<0>>>>;
+template <class A, Layout<A> L>
+using Schedule = schedule::Pipeline<
+    A, schedule::Chain<schedule::Stage<primitives::depthwise_int8::Convolution<A, L>, schedule::OnWorkers<0>>>>;
 
-template <class L>
-    requires Layout<L, typename L::Arguments>
-runtime::Status run(runtime::Session & session, const typename L::Arguments & a) {
+template <class L, class A>
+    requires Layout<L, A>
+runtime::Status run(runtime::Session & session, const A & a) {
     using primitives::depthwise_int8::Convolution;
     using primitives::depthwise_int8::pack;
     using primitives::depthwise_int8::PackedFilter;
@@ -33,10 +30,10 @@ runtime::Status run(runtime::Session & session, const typename L::Arguments & a)
     if (L::kChannels < 128 && L::input_stride(a) != L::kChannels) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
-    const size_t slot_bytes = Convolution<typename L::Arguments, L>::slot_bytes(a);
+    const size_t slot_bytes = Convolution<A, L>::slot_bytes(a);
     constexpr size_t kRunBytes = size_t{7} << 20;
     constexpr size_t kPackedBytes = (sizeof(PackedFilter<L::kChannels>) + 127) / 128 * 128;
-    const int bands = Convolution<typename L::Arguments, L>::bands(a);
+    const int bands = Convolution<A, L>::bands(a);
     if (3 * slot_bytes * static_cast<size_t>(bands) + kPackedBytes > kRunBytes) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
@@ -49,7 +46,7 @@ runtime::Status run(runtime::Session & session, const typename L::Arguments & a)
     const auto * from = reinterpret_cast<const Vector<uint8_t> *>(packed.get());
     auto * to = reinterpret_cast<Vector<uint8_t> *>(frame.template get<PackedFilterRegion<L::kChannels>>());
     for (size_t v = 0; v < kPackedBytes / 128; v++) to[v] = from[v];
-    return Schedule<L>::run(frame, a, bands);
+    return Schedule<A, L>::run(frame, a, bands);
 }
 
 }

@@ -143,17 +143,16 @@ struct WindowArguments {
 };
 
 struct WindowLayout {
-    using Arguments = WindowArguments;
-    static const _Float16 * rows(const Arguments & a) { return a.rows; }
-    static const _Float16 * patches(const Arguments & a) { return a.patches; }
-    static const float * positions(const Arguments & a) { return a.positions; }
-    static float * residual32(const Arguments & a) { return a.residual32; }
-    static _Float16 * stage_rows(const Arguments & a) { return a.stage_rows; }
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
-    static _Float16 * shortcut_rows(const Arguments & a) { return a.shortcut_rows; }
-    static _Float16 * chunks(const Arguments & a) { return a.chunks; }
-    static _Float16 * attended(const Arguments & a) { return a.attended; }
+    static const _Float16 * rows(const WindowArguments & a) { return a.rows; }
+    static const _Float16 * patches(const WindowArguments & a) { return a.patches; }
+    static const float * positions(const WindowArguments & a) { return a.positions; }
+    static float * residual32(const WindowArguments & a) { return a.residual32; }
+    static _Float16 * stage_rows(const WindowArguments & a) { return a.stage_rows; }
+    static const float * gamma(const WindowArguments & a) { return a.gamma; }
+    static const float * beta(const WindowArguments & a) { return a.beta; }
+    static _Float16 * shortcut_rows(const WindowArguments & a) { return a.shortcut_rows; }
+    static _Float16 * chunks(const WindowArguments & a) { return a.chunks; }
+    static _Float16 * attended(const WindowArguments & a) { return a.attended; }
 };
 
 template <class B, int kWindowsPerUnit>
@@ -609,32 +608,31 @@ struct GlobalArguments {
 
 template <class B>
 struct GlobalLayout {
-    using Arguments = GlobalArguments;
     static constexpr int kDTiles = kHeadTiles;
     struct Queries : fp16::Buffer<kHeadTiles + 1> {};
     struct Scores : fp16::Buffer<B::kKeyBlocks> {};
     struct Probabilities : fp16::Buffer<B::kKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
     struct KeyTiles : schedule::Weights<static_cast<size_t>(B::kKeyBlocks) * kHeadTiles * fp16::kBytes> {
-        static const uint8_t * source(const Arguments & a) {
+        static const uint8_t * source(const GlobalArguments & a) {
             return reinterpret_cast<const uint8_t *>(a.keys) + a.head * KeyTiles::kBytes;
         }
     };
     struct ValueTiles : schedule::Weights<static_cast<size_t>(B::kKeyBlocks) * kHeadTiles * fp16::kBytes> {
-        static const uint8_t * source(const Arguments & a) {
+        static const uint8_t * source(const GlobalArguments & a) {
             return reinterpret_cast<const uint8_t *>(a.values) + a.head * ValueTiles::kBytes;
         }
     };
-    static attention::KeyRange keys(const Arguments &, int) { return {B::kKeyBlocks, B::kWindowTokens, 0, 0}; }
-    static int value_stride(const Arguments &) { return B::kKeyBlocks; }
-    static const _Float16 * rows(const Arguments & a) { return a.rows; }
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
-    static _Float16 * queries(const Arguments & a) { return a.queries; }
-    static _Float16 * keys(const Arguments & a) { return a.keys; }
-    static _Float16 * values(const Arguments & a) { return a.values; }
-    static _Float16 * attended(const Arguments & a) { return a.attended; }
-    static int head(const Arguments & a) { return a.head; }
+    static attention::KeyRange keys(const GlobalArguments &, int) { return {B::kKeyBlocks, B::kWindowTokens, 0, 0}; }
+    static int value_stride(const GlobalArguments &) { return B::kKeyBlocks; }
+    static const _Float16 * rows(const GlobalArguments & a) { return a.rows; }
+    static const float * gamma(const GlobalArguments & a) { return a.gamma; }
+    static const float * beta(const GlobalArguments & a) { return a.beta; }
+    static _Float16 * queries(const GlobalArguments & a) { return a.queries; }
+    static _Float16 * keys(const GlobalArguments & a) { return a.keys; }
+    static _Float16 * values(const GlobalArguments & a) { return a.values; }
+    static _Float16 * attended(const GlobalArguments & a) { return a.attended; }
+    static int head(const GlobalArguments & a) { return a.head; }
 };
 
 template <class B>
@@ -772,13 +770,12 @@ struct MlpArguments {
 };
 
 struct MlpLayout {
-    using Arguments = MlpArguments;
-    static const _Float16 * attended(const Arguments & a) { return a.attended; }
-    static _Float16 * x(const Arguments & a) { return a.x; }
-    static float * residual32(const Arguments & a) { return a.residual32; }
-    static const float * gamma(const Arguments & a) { return a.gamma; }
-    static const float * beta(const Arguments & a) { return a.beta; }
-    static _Float16 * hidden(const Arguments & a) { return a.hidden; }
+    static const _Float16 * attended(const MlpArguments & a) { return a.attended; }
+    static _Float16 * x(const MlpArguments & a) { return a.x; }
+    static float * residual32(const MlpArguments & a) { return a.residual32; }
+    static const float * gamma(const MlpArguments & a) { return a.gamma; }
+    static const float * beta(const MlpArguments & a) { return a.beta; }
+    static _Float16 * hidden(const MlpArguments & a) { return a.hidden; }
 };
 
 template <class B, int kRowBlocks>
@@ -1003,11 +1000,10 @@ struct RowsArguments {
 };
 
 struct RowsLayout {
-    using Arguments = RowsArguments;
-    static const _Float16 * input(const Arguments & a) { return a.input; }
-    static _Float16 * output(const Arguments & a) { return a.output; }
-    static float * output32(const Arguments & a) { return a.output32; }
-    static const _Float16 * lateral(const Arguments & a) { return a.lateral; }
+    static const _Float16 * input(const RowsArguments & a) { return a.input; }
+    static _Float16 * output(const RowsArguments & a) { return a.output; }
+    static float * output32(const RowsArguments & a) { return a.output32; }
+    static const _Float16 * lateral(const RowsArguments & a) { return a.lateral; }
 };
 
 template <int kChannels, int kRowBlocks>

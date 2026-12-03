@@ -108,7 +108,6 @@ struct Outputs : fp16::Buffer<kHeadTiles> {};
 
 template <int kPassBlocks>
 struct Layout {
-    using Arguments = segment_attention::Arguments;
     static constexpr int kDTiles = kHeadTiles;
     using Queries = segment_attention::Queries;
     struct Scores : fp16::Buffer<kPassBlocks> {};

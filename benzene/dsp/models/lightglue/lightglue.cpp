@@ -155,15 +155,14 @@ struct BlockPipelineArguments {
 };
 
 struct BlockPipelineLayout {
-    using Arguments = BlockPipelineArguments;
-    static _Float16 * attention_output(const Arguments & a) { return a.attention_output; }
-    static _Float16 * token_rows(const Arguments & a) { return a.token_rows; }
-    static const float * layer_norm(const Arguments & a) { return a.layer_norm; }
-    static int projection_blocks(const Arguments & a) { return a.projection_blocks; }
-    static _Float16 * projection_rows(const Arguments & a, int group) { return a.projection_rows[group]; }
-    static int first_image_tokens(const Arguments & a) { return a.first_image_tokens; }
-    static int second_image_first_row(const Arguments & a) { return a.second_image_first_row; }
-    static int second_image_tokens(const Arguments & a) { return a.second_image_tokens; }
+    static _Float16 * attention_output(const BlockPipelineArguments & a) { return a.attention_output; }
+    static _Float16 * token_rows(const BlockPipelineArguments & a) { return a.token_rows; }
+    static const float * layer_norm(const BlockPipelineArguments & a) { return a.layer_norm; }
+    static int projection_blocks(const BlockPipelineArguments & a) { return a.projection_blocks; }
+    static _Float16 * projection_rows(const BlockPipelineArguments & a, int group) { return a.projection_rows[group]; }
+    static int first_image_tokens(const BlockPipelineArguments & a) { return a.first_image_tokens; }
+    static int second_image_first_row(const BlockPipelineArguments & a) { return a.second_image_first_row; }
+    static int second_image_tokens(const BlockPipelineArguments & a) { return a.second_image_tokens; }
 };
 
 template <class Shape>
@@ -1018,14 +1017,13 @@ struct ProjectionArguments {
 };
 
 struct ProjectionLayout {
-    using Arguments = ProjectionArguments;
-    static const _Float16 * input(const Arguments & a) { return a.input; }
-    static int input_stride(const Arguments & a) { return a.input_stride; }
-    static _Float16 * output(const Arguments & a) { return a.output; }
-    static int output_stride(const Arguments & a) { return a.output_stride; }
-    static float * similarity(const Arguments & a) { return a.similarity; }
-    static int columns(const Arguments & a) { return a.columns; }
-    static const uint8_t * similarity_weights(const Arguments & a) { return a.similarity_weights; }
+    static const _Float16 * input(const ProjectionArguments & a) { return a.input; }
+    static int input_stride(const ProjectionArguments & a) { return a.input_stride; }
+    static _Float16 * output(const ProjectionArguments & a) { return a.output; }
+    static int output_stride(const ProjectionArguments & a) { return a.output_stride; }
+    static float * similarity(const ProjectionArguments & a) { return a.similarity; }
+    static int columns(const ProjectionArguments & a) { return a.columns; }
+    static const uint8_t * similarity_weights(const ProjectionArguments & a) { return a.similarity_weights; }
 };
 
 template <int kColumns>
@@ -1191,15 +1189,14 @@ struct AttentionArguments {
 
 template <class Shape>
 struct HeadGroupLayout {
-    using Arguments = AttentionArguments;
-    static const _Float16 * queries(const Arguments & a) { return a.queries; }
-    static const _Float16 * keys(const Arguments & a) { return a.keys; }
-    static const _Float16 * values(const Arguments & a) { return a.values; }
-    static _Float16 * outputs(const Arguments & a) { return a.outputs; }
-    static int head(const Arguments & a) { return a.head; }
-    static int heads(const Arguments & a) { return a.heads; }
-    static int blocks(const Arguments & a) { return a.blocks; }
-    static size_t head_rows(const Arguments & a, int unit) {
+    static const _Float16 * queries(const AttentionArguments & a) { return a.queries; }
+    static const _Float16 * keys(const AttentionArguments & a) { return a.keys; }
+    static const _Float16 * values(const AttentionArguments & a) { return a.values; }
+    static _Float16 * outputs(const AttentionArguments & a) { return a.outputs; }
+    static int head(const AttentionArguments & a) { return a.head; }
+    static int heads(const AttentionArguments & a) { return a.heads; }
+    static int blocks(const AttentionArguments & a) { return a.blocks; }
+    static size_t head_rows(const AttentionArguments & a, int unit) {
         const int h = unit / a.blocks;
         return 32 * static_cast<size_t>(unit - h * a.blocks) * Shape::kAttentionRowStride +
                static_cast<size_t>(a.head + h) * Shape::kHeadStride;
@@ -1272,13 +1269,12 @@ using PackSchedule =
 
 template <class Shape, int kKeys>
 struct AttentionLayout : HeadGroupLayout<Shape> {
-    using Arguments = AttentionArguments;
     static constexpr int kDTiles = Shape::kHeadDimensions / 32;
     struct Queries : fp16::Buffer<kDTiles + 1> {};
     struct Scores : fp16::Buffer<kKeys / 32> {};
     struct Probabilities : fp16::Buffer<kKeys / 32 + 1> {};
     struct Outputs : fp16::Buffer<kDTiles> {};
-    static primitives::attention::KeyRange keys(const Arguments & a, int unit) {
+    static primitives::attention::KeyRange keys(const AttentionArguments & a, int unit) {
         const int h = unit / a.blocks;
         const int block = unit - h * a.blocks;
         const int image = 32 * block >= a.second_image_first_row ? 1 : 0;
@@ -1291,7 +1287,7 @@ struct AttentionLayout : HeadGroupLayout<Shape> {
     }
     using KeyTiles = PackedKeys;
     using ValueTiles = PackedValues;
-    static int value_stride(const Arguments & a) { return a.blocks; }
+    static int value_stride(const AttentionArguments & a) { return a.blocks; }
 };
 
 template <class L, class A>
