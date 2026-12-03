@@ -63,9 +63,8 @@ struct GroupTiles {
     size_t cache_bytes;
 };
 
-struct GroupKeyValues : schedule::Stream {
+struct GroupKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
     using Source = GroupTiles;
-    static constexpr runtime::DmaBypass kBypass = runtime::DmaBypass::kDestination;
     static int transfers(const Source & s, int) { return s.group * (s.cache_blocks > 0 ? 4 : 2); }
     static schedule::Transfer transfer(const Source & s, int g, int index) {
         const int parts = s.cache_blocks > 0 ? 4 : 2;

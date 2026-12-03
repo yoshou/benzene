@@ -40,11 +40,10 @@ using Schedule =
 template <class L, class G, class Write, class A>
     requires InputLayout<L, A> && Tiling<G, A>
 runtime::Status run_units(runtime::Session & session, const A & a) {
-    using primitives::convolution_int8::kStageBytes;
     using primitives::convolution_int8::PointwiseLayout;
     using primitives::convolution_int8::StagedIm2col;
     if constexpr (PointwiseLayout<L, A> && L::kChannels >= 256) {
-        if (schedule::lane_slots_bytes(kStageBytes<L>) <= session.vtcm_bytes() / 4) {
+        if (schedule::lane_slots_bytes<typename StagedIm2col<A, L, G>::StageSlots>() <= session.vtcm_bytes() / 4) {
             return Schedule<A, L, G, Write, StagedIm2col<A, L, G>>::run(session, a, G::units(a));
         }
     }

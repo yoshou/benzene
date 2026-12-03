@@ -166,9 +166,8 @@ struct MatchTiles {
     int key_blocks;
 };
 
-struct MatchKeyValues : schedule::Stream {
+struct MatchKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
     using Source = MatchTiles;
-    static constexpr runtime::DmaBypass kBypass = runtime::DmaBypass::kDestination;
     static int transfers(const Source &, int) { return 2; }
     static schedule::Transfer transfer(const Source & s, int pass, int part) {
         const int first = pass * kPassBlocks;

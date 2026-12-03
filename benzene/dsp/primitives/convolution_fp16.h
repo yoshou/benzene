@@ -247,8 +247,8 @@ template <class A, RunLayout<A> L>
     requires(L::kRunBlocks > 0)
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-    struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * L::kColumnBlockBytes> {
-        static constexpr bool kProgressive = true;
+    struct ColumnWeights : schedule::ProgressiveWeights<static_cast<size_t>(L::kRunBlocks) * L::kColumnBlockBytes,
+                                                        runtime::DmaBypass::kBoth> {
         static int transfers(const A & a) { return L::blocks(a); }
         static schedule::Transfer transfer(const A & a, int block) {
             constexpr uint32_t kBytes = static_cast<uint32_t>(L::kColumnBlockBytes);

@@ -46,9 +46,22 @@ struct Transfer {
     uint32_t source_stride;
 };
 
-template <size_t kMaximumBytes>
+template <size_t kBytesValue, runtime::DmaBypass kBypassValue>
 struct Weights {
+    static constexpr size_t kBytes = kBytesValue;
+    static constexpr runtime::DmaBypass kBypass = kBypassValue;
+};
+
+template <size_t kMaximumBytes, runtime::DmaBypass kBypassValue>
+struct BoundedWeights {
     static constexpr size_t kBytes = kMaximumBytes;
+    static constexpr runtime::DmaBypass kBypass = kBypassValue;
+};
+
+template <size_t kMaximumBytes, runtime::DmaBypass kBypassValue>
+struct ProgressiveWeights {
+    static constexpr size_t kBytes = kMaximumBytes;
+    static constexpr runtime::DmaBypass kBypass = kBypassValue;
 };
 
 template <class T, size_t kElements>
@@ -71,7 +84,10 @@ struct Region {
     static constexpr size_t kCount = kElements;
 };
 
-struct Stream {};
+template <runtime::DmaBypass kBypassValue>
+struct Stream {
+    static constexpr runtime::DmaBypass kBypass = kBypassValue;
+};
 
 template <class R>
 struct Bytes {
@@ -83,6 +99,36 @@ struct Slots {
     int count;
     size_t bytes;
 };
+
+namespace detail {
+
+enum class Feed : uint8_t {
+    kWhole,
+    kBounded,
+    kProgressive,
+};
+
+template <size_t kBytes, runtime::DmaBypass kBypass>
+constexpr Feed feed_of(const Weights<kBytes, kBypass> *) {
+    return Feed::kWhole;
+}
+template <size_t kBytes, runtime::DmaBypass kBypass>
+constexpr Feed feed_of(const BoundedWeights<kBytes, kBypass> *) {
+    return Feed::kBounded;
+}
+template <size_t kBytes, runtime::DmaBypass kBypass>
+constexpr Feed feed_of(const ProgressiveWeights<kBytes, kBypass> *) {
+    return Feed::kProgressive;
+}
+
+template <class W>
+constexpr Feed kFeed = feed_of(static_cast<const W *>(nullptr));
+template <class W>
+constexpr bool kBounded = kFeed<W> == Feed::kBounded;
+template <class W>
+constexpr bool kProgressive = kFeed<W> == Feed::kProgressive;
+
+}
 
 struct Unit {
     int index;
@@ -153,7 +199,11 @@ struct Resident {
     uint32_t bytes;
     Progressive * progress;
 
-    void wait(int index) const { progress->wait(index); }
+    void wait(int index) const
+        requires detail::kProgressive<W>
+    {
+        progress->wait(index);
+    }
 };
 
 template <class W>
@@ -385,34 +435,33 @@ template <class S>
 struct FixedStaging : std::bool_constant<S::kVtcm && S::kCount != 0> {};
 template <class S>
 struct SizedStaging : std::bool_constant<S::kVtcm && S::kCount == 0> {};
+
+template <runtime::DmaBypass kBypass>
+constexpr bool is_stream(const Stream<kBypass> *) {
+    return true;
+}
+constexpr bool is_stream(const void *) {
+    return false;
+}
+
 template <class R>
-struct IsStream : std::bool_constant<std::is_base_of_v<Stream, R>> {};
+struct IsStream : std::bool_constant<is_stream(static_cast<const R *>(nullptr))> {};
 
-template <class W>
-constexpr bool kBounded = requires { &W::bytes; };
-
-template <class W, class A>
-constexpr bool kListed = requires(const A & a) {
-    W::transfers(a);
-    W::transfer(a, 0);
-};
-
-template <class W>
-constexpr bool kProgressive = [] {
-    if constexpr (requires { W::kProgressive; }) {
-        return static_cast<bool>(W::kProgressive);
+template <class R>
+constexpr bool kSizedInType = [] {
+    if constexpr (IsStream<R>::value) {
+        return requires { R::kSlots; } || requires { R::kSlotBytes; };
     } else {
-        return false;
+        return R::kCount > 0;
     }
 }();
 
 template <class W>
-constexpr runtime::DmaBypass kBypass = [] {
-    if constexpr (requires { W::kBypass; }) {
-        return W::kBypass;
-    } else {
-        return runtime::DmaBypass::kBoth;
-    }
+constexpr bool kFedAsDeclared = [] {
+    constexpr bool kHasSource = requires { &W::source; };
+    constexpr bool kHasBytes = requires { &W::bytes; };
+    constexpr bool kHasTransfers = requires { &W::transfers; } || requires { &W::transfer; };
+    return (!kHasSource || !kProgressive<W>) && (!kHasBytes || kBounded<W>) && (!kHasTransfers || kProgressive<W>);
 }();
 
 template <class P, class... Uses>
@@ -535,18 +584,6 @@ inline int slot_of(const StreamState & s, int segment) {
 }
 
 template <class... Regions>
-class Frame;
-
-namespace detail {
-
-template <class F>
-constexpr bool kIsFrameType = false;
-template <class... Regions>
-constexpr bool kIsFrameType<Frame<Regions...>> = true;
-
-}
-
-template <class... Regions>
 class Frame {
   public:
     static constexpr bool kIsFrame = true;
@@ -566,11 +603,11 @@ class Frame {
 
     template <class... Sizes>
     explicit Frame(runtime::Session & session, Sizes... sizes)
-        : Frame(Placed{}, session, 0, nullptr, nullptr, sizes...) {}
+        : Frame(Placed<0>{}, session, nullptr, nullptr, sizes...) {}
 
     template <class... Parents, class... Sizes>
     explicit Frame(Frame<Parents...> & parent, Sizes... sizes)
-        : Frame(Placed{}, parent.session(), static_cast<int>(sizeof...(Parents)), parent.regions_, parent.streams_,
+        : Frame(Placed<static_cast<int>(sizeof...(Parents))>{}, parent.session(), parent.regions_, parent.streams_,
                 sizes...) {
         static_assert(std::is_same_v<detail::List<Parents...>, typename Prefix<sizeof...(Parents)>::Type>,
                       "a frame made from another holds the other's regions first");
@@ -629,85 +666,91 @@ class Frame {
         using Type = decltype(make(std::make_index_sequence<kCount>{}));
     };
 
+    template <int kInherited>
     struct Placed {};
 
-    template <class... Sizes>
-    Frame(Placed, runtime::Session & session, int inherited, uint8_t * const * parent_regions,
+    template <class R>
+    using SizeOf = std::conditional_t<detail::IsStream<R>::value, Slots<R>, Bytes<R>>;
+
+    template <int kInherited, class R>
+    static constexpr bool kTakesSize = detail::index_of<R>(RegionList{}) >= kInherited && !detail::kSizedInType<R>;
+
+    template <int kInherited, class Size>
+    static constexpr bool kNamed = ((std::is_same_v<Size, SizeOf<Regions>> && kTakesSize<kInherited, Regions>) || ...);
+
+    template <class Size, class... Sizes>
+    static constexpr int kGiven = (std::is_same_v<Size, Sizes> + ... + 0);
+
+    template <int kInherited, class... Sizes>
+    Frame(Placed<kInherited>, runtime::Session & session, uint8_t * const * parent_regions,
           StreamState * const * parent_streams, Sizes... sizes)
         : resources_(session_resources(session)),
-          bytes_{region_bytes<Regions>(sizes...)...},
+          bytes_{region_bytes<kInherited, Regions>(sizes...)...},
           top_(aligned_top(session)),
-          placed_(resources_ != nullptr && own_bytes(inherited) <= static_cast<size_t>(top_ - session.vtcm())),
-          below_(session.with_vtcm_bytes(placed_ ? static_cast<uint32_t>(top_ - session.vtcm() - own_bytes(inherited))
+          placed_(resources_ != nullptr && own_bytes(kInherited) <= static_cast<size_t>(top_ - session.vtcm())),
+          below_(session.with_vtcm_bytes(placed_ ? static_cast<uint32_t>(top_ - session.vtcm() - own_bytes(kInherited))
                                                  : 0)) {
+        static_assert((kNamed<kInherited, Sizes> && ...), "sizes only for the frame's own regions sized at run time");
+        static_assert(((kGiven<SizeOf<Regions>, Sizes...> == (kTakesSize<kInherited, Regions> ? 1 : 0)) && ...),
+                      "one size for each of the frame's own regions sized at run time");
         uint8_t * at = top_;
         for (int r = 0; r < kRegions; r++) {
-            if (r < inherited) {
+            if (r < kInherited) {
                 regions_[r] = parent_regions[r];
                 continue;
             }
             at -= bytes_[r];
             regions_[r] = placed_ ? at : nullptr;
         }
-        int stream = 0;
-        int region = 0;
-        ((init_stream<Regions>(stream, region++, inherited, parent_streams, sizes...)), ...);
+        ((init_stream<kInherited, Regions>(parent_streams, sizes...)), ...);
     }
 
-    template <class R, class... Sizes>
+    template <int kInherited, class R, class... Sizes>
     static size_t region_bytes(Sizes... sizes) {
-        if constexpr (std::is_base_of_v<Stream, R>) {
+        if constexpr (detail::index_of<R>(RegionList{}) < kInherited) {
+            return 0;
+        } else if constexpr (detail::IsStream<R>::value) {
             const Slots<R> slots = slots_of<R>(sizes...);
             return static_cast<size_t>(slots.count) * detail::round_up(slots.bytes, kRegionAlignment);
-        } else if constexpr (R::kCount > 0) {
+        } else if constexpr (detail::kSizedInType<R>) {
             return detail::round_up(R::kCount * sizeof(typename R::Element), kRegionAlignment);
         } else {
-            size_t bytes = 0;
-            ((given<Bytes<R>>(sizes, bytes)), ...);
-            return detail::round_up(bytes, kRegionAlignment);
+            return detail::round_up(given<Bytes<R>>(sizes...).value, kRegionAlignment);
         }
     }
 
     template <class W, class... Sizes>
     static Slots<W> slots_of(Sizes... sizes) {
-        if constexpr ((std::is_same_v<Sizes, Slots<W>> || ...)) {
-            Slots<W> slots{0, 0};
-            ((given<Slots<W>>(sizes, slots)), ...);
-            return slots;
-        } else if constexpr (requires {
-                                 W::kSlots;
-                                 W::kSlotBytes;
-                             }) {
+        if constexpr (detail::kSizedInType<W>) {
             return {W::kSlots, W::kSlotBytes};
         } else {
-            return {0, 0};
+            return given<Slots<W>>(sizes...);
         }
     }
 
-    template <class Wanted, class Size, class Value>
-    static void given(const Size & size, Value & value) {
+    template <class Wanted, class Size, class... Sizes>
+    static Wanted given(Size size, Sizes... sizes) {
         if constexpr (std::is_same_v<Size, Wanted>) {
-            if constexpr (std::is_same_v<Wanted, Value>) {
-                value = size;
-            } else {
-                value = size.value;
-            }
+            return size;
+        } else {
+            return given<Wanted>(sizes...);
         }
     }
 
-    template <class R, class... Sizes>
-    void init_stream(int & stream, int region, int inherited, StreamState * const * parent_streams, Sizes... sizes) {
-        if constexpr (std::is_base_of_v<Stream, R>) {
-            if (region < inherited) {
-                streams_[stream] = parent_streams[stream];
+    template <int kInherited, class R, class... Sizes>
+    void init_stream(StreamState * const * parent_streams, Sizes... sizes) {
+        if constexpr (detail::IsStream<R>::value) {
+            constexpr int kRegion = detail::index_of<R>(RegionList{});
+            constexpr int kStream = detail::index_of<R>(StreamList{});
+            if constexpr (kRegion < kInherited) {
+                streams_[kStream] = parent_streams[kStream];
             } else {
                 const Slots<R> slots = slots_of<R>(sizes...);
-                own_streams_[stream] = StreamState{
-                    nullptr,          0,  0, 0, slots.count, detail::round_up(slots.bytes, kRegionAlignment),
-                    regions_[region], {}, {}};
-                streams_[stream] = &own_streams_[stream];
+                own_streams_[kStream] = StreamState{
+                    nullptr,           0,  0, 0, slots.count, detail::round_up(slots.bytes, kRegionAlignment),
+                    regions_[kRegion], {}, {}};
+                streams_[kStream] = &own_streams_[kStream];
             }
-            stream++;
         }
     }
 
@@ -954,6 +997,8 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         static_assert(size(SizedStagings{}) <= 1, "one staging of a size known at run time");
         static_assert([]<class... Ws>(List<Ws...>) { return ((kProgressive<Ws> ? 1 : 0) + ... + 0); }(Streams{}) <= 1,
                       "progressive weights: one per pipeline");
+        static_assert([]<class... Ws>(List<Ws...>) { return (kFedAsDeclared<Ws> && ...); }(Streams{}),
+                      "weights have only the functions of their feed");
         static_assert(size(SizedStagings{}) == 0 || !kAnyBounded, "a size known at run time: weights' or a staging's");
 
         if (units < 0 || stages < kAlwaysStages || stages > kStages || !streams_fit(arguments, stages, Streams{})) {
@@ -1250,16 +1295,10 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
             runtime::DmaRing & ring = *run.driver_ring;
             const uint32_t first = ring.pushed();
             if (kFirstReader<W> < run.stages) {
-                ring.set_bypass(kBypass<W>);
+                ring.set_bypass(W::kBypass);
                 uint8_t * region = run.regions[kStreamRegion<W>];
-                if constexpr (kListed<W, Arguments>) {
-                    const int transfers = W::transfers(*run.arguments);
-#pragma clang loop vectorize(disable) unroll(disable)
-                    for (int t = 0; t < transfers; t++) push_transfer(ring, region, W::transfer(*run.arguments, t));
-                } else {
-                    const uint32_t bytes = stream_bytes<W>(*run.arguments);
-                    push_transfer(ring, region, Transfer{0, W::source(*run.arguments), bytes, 1, bytes, bytes});
-                }
+                const uint32_t bytes = stream_bytes<W>(*run.arguments);
+                push_transfer(ring, region, Transfer{0, W::source(*run.arguments), bytes, 1, bytes, bytes});
             }
             state.ends[kIndex] = ring.pushed() - 1;
             if (ring.pushed() != first) {
@@ -1277,13 +1316,12 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     template <class W>
     [[gnu::always_inline]] static void start_progressive(const Run & run, DriverState & state) {
         if constexpr (kProgressive<W>) {
-            static_assert(kListed<W, Arguments>, "progressive weights come in transfers");
             Progressive & p = state.progressive;
             p.ring = run.driver_ring;
             p.region = run.regions[kStreamRegion<W>];
             p.arguments = run.arguments;
             p.transfer = transfer_of<W>;
-            p.bypass = kBypass<W>;
+            p.bypass = W::kBypass;
             p.transfers = kFirstReader<W> < run.stages ? W::transfers(*run.arguments) : 0;
             p.pushed = 0;
             p.arrived = 0;
@@ -1303,7 +1341,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         if (state.progressive.pending()) return;
         runtime::DmaRing & ring = *run.driver_ring;
         const auto & source = *static_cast<const typename W::Source *>(s.source);
-        ring.set_bypass(kBypass<W>);
+        ring.set_bypass(W::kBypass);
         const int ahead = contains<W>(StreamedList{}) ? s.slots : 1;
 #pragma clang loop vectorize(disable) unroll(disable)
         while (s.pushed < s.segments && s.pushed < s.released + ahead) {

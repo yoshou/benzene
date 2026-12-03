@@ -97,13 +97,15 @@ template <class A, GroupRunLayout<A> L>
     requires(L::kRunBlocks > 0)
 struct GroupMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-    struct RowTiles : schedule::Weights<static_cast<size_t>(L::kRowBlocks) * (L::kK / 32) * kBytes> {
+    struct RowTiles : schedule::BoundedWeights<static_cast<size_t>(L::kRowBlocks) * (L::kK / 32) * kBytes,
+                                               runtime::DmaBypass::kBoth> {
         static const uint8_t * source(const A & a) { return L::tiles(a); }
         static uint32_t bytes(const A & a) {
             return static_cast<uint32_t>((L::rows(a) + 63) / 64 * (L::kK / 32) * kBytes);
         }
     };
-    struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * column_block_bytes<L::kK>()> {
+    struct ColumnWeights : schedule::BoundedWeights<static_cast<size_t>(L::kRunBlocks) * column_block_bytes<L::kK>(),
+                                                    runtime::DmaBypass::kBoth> {
         static const uint8_t * source(const A & a) {
             return L::stream(a) + static_cast<size_t>(L::first_block(a)) * column_block_bytes<L::kK>();
         }
@@ -170,7 +172,7 @@ concept ChunkLayout = StreamShaped<L> && requires(const A & a) {
 };
 
 template <class S, StreamLayout<S> L>
-struct SliceStream : schedule::Stream {
+struct SliceStream : schedule::Stream<runtime::DmaBypass::kBoth> {
     using Source = S;
     static constexpr int kSlots = kSlices<L> > 1 ? 2 : 1;
     static constexpr size_t kSlotBytes = static_cast<size_t>(L::kSliceBlocks + 1) / 2 * 2 * column_block_bytes<L::kK>();
@@ -284,8 +286,9 @@ template <class A, DeepLayout<A> L>
 struct DeepMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     static constexpr int kBlocks = L::kN / 32;
-    struct DeepWeights : schedule::Weights<static_cast<size_t>(L::kN / 32 + 1) / 2 * 2 * column_block_bytes<L::kK>()> {
-        static constexpr bool kProgressive = true;
+    struct DeepWeights
+        : schedule::ProgressiveWeights<static_cast<size_t>(L::kN / 32 + 1) / 2 * 2 * column_block_bytes<L::kK>(),
+                                       runtime::DmaBypass::kBoth> {
         static int transfers(const A &) { return L::kN / 32; }
         static schedule::Transfer transfer(const A & a, int block) { return deep_transfer<L::kK>(L::stream(a), block); }
     };

@@ -227,7 +227,7 @@ struct AttentionArguments {
     const float * qkv;
 };
 
-struct HeadKeyValues : schedule::Stream {
+struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kBoth> {
     using Source = Workspace;
     static int transfers(const Source &, int) { return 2; }
     static schedule::Transfer transfer(const Source & w, int head, int part) {

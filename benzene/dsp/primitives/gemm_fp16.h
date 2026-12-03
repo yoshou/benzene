@@ -13,12 +13,19 @@ namespace benzene::primitives::gemm_fp16 {
 using tile::fp16::kVectors;
 using vector::Vector;
 
-template <int kKTilesValue, int kColumnBlocksValue>
-struct Weights : schedule::Weights<static_cast<size_t>(kColumnBlocksValue) * (kKTilesValue + 1) * tile::kTileBytes> {
+template <template <size_t, runtime::DmaBypass> class Feed, int kKTilesValue, int kColumnBlocksValue>
+struct ColumnBlockWeights
+    : Feed<static_cast<size_t>(kColumnBlocksValue) * (kKTilesValue + 1) * tile::kTileBytes, runtime::DmaBypass::kBoth> {
     static constexpr int kKTiles = kKTilesValue;
     static constexpr int kColumnBlocks = kColumnBlocksValue;
     static constexpr size_t kColumnBlockBytes = static_cast<size_t>(kKTilesValue + 1) * tile::kTileBytes;
 };
+
+template <int kKTiles, int kColumnBlocks>
+using Weights = ColumnBlockWeights<schedule::Weights, kKTiles, kColumnBlocks>;
+
+template <int kKTiles, int kColumnBlocks>
+using BoundedWeights = ColumnBlockWeights<schedule::BoundedWeights, kKTiles, kColumnBlocks>;
 
 template <class Input, class W, class Output, int kRowBlocks = 1, int kFirstTile = 0,
           int kOutputTiles = static_cast<int>(Output::kCount / kVectors) / kRowBlocks>

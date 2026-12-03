@@ -102,7 +102,11 @@ struct Convolution {
         size_t bytes() const { return 2 * group_bytes + 8 * row_bytes + scratch_bytes; }
     };
     struct BandSlots : schedule::Staging<uint8_t> {
-        static size_t count(const A & a) { return 3 * slot_bytes(a); }
+        static constexpr int kSlots = 3;
+        static size_t slot_bytes(const A & a) {
+            return (band_memory(L::width(a)).bytes() + kSlots * 128 - 1) / (kSlots * 128) * 128;
+        }
+        static size_t count(const A & a) { return kSlots * slot_bytes(a); }
     };
 
     static void run(const A & a, schedule::Unit unit, schedule::Held<PackedFilterRegion<L::kChannels>> packed,
@@ -114,7 +118,7 @@ struct Convolution {
         if (first >= end) return;
         const PackedFilter<L::kChannels> & p = *packed.data;
         const BandMemory m = band_memory(L::width(a));
-        schedule::Lane lane(*lane_ring.data, slots.data, slot_bytes(a), runtime::DmaBypass::kDestination);
+        schedule::Lane lane(*lane_ring.data, slots, a, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
         uint8_t * memory = lane.slot(0);
         Vector<uint8_t> * groups[2] = {vector::vectors(memory), vector::vectors(memory + m.group_bytes)};
@@ -141,8 +145,6 @@ struct Convolution {
         const int blocks = (L::height(a) + 3) / 4;
         return blocks < schedule::kLanes ? blocks : schedule::kLanes;
     }
-
-    static size_t slot_bytes(const A & a) { return (band_memory(L::width(a)).bytes() + 3 * 128 - 1) / (3 * 128) * 128; }
 
     static inline BandMemory band_memory(int width) {
         constexpr int kMaximumRowBytes = 72 << 10;

@@ -30,11 +30,10 @@ runtime::Status run(runtime::Session & session, const A & a) {
     if (L::kChannels < 128 && L::input_stride(a) != L::kChannels) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
-    const size_t slot_bytes = Convolution<A, L>::slot_bytes(a);
     constexpr size_t kRunBytes = size_t{7} << 20;
     constexpr size_t kPackedBytes = (sizeof(PackedFilter<L::kChannels>) + 127) / 128 * 128;
     const int bands = Convolution<A, L>::bands(a);
-    if (3 * slot_bytes * static_cast<size_t>(bands) + kPackedBytes > kRunBytes) {
+    if (Convolution<A, L>::BandSlots::count(a) * static_cast<size_t>(bands) + kPackedBytes > kRunBytes) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     const runtime::HeapObject<PackedFilter<L::kChannels>> packed =

@@ -55,7 +55,7 @@ inline int row_units(int rows) {
 template <class L>
 inline constexpr size_t kQuadBytes = static_cast<size_t>(4) * L::kHidden * 4;
 template <class L>
-struct QuadSlots : schedule::LaneSlots<kQuadBytes<L>> {};
+struct QuadSlots : schedule::LaneSlots<kQuadBytes<L>, schedule::kLaneSlots> {};
 
 template <class L, class A>
 concept RowNormLayout = requires(const A & a, int row) {
@@ -71,14 +71,15 @@ concept RowNormLayout = requires(const A & a, int row) {
 template <class L, class A>
     requires RowNormLayout<L, A>
 inline void staged_norm_tiles(const A & a, int unit, int first_quad, int end_quad, Vector<uint8_t> * tiles,
-                              Vector<_Float16> * scratch, runtime::DmaRing & lane_ring, uint8_t * slots) {
+                              Vector<_Float16> * scratch, runtime::DmaRing & lane_ring,
+                              schedule::Local<QuadSlots<L>> slots) {
     const Vector<float> * gamma = vector::vectors(L::gamma(a));
     const Vector<float> * beta = vector::vectors(L::beta(a));
     const float * x = L::x(a);
     float * row_scales = L::row_scales(a);
-    schedule::Lane lane(lane_ring, slots, kQuadBytes<L>, runtime::DmaBypass::kDestination);
+    schedule::Lane lane(lane_ring, slots, runtime::DmaBypass::kDestination);
     runtime::DmaRing & ring = lane.ring();
-    int rows_of[schedule::kLaneSlots];
+    int rows_of[QuadSlots<L>::kSlots];
     const auto push = [&](int quad) {
         auto * slot = reinterpret_cast<float *>(lane.slot(quad - first_quad));
         int rows = 0;
@@ -88,13 +89,13 @@ inline void staged_norm_tiles(const A & a, int unit, int first_quad, int end_qua
             ring.push_contiguous(slot + r * L::kHidden, x + static_cast<size_t>(token) * L::kHidden, L::kHidden * 4);
             rows = r + 1;
         }
-        rows_of[(quad - first_quad) % schedule::kLaneSlots] = rows;
+        rows_of[(quad - first_quad) % QuadSlots<L>::kSlots] = rows;
     };
-    for (int quad = first_quad; quad < end_quad && quad < first_quad + schedule::kLaneSlots - 1; quad++) push(quad);
+    for (int quad = first_quad; quad < end_quad && quad < first_quad + QuadSlots<L>::kSlots - 1; quad++) push(quad);
     for (int quad = first_quad; quad < end_quad; quad++) {
-        const int rows = rows_of[(quad - first_quad) % schedule::kLaneSlots];
+        const int rows = rows_of[(quad - first_quad) % QuadSlots<L>::kSlots];
         for (int r = 0; r < rows; r++) ring.pop();
-        if (quad + schedule::kLaneSlots - 1 < end_quad) push(quad + schedule::kLaneSlots - 1);
+        if (quad + QuadSlots<L>::kSlots - 1 < end_quad) push(quad + QuadSlots<L>::kSlots - 1);
         auto * slot = reinterpret_cast<Vector<float> *>(lane.slot(quad - first_quad));
         const Vector<_Float16> * quad_rows[4];
         Vector<_Float16> * outputs[4];
@@ -156,7 +157,7 @@ struct NormTiles {
                     schedule::Out<typename L::Tiles> tiles, schedule::Local<QuadScratch> scratch,
                     schedule::Local<schedule::LaneRing> ring, schedule::Local<QuadSlots<L>> slots) {
         staged_norm_tiles<L>(a, unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts, tiles.data,
-                             scratch.data, *ring.data, slots.data);
+                             scratch.data, *ring.data, slots);
     }
 };
 
@@ -414,9 +415,8 @@ struct HeadTiles {
     size_t halfwords;
 };
 
-struct HeadKeyValues : schedule::Stream {
+struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
     using Source = HeadTiles;
-    static constexpr runtime::DmaBypass kBypass = runtime::DmaBypass::kDestination;
     static int transfers(const Source &, int) { return 2; }
     static schedule::Transfer transfer(const Source & s, int head, int part) {
         const uint32_t bytes = static_cast<uint32_t>(s.halfwords * sizeof(_Float16));

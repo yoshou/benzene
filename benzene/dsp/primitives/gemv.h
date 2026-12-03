@@ -68,8 +68,13 @@ struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr size_t kPieceBytes = size_t{96} << 10;
     static constexpr size_t kFirstPieceBytes = size_t{16} << 10;
-    static constexpr int kSlots = 4;
     struct ColumnSlots : schedule::Staging<uint8_t> {
+        static constexpr int kSlots = 4;
+        static size_t slot_bytes(const A & a) {
+            return L::format(a) == Format::kInt8 || block_bytes(L::format(a), L::k(a)) <= kPieceBytes
+                       ? kPieceBytes
+                       : block_bytes(L::format(a), L::k(a));
+        }
         static size_t count(const A & a) { return kSlots * slot_bytes(a); }
     };
 
@@ -78,7 +83,7 @@ struct Multiply {
         const int per_unit = blocks_per_unit(a);
         const int first = unit.index * per_unit;
         const int end = first + per_unit < L::n(a) / 32 ? first + per_unit : L::n(a) / 32;
-        schedule::Lane lane(*lane_ring.data, slots.data, slot_bytes(a), runtime::DmaBypass::kBoth, kSlots);
+        schedule::Lane lane(*lane_ring.data, slots, a, runtime::DmaBypass::kBoth);
         if (L::format(a) == Format::kInt8) {
             int8_unit(a, unit.index, first, end, lane);
         } else {
@@ -89,12 +94,6 @@ struct Multiply {
     static int units(const A & a) { return (L::n(a) / 32 + blocks_per_unit(a) - 1) / blocks_per_unit(a); }
 
     static int blocks_per_unit(const A & a) { return (L::n(a) / 32 + schedule::kLanes - 1) / schedule::kLanes; }
-
-    static size_t slot_bytes(const A & a) {
-        return L::format(a) == Format::kInt8 || block_bytes(L::format(a), L::k(a)) <= kPieceBytes
-                   ? kPieceBytes
-                   : block_bytes(L::format(a), L::k(a));
-    }
 
     static inline size_t block_bytes(Format format, int k) {
         return format == Format::kInt8 ? static_cast<size_t>(k / 32) * tile::int8::kWeightBytes + 1024
@@ -211,7 +210,7 @@ struct Multiply {
             pushed++;
             push_at = to;
         };
-        for (int p = 0; p < kSlots - 1 && push_at < total; p++) push();
+        for (int p = 0; p < ColumnSlots::kSlots - 1 && push_at < total; p++) push();
         await_codes(a, unit);
         const Vector<float> row_scale = Vector<float>::splat(L::codes(a)->row_scale);
 
@@ -254,7 +253,7 @@ struct Multiply {
 
     static void q4_unit(const A & a, int unit, int first, int end, schedule::Lane & lane) {
         const size_t bytes = block_bytes(Format::kQ4, L::k(a));
-        const int per_group = static_cast<int>(slot_bytes(a) / bytes);
+        const int per_group = static_cast<int>(ColumnSlots::slot_bytes(a) / bytes);
         const int groups = (end - first + per_group - 1) / per_group;
         const auto group_end = [&](int g) {
             return first + (g + 1) * per_group < end ? first + (g + 1) * per_group : end;
@@ -265,10 +264,10 @@ struct Multiply {
             ring.push_contiguous(lane.slot(g), L::stream(a) + static_cast<size_t>(b0) * bytes,
                                  static_cast<uint32_t>(static_cast<size_t>(group_end(g) - b0) * bytes));
         };
-        for (int g = 0; g < kSlots - 1 && g < groups; g++) push(g);
+        for (int g = 0; g < ColumnSlots::kSlots - 1 && g < groups; g++) push(g);
         await_codes(a, unit);
         for (int g = 0; g < groups; g++) {
-            if (g + kSlots - 1 < groups) push(g + kSlots - 1);
+            if (g + ColumnSlots::kSlots - 1 < groups) push(g + ColumnSlots::kSlots - 1);
             ring.pop();
             for (int block = first + g * per_group; block < group_end(g); block++) {
                 const uint8_t * weights = lane.slot(g) + static_cast<size_t>(block - first - g * per_group) * bytes;

@@ -775,7 +775,7 @@ struct Ffn2Weights : gemm_fp16::Weights<PipelineTiles<Shape>::kFfn, Shape::kTile
 };
 
 template <class Shape>
-struct ProjectionWeights : gemm_fp16::Weights<PipelineTiles<Shape>::kProjectionInput, 3 * Shape::kTiles> {
+struct ProjectionWeights : gemm_fp16::BoundedWeights<PipelineTiles<Shape>::kProjectionInput, 3 * Shape::kTiles> {
     static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[3]; }
     static uint32_t bytes(const BlockPipelineArguments & arguments) {
         return static_cast<uint32_t>(arguments.projection_blocks * ProjectionWeights::kColumnBlockBytes);

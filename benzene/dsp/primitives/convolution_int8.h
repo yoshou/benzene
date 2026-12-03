@@ -480,13 +480,14 @@ struct Im2col {
         return reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0 && row_bytes % 128 == 0 && quads;
     }
 
+    template <class S>
     static void staged_row_blocks(const A & a, int unit, Vector<uint8_t> * activations, runtime::DmaRing & lane_ring,
                                   uint8_t * slots) {
         const int pixels = output_height<L>(a) * output_width<L>(a);
         const int first_block = unit * L::kRowBlocks;
         int blocks = (pixels + 63) / 64 - first_block;
         blocks = blocks < L::kRowBlocks ? blocks : L::kRowBlocks;
-        schedule::Lane lane(lane_ring, slots, kStageBytes<L>, runtime::DmaBypass::kDestination);
+        schedule::Lane lane(lane_ring, schedule::Local<S>{slots}, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
         const auto push = [&](int rb) {
             const int first = (first_block + rb) * 64;
@@ -494,10 +495,10 @@ struct Im2col {
             ring.push_contiguous(lane.slot(rb), L::input(a) + static_cast<size_t>(first) * L::kChannels,
                                  static_cast<uint32_t>(count) * L::kChannels);
         };
-        for (int rb = 0; rb < blocks && rb < schedule::kLaneSlots - 1; rb++) push(rb);
+        for (int rb = 0; rb < blocks && rb < S::kSlots - 1; rb++) push(rb);
         for (int rb = 0; rb < blocks; rb++) {
             ring.pop();
-            if (rb + schedule::kLaneSlots - 1 < blocks) push(rb + schedule::kLaneSlots - 1);
+            if (rb + S::kSlots - 1 < blocks) push(rb + S::kSlots - 1);
             pointwise(a, first_block + rb, activations + static_cast<size_t>(rb) * L::kKTiles * kVectors, lane.slot(rb),
                       (first_block + rb) * 64);
         }
@@ -931,18 +932,20 @@ struct Im2col {
 
 template <class A, PointwiseLayout<A> L, Tiling<A> G>
 struct StagedIm2col : Im2col<A, L, G> {
-    struct StageSlots : schedule::LaneSlots<kStageBytes<L>> {};
+    struct StageSlots : schedule::LaneSlots<kStageBytes<L>, schedule::kLaneSlots> {};
 
     static void run(const A & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
                     schedule::Local<StageSlots> slots, schedule::Out<typename G::Activations> activations) {
-        Im2col<A, L, G>::staged_row_blocks(a, unit.index, activations.data, *lane_ring.data, slots.data);
+        Im2col<A, L, G>::template staged_row_blocks<StageSlots>(a, unit.index, activations.data, *lane_ring.data,
+                                                                slots.data);
     }
 };
 
 template <class A, Layout<A> L, Tiling<A> G>
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-    struct Weights : schedule::Weights<static_cast<size_t>(L::kColumnBlocks) * L::kColumnBlockBytes> {
+    struct Weights
+        : schedule::Weights<static_cast<size_t>(L::kColumnBlocks) * L::kColumnBlockBytes, runtime::DmaBypass::kBoth> {
         static const uint8_t * source(const A & a) { return L::stream(a); }
     };
 

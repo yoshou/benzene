@@ -613,12 +613,14 @@ struct GlobalLayout {
     struct Scores : fp16::Buffer<B::kKeyBlocks> {};
     struct Probabilities : fp16::Buffer<B::kKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
-    struct KeyTiles : schedule::Weights<static_cast<size_t>(B::kKeyBlocks) * kHeadTiles * fp16::kBytes> {
+    struct KeyTiles
+        : schedule::Weights<static_cast<size_t>(B::kKeyBlocks) * kHeadTiles * fp16::kBytes, runtime::DmaBypass::kBoth> {
         static const uint8_t * source(const GlobalArguments & a) {
             return reinterpret_cast<const uint8_t *>(a.keys) + a.head * KeyTiles::kBytes;
         }
     };
-    struct ValueTiles : schedule::Weights<static_cast<size_t>(B::kKeyBlocks) * kHeadTiles * fp16::kBytes> {
+    struct ValueTiles
+        : schedule::Weights<static_cast<size_t>(B::kKeyBlocks) * kHeadTiles * fp16::kBytes, runtime::DmaBypass::kBoth> {
         static const uint8_t * source(const GlobalArguments & a) {
             return reinterpret_cast<const uint8_t *>(a.values) + a.head * ValueTiles::kBytes;
         }

@@ -146,7 +146,7 @@ struct NormTiles {
     static constexpr size_t kQuadBytes = static_cast<size_t>(4) * L::kK * sizeof(float);
     static constexpr size_t kSlotBytes = kQuadBytes + kQuadBytes / 2;
 
-    struct QuadSlots : schedule::LaneSlots<kSlotBytes> {};
+    struct QuadSlots : schedule::LaneSlots<kSlotBytes, schedule::kLaneSlots> {};
 
     static int row_of(const A & a, int r) {
         if (r >= L::count(a)) return -1;
@@ -155,7 +155,7 @@ struct NormTiles {
 
     static void run(const A & a, schedule::Unit unit, schedule::Held<Tiles> chunk_tiles,
                     schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<QuadSlots> slots) {
-        schedule::Lane lane(*lane_ring.data, slots.data, kSlotBytes, runtime::DmaBypass::kDestination);
+        schedule::Lane lane(*lane_ring.data, slots, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
         Vector<uint8_t> * tiles = chunk_tiles.data + static_cast<size_t>(unit.index) * (L::kK / 32) * int8::kVectors;
         const int block = L::first_block(a) + unit.index;
@@ -170,9 +170,9 @@ struct NormTiles {
                 pushed[quad]++;
             }
         };
-        for (int quad = 0; quad < schedule::kLaneSlots - 1; quad++) push(quad);
+        for (int quad = 0; quad < QuadSlots::kSlots - 1; quad++) push(quad);
         for (int quad = 0; quad < 16; quad++) {
-            if (quad + schedule::kLaneSlots - 1 < 16) push(quad + schedule::kLaneSlots - 1);
+            if (quad + QuadSlots::kSlots - 1 < 16) push(quad + QuadSlots::kSlots - 1);
             for (int i = 0; i < pushed[quad]; i++) ring.pop();
             const int first = 64 * block + 4 * quad;
             const Vector<float> * inputs[4];
@@ -235,6 +235,8 @@ constexpr int kHandoverRanges = 8;
 constexpr int kHandoverPieceBlocks = 8;
 constexpr size_t kHandoverPieceBytes = static_cast<size_t>(kHandoverPieceBlocks) * 32 * 64 * sizeof(_Float16);
 
+struct HandoverSlots : schedule::LaneSlots<kHandoverPieceBytes, schedule::kLaneSlots> {};
+
 void handover_tiles(const Handover & h, int rows, int row_block, int first, int end, uint8_t * tiles,
                     float * row_scales, runtime::DmaRing & lane_ring, uint8_t * slots) {
     Vector<int16_t> maximum = Vector<int16_t>::zero();
@@ -252,7 +254,7 @@ void handover_tiles(const Handover & h, int rows, int row_block, int first, int 
         if (row_scales != nullptr) row_scales[64 * row_block + r] = scale.scale;
     }
 
-    schedule::Lane lane(lane_ring, slots, kHandoverPieceBytes, runtime::DmaBypass::kDestination);
+    schedule::Lane lane(lane_ring, schedule::Local<HandoverSlots>{slots}, runtime::DmaBypass::kDestination);
     runtime::DmaRing & ring = lane.ring();
     const _Float16 * values = h.values + (static_cast<size_t>(row_block) * h.blocks + first) * 32 * 64;
     const int pieces = (end - first + kHandoverPieceBlocks - 1) / kHandoverPieceBlocks;
@@ -264,9 +266,9 @@ void handover_tiles(const Handover & h, int rows, int row_block, int first, int 
         ring.push_contiguous(lane.slot(piece), values + static_cast<size_t>(piece) * kHandoverPieceBlocks * 32 * 64,
                              static_cast<uint32_t>(blocks_of(piece)) * 32 * 64 * sizeof(_Float16));
     };
-    for (int piece = 0; piece < schedule::kLaneSlots - 1 && piece < pieces; piece++) push(piece);
+    for (int piece = 0; piece < HandoverSlots::kSlots - 1 && piece < pieces; piece++) push(piece);
     for (int piece = 0; piece < pieces; piece++) {
-        if (piece + schedule::kLaneSlots - 1 < pieces) push(piece + schedule::kLaneSlots - 1);
+        if (piece + HandoverSlots::kSlots - 1 < pieces) push(piece + HandoverSlots::kSlots - 1);
         ring.pop();
         const Vector<_Float16> * pairs = vector::vectors(reinterpret_cast<const _Float16 *>(lane.slot(piece)));
         Vector<uint8_t> * line =
@@ -296,8 +298,6 @@ struct HandoverLayout {
     static int rows(const HandoverArguments & a) { return a.rows; }
     static float * row_scales(const HandoverArguments & a) { return a.row_scales; }
 };
-
-struct HandoverSlots : schedule::LaneSlots<kHandoverPieceBytes> {};
 
 template <class L, class A>
 concept HandoverRowsLayout = requires(const A & a) {
@@ -648,9 +648,8 @@ inline const Vector<_Float16> * tiles_at(const uint8_t * slot, size_t tiles) {
 }
 
 template <class A, int A::* kHead>
-struct HeadKeyValues : schedule::Stream {
+struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
     using Source = HeadTiles;
-    static constexpr runtime::DmaBypass kBypass = runtime::DmaBypass::kDestination;
     static int transfers(const Source &, int) { return 2; }
     static schedule::Transfer transfer(const Source & s, int head, int part) {
         const uint32_t bytes = static_cast<uint32_t>(s.halfwords * sizeof(_Float16));
@@ -982,7 +981,7 @@ struct DecodeAttentionLayout {
     static float * partials(const DecodeAttentionArguments & a) { return a.partials; }
 };
 
-struct DecodeSlots : schedule::LaneSlots<kDecodePieceBytes> {};
+struct DecodeSlots : schedule::LaneSlots<kDecodePieceBytes, schedule::kLaneSlots> {};
 
 struct DecodeScores : schedule::Scratch<Vector<_Float16>, 2 * 16> {};
 
@@ -1036,7 +1035,7 @@ struct DecodeItems {
 
     static void run(const A & a, schedule::Unit unit, schedule::Local<DecodeScores> scratch,
                     schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<DecodeSlots> slots) {
-        schedule::Lane lane(*lane_ring.data, slots.data, kDecodePieceBytes, runtime::DmaBypass::kBoth);
+        schedule::Lane lane(*lane_ring.data, slots, runtime::DmaBypass::kBoth);
         runtime::DmaRing & ring = lane.ring();
         const int newest = (L::keys_count(a) - 1) / 32;
         DecodePieces<A, L> fetched{&a, unit.index};
@@ -1054,7 +1053,7 @@ struct DecodeItems {
                                  static_cast<uint32_t>(count) * kHeadTiles * fp16::kHalfwords * sizeof(_Float16));
             fetched.next();
         };
-        for (int i = 0; i < schedule::kLaneSlots - 1 && !fetched.done(); i++) push();
+        for (int i = 0; i < DecodeSlots::kSlots - 1 && !fetched.done(); i++) push();
 
         alignas(128) uint32_t pairs[2][kHeadDimensions / 2];
         alignas(128) float statistics[2][2][32];
