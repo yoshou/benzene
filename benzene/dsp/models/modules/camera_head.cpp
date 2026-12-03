@@ -1,6 +1,7 @@
 #include "dsp/models/modules/camera_head.h"
 
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -260,13 +261,27 @@ struct AttentionLayout {
         return {(u.keys + 31) / 32, u.keys, tiles, tiles};
     }
     static int value_stride(const Arguments & a) { return a.w->key_blocks; }
+    static const Workspace * w(const Arguments & a) { return a.w; }
+    static const float * qkv(const Arguments & a) { return a.qkv; }
 };
 
+template <class L, class A>
+concept WorkspaceLayout = requires(const A & a) {
+    { L::w(a) } -> std::convertible_to<const Workspace *>;
+};
+
+template <class L, class A>
+concept QkvLayout = WorkspaceLayout<L, A> && requires(const A & a) {
+    { L::qkv(a) } -> std::convertible_to<const float *>;
+};
+
+template <class A, QkvLayout<A> L>
+    requires attention::Shaped<L>
 struct LoadQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const AttentionArguments & a, schedule::Unit unit, schedule::Out<AttentionLayout::Queries> out) {
-        const AttentionUnit & u = a.w->units[unit.index];
+    static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Queries> out) {
+        const AttentionUnit & u = L::w(a)->units[unit.index];
         for (int half = 0; half < 2; half++) {
             Words rows[32];
             for (int r = 0; r < 32; r++) {
@@ -274,7 +289,8 @@ struct LoadQueries {
                     rows[r] = Words::zero();
                     continue;
                 }
-                const float * q = a.qkv + static_cast<size_t>(u.group * a.w->group_tokens + u.first + r) * 3 * kHidden +
+                const float * q = L::qkv(a) +
+                                  static_cast<size_t>(u.group * L::w(a)->group_tokens + u.first + r) * 3 * kHidden +
                                   u.head * kHeadDimensions + 64 * half;
                 rows[r] = vector::reinterpret<uint32_t>(to_float16(vector::load(q), vector::load(q + 32)));
             }
@@ -284,33 +300,36 @@ struct LoadQueries {
     }
 };
 
+template <class A, WorkspaceLayout<A> L>
+    requires attention::Shaped<L>
 struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const AttentionArguments & a, schedule::Unit unit, schedule::In<AttentionLayout::Outputs> in) {
-        const AttentionUnit & u = a.w->units[unit.index];
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Outputs> in) {
+        const AttentionUnit & u = L::w(a)->units[unit.index];
         for (int half = 0; half < 2; half++) {
             Words rows[32];
             fp16::untranspose_rows(in.data + 2 * half * 16, in.data + (2 * half + 1) * 16, rows);
             for (int r = 0; r < u.count; r++) {
-                vector::vectors(a.w->rows.get() +
-                                static_cast<size_t>(u.group * a.w->group_tokens + u.first + r) * kHidden +
+                vector::vectors(L::w(a)->rows.get() +
+                                static_cast<size_t>(u.group * L::w(a)->group_tokens + u.first + r) * kHidden +
                                 u.head * kHeadDimensions + 64 * half)[0] = vector::reinterpret<_Float16>(rows[r]);
             }
         }
     }
 };
 
-using AttentionSchedule =
-    schedule::Pipeline<AttentionArguments,
-                       schedule::Chain<schedule::Stage<LoadQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<attention::StreamedScores<AttentionArguments, AttentionLayout>,
-                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
-                                       schedule::Stage<attention::Softmax<AttentionArguments, AttentionLayout>,
-                                                       schedule::OnWorkers<1>, schedule::Ring<3>>,
-                                       schedule::Stage<attention::StreamedValues<AttentionArguments, AttentionLayout>,
-                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
-                                       schedule::Stage<WriteRows, schedule::OnWorkers<2>>>>;
+using AttentionSchedule = schedule::Pipeline<
+    AttentionArguments,
+    schedule::Chain<
+        schedule::Stage<LoadQueries<AttentionArguments, AttentionLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::StreamedScores<AttentionArguments, AttentionLayout>, schedule::OnDriver<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<attention::Softmax<AttentionArguments, AttentionLayout>, schedule::OnWorkers<1>,
+                        schedule::Ring<3>>,
+        schedule::Stage<attention::StreamedValues<AttentionArguments, AttentionLayout>, schedule::OnDriver<1>,
+                        schedule::Ring<3>>,
+        schedule::Stage<WriteRows<AttentionArguments, AttentionLayout>, schedule::OnWorkers<2>>>>;
 
 struct KeyValueJob {
     Workspace * w;

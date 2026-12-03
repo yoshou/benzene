@@ -1,3 +1,4 @@
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -225,6 +226,19 @@ struct EncoderArguments {
     const float * no_object;
 };
 
+struct EncoderLayout {
+    using Arguments = EncoderArguments;
+    static const _Float16 * input(const Arguments & a) { return a.input; }
+    static const _Float16 * residual(const Arguments & a) { return a.residual; }
+    static const float * gamma(const Arguments & a) { return a.gamma; }
+    static const float * beta(const Arguments & a) { return a.beta; }
+    static const _Float16 * depthwise16(const Arguments & a) { return a.depthwise16; }
+    static const float * depthwise_parameters(const Arguments & a) { return a.depthwise_parameters; }
+    static _Float16 * output(const Arguments & a) { return a.output; }
+    static float * x(const Arguments & a) { return a.x; }
+    static const float * no_object(const Arguments & a) { return a.no_object; }
+};
+
 struct TapTiles : fp16::Buffer<kTapTiles> {};
 struct DownsampledTiles : fp16::Buffer<kHiddenTiles> {};
 struct NormalizedTiles : fp16::Buffer<kHiddenTiles> {};
@@ -246,10 +260,16 @@ struct EncoderWeights2 : gemm_fp16::Weights<kK, kN> {
     static const uint8_t * source(const EncoderArguments & a) { return a.weights2; }
 };
 
+template <class L, class A>
+concept InputLayout = requires(const A & a) {
+    { L::input(a) } -> std::convertible_to<const _Float16 *>;
+};
+
+template <class A, InputLayout<A> L>
 struct GatherTaps {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::Out<TapTiles> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::Out<TapTiles> tiles) {
         alignas(128) static constexpr _Float16 kZeros[64] = {};
         for (int line = 0; line < 16; line++) {
             for (int tap = 0; tap < 9; tap++) {
@@ -259,7 +279,7 @@ struct GatherTaps {
                     const int row = 2 * (pixel / kGrid) + tap / 3 - 1;
                     const int column = 2 * (pixel % kGrid) + tap % 3 - 1;
                     sources[p] = row >= 0 && row < kGrid3 && column >= 0 && column < kGrid3
-                                     ? a.input + (static_cast<size_t>(row) * kGrid3 + column) * 64
+                                     ? L::input(a) + (static_cast<size_t>(row) * kGrid3 + column) * 64
                                      : kZeros;
                 }
                 rows::pair_to_tiles<64>(sources[0], sources[1], tiles.data + 2 * tap * kVectors, line);
@@ -268,12 +288,19 @@ struct GatherTaps {
     }
 };
 
+template <class L, class A>
+concept NormLayout = requires(const A & a) {
+    { L::gamma(a) } -> std::convertible_to<const float *>;
+    { L::beta(a) } -> std::convertible_to<const float *>;
+};
+
+template <class A, NormLayout<A> L>
 struct NormalizeGelu {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EncoderArguments & a, schedule::In<DownsampledTiles> in, schedule::Out<NormalizedTiles> out) {
-        const auto * gamma = vector::vectors(a.gamma);
-        const auto * beta = vector::vectors(a.beta);
+    static void run(const A & a, schedule::In<DownsampledTiles> in, schedule::Out<NormalizedTiles> out) {
+        const auto * gamma = vector::vectors(L::gamma(a));
+        const auto * beta = vector::vectors(L::beta(a));
         for (int line = 0; line < 16; line++) {
             Vector<float> x[2][kHiddenTiles];
             rows::tile_rows_f32<kHidden>(in.data, line, x[0], x[1]);
@@ -285,15 +312,20 @@ struct NormalizeGelu {
     }
 };
 
-template <class Tiles, int kChannels>
+template <class L, class A>
+concept OutputLayout = requires(const A & a) {
+    { L::output(a) } -> std::convertible_to<_Float16 *>;
+};
+
+template <class A, OutputLayout<A> L, class Tiles, int kChannels>
 struct WriteF16 {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::In<Tiles> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<Tiles> tiles) {
         for (int line = 0; line < 16; line++) {
             const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line;
-            rows::tiles_to_pair<kChannels>(tiles.data, line, a.output + row * kChannels,
-                                           a.output + (row + 1) * kChannels);
+            rows::tiles_to_pair<kChannels>(tiles.data, line, L::output(a) + row * kChannels,
+                                           L::output(a) + (row + 1) * kChannels);
         }
     }
 };
@@ -301,41 +333,53 @@ struct WriteF16 {
 using DownsamplerSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<
-        schedule::Stage<GatherTaps, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<GatherTaps<EncoderArguments, EncoderLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<TapTiles, EncoderWeights<kTapTiles, kHiddenTiles>, DownsampledTiles>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<NormalizeGelu, schedule::OnWorkers<1>, schedule::Ring<3>>,
+        schedule::Stage<NormalizeGelu<EncoderArguments, EncoderLayout>, schedule::OnWorkers<1>, schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<NormalizedTiles, EncoderWeights2<kHiddenTiles, kHiddenTiles>, OutputTiles>,
                         schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteF16<OutputTiles, kHidden>, schedule::OnWorkers<2>>>>;
+        schedule::Stage<WriteF16<EncoderArguments, EncoderLayout, OutputTiles, kHidden>, schedule::OnWorkers<2>>>>;
 
-template <class Tiles>
+template <class A, InputLayout<A> L, class Tiles>
 struct GatherF16 {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::Out<Tiles> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::Out<Tiles> tiles) {
         for (int line = 0; line < 16; line++) {
             const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line;
-            rows::pair_to_tiles<kHidden>(a.input + row * kHidden, a.input + (row + 1) * kHidden, tiles.data, line);
+            rows::pair_to_tiles<kHidden>(L::input(a) + row * kHidden, L::input(a) + (row + 1) * kHidden, tiles.data,
+                                         line);
         }
     }
 };
 
+template <class L, class A>
+concept HiddenLayout = OutputLayout<L, A> && requires(const A & a) {
+    { L::x(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+concept ResidualLayout = HiddenLayout<L, A> && requires(const A & a) {
+    { L::residual(a) } -> std::convertible_to<const _Float16 *>;
+};
+
+template <class A, ResidualLayout<A> L>
 struct WriteProjected {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::In<ProjectedTiles> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<ProjectedTiles> tiles) {
         for (int line = 0; line < 16; line++) {
             Vector<float> x[2][kHiddenTiles];
             rows::tile_rows_f32<kHidden>(tiles.data, line, x[0], x[1]);
             for (int p = 0; p < 2; p++) {
                 const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
                 Vector<float> residual[kHiddenTiles];
-                rows::load<kHidden>(a.residual + row * kHidden, residual);
+                rows::load<kHidden>(L::residual(a) + row * kHidden, residual);
                 for (int i = 0; i < kHiddenTiles; i++) x[p][i] = x[p][i] + residual[i];
-                rows::store<kHidden>(a.output + row * kHidden, x[p]);
-                rows::load<kHidden>(a.output + row * kHidden, x[p]);
-                Vector<float> * stream = vector::vectors(a.x + row * kHidden);
+                rows::store<kHidden>(L::output(a) + row * kHidden, x[p]);
+                rows::load<kHidden>(L::output(a) + row * kHidden, x[p]);
+                Vector<float> * stream = vector::vectors(L::x(a) + row * kHidden);
                 for (int i = 0; i < kHiddenTiles; i++) stream[i] = x[p][i];
             }
         }
@@ -345,10 +389,11 @@ struct WriteProjected {
 using ProjectionSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<
-        schedule::Stage<GatherF16<PixelTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<GatherF16<EncoderArguments, EncoderLayout, PixelTiles>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<PixelTiles, EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<WriteProjected, schedule::OnWorkers<1>>>>;
+        schedule::Stage<WriteProjected<EncoderArguments, EncoderLayout>, schedule::OnWorkers<1>>>>;
 
 [[gnu::always_inline]] inline void depthwise(const _Float16 * input, const Vector<_Float16> * weights,
                                              const Vector<float> * biases, int y, int x0, int group,
@@ -390,20 +435,27 @@ using ProjectionSchedule = schedule::Pipeline<
     }
 }
 
+template <class L, class A>
+concept DepthwiseLayout = InputLayout<L, A> && requires(const A & a) {
+    { L::depthwise16(a) } -> std::convertible_to<const _Float16 *>;
+    { L::depthwise_parameters(a) } -> std::convertible_to<const float *>;
+};
+
+template <class A, DepthwiseLayout<A> L>
 struct DepthwiseNorm {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::Out<FuserInputTiles> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::Out<FuserInputTiles> tiles) {
         const int y = unit.index / 2;
         const int first = (unit.index % 2) * 32;
-        const auto * weights = vector::vectors(a.depthwise16);
-        const auto * biases = vector::vectors(a.depthwise_parameters);
+        const auto * weights = vector::vectors(L::depthwise16(a));
+        const auto * biases = vector::vectors(L::depthwise_parameters(a));
         const auto * gamma = biases + kHiddenTiles;
         const auto * beta = gamma + kHiddenTiles;
         for (int batch = 0; batch < 4; batch++) {
             Vector<float> x[8][kHiddenTiles];
             for (int group = 0; group < kHiddenTiles / 2; group++) {
-                depthwise(a.input, weights, biases, y, first + 8 * batch, group, x);
+                depthwise(L::input(a), weights, biases, y, first + 8 * batch, group, x);
             }
             for (int pair = 0; pair < 4; pair++) {
                 Vector<float> rows2[2][kHiddenTiles];
@@ -445,21 +497,22 @@ void prepare_depthwise(const float * depthwise, const float * gamma, const float
     }
 }
 
+template <class A, HiddenLayout<A> L>
 struct AccumulateFuser {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::In<FuserOutputTiles> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<FuserOutputTiles> tiles) {
         for (int line = 0; line < 16; line++) {
             Vector<float> x[2][kHiddenTiles];
             rows::tile_rows_f32<kHidden>(tiles.data, line, x[0], x[1]);
             for (int p = 0; p < 2; p++) {
                 const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
-                Vector<float> * stream = vector::vectors(a.x + row * kHidden);
+                Vector<float> * stream = vector::vectors(L::x(a) + row * kHidden);
                 for (int i = 0; i < kHiddenTiles; i++) {
                     x[p][i] = x[p][i] + stream[i];
                     stream[i] = x[p][i];
                 }
-                rows::store<kHidden>(a.output + row * kHidden, x[p]);
+                rows::store<kHidden>(L::output(a) + row * kHidden, x[p]);
             }
         }
     }
@@ -467,16 +520,17 @@ struct AccumulateFuser {
 
 using FuserSchedule = schedule::Pipeline<
     EncoderArguments,
-    schedule::Chain<schedule::Stage<DepthwiseNorm, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Multiply<FuserInputTiles, EncoderWeights<kHiddenTiles, kFuserTiles>,
-                                                        FuserHiddenTiles>,
-                                    schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<activations::Gelu<FuserHiddenTiles, FuserActivatedTiles>, schedule::OnWorkers<1>,
-                                    schedule::Ring<2>>,
-                    schedule::Stage<gemm_fp16::Multiply<FuserActivatedTiles, EncoderWeights2<kFuserTiles, kHiddenTiles>,
-                                                        FuserOutputTiles>,
-                                    schedule::OnDriver<1>, schedule::Ring<3>>,
-                    schedule::Stage<AccumulateFuser, schedule::OnWorkers<2>>>>;
+    schedule::Chain<
+        schedule::Stage<DepthwiseNorm<EncoderArguments, EncoderLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<
+            gemm_fp16::Multiply<FuserInputTiles, EncoderWeights<kHiddenTiles, kFuserTiles>, FuserHiddenTiles>,
+            schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<activations::Gelu<FuserHiddenTiles, FuserActivatedTiles>, schedule::OnWorkers<1>,
+                        schedule::Ring<2>>,
+        schedule::Stage<
+            gemm_fp16::Multiply<FuserActivatedTiles, EncoderWeights2<kFuserTiles, kHiddenTiles>, FuserOutputTiles>,
+            schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<AccumulateFuser<EncoderArguments, EncoderLayout>, schedule::OnWorkers<2>>>>;
 
 Vector<float> round_to_bfloat16(Vector<float> x) {
     const Vector<uint32_t> bits = reinterpret<uint32_t>(x);
@@ -484,20 +538,26 @@ Vector<float> round_to_bfloat16(Vector<float> x) {
     return reinterpret<float>((bits + Vector<uint32_t>::splat(0x7FFFu) + odd) & Vector<uint32_t>::splat(0xFFFF0000u));
 }
 
+template <class L, class A>
+concept MemoryLayout = OutputLayout<L, A> && requires(const A & a) {
+    { L::no_object(a) } -> std::convertible_to<const float *>;
+};
+
+template <class A, MemoryLayout<A> L>
 struct WriteMemory {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EncoderArguments & a, schedule::Unit unit, schedule::In<MemoryTiles> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<MemoryTiles> tiles) {
         for (int line = 0; line < 16; line++) {
             Vector<float> x[2][kMemoryDimensions / 32];
             rows::tile_rows_f32<kMemoryDimensions>(tiles.data, line, x[0], x[1]);
             for (int p = 0; p < 2; p++) {
                 const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
                 for (int i = 0; i < kMemoryDimensions / 32; i++) {
-                    if (a.no_object != nullptr) x[p][i] = x[p][i] + vector::vectors(a.no_object)[i];
+                    if (L::no_object(a) != nullptr) x[p][i] = x[p][i] + vector::vectors(L::no_object(a))[i];
                     x[p][i] = round_to_bfloat16(x[p][i]);
                 }
-                rows::store<kMemoryDimensions>(a.output + row * kMemoryDimensions, x[p]);
+                rows::store<kMemoryDimensions>(L::output(a) + row * kMemoryDimensions, x[p]);
             }
         }
     }
@@ -505,11 +565,12 @@ struct WriteMemory {
 
 using OutputSchedule = schedule::Pipeline<
     EncoderArguments,
-    schedule::Chain<schedule::Stage<GatherF16<PixelTiles>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+    schedule::Chain<schedule::Stage<GatherF16<EncoderArguments, EncoderLayout, PixelTiles>, schedule::OnWorkers<0>,
+                                    schedule::Ring<3>>,
                     schedule::Stage<gemm_fp16::Multiply<
                                         PixelTiles, EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>, MemoryTiles>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<WriteMemory, schedule::OnWorkers<1>>>>;
+                    schedule::Stage<WriteMemory<EncoderArguments, EncoderLayout>, schedule::OnWorkers<1>>>>;
 
 }
 

@@ -1,6 +1,7 @@
 #include "dsp/models/modules/vision_transformer.h"
 
 #include <array>
+#include <concepts>
 
 #include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention.h"
@@ -56,10 +57,21 @@ inline constexpr size_t kQuadBytes = static_cast<size_t>(4) * L::kHidden * 4;
 template <class L>
 struct QuadSlots : schedule::LaneSlots<kQuadBytes<L>> {};
 
-template <class L>
-inline void staged_norm_tiles(const typename L::Arguments & a, int unit, int first_quad, int end_quad,
-                              Vector<uint8_t> * tiles, Vector<_Float16> * scratch, runtime::DmaRing & lane_ring,
-                              uint8_t * slots) {
+template <class L, class A>
+concept RowNormLayout = requires(const A & a, int row) {
+    { L::kHidden } -> std::convertible_to<int>;
+    { L::x(a) } -> std::convertible_to<const float *>;
+    { L::token(a, row) } -> std::convertible_to<int>;
+    { L::gamma(a) } -> std::convertible_to<const float *>;
+    { L::beta(a) } -> std::convertible_to<const float *>;
+    { L::epsilon(a) } -> std::convertible_to<float>;
+    { L::row_scales(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+    requires RowNormLayout<L, A>
+inline void staged_norm_tiles(const A & a, int unit, int first_quad, int end_quad, Vector<uint8_t> * tiles,
+                              Vector<_Float16> * scratch, runtime::DmaRing & lane_ring, uint8_t * slots) {
     const Vector<float> * gamma = vector::vectors(L::gamma(a));
     const Vector<float> * beta = vector::vectors(L::beta(a));
     const float * x = L::x(a);
@@ -103,8 +115,9 @@ inline void staged_norm_tiles(const typename L::Arguments & a, int unit, int fir
     }
 }
 
-template <class L>
-inline void norm_tiles(const typename L::Arguments & a, int unit, int first_quad, int end_quad, Vector<uint8_t> * tiles,
+template <class L, class A>
+    requires RowNormLayout<L, A>
+inline void norm_tiles(const A & a, int unit, int first_quad, int end_quad, Vector<uint8_t> * tiles,
                        Vector<_Float16> * scratch) {
     const Vector<float> * gamma = vector::vectors(L::gamma(a));
     const Vector<float> * beta = vector::vectors(L::beta(a));
@@ -133,12 +146,13 @@ inline void norm_tiles(const typename L::Arguments & a, int unit, int first_quad
     }
 }
 
-template <class L>
+template <class A, RowNormLayout<A> L>
+    requires gemm_w8a8::DeepLayout<L, A>
 struct NormTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::Out<typename L::Tiles> tiles, schedule::Local<QuadScratch> scratch,
                     schedule::Local<schedule::LaneRing> ring, schedule::Local<QuadSlots<L>> slots) {
         staged_norm_tiles<L>(a, unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts, tiles.data,
@@ -182,6 +196,16 @@ struct QkvLayout {
     static const float * x(const Arguments & a) { return a.x; }
     static float * row_scales(const Arguments & a) { return a.row_scales; }
     static int token(const Arguments & a, int row) { return row < a.layout_rows ? a.rows[row] : -1; }
+    static int layout_rows(const Arguments & a) { return a.layout_rows; }
+    static const float * column_scales(const Arguments & a) { return a.column_scales; }
+    static const float * bias(const Arguments & a) { return a.bias; }
+    static const float * qk_norm(const Arguments & a) { return a.qk_norm; }
+    static const Rope & rope(const Arguments & a) { return a.rope; }
+    static _Float16 * queries(const Arguments & a) { return a.queries; }
+    static _Float16 * keys(const Arguments & a) { return a.keys; }
+    static _Float16 * values(const Arguments & a) { return a.values; }
+    static float * gates(const Arguments & a) { return a.gates; }
+    static int blocks(const Arguments & a) { return a.blocks; }
 };
 
 [[gnu::always_inline]] inline Vector<float> quad_sums(const Vector<float> (&s)[4]) {
@@ -241,60 +265,82 @@ struct QkvLayout {
     }
 }
 
-template <int kGroups, int kWidth>
+template <class L, class A>
+concept QkvOutputLayout = gemm_w8a8::DeepLayout<L, A> && requires(const A & a) {
+    { L::kGroups } -> std::convertible_to<int>;
+    { L::kHidden } -> std::convertible_to<int>;
+    { L::blocks(a) } -> std::convertible_to<int>;
+    { L::layout_rows(a) } -> std::convertible_to<int>;
+    { L::row_scales(a) } -> std::convertible_to<const float *>;
+    { L::column_scales(a) } -> std::convertible_to<const float *>;
+    { L::bias(a) } -> std::convertible_to<const float *>;
+    { L::qk_norm(a) } -> std::convertible_to<const float *>;
+    { L::rope(a) } -> std::convertible_to<const Rope &>;
+    { L::queries(a) } -> std::convertible_to<_Float16 *>;
+    { L::keys(a) } -> std::convertible_to<_Float16 *>;
+    { L::values(a) } -> std::convertible_to<_Float16 *>;
+};
+
+template <class L, class A>
+concept GateLayout = requires(const A & a) {
+    { L::gates(a) } -> std::convertible_to<float *>;
+};
+
+template <class A, QkvOutputLayout<A> L>
+    requires(L::kGroups != 4 || GateLayout<L, A>)
 struct QkvTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static constexpr int kWidthHeads = kWidth / kHeadDimensions;
+    static constexpr int kWidthHeads = L::kHidden / kHeadDimensions;
 
     template <int kParts>
-    static void run(const QkvArguments & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<typename QkvLayout<kGroups, kWidth>::Sums> sums) {
+    static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::In<typename L::Sums> sums) {
         const int unit_index = unit.index;
         for (int half = 0; half < 2; half++) {
             const int block = 2 * unit_index + half;
-            if (block >= a.blocks) break;
+            if (block >= L::blocks(a)) break;
             for (int head = part.index * kWidthHeads / kParts; head < (part.index + 1) * kWidthHeads / kParts; head++) {
                 for (int group = 0; group < 3; group++) head_tiles(a, sums.data, block, half, head, group);
-                if constexpr (kGroups == 4) head_gates(a, sums.data, block, half, head);
+                if constexpr (L::kGroups == 4) head_gates(a, sums.data, block, half, head);
             }
         }
     }
 
-    static void head_gates(const QkvArguments & a, const Vector<uint8_t> * sums, int block, int half, int head) {
-        const int first_block = 3 * (kWidth / 32) + head * kHeadTiles;
+    static void head_gates(const A & a, const Vector<uint8_t> * sums, int block, int half, int head) {
+        const int first_block = 3 * (L::kHidden / 32) + head * kHeadTiles;
         for (int quad = 0; quad < 8; quad++) {
 #pragma clang loop unroll(full)
             for (int t = 0; t < 2; t++) {
                 Vector<float> v[4];
                 int8::quad_values(sums + static_cast<size_t>(first_block + t) * int8::kSumVectors, 8 * half + quad,
-                                  a.row_scales + 32 * block + 4 * quad,
-                                  vector::load(a.column_scales + 32 * (first_block + t)),
-                                  vector::load(a.bias + 32 * (first_block + t)), v);
+                                  L::row_scales(a) + 32 * block + 4 * quad,
+                                  vector::load(L::column_scales(a) + 32 * (first_block + t)),
+                                  vector::load(L::bias(a) + 32 * (first_block + t)), v);
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; r++) {
-                    vector::vectors(a.gates + (static_cast<size_t>(head) * a.layout_rows + 32 * block + 4 * quad + r) *
-                                                  kHeadDimensions)[t] = vector::sigmoid(v[r]);
+                    vector::vectors(L::gates(a) +
+                                    (static_cast<size_t>(head) * L::layout_rows(a) + 32 * block + 4 * quad + r) *
+                                        kHeadDimensions)[t] = vector::sigmoid(v[r]);
                 }
             }
         }
     }
 
-    static void head_tiles(const QkvArguments & a, const Vector<uint8_t> * sums, int block, int half, int head,
-                           int group) {
-        const float * row_scales = a.row_scales + 32 * block;
-        const int first_block = group * (kWidth / 32) + head * kHeadTiles;
-        const Vector<float> scales[2] = {vector::load(a.column_scales + 32 * first_block),
-                                         vector::load(a.column_scales + 32 * first_block + 32)};
-        const Vector<float> biases[2] = {vector::load(a.bias + 32 * first_block),
-                                         vector::load(a.bias + 32 * first_block + 32)};
-        const bool norm = group < 2 && a.qk_norm != nullptr;
-        const bool rope = group < 2 && a.rope.axes != 0;
+    static void head_tiles(const A & a, const Vector<uint8_t> * sums, int block, int half, int head, int group) {
+        const float * row_scales = L::row_scales(a) + 32 * block;
+        const int first_block = group * (L::kHidden / 32) + head * kHeadTiles;
+        const Vector<float> scales[2] = {vector::load(L::column_scales(a) + 32 * first_block),
+                                         vector::load(L::column_scales(a) + 32 * first_block + 32)};
+        const Vector<float> biases[2] = {vector::load(L::bias(a) + 32 * first_block),
+                                         vector::load(L::bias(a) + 32 * first_block + 32)};
+        const bool norm = group < 2 && L::qk_norm(a) != nullptr;
+        const bool rope = group < 2 && L::rope(a).axes != 0;
         Vector<float> gamma[2];
         Vector<float> beta[2];
         if (norm) {
             for (int t = 0; t < 2; t++) {
-                gamma[t] = vector::load_unaligned(a.qk_norm + 128 * group + 32 * t);
-                beta[t] = vector::load_unaligned(a.qk_norm + 128 * group + 64 + 32 * t);
+                gamma[t] = vector::load_unaligned(L::qk_norm(a) + 128 * group + 32 * t);
+                beta[t] = vector::load_unaligned(L::qk_norm(a) + 128 * group + 64 + 32 * t);
             }
         }
         Words words[32];
@@ -314,16 +360,16 @@ struct QkvTiles {
                     for (int t = 0; t < 2; t++) {
                         Vector<float> cosines;
                         Vector<float> sines;
-                        rope_lanes(a.rope, row, t, cosines, sines);
+                        rope_lanes(L::rope(a), row, t, cosines, sines);
                         v[t][r] = v[t][r] * cosines + rotate_right_bytes(v[t][r], 64) * sines;
                     }
                 }
                 words[4 * quad + r] = vector::reinterpret<uint32_t>(to_float16(v[0][r], v[1][r]));
             }
         }
-        const size_t head_block = static_cast<size_t>(head) * a.blocks + block;
+        const size_t head_block = static_cast<size_t>(head) * L::blocks(a) + block;
         if (group == 1) {
-            Vector<_Float16> * tiles = vector::vectors(a.keys + head_block * kHeadTiles * fp16::kHalfwords);
+            Vector<_Float16> * tiles = vector::vectors(L::keys(a) + head_block * kHeadTiles * fp16::kHalfwords);
             for (int line = 0; line < 16; line++) {
                 const VectorPair<_Float16> lines = fp16::lines_of_rows(
                     vector::reinterpret<_Float16>(words[2 * line]), vector::reinterpret<_Float16>(words[2 * line + 1]));
@@ -331,24 +377,24 @@ struct QkvTiles {
                 tiles[fp16::kVectors + line] = lines.high();
             }
         } else if (group == 0) {
-            Vector<_Float16> * tiles = vector::vectors(a.queries + head_block * kHeadTiles * fp16::kHalfwords);
+            Vector<_Float16> * tiles = vector::vectors(L::queries(a) + head_block * kHeadTiles * fp16::kHalfwords);
             fp16::transpose_rows(words, tiles, tiles + fp16::kVectors);
         } else {
             Vector<_Float16> * first = vector::vectors(
-                a.values + (static_cast<size_t>(head) * kHeadTiles * a.blocks + block) * fp16::kHalfwords);
-            fp16::transpose_rows(words, first, first + static_cast<size_t>(a.blocks) * fp16::kVectors);
+                L::values(a) + (static_cast<size_t>(head) * kHeadTiles * L::blocks(a) + block) * fp16::kHalfwords);
+            fp16::transpose_rows(words, first, first + static_cast<size_t>(L::blocks(a)) * fp16::kVectors);
         }
     }
 };
 
 template <int kGroups, int kWidth>
 using QkvSchedule = schedule::Pipeline<
-    QkvArguments,
-    schedule::Chain<schedule::Stage<NormTiles<QkvLayout<kGroups, kWidth>>, schedule::OnWorkers<1>, schedule::Split<4>,
-                                    schedule::Ring<12>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<QkvArguments, QkvLayout<kGroups, kWidth>>,
-                                    schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<QkvTiles<kGroups, kWidth>, schedule::OnWorkers<0>, schedule::Split<4>>>>;
+    QkvArguments, schedule::Chain<schedule::Stage<NormTiles<QkvArguments, QkvLayout<kGroups, kWidth>>,
+                                                  schedule::OnWorkers<1>, schedule::Split<4>, schedule::Ring<12>>,
+                                  schedule::Stage<gemm_w8a8::DeepMultiply<QkvArguments, QkvLayout<kGroups, kWidth>>,
+                                                  schedule::OnDriver<0>, schedule::Ring<2>>,
+                                  schedule::Stage<QkvTiles<QkvArguments, QkvLayout<kGroups, kWidth>>,
+                                                  schedule::OnWorkers<0>, schedule::Split<4>>>>;
 
 struct AttentionArguments {
     const _Float16 * queries;
@@ -403,66 +449,101 @@ struct AttentionLayout {
     using KeyValues = HeadKeyValues;
     static size_t value_offset(const Arguments & a) { return static_cast<size_t>(a.blocks) * kHeadTiles * 16; }
     static int value_stride(const Arguments & a) { return a.blocks; }
+    static const _Float16 * queries(const Arguments & a) { return a.queries; }
+    static _Float16 * outputs(const Arguments & a) { return a.outputs; }
+    static float * state(const Arguments & a) { return a.state; }
+    static int head(const Arguments & a) { return a.head; }
+    static int blocks(const Arguments & a) { return a.blocks; }
+    static int segment_blocks(const Arguments & a) { return a.segment_blocks; }
+    static int pass_first(const Arguments & a) { return a.pass_first; }
+    static bool single(const Arguments & a) { return a.single; }
+    static bool first_pass(const Arguments & a) { return a.first_pass; }
+    static float * pass_statistics(const Arguments & a, int block) {
+        return a.state + static_cast<size_t>(a.blocks) * 32 * kHeadDimensions + static_cast<size_t>(block) * 4 * 32;
+    }
 };
 
-inline float * pass_statistics(const AttentionArguments & a, int block) {
-    return a.state + static_cast<size_t>(a.blocks) * 32 * kHeadDimensions + static_cast<size_t>(block) * 4 * 32;
-}
+template <class L, class A>
+concept QueryLayout = requires(const A & a) {
+    { L::queries(a) } -> std::convertible_to<const _Float16 *>;
+    { L::head(a) } -> std::convertible_to<int>;
+    { L::blocks(a) } -> std::convertible_to<int>;
+};
 
-template <class Layout>
+template <class A, QueryLayout<A> L>
+    requires attention::Shaped<L>
 struct LoadQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const AttentionArguments & a, schedule::Unit unit, schedule::Out<typename Layout::Queries> out) {
-        const size_t head_block = static_cast<size_t>(a.head) * a.blocks + unit.index;
-        const Vector<_Float16> * tiles = vector::vectors(a.queries + head_block * kHeadTiles * fp16::kHalfwords);
+    static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Queries> out) {
+        const size_t head_block = static_cast<size_t>(L::head(a)) * L::blocks(a) + unit.index;
+        const Vector<_Float16> * tiles = vector::vectors(L::queries(a) + head_block * kHeadTiles * fp16::kHalfwords);
         for (int v = 0; v < kHeadTiles * 16; v++) out.data[v] = tiles[v];
         tile::attention::write_score_block(out.data + kHeadTiles * 16, kHeadDimensions);
     }
 };
 
-template <class Layout>
+template <class L, class A>
+concept PassLayout = requires(const A & a, int block) {
+    { L::single(a) } -> std::convertible_to<bool>;
+    { L::pass_statistics(a, block) } -> std::convertible_to<float *>;
+};
+
+template <class A, PassLayout<A> L>
+    requires attention::RangeLayout<L, A>
 struct PassSoftmax {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const AttentionArguments & a, schedule::Unit unit, schedule::In<typename Layout::Scores> in,
-                    schedule::Out<typename Layout::Probabilities> out) {
-        const attention::KeyRange range = Layout::keys(a, unit.index);
-        if (a.single) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Scores> in,
+                    schedule::Out<typename L::Probabilities> out) {
+        const attention::KeyRange range = L::keys(a, unit.index);
+        if (L::single(a)) {
             tile::attention::softmax(in.data, range.keys, out.data);
             return;
         }
         Vector<float> statistics[2];
         tile::attention::softmax(in.data, range.keys, out.data, statistics);
-        float * s = pass_statistics(a, unit.index);
+        float * s = L::pass_statistics(a, unit.index);
         vector::store(s, statistics[0]);
         vector::store(s + 32, statistics[1]);
     }
 };
 
-template <class Layout, int kWidth>
+template <class L, class A>
+concept HeadRowsLayout = PassLayout<L, A> && requires(const A & a) {
+    { L::kPass } -> std::convertible_to<int>;
+    { L::outputs(a) } -> std::convertible_to<_Float16 *>;
+    { L::state(a) } -> std::convertible_to<float *>;
+    { L::head(a) } -> std::convertible_to<int>;
+    { L::segment_blocks(a) } -> std::convertible_to<int>;
+    { L::pass_first(a) } -> std::convertible_to<int>;
+    { L::first_pass(a) } -> std::convertible_to<bool>;
+};
+
+template <class A, HeadRowsLayout<A> L, int kWidth>
+    requires attention::Shaped<L>
 struct WriteHeadRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const AttentionArguments & a, schedule::Unit unit, schedule::In<typename Layout::Outputs> in) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Outputs> in) {
         const int block = unit.index;
         Words rows[32];
         fp16::untranspose_rows(in.data, in.data + 16, rows);
-        _Float16 * out =
-            a.outputs + static_cast<size_t>(32) * block * kWidth + static_cast<size_t>(a.head) * kHeadDimensions;
-        if (a.single) {
+        _Float16 * out = L::outputs(a) + static_cast<size_t>(32) * block * kWidth +
+                         static_cast<size_t>(L::head(a)) * kHeadDimensions;
+        if (L::single(a)) {
             for (int r = 0; r < 32; r++)
                 vector::vectors(out + static_cast<size_t>(r) * kWidth)[0] = vector::reinterpret<_Float16>(rows[r]);
             return;
         }
-        float * s = pass_statistics(a, block);
-        const bool last = a.segment_blocks - a.pass_first <= Layout::kPass;
+        float * s = L::pass_statistics(a, block);
+        const bool last = L::segment_blocks(a) - L::pass_first(a) <= L::kPass;
         alignas(128) float weights[2][32];
-        tile::attention::merge_weights(a.first_pass, s, weights);
+        tile::attention::merge_weights(L::first_pass(a), s, weights);
         for (int r = 0; r < 32; r++) {
             const VectorPair<float> merged = tile::attention::merge_row(
-                vector::reinterpret<_Float16>(rows[r]), weights, r, a.first_pass,
-                vector::vectors(a.state + (static_cast<size_t>(32) * block + r) * kHeadDimensions));
+                vector::reinterpret<_Float16>(rows[r]), weights, r, L::first_pass(a),
+                vector::vectors(L::state(a) + (static_cast<size_t>(32) * block + r) * kHeadDimensions));
             if (last)
                 vector::vectors(out + static_cast<size_t>(r) * kWidth)[0] = to_float16(merged.low(), merged.high());
         }
@@ -472,13 +553,16 @@ struct WriteHeadRows {
 template <int kPass, int kRing, int kWidth>
 using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
-    schedule::Chain<schedule::Stage<LoadQueries<AttentionLayout<kPass>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<attention::StreamedScores<AttentionArguments, AttentionLayout<kPass>>,
-                                    schedule::OnDriver<0>, schedule::Ring<kRing>>,
-                    schedule::Stage<PassSoftmax<AttentionLayout<kPass>>, schedule::OnWorkers<1>, schedule::Ring<kRing>>,
-                    schedule::Stage<attention::StreamedValues<AttentionArguments, AttentionLayout<kPass>>,
-                                    schedule::OnDriver<1>, schedule::Ring<3>>,
-                    schedule::Stage<WriteHeadRows<AttentionLayout<kPass>, kWidth>, schedule::OnWorkers<2>>>>;
+    schedule::Chain<
+        schedule::Stage<LoadQueries<AttentionArguments, AttentionLayout<kPass>>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<attention::StreamedScores<AttentionArguments, AttentionLayout<kPass>>, schedule::OnDriver<0>,
+                        schedule::Ring<kRing>>,
+        schedule::Stage<PassSoftmax<AttentionArguments, AttentionLayout<kPass>>, schedule::OnWorkers<1>,
+                        schedule::Ring<kRing>>,
+        schedule::Stage<attention::StreamedValues<AttentionArguments, AttentionLayout<kPass>>, schedule::OnDriver<1>,
+                        schedule::Ring<3>>,
+        schedule::Stage<WriteHeadRows<AttentionArguments, AttentionLayout<kPass>, kWidth>, schedule::OnWorkers<2>>>>;
 
 constexpr int kLongPassBlocks = 272;
 
@@ -547,18 +631,33 @@ struct ProjectionLayout {
     static float * out(const Arguments & a) { return a.x; }
     static int out_stride(const Arguments &) { return kN; }
     static int token(const Arguments & a, int row) { return row < a.tokens ? row : -1; }
+    static const _Float16 * rows(const Arguments & a) { return a.rows; }
+    static const int * layout_rows(const Arguments & a) { return a.layout_rows; }
+    static int tokens(const Arguments & a) { return a.tokens; }
+    static const float * inverse_scale(const Arguments & a) { return a.inverse_scale; }
 };
 
-template <int kK>
+template <class L, class A>
+concept ScaledRowsLayout = requires(const A & a) {
+    { L::rows(a) } -> std::convertible_to<const _Float16 *>;
+    { L::layout_rows(a) } -> std::convertible_to<const int *>;
+    { L::tokens(a) } -> std::convertible_to<int>;
+    { L::inverse_scale(a) } -> std::convertible_to<const float *>;
+    { L::row_scales(a) } -> std::convertible_to<float *>;
+};
+
+template <class A, ScaledRowsLayout<A> L>
+    requires gemm_w8a8::DeepLayout<L, A>
 struct ScaledTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const ProjectionArguments & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::Out<ProjectionTiles<kK>> tiles, schedule::Local<QuadScratch> scratch) {
-        Vector<_Float16> scale[kK / 64];
-        for (int v = 0; v < kK / 64; v++) {
-            scale[v] = to_float16(vector::load(a.inverse_scale + 64 * v), vector::load(a.inverse_scale + 64 * v + 32));
+    static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::Out<typename L::Tiles> tiles, schedule::Local<QuadScratch> scratch) {
+        Vector<_Float16> scale[L::kK / 64];
+        for (int v = 0; v < L::kK / 64; v++) {
+            scale[v] =
+                to_float16(vector::load(L::inverse_scale(a) + 64 * v), vector::load(L::inverse_scale(a) + 64 * v + 32));
         }
         const int unit_index = unit.index;
         const int first_quad = 16 * part.index / kParts;
@@ -566,25 +665,25 @@ struct ScaledTiles {
         for (int quad = first_quad; quad < end_quad; quad++) {
             const int first = 64 * unit_index + 4 * quad;
             const int next = gemm_w8a8::next_quad_row(unit_index, quad, first_quad, end_quad);
-            if (next < a.tokens) {
-                const int row = a.layout_rows != nullptr ? a.layout_rows[next] : next;
-                vector::prefetch_to_l2(a.rows + static_cast<size_t>(row) * kK, kK * 2, kK * 2, 4);
+            if (next < L::tokens(a)) {
+                const int row = L::layout_rows(a) != nullptr ? L::layout_rows(a)[next] : next;
+                vector::prefetch_to_l2(L::rows(a) + static_cast<size_t>(row) * L::kK, L::kK * 2, L::kK * 2, 4);
             }
             const Vector<_Float16> * quad_rows[4];
             int rows = 0;
             for (int r = 0; r < 4; r++) {
-                Vector<_Float16> * out = scratch.data + r * (kK / 64);
+                Vector<_Float16> * out = scratch.data + r * (L::kK / 64);
                 quad_rows[r] = out;
-                if (first + r >= a.tokens) continue;
-                const int row = a.layout_rows != nullptr ? a.layout_rows[first + r] : first + r;
-                const Vector<_Float16> * in = vector::vectors(a.rows + static_cast<size_t>(row) * kK);
-                for (int v = 0; v < kK / 64; v++) out[v] = in[v] * scale[v];
+                if (first + r >= L::tokens(a)) continue;
+                const int row = L::layout_rows(a) != nullptr ? L::layout_rows(a)[first + r] : first + r;
+                const Vector<_Float16> * in = vector::vectors(L::rows(a) + static_cast<size_t>(row) * L::kK);
+                for (int v = 0; v < L::kK / 64; v++) out[v] = in[v] * scale[v];
                 rows = r + 1;
             }
             float quad_scales[4];
-            int8::quantize_quad<kK>(quad_rows, rows, tiles.data + quad, quad_scales);
+            int8::quantize_quad<L::kK>(quad_rows, rows, tiles.data + quad, quad_scales);
             for (int r = 0; r < 4; r++) {
-                if (first + r < a.tokens) a.row_scales[first + r] = quad_scales[r];
+                if (first + r < L::tokens(a)) L::row_scales(a)[first + r] = quad_scales[r];
             }
         }
     }
@@ -594,7 +693,8 @@ template <int kK, int kColumns, bool kAccumulate>
 using ProjectionSchedule = schedule::Pipeline<
     ProjectionArguments,
     schedule::Chain<
-        schedule::Stage<ScaledTiles<kK>, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<3>>,
+        schedule::Stage<ScaledTiles<ProjectionArguments, ProjectionLayout<kK, kColumns>>, schedule::OnWorkers<0>,
+                        schedule::Split<4>, schedule::Ring<3>>,
         schedule::Stage<gemm_w8a8::DeepMultiply<ProjectionArguments, ProjectionLayout<kK, kColumns>>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<gemm_w8a8::DeepWriteRows<ProjectionArguments, ProjectionLayout<kK, kColumns>, kAccumulate>,
@@ -633,33 +733,48 @@ struct Fc1Layout {
     static const float * x(const Arguments & a) { return a.x; }
     static float * row_scales(const Arguments & a) { return a.row_scales; }
     static int token(const Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
+    static int tokens(const Arguments & a) { return a.tokens; }
+    static const float * column_scales(const Arguments & a) { return a.column_scales; }
+    static const float * bias(const Arguments & a) { return a.bias; }
+    static uint8_t * hidden_tiles(const Arguments & a) { return a.hidden_tiles; }
+    static float * hidden_scales(const Arguments & a) { return a.hidden_scales; }
 };
 
-template <class L, int kM>
+template <class L, class A>
+concept MlpHiddenLayout = requires(const A & a) {
+    { L::row_scales(a) } -> std::convertible_to<const float *>;
+    { L::column_scales(a) } -> std::convertible_to<const float *>;
+    { L::bias(a) } -> std::convertible_to<const float *>;
+    { L::tokens(a) } -> std::convertible_to<int>;
+    { L::hidden_tiles(a) } -> std::convertible_to<uint8_t *>;
+    { L::hidden_scales(a) } -> std::convertible_to<float *>;
+};
+
+template <class A, MlpHiddenLayout<A> L>
+    requires gemm_w8a8::DeepLayout<L, A>
 struct Fc1Hidden {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static constexpr int kBlocks = kM / 32;
+    static constexpr int kBlocks = L::kN / 32;
     static constexpr int kStep = 4;
     static constexpr int kFullSteps = kBlocks / kStep * kStep;
     static constexpr int kFullEights = kBlocks / 8 * 8;
 
     template <int kParts>
-    static void run(const Fc1Arguments & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<typename L::Sums> in, schedule::Held<activations::GeluTable> gelu_table,
-                    schedule::Held<Smoothing<kM>> fc2_smoothing) {
+    static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part, schedule::In<typename L::Sums> in,
+                    schedule::Held<activations::GeluTable> gelu_table, schedule::Held<Smoothing<L::kN>> fc2_smoothing) {
         static_assert(16 % kParts == 0);
         constexpr int kQuads = 16 / kParts;
         const int unit_index = unit.index;
         const int first_quad = kQuads * part.index;
         auto * sums = const_cast<Vector<uint8_t> *>(in.data);
         const _Float16 * table = gelu_table.data;
-        const float * column_scales = a.column_scales;
-        const float * biases = a.bias;
+        const float * column_scales = L::column_scales(a);
+        const float * biases = L::bias(a);
         const Vector<_Float16> * smoothing = fc2_smoothing.data;
 
         for (int quad = first_quad; quad < first_quad + kQuads; quad++) {
             alignas(128) float row_scales[4];
-            for (int r = 0; r < 4; r++) row_scales[r] = a.row_scales[64 * unit_index + 4 * quad + r];
+            for (int r = 0; r < 4; r++) row_scales[r] = L::row_scales(a)[64 * unit_index + 4 * quad + r];
             for (int first = 0; first < kFullSteps; first += kStep) {
                 int8::gelu_lines<kStep>(sums + static_cast<size_t>(first) * int8::kSumVectors, quad, row_scales,
                                         column_scales + 32 * first, biases + 32 * first, table);
@@ -695,8 +810,8 @@ struct Fc1Hidden {
             for (int r = 0; r < 4; r++) {
                 const int row = 64 * unit_index + 4 * quad + r;
                 const vector::Int8Scale scale =
-                    row < a.tokens ? vector::kInt8Scales[bits[r]] : vector::Int8Scale{0.0f, 0, 0};
-                a.hidden_scales[row] = scale.scale;
+                    row < L::tokens(a) ? vector::kInt8Scales[bits[r]] : vector::Int8Scale{0.0f, 0, 0};
+                L::hidden_scales(a)[row] = scale.scale;
                 inverse_bits[r] = scale.inverse_bits;
             }
             for (int pair = 0; pair < 2; pair++) {
@@ -705,8 +820,9 @@ struct Fc1Hidden {
             }
         }
 
-        write_lines<kQuads>(sums, inverse, first_quad,
-                            vector::vectors(a.hidden_tiles + static_cast<size_t>(unit_index) * kBlocks * int8::kBytes));
+        write_lines<kQuads>(
+            sums, inverse, first_quad,
+            vector::vectors(L::hidden_tiles(a) + static_cast<size_t>(unit_index) * kBlocks * int8::kBytes));
     }
 
     template <int kQuads>
@@ -728,12 +844,12 @@ struct Fc1Hidden {
 
 template <int kH, int kM>
 using Fc1Schedule = schedule::Pipeline<
-    Fc1Arguments,
-    schedule::Chain<schedule::Stage<NormTiles<Fc1Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Split<4>,
-                                    schedule::Ring<(kM > 4096 ? 3 : 6)>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<Fc1Arguments, Fc1Layout<kH, kM>>, schedule::OnDriver<0>,
-                                    schedule::Ring<(kM > 4096 ? 2 : 3)>>,
-                    schedule::Stage<Fc1Hidden<Fc1Layout<kH, kM>, kM>, schedule::OnWorkers<1>, schedule::Split<4>>>>;
+    Fc1Arguments, schedule::Chain<schedule::Stage<NormTiles<Fc1Arguments, Fc1Layout<kH, kM>>, schedule::OnWorkers<0>,
+                                                  schedule::Split<4>, schedule::Ring<(kM > 4096 ? 3 : 6)>>,
+                                  schedule::Stage<gemm_w8a8::DeepMultiply<Fc1Arguments, Fc1Layout<kH, kM>>,
+                                                  schedule::OnDriver<0>, schedule::Ring<(kM > 4096 ? 2 : 3)>>,
+                                  schedule::Stage<Fc1Hidden<Fc1Arguments, Fc1Layout<kH, kM>>, schedule::OnWorkers<1>,
+                                                  schedule::Split<4>>>>;
 
 struct Fc2Arguments {
     const uint8_t * hidden_tiles;
@@ -760,27 +876,35 @@ struct Fc2Layout {
     static float * out(const Arguments & a) { return a.x; }
     static int out_stride(const Arguments &) { return kH; }
     static int token(const Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
+    static const uint8_t * hidden_tiles(const Arguments & a) { return a.hidden_tiles; }
 };
 
-template <class L>
+template <class L, class A>
+concept HiddenTilesLayout = requires(const A & a) {
+    { L::hidden_tiles(a) } -> std::convertible_to<const uint8_t *>;
+};
+
+template <class A, HiddenTilesLayout<A> L>
+    requires gemm_w8a8::DeepLayout<L, A>
 struct LoadHiddenTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const Fc2Arguments & a, schedule::Unit unit, schedule::Out<typename L::Tiles> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Tiles> tiles) {
         const auto * source =
-            vector::vectors(a.hidden_tiles + static_cast<size_t>(unit.index) * L::Tiles::kCount * 128);
+            vector::vectors(L::hidden_tiles(a) + static_cast<size_t>(unit.index) * L::Tiles::kCount * 128);
         for (size_t v = 0; v < L::Tiles::kCount; v++) tiles.data[v] = source[v];
     }
 };
 
 template <int kH, int kM>
-using Fc2Schedule = schedule::Pipeline<
-    Fc2Arguments,
-    schedule::Chain<schedule::Stage<LoadHiddenTiles<Fc2Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<Fc2Arguments, Fc2Layout<kH, kM>>, schedule::OnDriver<0>,
-                                    schedule::Ring<3>>,
-                    schedule::Stage<gemm_w8a8::DeepWriteRows<Fc2Arguments, Fc2Layout<kH, kM>, true>,
-                                    schedule::OnWorkers<1>, schedule::Split<4>>>>;
+using Fc2Schedule =
+    schedule::Pipeline<Fc2Arguments,
+                       schedule::Chain<schedule::Stage<LoadHiddenTiles<Fc2Arguments, Fc2Layout<kH, kM>>,
+                                                       schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                       schedule::Stage<gemm_w8a8::DeepMultiply<Fc2Arguments, Fc2Layout<kH, kM>>,
+                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
+                                       schedule::Stage<gemm_w8a8::DeepWriteRows<Fc2Arguments, Fc2Layout<kH, kM>, true>,
+                                                       schedule::OnWorkers<1>, schedule::Split<4>>>>;
 
 struct NormArguments {
     const float * x;
@@ -807,21 +931,28 @@ struct NormLayout {
         if (a.rows != nullptr) return a.rows[row];
         return row < a.tokens ? row : -1;
     }
+    static uint8_t * tiles(const Arguments & a) { return a.tiles; }
 };
 
+template <class L, class A>
+concept NormOutputLayout = RowNormLayout<L, A> && requires(const A & a) {
+    { L::tiles(a) } -> std::convertible_to<uint8_t *>;
+};
+
+template <class A, NormOutputLayout<A> L>
 struct NormToMemory {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const NormArguments & a, schedule::Unit unit, schedule::Local<QuadScratch> scratch) {
+    static void run(const A & a, schedule::Unit unit, schedule::Local<QuadScratch> scratch) {
         const int unit_index = unit.index;
-        norm_tiles<NormLayout>(
-            a, unit_index, 0, 16,
-            vector::vectors(a.tiles + static_cast<size_t>(unit_index) * (kHidden / 32) * int8::kBytes), scratch.data);
+        norm_tiles<L>(a, unit_index, 0, 16,
+                      vector::vectors(L::tiles(a) + static_cast<size_t>(unit_index) * (kHidden / 32) * int8::kBytes),
+                      scratch.data);
     }
 };
 
-using NormSchedule =
-    schedule::Pipeline<NormArguments, schedule::Chain<schedule::Stage<NormToMemory, schedule::OnWorkers<0>>>>;
+using NormSchedule = schedule::Pipeline<
+    NormArguments, schedule::Chain<schedule::Stage<NormToMemory<NormArguments, NormLayout>, schedule::OnWorkers<0>>>>;
 
 struct EmbeddingArguments {
     const _Float16 * patches;
@@ -833,31 +964,47 @@ struct EmbeddingArguments {
     float * x;
 };
 
-template <int kInputs>
+template <int kInputsValue>
 struct EmbeddingLayout {
+    using Arguments = EmbeddingArguments;
+    static constexpr int kInputs = kInputsValue;
     static constexpr int kTiles = kInputs / 32;
     struct Input : fp16::Buffer<kTiles> {};
     struct Stream : gemm_fp16::Weights<kTiles, kHidden / 32> {
         static const uint8_t * source(const EmbeddingArguments & a) { return a.stream; }
     };
+    static const _Float16 * patches(const Arguments & a) { return a.patches; }
+    static int patches_per_frame(const Arguments & a) { return a.patches_per_frame; }
+    static int count(const Arguments & a) { return a.count; }
+    static int tokens_per_frame(const Arguments & a) { return a.tokens_per_frame; }
+    static int special_tokens(const Arguments & a) { return a.special_tokens; }
+    static float * x(const Arguments & a) { return a.x; }
 };
 
 struct EmbeddingOutput : fp16::Buffer<kHidden / 32> {};
 
-template <int kInputs>
+template <class L, class A>
+concept PatchLayout = requires(const A & a) {
+    typename L::Input;
+    { L::kInputs } -> std::convertible_to<int>;
+    { L::patches(a) } -> std::convertible_to<const _Float16 *>;
+    { L::count(a) } -> std::convertible_to<int>;
+};
+
+template <class A, PatchLayout<A> L>
 struct GatherPatches {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EmbeddingArguments & a, schedule::Unit unit,
-                    schedule::Out<typename EmbeddingLayout<kInputs>::Input> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Input> tiles) {
         const int first = 32 * unit.index;
         for (int line = 0; line < 16; line++) {
             const int even = first + 2 * line;
             const Vector<_Float16> * a_row =
-                even < a.count ? vector::vectors(a.patches + static_cast<size_t>(even) * kInputs) : nullptr;
+                even < L::count(a) ? vector::vectors(L::patches(a) + static_cast<size_t>(even) * L::kInputs) : nullptr;
             const Vector<_Float16> * b_row =
-                even + 1 < a.count ? vector::vectors(a.patches + static_cast<size_t>(even + 1) * kInputs) : nullptr;
-            for (int v = 0; v < kInputs / 64; v++) {
+                even + 1 < L::count(a) ? vector::vectors(L::patches(a) + static_cast<size_t>(even + 1) * L::kInputs)
+                                       : nullptr;
+            for (int v = 0; v < L::kInputs / 64; v++) {
                 const VectorPair<_Float16> lines =
                     fp16::lines_of_rows(a_row != nullptr ? a_row[v] : Vector<_Float16>::zero(),
                                         b_row != nullptr ? b_row[v] : Vector<_Float16>::zero());
@@ -868,18 +1015,28 @@ struct GatherPatches {
     }
 };
 
+template <class L, class A>
+concept PatchRowsLayout = requires(const A & a) {
+    { L::count(a) } -> std::convertible_to<int>;
+    { L::patches_per_frame(a) } -> std::convertible_to<int>;
+    { L::tokens_per_frame(a) } -> std::convertible_to<int>;
+    { L::special_tokens(a) } -> std::convertible_to<int>;
+    { L::x(a) } -> std::convertible_to<float *>;
+};
+
+template <class A, PatchRowsLayout<A> L>
 struct WritePatchRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const EmbeddingArguments & a, schedule::Unit unit, schedule::In<EmbeddingOutput> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<EmbeddingOutput> tiles) {
         const int first = 32 * unit.index;
         for (int line = 0; line < 16; line++) {
             for (int p = 0; p < 2; p++) {
                 const int patch = first + 2 * line + p;
-                if (patch >= a.count) continue;
-                const int token =
-                    patch / a.patches_per_frame * a.tokens_per_frame + a.special_tokens + patch % a.patches_per_frame;
-                Vector<float> * out = vector::vectors(a.x + static_cast<size_t>(token) * kHidden);
+                if (patch >= L::count(a)) continue;
+                const int token = patch / L::patches_per_frame(a) * L::tokens_per_frame(a) + L::special_tokens(a) +
+                                  patch % L::patches_per_frame(a);
+                Vector<float> * out = vector::vectors(L::x(a) + static_cast<size_t>(token) * kHidden);
                 for (int t = 0; t < kHidden / 64; t++) {
                     const VectorPair<_Float16> rows =
                         fp16::rows_of_lines(tiles.data[(2 * t) * 16 + line], tiles.data[(2 * t + 1) * 16 + line]);
@@ -895,11 +1052,13 @@ struct WritePatchRows {
 template <int kInputs>
 using EmbeddingSchedule = schedule::Pipeline<
     EmbeddingArguments,
-    schedule::Chain<schedule::Stage<GatherPatches<kInputs>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Multiply<typename EmbeddingLayout<kInputs>::Input,
-                                                        typename EmbeddingLayout<kInputs>::Stream, EmbeddingOutput>,
-                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<WritePatchRows, schedule::OnWorkers<1>>>>;
+    schedule::Chain<
+        schedule::Stage<GatherPatches<EmbeddingArguments, EmbeddingLayout<kInputs>>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<gemm_fp16::Multiply<typename EmbeddingLayout<kInputs>::Input,
+                                            typename EmbeddingLayout<kInputs>::Stream, EmbeddingOutput>,
+                        schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<WritePatchRows<EmbeddingArguments, EmbeddingLayout<kInputs>>, schedule::OnWorkers<1>>>>;
 
 struct PatchNormJob {
     Workspace * workspace;

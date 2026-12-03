@@ -1,3 +1,4 @@
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -203,37 +204,59 @@ struct MatchLayout {
         return static_cast<size_t>(kPassBlocks) * kMatchTiles * fp16::kVectors;
     }
     static int value_stride(const Arguments &) { return kPassBlocks; }
-};
-
-float * block_statistics(const MatchAttentionArguments & a, int block) {
-    return a.state + static_cast<size_t>(a.query_blocks) * 32 * rv::kMatchWidth +
-           static_cast<size_t>(block) * kStatisticValues;
-}
-
-struct MatchQueries {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const MatchAttentionArguments & a, schedule::Unit unit, schedule::Out<MatchLayout::Queries> out) {
-        const auto * tiles =
-            vector::vectors(a.queries + static_cast<size_t>(unit.index) * kMatchTiles * fp16::kHalfwords);
-        for (int v = 0; v < kMatchTiles * fp16::kVectors; v++) out.data[v] = tiles[v];
-        fp16::write_output_block(out.data + kMatchTiles * fp16::kVectors, Vector<float>::splat(a.score_scale));
+    static const _Float16 * queries(const Arguments & a) { return a.queries; }
+    static float * state(const Arguments & a) { return a.state; }
+    static float * outputs(const Arguments & a) { return a.outputs; }
+    static float score_scale(const Arguments & a) { return a.score_scale; }
+    static int query_count(const Arguments & a) { return a.query_count; }
+    static int pass(const Arguments & a) { return a.pass; }
+    static int passes(const Arguments & a) { return a.passes; }
+    static float * block_statistics(const Arguments & a, int block) {
+        return a.state + static_cast<size_t>(a.query_blocks) * 32 * rv::kMatchWidth +
+               static_cast<size_t>(block) * kStatisticValues;
     }
 };
 
+template <class L, class A>
+concept QueryLayout = requires(const A & a) {
+    { L::queries(a) } -> std::convertible_to<const _Float16 *>;
+    { L::score_scale(a) } -> std::convertible_to<float>;
+};
+
+template <class A, QueryLayout<A> L>
+    requires attention::Shaped<L>
+struct MatchQueries {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Queries> out) {
+        const auto * tiles =
+            vector::vectors(L::queries(a) + static_cast<size_t>(unit.index) * kMatchTiles * fp16::kHalfwords);
+        for (int v = 0; v < kMatchTiles * fp16::kVectors; v++) out.data[v] = tiles[v];
+        fp16::write_output_block(out.data + kMatchTiles * fp16::kVectors, Vector<float>::splat(L::score_scale(a)));
+    }
+};
+
+template <class L, class A>
+concept PassLayout = requires(const A & a, int block) {
+    { L::passes(a) } -> std::convertible_to<int>;
+    { L::block_statistics(a, block) } -> std::convertible_to<float *>;
+};
+
+template <class A, PassLayout<A> L>
+    requires attention::RangeLayout<L, A>
 struct MatchSoftmax {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const MatchAttentionArguments & a, schedule::Unit unit, schedule::In<MatchLayout::Scores> in,
-                    schedule::Out<MatchLayout::Probabilities> out) {
-        const attention::KeyRange range = MatchLayout::keys(a, unit.index);
-        if (a.passes == 1) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Scores> in,
+                    schedule::Out<typename L::Probabilities> out) {
+        const attention::KeyRange range = L::keys(a, unit.index);
+        if (L::passes(a) == 1) {
             tile::attention::softmax(in.data, range.keys, out.data);
             return;
         }
         Vector<float> statistics[2];
         tile::attention::softmax(in.data, range.keys, out.data, statistics);
-        float * s = block_statistics(a, unit.index);
+        float * s = L::block_statistics(a, unit.index);
         vector::store(s, statistics[0]);
         vector::store(s + 32, statistics[1]);
     }
@@ -241,17 +264,27 @@ struct MatchSoftmax {
 
 struct RowScratch : schedule::Scratch<Vector<_Float16>, 32> {};
 
+template <class L, class A>
+concept RowsLayout = PassLayout<L, A> && requires(const A & a) {
+    { L::query_count(a) } -> std::convertible_to<int>;
+    { L::pass(a) } -> std::convertible_to<int>;
+    { L::state(a) } -> std::convertible_to<float *>;
+    { L::outputs(a) } -> std::convertible_to<float *>;
+};
+
+template <class A, RowsLayout<A> L>
+    requires attention::Shaped<L>
 struct MatchRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const MatchAttentionArguments & a, schedule::Unit unit, schedule::In<MatchLayout::Outputs> in,
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Outputs> in,
                     schedule::Local<RowScratch> scratch) {
         const int block = unit.index;
-        const int valid = a.query_count - 32 * block < 32 ? a.query_count - 32 * block : 32;
-        const bool first_pass = a.pass == 0;
-        const bool last_pass = a.pass + 1 == a.passes;
+        const int valid = L::query_count(a) - 32 * block < 32 ? L::query_count(a) - 32 * block : 32;
+        const bool first_pass = L::pass(a) == 0;
+        const bool last_pass = L::pass(a) + 1 == L::passes(a);
         alignas(128) float weights[2][32];
-        if (a.passes > 1) tile::attention::merge_weights(first_pass, block_statistics(a, block), weights);
+        if (L::passes(a) > 1) tile::attention::merge_weights(first_pass, L::block_statistics(a, block), weights);
         auto * rows = reinterpret_cast<_Float16 *>(scratch.data);
         for (int chunk = 0; chunk < rv::kMatchWidth / 64; chunk++) {
             fp16::untranspose_row_block(in.data + 2 * chunk * fp16::kVectors,
@@ -259,17 +292,17 @@ struct MatchRows {
             for (int r = 0; r < valid; r++) {
                 const Vector<_Float16> row = vector::vectors(rows + 64 * r)[0];
                 const size_t at = static_cast<size_t>(32 * block + r) * rv::kMatchWidth + 64 * chunk;
-                if (a.passes == 1) {
+                if (L::passes(a) == 1) {
                     const VectorPair<float> values = to_float32(row);
-                    auto * out = vector::vectors(a.outputs + at);
+                    auto * out = vector::vectors(L::outputs(a) + at);
                     out[0] = values.low();
                     out[1] = values.high();
                     continue;
                 }
                 const VectorPair<float> merged =
-                    tile::attention::merge_row(row, weights, r, first_pass, vector::vectors(a.state + at));
+                    tile::attention::merge_row(row, weights, r, first_pass, vector::vectors(L::state(a) + at));
                 if (last_pass) {
-                    auto * out = vector::vectors(a.outputs + at);
+                    auto * out = vector::vectors(L::outputs(a) + at);
                     out[0] = merged.low();
                     out[1] = merged.high();
                 }
@@ -278,15 +311,16 @@ struct MatchRows {
     }
 };
 
-using MatchSchedule =
-    schedule::Pipeline<MatchAttentionArguments,
-                       schedule::Chain<schedule::Stage<MatchQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<attention::StreamedScores<MatchAttentionArguments, MatchLayout>,
-                                                       schedule::OnDriver<0>, schedule::Ring<4>>,
-                                       schedule::Stage<MatchSoftmax, schedule::OnWorkers<1>, schedule::Ring<4>>,
-                                       schedule::Stage<attention::StreamedValues<MatchAttentionArguments, MatchLayout>,
-                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
-                                       schedule::Stage<MatchRows, schedule::OnWorkers<2>>>>;
+using MatchSchedule = schedule::Pipeline<
+    MatchAttentionArguments,
+    schedule::Chain<
+        schedule::Stage<MatchQueries<MatchAttentionArguments, MatchLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::StreamedScores<MatchAttentionArguments, MatchLayout>, schedule::OnDriver<0>,
+                        schedule::Ring<4>>,
+        schedule::Stage<MatchSoftmax<MatchAttentionArguments, MatchLayout>, schedule::OnWorkers<1>, schedule::Ring<4>>,
+        schedule::Stage<attention::StreamedValues<MatchAttentionArguments, MatchLayout>, schedule::OnDriver<1>,
+                        schedule::Ring<3>>,
+        schedule::Stage<MatchRows<MatchAttentionArguments, MatchLayout>, schedule::OnWorkers<2>>>>;
 
 runtime::Status match_embedding(runtime::Session & session, State * state, int patches, const float * fourier,
                                 float temperature) {

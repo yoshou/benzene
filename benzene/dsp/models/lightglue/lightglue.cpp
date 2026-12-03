@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -151,6 +152,18 @@ struct BlockPipelineArguments {
     int first_image_tokens;
     int second_image_first_row;
     int second_image_tokens;
+};
+
+struct BlockPipelineLayout {
+    using Arguments = BlockPipelineArguments;
+    static _Float16 * attention_output(const Arguments & a) { return a.attention_output; }
+    static _Float16 * token_rows(const Arguments & a) { return a.token_rows; }
+    static const float * layer_norm(const Arguments & a) { return a.layer_norm; }
+    static int projection_blocks(const Arguments & a) { return a.projection_blocks; }
+    static _Float16 * projection_rows(const Arguments & a, int group) { return a.projection_rows[group]; }
+    static int first_image_tokens(const Arguments & a) { return a.first_image_tokens; }
+    static int second_image_first_row(const Arguments & a) { return a.second_image_first_row; }
+    static int second_image_tokens(const Arguments & a) { return a.second_image_tokens; }
 };
 
 template <class Shape>
@@ -788,17 +801,27 @@ inline void multiply_tile(const Vector<_Float16> * activations, const uint8_t * 
     tile::store_fp16(output);
 }
 
-template <class Shape>
+template <class L, class A>
+concept TokenRowsLayout = requires(const A & a) {
+    { L::token_rows(a) } -> std::convertible_to<_Float16 *>;
+};
+
+template <class L, class A>
+concept AttentionOutputLayout = TokenRowsLayout<L, A> && requires(const A & a) {
+    { L::attention_output(a) } -> std::convertible_to<_Float16 *>;
+};
+
+template <class A, AttentionOutputLayout<A> L, class Shape>
 struct GatherTile {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit,
-                    schedule::Out<AttentionTiles<Shape>> attention, schedule::Out<FfnInputTiles<Shape>> ffn_inputs) {
+    static void run(const A & arguments, schedule::Unit unit, schedule::Out<AttentionTiles<Shape>> attention,
+                    schedule::Out<FfnInputTiles<Shape>> ffn_inputs) {
         constexpr int kOutputVectors = Shape::kAttentionRowStride / 64;
         constexpr int kTokenVectors = Shape::kTokenRowStride / 64;
         static_assert(kOutputVectors == kTokenVectors, "one loop over both row kinds");
-        const auto * o = row_block_start(arguments.attention_output, Shape::kAttentionRowStride, unit.index);
-        const auto * x = row_block_start(arguments.token_rows, Shape::kTokenRowStride, unit.index);
+        const auto * o = row_block_start(L::attention_output(arguments), Shape::kAttentionRowStride, unit.index);
+        const auto * x = row_block_start(L::token_rows(arguments), Shape::kTokenRowStride, unit.index);
 
         for (int i = 0; i < 16; i++) {
             for (int c = 0; c < kOutputVectors; c++) {
@@ -841,12 +864,24 @@ using Ffn2Tile = MatmulTile<FfnHiddenTiles<Shape>, Ffn2Weights<Shape>, Ffn2Outpu
 template <class Shape>
 using ProjectionTile = MatmulTile<ProjectionInputTiles<Shape>, ProjectionWeights<Shape>, ProjectionOutputTiles<Shape>>;
 
-template <class Shape>
+template <class L, class A>
+concept ImageTokensLayout = requires(const A & a) {
+    { L::first_image_tokens(a) } -> std::convertible_to<int>;
+    { L::second_image_first_row(a) } -> std::convertible_to<int>;
+    { L::second_image_tokens(a) } -> std::convertible_to<int>;
+};
+
+template <class L, class A>
+concept LayerNormLayout = ImageTokensLayout<L, A> && requires(const A & a) {
+    { L::layer_norm(a) } -> std::convertible_to<const float *>;
+};
+
+template <class A, LayerNormLayout<A> L, class Shape>
 struct LayerNormGeluTile {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const A & arguments, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<Ffn1OutputTiles<Shape>> outputs, schedule::Out<FfnHiddenTiles<Shape>> hidden,
                     schedule::Local<LayerNormRows<Shape, 16 / kParts>> rows,
                     schedule::Local<LayerNormStatistics<16 / kParts>> statistics) {
@@ -857,8 +892,8 @@ struct LayerNormGeluTile {
         int valid_lines = 0;
         while (valid_lines < kLines) {
             const int row = 32 * unit.index + 2 * kLines * part.index + 2 * valid_lines;
-            if ((row >= arguments.first_image_tokens && row < arguments.second_image_first_row) ||
-                row >= arguments.second_image_first_row + arguments.second_image_tokens) {
+            if ((row >= L::first_image_tokens(arguments) && row < L::second_image_first_row(arguments)) ||
+                row >= L::second_image_first_row(arguments) + L::second_image_tokens(arguments)) {
                 break;
             }
             valid_lines++;
@@ -866,19 +901,18 @@ struct LayerNormGeluTile {
 
         layer_norm_gelu_lines<kLines>(PipelineTiles<Shape>::kFfnPairs, outputs.data + kLines * part.index,
                                       hidden.data + kLines * part.index, statistics.data, rows.data,
-                                      vector::vectors(arguments.layer_norm), valid_lines);
+                                      vector::vectors(L::layer_norm(arguments)), valid_lines);
     }
 };
 
-template <class Shape>
+template <class A, TokenRowsLayout<A> L, class Shape>
 struct ResidualTile {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit,
-                    schedule::In<Ffn2OutputTiles<Shape>> outputs,
+    static void run(const A & arguments, schedule::Unit unit, schedule::In<Ffn2OutputTiles<Shape>> outputs,
                     schedule::Out<ProjectionInputTiles<Shape>> projection_inputs) {
         constexpr int kTokenVectors = Shape::kTokenRowStride / 64;
-        auto * x = row_block_start(arguments.token_rows, Shape::kTokenRowStride, unit.index);
+        auto * x = row_block_start(L::token_rows(arguments), Shape::kTokenRowStride, unit.index);
 
         for (int p = 0; p < Shape::kTilePairs; p++) {
             for (int i = 0; i < 16; i++) {
@@ -900,18 +934,24 @@ struct ResidualTile {
     }
 };
 
-template <class Shape>
+template <class L, class A>
+concept ProjectionRowsLayout = requires(const A & a, int group) {
+    { L::projection_blocks(a) } -> std::convertible_to<int>;
+    { L::projection_rows(a, group) } -> std::convertible_to<_Float16 *>;
+};
+
+template <class A, ProjectionRowsLayout<A> L, class Shape>
 struct ProjectionRowsTile {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit,
-                    schedule::In<ProjectionOutputTiles<Shape>> outputs) {
+    static void run(const A & arguments, schedule::Unit unit, schedule::In<ProjectionOutputTiles<Shape>> outputs) {
         constexpr int kRowVectors = Shape::kAttentionRowStride / 64;
-        const int groups = arguments.projection_blocks / Shape::kTiles;
+        const int groups = L::projection_blocks(arguments) / Shape::kTiles;
 
         for (int g = 0; g < groups; g++) {
             const Vector<_Float16> * group_outputs = outputs.data + static_cast<size_t>(g) * Shape::kTiles * 16;
-            auto * group_rows = row_block_start(arguments.projection_rows[g], Shape::kAttentionRowStride, unit.index);
+            auto * group_rows =
+                row_block_start(L::projection_rows(arguments, g), Shape::kAttentionRowStride, unit.index);
 
             for (int p = 0; p < Shape::kTiles / 2; p++) {
                 Vector<_Float16> * out = group_rows + p;
@@ -941,14 +981,18 @@ template <class Shape>
 using BlockSchedule = schedule::Pipeline<
     BlockPipelineArguments,
     schedule::Chain<
-        schedule::Stage<GatherTile<Shape>, schedule::OnWorkers<0>, schedule::Ring<4>>,
+        schedule::Stage<GatherTile<BlockPipelineArguments, BlockPipelineLayout, Shape>, schedule::OnWorkers<0>,
+                        schedule::Ring<4>>,
         schedule::Stage<schedule::Fuse<OutProjectionTile<Shape>, Ffn1Tile<Shape>>, schedule::OnDriver<0>,
                         schedule::Ring<8>>,
-        schedule::Stage<LayerNormGeluTile<Shape>, schedule::OnWorkers<1>, schedule::Split<4>, schedule::Ring<4>>,
+        schedule::Stage<LayerNormGeluTile<BlockPipelineArguments, BlockPipelineLayout, Shape>, schedule::OnWorkers<1>,
+                        schedule::Split<4>, schedule::Ring<4>>,
         schedule::Stage<Ffn2Tile<Shape>, schedule::OnDriver<2>, schedule::Ring<4>>,
-        schedule::Stage<ResidualTile<Shape>, schedule::OnWorkers<2>, schedule::Ring<4>>,
+        schedule::Stage<ResidualTile<BlockPipelineArguments, BlockPipelineLayout, Shape>, schedule::OnWorkers<2>,
+                        schedule::Ring<4>>,
         schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver<1>, schedule::Ring<4>, schedule::Optional>,
-        schedule::Stage<ProjectionRowsTile<Shape>, schedule::OnWorkers<3>, schedule::Optional>>>;
+        schedule::Stage<ProjectionRowsTile<BlockPipelineArguments, BlockPipelineLayout, Shape>, schedule::OnWorkers<3>,
+                        schedule::Optional>>>;
 
 template <class Shape>
 runtime::Status run_block_pipeline(runtime::Session & session, const BlockPipelineArguments & arguments) {
@@ -973,6 +1017,17 @@ struct ProjectionArguments {
     const uint8_t * similarity_weights;
 };
 
+struct ProjectionLayout {
+    using Arguments = ProjectionArguments;
+    static const _Float16 * input(const Arguments & a) { return a.input; }
+    static int input_stride(const Arguments & a) { return a.input_stride; }
+    static _Float16 * output(const Arguments & a) { return a.output; }
+    static int output_stride(const Arguments & a) { return a.output_stride; }
+    static float * similarity(const Arguments & a) { return a.similarity; }
+    static int columns(const Arguments & a) { return a.columns; }
+    static const uint8_t * similarity_weights(const Arguments & a) { return a.similarity_weights; }
+};
+
 template <int kColumns>
 struct ProjectionInput : fp16::Buffer<kColumns / 32> {};
 template <int kColumns>
@@ -982,32 +1037,42 @@ struct ProjectionStream : gemm_fp16::Weights<kInput / 32, kOutput / 32> {
     static const uint8_t * source(const ProjectionArguments & a) { return a.weights; }
 };
 
-template <int kColumns>
+template <class L, class A>
+concept InputRowsLayout = requires(const A & a) {
+    { L::input(a) } -> std::convertible_to<const _Float16 *>;
+    { L::input_stride(a) } -> std::convertible_to<int>;
+};
+
+template <class A, InputRowsLayout<A> L, int kColumns>
 struct GatherProjectionRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const ProjectionArguments & a, schedule::Unit unit,
-                    schedule::Out<ProjectionInput<kColumns>> tiles) {
-        const _Float16 * rows = a.input + static_cast<size_t>(32 * unit.index) * a.input_stride;
+    static void run(const A & a, schedule::Unit unit, schedule::Out<ProjectionInput<kColumns>> tiles) {
+        const _Float16 * rows = L::input(a) + static_cast<size_t>(32 * unit.index) * L::input_stride(a);
         for (int line = 0; line < 16; line++) {
-            tile::rows::pair_to_tiles<kColumns>(rows + static_cast<size_t>(2 * line) * a.input_stride,
-                                                rows + static_cast<size_t>(2 * line + 1) * a.input_stride, tiles.data,
-                                                line);
+            tile::rows::pair_to_tiles<kColumns>(rows + static_cast<size_t>(2 * line) * L::input_stride(a),
+                                                rows + static_cast<size_t>(2 * line + 1) * L::input_stride(a),
+                                                tiles.data, line);
         }
     }
 };
 
-template <int kColumns>
+template <class L, class A>
+concept OutputRowsLayout = requires(const A & a) {
+    { L::output(a) } -> std::convertible_to<_Float16 *>;
+    { L::output_stride(a) } -> std::convertible_to<int>;
+};
+
+template <class A, OutputRowsLayout<A> L, int kColumns>
 struct WriteProjectionRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const ProjectionArguments & a, schedule::Unit unit,
-                    schedule::In<ProjectionOutput<kColumns>> tiles) {
-        _Float16 * rows = a.output + static_cast<size_t>(32 * unit.index) * a.output_stride;
+    static void run(const A & a, schedule::Unit unit, schedule::In<ProjectionOutput<kColumns>> tiles) {
+        _Float16 * rows = L::output(a) + static_cast<size_t>(32 * unit.index) * L::output_stride(a);
         for (int line = 0; line < 16; line++) {
             tile::rows::tiles_to_pair<kColumns>(tiles.data, line,
-                                                rows + static_cast<size_t>(2 * line) * a.output_stride,
-                                                rows + static_cast<size_t>(2 * line + 1) * a.output_stride);
+                                                rows + static_cast<size_t>(2 * line) * L::output_stride(a),
+                                                rows + static_cast<size_t>(2 * line + 1) * L::output_stride(a));
         }
     }
 };
@@ -1015,19 +1080,21 @@ struct WriteProjectionRows {
 template <int kInput, int kOutput>
 using ProjectionSchedule = schedule::Pipeline<
     ProjectionArguments,
-    schedule::Chain<schedule::Stage<GatherProjectionRows<kInput>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<MatmulTile<ProjectionInput<kInput>, ProjectionStream<kInput, kOutput>,
-                                               ProjectionOutput<kOutput>>,
-                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<WriteProjectionRows<kOutput>, schedule::OnWorkers<1>>>>;
+    schedule::Chain<
+        schedule::Stage<GatherProjectionRows<ProjectionArguments, ProjectionLayout, kInput>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<
+            MatmulTile<ProjectionInput<kInput>, ProjectionStream<kInput, kOutput>, ProjectionOutput<kOutput>>,
+            schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<WriteProjectionRows<ProjectionArguments, ProjectionLayout, kOutput>, schedule::OnWorkers<1>>>>;
 
-template <class Shape>
+template <class A, TokenRowsLayout<A> L, class Shape>
 struct GatherTokenTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const BlockPipelineArguments & arguments, schedule::Unit unit,
-                    schedule::Out<ProjectionInputTiles<Shape>> tiles) {
-        const _Float16 * rows = arguments.token_rows + static_cast<size_t>(32 * unit.index) * Shape::kTokenRowStride;
+    static void run(const A & arguments, schedule::Unit unit, schedule::Out<ProjectionInputTiles<Shape>> tiles) {
+        const _Float16 * rows =
+            L::token_rows(arguments) + static_cast<size_t>(32 * unit.index) * Shape::kTokenRowStride;
         for (int line = 0; line < 16; line++) {
             tile::rows::pair_to_tiles<Shape::kTokenRowStride>(
                 rows + static_cast<size_t>(2 * line) * Shape::kTokenRowStride,
@@ -1039,40 +1106,59 @@ struct GatherTokenTiles {
 template <class Shape>
 using FirstProjectionSchedule = schedule::Pipeline<
     BlockPipelineArguments,
-    schedule::Chain<schedule::Stage<GatherTokenTiles<Shape>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+    schedule::Chain<schedule::Stage<GatherTokenTiles<BlockPipelineArguments, BlockPipelineLayout, Shape>,
+                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
                     schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<ProjectionRowsTile<Shape>, schedule::OnWorkers<1>>>>;
+                    schedule::Stage<ProjectionRowsTile<BlockPipelineArguments, BlockPipelineLayout, Shape>,
+                                    schedule::OnWorkers<1>>>>;
 
 constexpr int kSimilarityColumnBlocks = kMaximumTokens / 32;
 
 struct SimilarityOutput : fp16::Buffer<kSimilarityColumnBlocks> {};
 
-template <class Shape>
+template <class L, class A>
+concept ColumnsLayout = requires(const A & a) {
+    { L::columns(a) } -> std::convertible_to<int>;
+};
+
+template <class L, class A>
+concept SimilarityWeightsLayout = ColumnsLayout<L, A> && requires(const A & a) {
+    { L::similarity_weights(a) } -> std::convertible_to<const uint8_t *>;
+};
+
+template <class A, SimilarityWeightsLayout<A> L, class Shape>
 struct SimilarityTile {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const ProjectionArguments & a, schedule::In<ProjectionInput<Shape::kTokenRowStride>> inputs,
+    static void run(const A & a, schedule::In<ProjectionInput<Shape::kTokenRowStride>> inputs,
                     schedule::Out<SimilarityOutput> outputs) {
         constexpr int kKTiles = similarity_k_tiles<Shape>();
         tile::clear_fp16_accumulator();
-        for (int cb = 0; cb < a.columns / 32; cb++) {
-            fp16::multiply(inputs.data, a.similarity_weights + static_cast<size_t>(cb) * (kKTiles + 1) * fp16::kBytes,
-                           kKTiles, outputs.data + static_cast<size_t>(cb) * fp16::kVectors);
+        for (int cb = 0; cb < L::columns(a) / 32; cb++) {
+            fp16::multiply(inputs.data,
+                           L::similarity_weights(a) + static_cast<size_t>(cb) * (kKTiles + 1) * fp16::kBytes, kKTiles,
+                           outputs.data + static_cast<size_t>(cb) * fp16::kVectors);
         }
     }
 };
 
+template <class L, class A>
+concept SimilarityLayout = ColumnsLayout<L, A> && requires(const A & a) {
+    { L::similarity(a) } -> std::convertible_to<float *>;
+};
+
+template <class A, SimilarityLayout<A> L>
 struct WriteSimilarity {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const ProjectionArguments & a, schedule::Unit unit, schedule::In<SimilarityOutput> outputs) {
-        for (int cb = 0; cb < a.columns / 32; cb++) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<SimilarityOutput> outputs) {
+        for (int cb = 0; cb < L::columns(a) / 32; cb++) {
             const Vector<_Float16> * tile = outputs.data + static_cast<size_t>(cb) * fp16::kVectors;
             for (int line = 0; line < 16; line++) {
                 const VectorPair<_Float16> rows = deinterleave(tile[line], tile[line]);
                 for (int p = 0; p < 2; p++) {
                     const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
-                    vector::vector_at<float>(a.similarity + row * a.columns + 32 * cb) =
+                    vector::vector_at<float>(L::similarity(a) + row * L::columns(a) + 32 * cb) =
                         to_float32(p != 0 ? rows.high() : rows.low()).low();
                 }
             }
@@ -1081,12 +1167,13 @@ struct WriteSimilarity {
 };
 
 template <class Shape>
-using SimilaritySchedule =
-    schedule::Pipeline<ProjectionArguments,
-                       schedule::Chain<schedule::Stage<GatherProjectionRows<Shape::kTokenRowStride>,
-                                                       schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<SimilarityTile<Shape>, schedule::OnDriver<0>, schedule::Ring<2>>,
-                                       schedule::Stage<WriteSimilarity, schedule::OnWorkers<1>>>>;
+using SimilaritySchedule = schedule::Pipeline<
+    ProjectionArguments,
+    schedule::Chain<schedule::Stage<GatherProjectionRows<ProjectionArguments, ProjectionLayout, Shape::kTokenRowStride>,
+                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<SimilarityTile<ProjectionArguments, ProjectionLayout, Shape>, schedule::OnDriver<0>,
+                                    schedule::Ring<2>>,
+                    schedule::Stage<WriteSimilarity<ProjectionArguments, ProjectionLayout>, schedule::OnWorkers<1>>>>;
 
 struct AttentionArguments {
     const _Float16 * queries;
@@ -1103,6 +1190,23 @@ struct AttentionArguments {
 };
 
 template <class Shape>
+struct HeadGroupLayout {
+    using Arguments = AttentionArguments;
+    static const _Float16 * queries(const Arguments & a) { return a.queries; }
+    static const _Float16 * keys(const Arguments & a) { return a.keys; }
+    static const _Float16 * values(const Arguments & a) { return a.values; }
+    static _Float16 * outputs(const Arguments & a) { return a.outputs; }
+    static int head(const Arguments & a) { return a.head; }
+    static int heads(const Arguments & a) { return a.heads; }
+    static int blocks(const Arguments & a) { return a.blocks; }
+    static size_t head_rows(const Arguments & a, int unit) {
+        const int h = unit / a.blocks;
+        return 32 * static_cast<size_t>(unit - h * a.blocks) * Shape::kAttentionRowStride +
+               static_cast<size_t>(a.head + h) * Shape::kHeadStride;
+    }
+};
+
+template <class Shape>
 void transposed_tiles(const _Float16 * rows, Vector<_Float16> * tiles, size_t stride) {
     constexpr int kDTiles = Shape::kHeadDimensions / 32;
     for (int t = 0; t < kDTiles; t += 2) {
@@ -1114,7 +1218,16 @@ void transposed_tiles(const _Float16 * rows, Vector<_Float16> * tiles, size_t st
 struct PackedKeys : schedule::Region<Vector<_Float16>> {};
 struct PackedValues : schedule::Region<Vector<_Float16>> {};
 
-template <class Shape>
+template <class L, class A>
+concept KeyValueLayout = requires(const A & a) {
+    { L::keys(a) } -> std::convertible_to<const _Float16 *>;
+    { L::values(a) } -> std::convertible_to<const _Float16 *>;
+    { L::head(a) } -> std::convertible_to<int>;
+    { L::heads(a) } -> std::convertible_to<int>;
+    { L::blocks(a) } -> std::convertible_to<int>;
+};
+
+template <class A, KeyValueLayout<A> L, class Shape>
 struct PackKeys {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kDTiles = Shape::kHeadDimensions / 32;
@@ -1137,26 +1250,28 @@ struct PackKeys {
         }
     }
 
-    static void run(const AttentionArguments & a, schedule::Unit unit, schedule::Held<PackedKeys> keys,
+    static void run(const A & a, schedule::Unit unit, schedule::Held<PackedKeys> keys,
                     schedule::Held<PackedValues> values) {
         const size_t first = 32 * static_cast<size_t>(unit.index) * Shape::kAttentionRowStride;
-        const size_t head_tiles = static_cast<size_t>(a.blocks) * kDTiles;
-        for (int h = 0; h < a.heads; h++) {
-            tiles_of(a.keys + first, a.head + h,
+        const size_t head_tiles = static_cast<size_t>(L::blocks(a)) * kDTiles;
+        for (int h = 0; h < L::heads(a); h++) {
+            tiles_of(L::keys(a) + first, L::head(a) + h,
                      keys.data + (h * head_tiles + static_cast<size_t>(unit.index) * kDTiles) * fp16::kVectors);
-            transposed_tiles<Shape>(a.values + first + static_cast<size_t>(a.head + h) * Shape::kHeadStride,
+            transposed_tiles<Shape>(L::values(a) + first + static_cast<size_t>(L::head(a) + h) * Shape::kHeadStride,
                                     values.data + (h * head_tiles + unit.index) * fp16::kVectors,
-                                    static_cast<size_t>(a.blocks) * fp16::kVectors);
+                                    static_cast<size_t>(L::blocks(a)) * fp16::kVectors);
         }
     }
 };
 
 template <class Shape>
 using PackSchedule =
-    schedule::Pipeline<AttentionArguments, schedule::Chain<schedule::Stage<PackKeys<Shape>, schedule::OnWorkers<0>>>>;
+    schedule::Pipeline<AttentionArguments,
+                       schedule::Chain<schedule::Stage<PackKeys<AttentionArguments, HeadGroupLayout<Shape>, Shape>,
+                                                       schedule::OnWorkers<0>>>>;
 
 template <class Shape, int kKeys>
-struct AttentionLayout {
+struct AttentionLayout : HeadGroupLayout<Shape> {
     using Arguments = AttentionArguments;
     static constexpr int kDTiles = Shape::kHeadDimensions / 32;
     struct Queries : fp16::Buffer<kDTiles + 1> {};
@@ -1179,32 +1294,41 @@ struct AttentionLayout {
     static int value_stride(const Arguments & a) { return a.blocks; }
 };
 
-template <class Shape>
-inline size_t head_rows(const AttentionArguments & a, int unit) {
-    const int h = unit / a.blocks;
-    return 32 * static_cast<size_t>(unit - h * a.blocks) * Shape::kAttentionRowStride +
-           static_cast<size_t>(a.head + h) * Shape::kHeadStride;
-}
+template <class L, class A>
+concept HeadRowsLayout = requires(const A & a, int unit) {
+    { L::head_rows(a, unit) } -> std::convertible_to<size_t>;
+};
 
-template <class Shape, class Layout>
+template <class L, class A>
+concept HeadQueryLayout = HeadRowsLayout<L, A> && requires(const A & a) {
+    { L::queries(a) } -> std::convertible_to<const _Float16 *>;
+};
+
+template <class A, HeadQueryLayout<A> L, class Shape>
+    requires primitives::attention::Shaped<L>
 struct HeadQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kDTiles = Shape::kHeadDimensions / 32;
 
-    static void run(const AttentionArguments & a, schedule::Unit unit,
-                    schedule::Out<typename Layout::Queries> queries) {
-        transposed_tiles<Shape>(a.queries + head_rows<Shape>(a, unit.index), queries.data, fp16::kVectors);
+    static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Queries> queries) {
+        transposed_tiles<Shape>(L::queries(a) + L::head_rows(a, unit.index), queries.data, fp16::kVectors);
         tile::attention::write_score_block(queries.data + kDTiles * fp16::kVectors, Shape::kHeadDimensions);
     }
 };
 
-template <class Shape, class Layout>
+template <class L, class A>
+concept HeadOutputLayout = HeadRowsLayout<L, A> && requires(const A & a) {
+    { L::outputs(a) } -> std::convertible_to<_Float16 *>;
+};
+
+template <class A, HeadOutputLayout<A> L, class Shape>
+    requires primitives::attention::Shaped<L>
 struct HeadOutputs {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kDTiles = Shape::kHeadDimensions / 32;
 
-    static void run(const AttentionArguments & a, schedule::Unit unit, schedule::In<typename Layout::Outputs> outputs) {
-        _Float16 * rows = a.outputs + head_rows<Shape>(a, unit.index);
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Outputs> outputs) {
+        _Float16 * rows = L::outputs(a) + L::head_rows(a, unit.index);
         for (int t = 0; t < kDTiles; t += 2) {
             fp16::untranspose_row_block(outputs.data + t * fp16::kVectors,
                                         t + 1 < kDTiles ? outputs.data + (t + 1) * fp16::kVectors : nullptr,
@@ -1217,7 +1341,8 @@ template <class Shape, int kKeys>
 using AttentionSchedule = schedule::Pipeline<
     AttentionArguments,
     schedule::Chain<
-        schedule::Stage<HeadQueries<Shape, AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<HeadQueries<AttentionArguments, AttentionLayout<Shape, kKeys>, Shape>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
         schedule::Stage<primitives::attention::HeldScores<AttentionArguments, AttentionLayout<Shape, kKeys>>,
                         schedule::OnDriver<0>,
                         schedule::Ring<kKeys <= 1024   ? 6
@@ -1230,7 +1355,8 @@ using AttentionSchedule = schedule::Pipeline<
                                                        : 2>>,
         schedule::Stage<primitives::attention::HeldValues<AttentionArguments, AttentionLayout<Shape, kKeys>>,
                         schedule::OnDriver<1>, schedule::Ring<2>>,
-        schedule::Stage<HeadOutputs<Shape, AttentionLayout<Shape, kKeys>>, schedule::OnWorkers<2>>>>;
+        schedule::Stage<HeadOutputs<AttentionArguments, AttentionLayout<Shape, kKeys>, Shape>,
+                        schedule::OnWorkers<2>>>>;
 
 template <class Shape>
 runtime::Status attend(runtime::Session & session, AttentionArguments a) {

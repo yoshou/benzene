@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <concepts>
 #include <cstring>
 
 #include "dsp/kernels/convolution_int8.h"
@@ -99,6 +100,7 @@ struct HeadA : convolution_int8::Shape<128, 9, 1, 512, false, 1> {
     static int width(const Arguments & a) { return a.width; }
     static Vector<uint8_t> padding(const Arguments &, int) { return Vector<uint8_t>::zero(); }
     static const uint8_t * stream(const Arguments & a) { return a.weights; }
+    static uint8_t * descriptors(const Arguments & a) { return a.descriptors; }
 };
 
 struct HeadB : convolution_int8::Shape<256, 1, 1, 96, false, 1> {
@@ -114,20 +116,26 @@ struct HeadB : convolution_int8::Shape<256, 1, 1, 96, false, 1> {
 using HeadTiles = convolution_int8::RasterTiles<HeadA>;
 using DetectorTiles = convolution_int8::RasterTiles<HeadB>;
 
+template <class L, class A>
+concept DescriptorLayout = convolution_int8::Layout<L, A> && requires(const A & a) {
+    { L::descriptors(a) } -> std::convertible_to<uint8_t *>;
+};
+
+template <class A, DescriptorLayout<A> L>
 struct HeadWrite {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    using Codes = convolution_int8::LinearCodes<HeadA>;
+    using Codes = convolution_int8::LinearCodes<L>;
 
-    static void run(const HeadArguments & a, schedule::Unit unit, schedule::In<HeadTiles::Sums> sums,
+    static void run(const A & a, schedule::Unit unit, schedule::In<HeadTiles::Sums> sums,
                     schedule::Out<DetectorTiles::Activations> detector) {
         constexpr int kSlices = 4 * int8::kVectors;
-        Codes::Constants constants[16];
+        typename Codes::Constants constants[16];
         for (int cb = 0; cb < 16; cb++) Codes::prepare(a, cb, constants[cb]);
-        uint8_t * const descriptors[8] = {a.descriptors,       a.descriptors + 32,  a.descriptors + 64,
-                                          a.descriptors + 96,  a.descriptors + 128, a.descriptors + 160,
-                                          a.descriptors + 192, a.descriptors + 224};
+        uint8_t * const descriptors[8] = {L::descriptors(a),       L::descriptors(a) + 32,  L::descriptors(a) + 64,
+                                          L::descriptors(a) + 96,  L::descriptors(a) + 128, L::descriptors(a) + 160,
+                                          L::descriptors(a) + 192, L::descriptors(a) + 224};
         const int first = unit.index * 64;
-        int quads = (a.height * a.width - first + 3) / 4;
+        int quads = (L::height(a) * L::width(a) - first + 3) / 4;
         quads = quads > 16 ? 16 : quads;
         for (int quad = 0; quad < quads; quad++) {
 #pragma clang loop unroll(full)
@@ -157,17 +165,17 @@ struct HeadWrite {
     }
 };
 
-using HeadSchedule =
-    schedule::Pipeline<HeadArguments,
-                       schedule::Chain<schedule::Stage<convolution_int8::Im2col<HeadArguments, HeadA, HeadTiles>,
-                                                       schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<convolution_int8::Multiply<HeadArguments, HeadA, HeadTiles>,
-                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
-                                       schedule::Stage<HeadWrite, schedule::OnWorkers<1>, schedule::Ring<3>>,
-                                       schedule::Stage<convolution_int8::Multiply<HeadArguments, HeadB, DetectorTiles>,
-                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
-                                       schedule::Stage<convolution_int8::WriteRows<HeadArguments, HeadB, DetectorTiles>,
-                                                       schedule::OnWorkers<2>>>>;
+using HeadSchedule = schedule::Pipeline<
+    HeadArguments,
+    schedule::Chain<
+        schedule::Stage<convolution_int8::Im2col<HeadArguments, HeadA, HeadTiles>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<convolution_int8::Multiply<HeadArguments, HeadA, HeadTiles>, schedule::OnDriver<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<HeadWrite<HeadArguments, HeadA>, schedule::OnWorkers<1>, schedule::Ring<3>>,
+        schedule::Stage<convolution_int8::Multiply<HeadArguments, HeadB, DetectorTiles>, schedule::OnDriver<1>,
+                        schedule::Ring<3>>,
+        schedule::Stage<convolution_int8::WriteRows<HeadArguments, HeadB, DetectorTiles>, schedule::OnWorkers<2>>>>;
 
 runtime::Status heads(runtime::Session & session, const HeadArguments & a) {
     return HeadSchedule::run(session, a, HeadTiles::units(a));

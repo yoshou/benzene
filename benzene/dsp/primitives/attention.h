@@ -61,6 +61,12 @@ concept RangeLayout = Shaped<L> && requires(const A & a, int unit) {
 };
 
 template <class L, class A>
+concept TileLayout = RangeLayout<L, A> && requires {
+    typename L::KeyTiles;
+    typename L::ValueTiles;
+};
+
+template <class L, class A>
 concept StreamedLayout = RangeLayout<L, A> && requires(const A & a) {
     typename L::KeyValues;
     { L::value_offset(a) } -> std::convertible_to<size_t>;
@@ -73,7 +79,7 @@ concept SpanLayout = Shaped<L> && requires(const A & a, int unit, const uint8_t 
     { L::statistics(a, unit) } -> std::convertible_to<float *>;
 };
 
-template <class A, RangeLayout<A> L>
+template <class A, TileLayout<A> L>
 struct ResidentScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
@@ -86,7 +92,7 @@ struct ResidentScores {
     }
 };
 
-template <class A, RangeLayout<A> L>
+template <class A, TileLayout<A> L>
 struct HeldScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
@@ -121,7 +127,7 @@ struct Softmax {
     }
 };
 
-template <class A, RangeLayout<A> L>
+template <class A, TileLayout<A> L>
 struct ResidentValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
@@ -136,7 +142,7 @@ struct ResidentValues {
     }
 };
 
-template <class A, RangeLayout<A> L>
+template <class A, TileLayout<A> L>
 struct HeldValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 

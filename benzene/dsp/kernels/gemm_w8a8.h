@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 
 #include "dsp/primitives/gemm_w8a8.h"
@@ -120,8 +121,14 @@ runtime::Status run_chunk(F & frame, const typename L::Arguments & a, int chunk,
     return StreamSchedule<L, Write>::run(frame, arguments, row_blocks * (kStreamBlocks<L> / L::kGroup));
 }
 
+template <class L, class A, class F>
+concept InputLayout = requires(F & frame, const A & a, int first_row_block, int row_blocks) {
+    { L::row_blocks(a) } -> std::convertible_to<int>;
+    { L::load(frame, a, first_row_block, row_blocks) } -> std::convertible_to<runtime::Status>;
+};
+
 template <class L, template <class, class> class Write, class Parent>
-    requires StreamLayout<L, typename L::Arguments>
+    requires StreamLayout<L, typename L::Arguments> && InputLayout<L, typename L::Arguments, StreamFrame<Parent, L>>
 runtime::Status run_streamed(Parent & parent, const typename L::Arguments & a) {
     StreamFrame<Parent, L> frame(parent);
     if (const runtime::Status placed = frame.status(); !placed) return placed;

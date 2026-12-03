@@ -1,5 +1,6 @@
 #include "dsp/models/modules/segment_attention.h"
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -102,15 +103,6 @@ struct UnitOf {
     int index;
 };
 
-inline UnitOf unit_of(const Arguments & a, int unit) {
-    return {a.head + unit / a.head_units, a.pass_unit + unit % a.head_units};
-}
-
-inline float * pass_statistics(const Arguments & a, int block) {
-    return a.w->attention_state.get() + static_cast<size_t>(a.layout_rows) * kHeadDimensions +
-           static_cast<size_t>(block) * 4 * 32;
-}
-
 struct Queries : fp16::Buffer<kHeadTiles + 1> {};
 struct Outputs : fp16::Buffer<kHeadTiles> {};
 
@@ -124,6 +116,21 @@ struct Layout {
     using Outputs = segment_attention::Outputs;
 
     using KeyValues = GroupKeyValues;
+
+    static const vision_transformer::Workspace * w(const Arguments & a) { return a.w; }
+    static const Segments * segments(const Arguments & a) { return a.segments; }
+    static const Units * units(const Arguments & a) { return a.units; }
+    static int layout_rows(const Arguments & a) { return a.layout_rows; }
+    static int pass(const Arguments & a) { return a.pass; }
+
+    static UnitOf unit_of(const Arguments & a, int unit) {
+        return {a.head + unit / a.head_units, a.pass_unit + unit % a.head_units};
+    }
+
+    static float * pass_statistics(const Arguments & a, int block) {
+        return a.w->attention_state.get() + static_cast<size_t>(a.layout_rows) * kHeadDimensions +
+               static_cast<size_t>(block) * 4 * 32;
+    }
 
     static attention::KeySpans spans(const Arguments & a, int unit, const uint8_t * slot) {
         const Segments & s = *a.segments;
@@ -167,69 +174,87 @@ struct Layout {
     }
 };
 
+template <class L, class A>
+concept UnitLayout = requires(const A & a, int unit) {
+    { L::w(a) } -> std::convertible_to<const vision_transformer::Workspace *>;
+    { L::segments(a) } -> std::convertible_to<const Segments *>;
+    { L::units(a) } -> std::convertible_to<const Units *>;
+    { L::layout_rows(a) } -> std::convertible_to<int>;
+    { L::unit_of(a, unit) } -> std::convertible_to<UnitOf>;
+};
+
+template <class A, UnitLayout<A> L>
 struct LoadQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const Arguments & a, schedule::Unit unit, schedule::Out<Queries> out) {
-        const UnitOf u = unit_of(a, unit.index);
-        const size_t head_block = static_cast<size_t>(u.head) * (a.layout_rows / 32) + a.units->blocks[u.index];
-        if (a.segments->gates != nullptr) {
-            vector::prefetch_to_l2(a.segments->gates + head_block * 32 * kHeadDimensions, 32 * kHeadDimensions * 4,
+    static void run(const A & a, schedule::Unit unit, schedule::Out<Queries> out) {
+        const UnitOf u = L::unit_of(a, unit.index);
+        const size_t head_block = static_cast<size_t>(u.head) * (L::layout_rows(a) / 32) + L::units(a)->blocks[u.index];
+        if (L::segments(a)->gates != nullptr) {
+            vector::prefetch_to_l2(L::segments(a)->gates + head_block * 32 * kHeadDimensions, 32 * kHeadDimensions * 4,
                                    32 * kHeadDimensions * 4, 1);
         }
         const Vector<_Float16> * tiles =
-            vector::vectors(a.w->query_tiles.get() + head_block * kHeadTiles * fp16::kHalfwords);
+            vector::vectors(L::w(a)->query_tiles.get() + head_block * kHeadTiles * fp16::kHalfwords);
         for (int v = 0; v < kHeadTiles * 16; v++) out.data[v] = tiles[v];
         tile::attention::write_score_block(out.data + kHeadTiles * 16, kHeadDimensions);
     }
 };
 
+template <class L, class A>
+concept PassLayout = UnitLayout<L, A> && requires(const A & a, int block) {
+    { L::pass(a) } -> std::convertible_to<int>;
+    { L::pass_statistics(a, block) } -> std::convertible_to<float *>;
+};
+
+template <class A, PassLayout<A> L>
 struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const Arguments & a, schedule::Unit unit, schedule::In<Outputs> in) {
-        const Segments & s = *a.segments;
-        const UnitOf u = unit_of(a, unit.index);
-        const int segment = a.units->segments[u.index];
-        const int block = a.units->blocks[u.index];
-        const int passes = a.units->passes[segment];
+    static void run(const A & a, schedule::Unit unit, schedule::In<Outputs> in) {
+        const Segments & s = *L::segments(a);
+        const UnitOf u = L::unit_of(a, unit.index);
+        const int segment = L::units(a)->segments[u.index];
+        const int block = L::units(a)->blocks[u.index];
+        const int passes = L::units(a)->passes[segment];
         const int end = s.first[segment] + s.rows[segment];
         Words rows[32];
         fp16::untranspose_rows(in.data, in.data + 16, rows);
         alignas(128) float weights[2][32];
-        if (passes > 1) tile::attention::merge_weights(a.pass == 0, pass_statistics(a, block), weights);
+        if (passes > 1) tile::attention::merge_weights(L::pass(a) == 0, L::pass_statistics(a, block), weights);
         for (int r = 0; r < 32 && 32 * block + r < end; r++) {
             const int row = 32 * block + r;
             Vector<_Float16> values = vector::reinterpret<_Float16>(rows[r]);
             if (passes > 1) {
                 const VectorPair<float> merged = tile::attention::merge_row(
-                    values, weights, r, a.pass == 0,
-                    vector::vectors(a.w->attention_state.get() + static_cast<size_t>(row) * kHeadDimensions));
-                if (a.pass < passes - 1) continue;
+                    values, weights, r, L::pass(a) == 0,
+                    vector::vectors(L::w(a)->attention_state.get() + static_cast<size_t>(row) * kHeadDimensions));
+                if (L::pass(a) < passes - 1) continue;
                 values = to_float16(merged.low(), merged.high());
             }
             const size_t at = static_cast<size_t>(row) * kHidden + u.head * kHeadDimensions;
             if (s.gates != nullptr) {
-                const float * gates = s.gates + (static_cast<size_t>(u.head) * a.layout_rows + row) * kHeadDimensions;
+                const float * gates =
+                    s.gates + (static_cast<size_t>(u.head) * L::layout_rows(a) + row) * kHeadDimensions;
                 const VectorPair<float> v = to_float32(values);
                 values = to_float16(v.low() * vector::load(gates), v.high() * vector::load(gates + 32));
             }
-            vector::vectors(a.w->attention_output.get() + at)[0] = values;
+            vector::vectors(L::w(a)->attention_output.get() + at)[0] = values;
         }
     }
 };
 
 template <int kPassBlocks, int kScoreRing>
-using Schedule =
-    schedule::Pipeline<Arguments,
-                       schedule::Chain<schedule::Stage<LoadQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<attention::SpanScores<Arguments, Layout<kPassBlocks>>,
-                                                       schedule::OnDriver<0>, schedule::Ring<kScoreRing>>,
-                                       schedule::Stage<attention::SpanSoftmax<Arguments, Layout<kPassBlocks>>,
-                                                       schedule::OnWorkers<1>, schedule::Ring<kScoreRing>>,
-                                       schedule::Stage<attention::SpanValues<Arguments, Layout<kPassBlocks>>,
-                                                       schedule::OnDriver<1>, schedule::Ring<3>>,
-                                       schedule::Stage<WriteRows, schedule::OnWorkers<2>>>>;
+using Schedule = schedule::Pipeline<
+    Arguments, schedule::Chain<schedule::Stage<LoadQueries<Arguments, Layout<kPassBlocks>>, schedule::OnWorkers<0>,
+                                               schedule::Ring<3>>,
+                               schedule::Stage<attention::SpanScores<Arguments, Layout<kPassBlocks>>,
+                                               schedule::OnDriver<0>, schedule::Ring<kScoreRing>>,
+                               schedule::Stage<attention::SpanSoftmax<Arguments, Layout<kPassBlocks>>,
+                                               schedule::OnWorkers<1>, schedule::Ring<kScoreRing>>,
+                               schedule::Stage<attention::SpanValues<Arguments, Layout<kPassBlocks>>,
+                                               schedule::OnDriver<1>, schedule::Ring<3>>,
+                               schedule::Stage<WriteRows<Arguments, Layout<kPassBlocks>>, schedule::OnWorkers<2>>>>;
 
 constexpr size_t schedule_bytes(int pass_blocks, int ring) {
     return (3 * Queries::kCount + static_cast<size_t>(ring) * (2 * pass_blocks + 1) * 16 + 3 * Outputs::kCount) *

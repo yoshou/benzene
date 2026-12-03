@@ -1,4 +1,5 @@
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -201,6 +202,38 @@ struct MlpHiddenTiles : fp16::Buffer<kMlpTiles> {};
 struct MlpActivatedTiles : fp16::Buffer<kMlpTiles> {};
 struct MlpOutputTiles : fp16::Buffer<kHiddenTiles> {};
 
+struct LayerLayout {
+    using Arguments = LayerArguments;
+    static constexpr int kDTiles = kHiddenTiles;
+    struct Queries : fp16::Buffer<kHiddenTiles + 1> {};
+    struct Scores : fp16::Buffer<kBlocks> {};
+    struct Probabilities : fp16::Buffer<kBlocks + 1> {};
+    struct Outputs : fp16::Buffer<kHiddenTiles> {};
+    static attention::KeyRange keys(const Arguments & a, int) { return {(a.keys + 31) / 32, a.keys, 0, 0}; }
+    using KeyTiles = KeyTileRegion;
+    using ValueTiles = ValueTileRegion;
+    static int value_stride(const Arguments &) { return kBlocks; }
+    static float * x(const Arguments & a) { return a.x; }
+    static const float * embedding(const Arguments & a) { return a.embedding; }
+    static const float * positions(const Arguments & a) { return a.positions; }
+    static const float * gamma(const Arguments & a) { return a.gamma; }
+    static const float * beta(const Arguments & a) { return a.beta; }
+    static const float * rotations(const Arguments & a) { return a.rotations; }
+    static _Float16 * queries(const Arguments & a) { return a.queries; }
+    static const _Float16 * key_inputs(const Arguments & a) { return a.key_inputs; }
+    static const _Float16 * bank(const Arguments & a) { return a.bank; }
+    static const int * value_rows(const Arguments & a) { return a.value_rows; }
+    static int first_key(const Arguments & a) { return a.first_key; }
+    static int keys(const Arguments & a) { return a.keys; }
+    static int spatial(const Arguments & a) { return a.spatial; }
+    static bool first_pass(const Arguments & a) { return a.first_pass; }
+    static float * state(const Arguments & a) { return a.state; }
+    static float * statistics(const Arguments & a) { return a.statistics; }
+    static float * conditioned(const Arguments & a) { return a.conditioned; }
+    static const float * final_gamma(const Arguments & a) { return a.final_gamma; }
+    static const float * final_beta(const Arguments & a) { return a.final_beta; }
+};
+
 template <int kK, int kN>
 struct LayerWeightsOf : gemm_fp16::Weights<kK, kN> {
     static const uint8_t * source(const LayerArguments & a) { return a.weights; }
@@ -225,21 +258,39 @@ using Fc2Weights = LayerWeights2Of<kMlpTiles, kHiddenTiles>;
     return to_float16_interleaved(pairs.low() * c - pairs.high() * s, pairs.low() * s + pairs.high() * c);
 }
 
-template <bool kFirst>
+template <class L, class A>
+concept HiddenLayout = requires(const A & a) {
+    { L::x(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+concept NormLayout = HiddenLayout<L, A> && requires(const A & a) {
+    { L::gamma(a) } -> std::convertible_to<const float *>;
+    { L::beta(a) } -> std::convertible_to<const float *>;
+};
+
+template <class L, class A>
+concept EmbeddingLayout = requires(const A & a) {
+    { L::embedding(a) } -> std::convertible_to<const float *>;
+    { L::positions(a) } -> std::convertible_to<const float *>;
+};
+
+template <class A, NormLayout<A> L, bool kFirst>
+    requires(!kFirst || EmbeddingLayout<L, A>)
 struct NormalizeX {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::Out<HiddenTiles> tiles) {
-        const auto * gamma = vector::vectors(a.gamma);
-        const auto * beta = vector::vectors(a.beta);
+    static void run(const A & a, schedule::Unit unit, schedule::Out<HiddenTiles> tiles) {
+        const auto * gamma = vector::vectors(L::gamma(a));
+        const auto * beta = vector::vectors(L::beta(a));
         for (int line = 0; line < 16; line++) {
             Vector<float> x[2][kHiddenTiles];
             for (int p = 0; p < 2; p++) {
                 const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line + p;
-                Vector<float> * stream = vector::vectors(a.x + row * kHidden);
+                Vector<float> * stream = vector::vectors(L::x(a) + row * kHidden);
                 if constexpr (kFirst) {
-                    const Vector<float> * embedding = vector::vectors(a.embedding + row * kHidden);
-                    const Vector<float> * positions = vector::vectors(a.positions + row * kHidden);
+                    const Vector<float> * embedding = vector::vectors(L::embedding(a) + row * kHidden);
+                    const Vector<float> * positions = vector::vectors(L::positions(a) + row * kHidden);
                     for (int i = 0; i < kHiddenTiles; i++) {
                         x[p][i] = embedding[i] + positions[i] * kPositionScale;
                         stream[i] = x[p][i];
@@ -295,66 +346,69 @@ inline void write_keys(const Vector<_Float16> * k, const Vector<_Float16> * v, c
     }
 }
 
+template <class L, class A>
+concept QueryLayout = requires(const A & a) {
+    { L::queries(a) } -> std::convertible_to<_Float16 *>;
+};
+
+template <class L, class A>
+concept RotatedQueryLayout = QueryLayout<L, A> && requires(const A & a) {
+    { L::rotations(a) } -> std::convertible_to<const float *>;
+};
+
+template <class A, RotatedQueryLayout<A> L>
 struct SelfArrange {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<QkvTiles> qkv,
-                    schedule::Held<KeyTileRegion> keys, schedule::Held<ValueTileRegion> values) {
-        write_queries(qkv.data, a.rotations, unit.index,
-                      vector::vectors(a.queries) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors);
-        write_keys(qkv.data + kHiddenTiles * kVectors, qkv.data + 2 * kHiddenTiles * kVectors, a.rotations,
+    static void run(const A & a, schedule::Unit unit, schedule::In<QkvTiles> qkv, schedule::Held<KeyTileRegion> keys,
+                    schedule::Held<ValueTileRegion> values) {
+        write_queries(qkv.data, L::rotations(a), unit.index,
+                      vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors);
+        write_keys(qkv.data + kHiddenTiles * kVectors, qkv.data + 2 * kHiddenTiles * kVectors, L::rotations(a),
                    32 * unit.index, true, unit.index, keys.data, values.data);
     }
 };
 
+template <class A, RotatedQueryLayout<A> L>
 struct QueryArrange {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<QueryOutputTiles> q) {
-        write_queries(q.data, a.rotations, unit.index,
-                      vector::vectors(a.queries) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors);
+    static void run(const A & a, schedule::Unit unit, schedule::In<QueryOutputTiles> q) {
+        write_queries(q.data, L::rotations(a), unit.index,
+                      vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors);
     }
 };
 
-using SelfQkvSchedule =
-    schedule::Pipeline<LayerArguments,
-                       schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>,
-                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
-                                       schedule::Stage<SelfArrange, schedule::OnWorkers<1>>>>;
+using SelfQkvSchedule = schedule::Pipeline<
+    LayerArguments, schedule::Chain<schedule::Stage<NormalizeX<LayerArguments, LayerLayout, false>,
+                                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>,
+                                                    schedule::OnDriver<0>, schedule::Ring<3>>,
+                                    schedule::Stage<SelfArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
 
-using FirstSelfQkvSchedule =
-    schedule::Pipeline<LayerArguments,
-                       schedule::Chain<schedule::Stage<NormalizeX<true>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>,
-                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
-                                       schedule::Stage<SelfArrange, schedule::OnWorkers<1>>>>;
+using FirstSelfQkvSchedule = schedule::Pipeline<
+    LayerArguments, schedule::Chain<schedule::Stage<NormalizeX<LayerArguments, LayerLayout, true>,
+                                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
+                                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>,
+                                                    schedule::OnDriver<0>, schedule::Ring<3>>,
+                                    schedule::Stage<SelfArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
 
 using CrossQuerySchedule = schedule::Pipeline<
-    LayerArguments, schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, SquareWeights, QueryOutputTiles>,
-                                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                                    schedule::Stage<QueryArrange, schedule::OnWorkers<1>>>>;
+    LayerArguments,
+    schedule::Chain<
+        schedule::Stage<NormalizeX<LayerArguments, LayerLayout, false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<gemm_fp16::Multiply<HiddenTiles, SquareWeights, QueryOutputTiles>, schedule::OnDriver<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<QueryArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
 
-struct AttentionLayout {
-    using Arguments = LayerArguments;
-    static constexpr int kDTiles = kHiddenTiles;
-    struct Queries : fp16::Buffer<kHiddenTiles + 1> {};
-    struct Scores : fp16::Buffer<kBlocks> {};
-    struct Probabilities : fp16::Buffer<kBlocks + 1> {};
-    struct Outputs : fp16::Buffer<kHiddenTiles> {};
-    static attention::KeyRange keys(const Arguments & a, int) { return {(a.keys + 31) / 32, a.keys, 0, 0}; }
-    using KeyTiles = KeyTileRegion;
-    using ValueTiles = ValueTileRegion;
-    static int value_stride(const Arguments &) { return kBlocks; }
-};
-
+template <class A, QueryLayout<A> L>
+    requires attention::Shaped<L>
 struct CopyQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::Out<AttentionLayout::Queries> queries) {
+    static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Queries> queries) {
         const Vector<_Float16> * source =
-            vector::vectors(a.queries) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors;
+            vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors;
         for (int i = 0; i < (kHiddenTiles + 1) * kVectors; i++) queries.data[i] = source[i];
     }
 };
@@ -362,7 +416,7 @@ struct CopyQueries {
 struct OutputsToTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(schedule::In<AttentionLayout::Outputs> outputs, schedule::Out<ProjectionInput> tiles) {
+    static void run(schedule::In<LayerLayout::Outputs> outputs, schedule::Out<ProjectionInput> tiles) {
         for (int tile = 0; tile < kHiddenTiles; tile += 2) {
             fp16::transpose_tile_pair(outputs.data + tile * kVectors, outputs.data + (tile + 1) * kVectors,
                                       tiles.data + tile * kVectors, tiles.data + (tile + 1) * kVectors);
@@ -382,43 +436,53 @@ inline void accumulate_x(float * x, int block, const Vector<_Float16> * tiles) {
     }
 }
 
+template <class A, HiddenLayout<A> L>
 struct AccumulateProjection {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<ProjectionOutput> projection) {
-        accumulate_x<ProjectionOutput>(a.x, unit.index, projection.data);
+    static void run(const A & a, schedule::Unit unit, schedule::In<ProjectionOutput> projection) {
+        accumulate_x<ProjectionOutput>(L::x(a), unit.index, projection.data);
     }
 };
 
 using SelfAttentionSchedule = schedule::Pipeline<
     LayerArguments,
     schedule::Chain<
-        schedule::Stage<CopyQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::HeldScores<LayerArguments, AttentionLayout>, schedule::OnDriver<0>,
-                        schedule::Ring<2>>,
-        schedule::Stage<attention::Softmax<LayerArguments, AttentionLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
-        schedule::Stage<attention::HeldValues<LayerArguments, AttentionLayout>, schedule::OnDriver<1>,
-                        schedule::Ring<2>>,
+        schedule::Stage<CopyQueries<LayerArguments, LayerLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::HeldScores<LayerArguments, LayerLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<attention::Softmax<LayerArguments, LayerLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
+        schedule::Stage<attention::HeldValues<LayerArguments, LayerLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
         schedule::Stage<OutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<2>>,
         schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>, schedule::OnDriver<2>,
                         schedule::Ring<2>>,
-        schedule::Stage<AccumulateProjection, schedule::OnWorkers<3>>>>;
+        schedule::Stage<AccumulateProjection<LayerArguments, LayerLayout>, schedule::OnWorkers<3>>>>;
 
+template <class L, class A>
+concept MemoryLayout = requires(const A & a) {
+    { L::first_key(a) } -> std::convertible_to<int>;
+    { L::keys(a) } -> std::convertible_to<int>;
+    { L::key_inputs(a) } -> std::convertible_to<const _Float16 *>;
+    { L::bank(a) } -> std::convertible_to<const _Float16 *>;
+    { L::value_rows(a) } -> std::convertible_to<const int *>;
+};
+
+template <class A, MemoryLayout<A> L>
 struct GatherMemory {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::Out<KeyInputTiles> keys,
+    static void run(const A & a, schedule::Unit unit, schedule::Out<KeyInputTiles> keys,
                     schedule::Out<ValueInputTiles> values) {
-        const int first = a.first_key + 32 * unit.index;
+        const int first = L::first_key(a) + 32 * unit.index;
         const _Float16 * zero = kZeroRow;
         for (int line = 0; line < 16; line++) {
             const _Float16 * key_rows[2];
             const _Float16 * value_rows[2];
             for (int p = 0; p < 2; p++) {
                 const int token = first + 2 * line + p;
-                const bool valid = token < a.first_key + a.keys;
-                key_rows[p] = valid ? a.key_inputs + static_cast<size_t>(token) * kMemoryDimensions : zero;
-                value_rows[p] = valid ? a.bank + static_cast<size_t>(a.value_rows[token]) * kMemoryDimensions : zero;
+                const bool valid = token < L::first_key(a) + L::keys(a);
+                key_rows[p] = valid ? L::key_inputs(a) + static_cast<size_t>(token) * kMemoryDimensions : zero;
+                value_rows[p] =
+                    valid ? L::bank(a) + static_cast<size_t>(L::value_rows(a)[token]) * kMemoryDimensions : zero;
             }
             rows::pair_to_tiles<kMemoryDimensions>(key_rows[0], key_rows[1], keys.data, line);
             rows::pair_to_tiles<kMemoryDimensions>(value_rows[0], value_rows[1], values.data, line);
@@ -428,73 +492,103 @@ struct GatherMemory {
     alignas(128) static constexpr _Float16 kZeroRow[kMemoryDimensions] = {};
 };
 
+template <class L, class A>
+concept RotatedKeyLayout = requires(const A & a) {
+    { L::first_key(a) } -> std::convertible_to<int>;
+    { L::spatial(a) } -> std::convertible_to<int>;
+    { L::rotations(a) } -> std::convertible_to<const float *>;
+};
+
+template <class A, RotatedKeyLayout<A> L>
 struct MemoryArrange {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<MemoryKeyTiles> keys,
+    static void run(const A & a, schedule::Unit unit, schedule::In<MemoryKeyTiles> keys,
                     schedule::In<MemoryValueTiles> values, schedule::Held<KeyTileRegion> key_tiles,
                     schedule::Held<ValueTileRegion> value_tiles) {
-        const int first = a.first_key + 32 * unit.index;
-        write_keys(keys.data, values.data, a.rotations, first % kTokens, first < a.spatial, unit.index, key_tiles.data,
-                   value_tiles.data);
+        const int first = L::first_key(a) + 32 * unit.index;
+        write_keys(keys.data, values.data, L::rotations(a), first % kTokens, first < L::spatial(a), unit.index,
+                   key_tiles.data, value_tiles.data);
     }
 };
 
 using MemoryKvSchedule = schedule::Pipeline<
     LayerArguments,
     schedule::Chain<
-        schedule::Stage<GatherMemory, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<GatherMemory<LayerArguments, LayerLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
         schedule::Stage<schedule::Fuse<gemm_fp16::Multiply<KeyInputTiles, MemoryKeyWeights, MemoryKeyTiles>,
                                        gemm_fp16::Multiply<ValueInputTiles, MemoryValueWeights, MemoryValueTiles>>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<MemoryArrange, schedule::OnWorkers<1>>>>;
+        schedule::Stage<MemoryArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
 
+template <class L, class A>
+concept StatisticsLayout = requires(const A & a) {
+    { L::keys(a) } -> std::convertible_to<int>;
+    { L::statistics(a) } -> std::convertible_to<float *>;
+};
+
+template <class A, StatisticsLayout<A> L>
+    requires attention::Shaped<L>
 struct PassSoftmax {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<AttentionLayout::Scores> scores,
-                    schedule::Out<AttentionLayout::Probabilities> probabilities) {
-        tile::attention::softmax(scores.data, a.keys, probabilities.data,
-                                 vector::vectors(a.statistics + static_cast<size_t>(unit.index) * 4 * 32));
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Scores> scores,
+                    schedule::Out<typename L::Probabilities> probabilities) {
+        tile::attention::softmax(scores.data, L::keys(a), probabilities.data,
+                                 vector::vectors(L::statistics(a) + static_cast<size_t>(unit.index) * 4 * 32));
     }
 };
 
+template <class L, class A>
+concept StateLayout = requires(const A & a) {
+    { L::state(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+concept PassStateLayout = StateLayout<L, A> && requires(const A & a) {
+    { L::first_pass(a) } -> std::convertible_to<bool>;
+    { L::statistics(a) } -> std::convertible_to<const float *>;
+};
+
+template <class A, PassStateLayout<A> L>
+    requires attention::Shaped<L>
 struct MergePass {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<AttentionLayout::Outputs> outputs) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Outputs> outputs) {
         alignas(128) float weights[2][32];
-        tile::attention::merge_weights(a.first_pass, a.statistics + static_cast<size_t>(unit.index) * 4 * 32, weights);
+        tile::attention::merge_weights(L::first_pass(a), L::statistics(a) + static_cast<size_t>(unit.index) * 4 * 32,
+                                       weights);
         for (int pair = 0; pair < kHiddenTiles / 2; pair++) {
             Words o[32];
             fp16::untranspose_rows(outputs.data + (2 * pair) * kVectors, outputs.data + (2 * pair + 1) * kVectors, o);
             for (int q = 0; q < 32; q++) {
                 Vector<float> * state =
-                    vector::vectors(a.state + (32 * static_cast<size_t>(unit.index) + q) * kHidden + 64 * pair);
-                tile::attention::merge_row(vector::reinterpret<_Float16>(o[q]), weights, q, a.first_pass, state);
+                    vector::vectors(L::state(a) + (32 * static_cast<size_t>(unit.index) + q) * kHidden + 64 * pair);
+                tile::attention::merge_row(vector::reinterpret<_Float16>(o[q]), weights, q, L::first_pass(a), state);
             }
         }
     }
 };
 
-using PassSchedule =
-    schedule::Pipeline<LayerArguments,
-                       schedule::Chain<schedule::Stage<CopyQueries, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<attention::HeldScores<LayerArguments, AttentionLayout>,
-                                                       schedule::OnDriver<0>, schedule::Ring<2>>,
-                                       schedule::Stage<PassSoftmax, schedule::OnWorkers<1>, schedule::Ring<2>>,
-                                       schedule::Stage<attention::HeldValues<LayerArguments, AttentionLayout>,
-                                                       schedule::OnDriver<1>, schedule::Ring<2>>,
-                                       schedule::Stage<MergePass, schedule::OnWorkers<2>>>>;
+using PassSchedule = schedule::Pipeline<
+    LayerArguments,
+    schedule::Chain<
+        schedule::Stage<CopyQueries<LayerArguments, LayerLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::HeldScores<LayerArguments, LayerLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<PassSoftmax<LayerArguments, LayerLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
+        schedule::Stage<attention::HeldValues<LayerArguments, LayerLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
+        schedule::Stage<MergePass<LayerArguments, LayerLayout>, schedule::OnWorkers<2>>>>;
 
+template <class A, StateLayout<A> L>
 struct StateTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::Out<ProjectionInput> tiles) {
+    static void run(const A & a, schedule::Unit unit, schedule::Out<ProjectionInput> tiles) {
         for (int line = 0; line < 16; line++) {
             const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line;
-            const Vector<float> * even = vector::vectors(a.state + row * kHidden);
-            const Vector<float> * odd = vector::vectors(a.state + (row + 1) * kHidden);
+            const Vector<float> * even = vector::vectors(L::state(a) + row * kHidden);
+            const Vector<float> * odd = vector::vectors(L::state(a) + (row + 1) * kHidden);
             Vector<float> x[2][kHiddenTiles];
             for (int i = 0; i < kHiddenTiles; i++) {
                 x[0][i] = even[i];
@@ -507,30 +601,38 @@ struct StateTiles {
 
 using CrossProjectionSchedule = schedule::Pipeline<
     LayerArguments,
-    schedule::Chain<schedule::Stage<StateTiles, schedule::OnWorkers<0>, schedule::Ring<3>>,
+    schedule::Chain<schedule::Stage<StateTiles<LayerArguments, LayerLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
                     schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<AccumulateProjection, schedule::OnWorkers<1>>>>;
+                    schedule::Stage<AccumulateProjection<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
 
-template <bool kLast>
+template <class L, class A>
+concept ConditionedLayout = requires(const A & a) {
+    { L::final_gamma(a) } -> std::convertible_to<const float *>;
+    { L::final_beta(a) } -> std::convertible_to<const float *>;
+    { L::conditioned(a) } -> std::convertible_to<float *>;
+};
+
+template <class A, HiddenLayout<A> L, bool kLast>
+    requires(!kLast || ConditionedLayout<L, A>)
 struct AccumulateMlp {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const LayerArguments & a, schedule::Unit unit, schedule::In<MlpOutputTiles> out) {
-        accumulate_x<MlpOutputTiles>(a.x, unit.index, out.data);
+    static void run(const A & a, schedule::Unit unit, schedule::In<MlpOutputTiles> out) {
+        accumulate_x<MlpOutputTiles>(L::x(a), unit.index, out.data);
         if constexpr (kLast) {
-            const auto * gamma = vector::vectors(a.final_gamma);
-            const auto * beta = vector::vectors(a.final_beta);
+            const auto * gamma = vector::vectors(L::final_gamma(a));
+            const auto * beta = vector::vectors(L::final_beta(a));
             for (int pair = 0; pair < 16; pair++) {
                 const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * pair;
                 Vector<float> x[2][kHiddenTiles];
                 for (int p = 0; p < 2; p++) {
-                    const Vector<float> * stream = vector::vectors(a.x + (row + p) * kHidden);
+                    const Vector<float> * stream = vector::vectors(L::x(a) + (row + p) * kHidden);
                     for (int i = 0; i < kHiddenTiles; i++) x[p][i] = stream[i];
                 }
                 tile::layer_norm<2, kHiddenTiles>(x, gamma, beta, kNormEpsilon);
                 for (int p = 0; p < 2; p++) {
-                    Vector<float> * conditioned = vector::vectors(a.conditioned + (row + p) * kHidden);
+                    Vector<float> * conditioned = vector::vectors(L::conditioned(a) + (row + p) * kHidden);
                     for (int i = 0; i < kHiddenTiles; i++) conditioned[i] = x[p][i];
                 }
             }
@@ -540,14 +642,16 @@ struct AccumulateMlp {
 
 template <bool kLast>
 using MlpSchedule = schedule::Pipeline<
-    LayerArguments, schedule::Chain<schedule::Stage<NormalizeX<false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, Fc1Weights, MlpHiddenTiles>,
-                                                    schedule::OnDriver<0>, schedule::Ring<2>>,
-                                    schedule::Stage<activations::Relu<MlpHiddenTiles, MlpActivatedTiles>,
-                                                    schedule::OnWorkers<1>, schedule::Ring<2>>,
-                                    schedule::Stage<gemm_fp16::Multiply<MlpActivatedTiles, Fc2Weights, MlpOutputTiles>,
-                                                    schedule::OnDriver<1>, schedule::Ring<3>>,
-                                    schedule::Stage<AccumulateMlp<kLast>, schedule::OnWorkers<2>>>>;
+    LayerArguments,
+    schedule::Chain<
+        schedule::Stage<NormalizeX<LayerArguments, LayerLayout, false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<gemm_fp16::Multiply<HiddenTiles, Fc1Weights, MlpHiddenTiles>, schedule::OnDriver<0>,
+                        schedule::Ring<2>>,
+        schedule::Stage<activations::Relu<MlpHiddenTiles, MlpActivatedTiles>, schedule::OnWorkers<1>,
+                        schedule::Ring<2>>,
+        schedule::Stage<gemm_fp16::Multiply<MlpActivatedTiles, Fc2Weights, MlpOutputTiles>, schedule::OnDriver<1>,
+                        schedule::Ring<3>>,
+        schedule::Stage<AccumulateMlp<LayerArguments, LayerLayout, kLast>, schedule::OnWorkers<2>>>>;
 
 struct LayerRun {
     runtime::Session & session;
