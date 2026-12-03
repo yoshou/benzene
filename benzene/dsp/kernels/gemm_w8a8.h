@@ -12,12 +12,12 @@ namespace benzene::kernels::gemm_w8a8 {
 using primitives::gemm_w8a8::GroupLayout;
 using primitives::gemm_w8a8::StreamLayout;
 
-constexpr size_t kRunBytes = size_t{6} << 20;
-
 template <GroupLayout L>
 struct Runs : L {
-    static constexpr int kRunBlocks =
-        static_cast<int>(kRunBytes / primitives::gemm_w8a8::column_block_bytes<L::kK>()) / L::kGroup * L::kGroup;
+    static constexpr int kRunBlocks = [] {
+        constexpr size_t kRunBytes = size_t{6} << 20;
+        return static_cast<int>(kRunBytes / primitives::gemm_w8a8::column_block_bytes<L::kK>()) / L::kGroup * L::kGroup;
+    }();
 };
 
 template <GroupLayout L>

@@ -18,12 +18,12 @@ using primitives::convolution_fp16::ToRows;
 using primitives::convolution_fp16::ToTransposed;
 using primitives::convolution_fp16::Writer;
 
-constexpr size_t kRunBytes = size_t{7} << 20;
 constexpr int kRing = 3;
 
 template <Layer L>
 struct Runs : L {
     static constexpr int kRunBlocks = [] {
+        constexpr size_t kRunBytes = size_t{7} << 20;
         const size_t room = kRunBytes - kRing * L::kActivationBytes;
         int blocks = static_cast<int>(room / (L::kColumnBlockBytes + kRing * L::kRows * tile::fp16::kBytes));
         return blocks >= L::kColumns / 32 ? L::kColumns / 32 : blocks / 2 * 2;

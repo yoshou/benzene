@@ -25,10 +25,9 @@ struct Arguments {
     float * o;
 };
 
-struct State : schedule::Scratch<Vector<float>, 2 * kDimensions> {};
-
 struct Recurrence {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    struct State : schedule::Scratch<Vector<float>, 2 * kDimensions> {};
 
     static void run(const Arguments & a, schedule::Unit unit, schedule::Local<State> scratch) {
         Vector<float> * s = scratch.data;

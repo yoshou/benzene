@@ -230,27 +230,24 @@ struct Im2col {
 
 template <Layer L>
     requires(L::kRunBlocks > 0)
-struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * L::kColumnBlockBytes> {
-    static constexpr bool kProgressive = true;
-    static int transfers(const RunArguments<L> & a) { return a.blocks; }
-    static schedule::Transfer transfer(const RunArguments<L> & a, int block) {
-        constexpr uint32_t kBytes = static_cast<uint32_t>(L::kColumnBlockBytes);
-        return {static_cast<size_t>(block) * kBytes,
-                L::stream(a) + (static_cast<size_t>(a.first_block) + block) * kBytes,
-                kBytes,
-                1,
-                kBytes,
-                kBytes};
-    }
-};
-
-template <Layer L>
-    requires(L::kRunBlocks > 0)
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+    struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * L::kColumnBlockBytes> {
+        static constexpr bool kProgressive = true;
+        static int transfers(const RunArguments<L> & a) { return a.blocks; }
+        static schedule::Transfer transfer(const RunArguments<L> & a, int block) {
+            constexpr uint32_t kBytes = static_cast<uint32_t>(L::kColumnBlockBytes);
+            return {static_cast<size_t>(block) * kBytes,
+                    L::stream(a) + (static_cast<size_t>(a.first_block) + block) * kBytes,
+                    kBytes,
+                    1,
+                    kBytes,
+                    kBytes};
+        }
+    };
 
     static void run(const RunArguments<L> & a, schedule::Unit unit, schedule::In<Activations<L>> activations,
-                    schedule::Resident<ColumnWeights<L>> weights, schedule::Out<Outputs<L>> outputs) {
+                    schedule::Resident<ColumnWeights> weights, schedule::Out<Outputs<L>> outputs) {
         tile::clear_fp16_accumulator();
         constexpr int kPerLoad = tile::tiles_per_load(L::kChannelTiles);
         const int blocks = a.blocks;
@@ -329,16 +326,6 @@ struct Write {
     }
 };
 
-[[gnu::always_inline]] inline void store_first_bytes(void * address, Vector<_Float16> v, int bytes) {
-    const auto at = reinterpret_cast<uintptr_t>(address);
-    const int offset = static_cast<int>(at & 127);
-    auto * base = reinterpret_cast<HVX_Vector *>(at - static_cast<uintptr_t>(offset));
-    const HVX_Vector rotated = Q6_V_vlalign_VVR(v.bits, v.bits, offset);
-    const int end = offset + bytes;
-    Q6_vmem_QRIV(Q6_Q_and_QQn(Q6_Q_vsetq2_R(end < 128 ? end : 128), Q6_Q_vsetq_R(offset)), base, rotated);
-    if (end > 128) Q6_vmem_QRIV(Q6_Q_vsetq_R(end - 128), base + 1, rotated);
-}
-
 template <int kColumns, bool kReluResidual = false, bool kRelu = false>
 struct ToRows {
     struct Arguments {
@@ -362,7 +349,7 @@ struct ToRows {
         } else if (columns == 64) {
             vector::store_unaligned(a.out + at, row);
         } else {
-            store_first_bytes(a.out + at, row, 2 * columns);
+            vector::store_first_bytes(a.out + at, row, 2 * columns);
         }
     }
 

@@ -17,10 +17,8 @@ namespace benzene::primitives::depthwise_int8 {
 using vector::Vector;
 using vector::VectorPair;
 
-constexpr int kTaps = 25;
-constexpr int kMaximumRowBytes = 72 << 10;
-
 struct Filter {
+    static constexpr int kTaps = 25;
     const int8_t * weights;
     const int32_t * initial;
     const float * multipliers;
@@ -65,16 +63,12 @@ struct RunArguments : L::Arguments {
 template <int kChannels>
 struct PackedFilterRegion : schedule::Region<PackedFilter<kChannels>, 1> {};
 
-template <Layer L>
-struct BandSlots : schedule::Staging<uint8_t> {
-    static size_t count(const RunArguments<L> & a) { return 3 * a.slot_bytes; }
-};
-
 template <int kChannels>
 void pack(const Filter & filter, PackedFilter<kChannels> * p) {
     for (int k = 0; k < PackedFilter<kChannels>::kChunks; k++) {
-        alignas(128) int8_t taps[kTaps * 32 + 128] = {};
-        for (int tap = 0; tap < kTaps; tap++) memcpy(taps + 32 * tap, filter.weights + tap * kChannels + 32 * k, 32);
+        alignas(128) int8_t taps[Filter::kTaps * 32 + 128] = {};
+        for (int tap = 0; tap < Filter::kTaps; tap++)
+            memcpy(taps + 32 * tap, filter.weights + tap * kChannels + 32 * k, 32);
         for (int j = 0; j < 4; j++) {
             for (int group = 0; group < 2; group++) {
                 for (int kx = 0; kx < 5; kx++) {
@@ -102,10 +96,6 @@ void pack(const Filter & filter, PackedFilter<kChannels> * p) {
     }
 }
 
-inline size_t group_vectors(int width, int chunks) {
-    return static_cast<size_t>(width + 8) * chunks;
-}
-
 struct BandMemory {
     size_t group_bytes;
     size_t row_bytes;
@@ -116,8 +106,9 @@ struct BandMemory {
 template <int kChannels>
 inline BandMemory band_memory(int width) {
     constexpr int kChunks = kChannels / 32;
+    constexpr int kMaximumRowBytes = 72 << 10;
     const size_t scratch = static_cast<size_t>(kChunks) * ((width + 3) / 4) * vector::kVectorBytes;
-    return {group_vectors(width, kChunks) * vector::kVectorBytes,
+    return {static_cast<size_t>(width + 8) * kChunks * vector::kVectorBytes,
             (static_cast<size_t>(width) * kChannels + vector::kVectorBytes - 1) / vector::kVectorBytes *
                 vector::kVectorBytes,
             scratch > kMaximumRowBytes ? scratch : static_cast<size_t>(kMaximumRowBytes)};
@@ -128,10 +119,13 @@ struct Convolution {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kSpanPixels = L::kChannels >= 128 ? 1 : 128 / L::kChannels;
     static constexpr int kSpanGroups = L::kChannels >= 128 ? L::kChannels / 128 : 1;
+    struct BandSlots : schedule::Staging<uint8_t> {
+        static size_t count(const RunArguments<L> & a) { return 3 * a.slot_bytes; }
+    };
 
     static void run(const RunArguments<L> & a, schedule::Unit unit,
                     schedule::Held<PackedFilterRegion<L::kChannels>> packed,
-                    schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<BandSlots<L>> slots) {
+                    schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<BandSlots> slots) {
         const int blocks = (L::height(a) + 3) / 4;
         const int band = unit.index;
         const int first = blocks * band / a.bands;

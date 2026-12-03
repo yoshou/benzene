@@ -24,7 +24,6 @@ enum class Format : uint8_t { kInt8, kQ4 };
 constexpr int kMaximumK = 16384;
 constexpr size_t kPieceBytes = size_t{96} << 10;
 constexpr int kSlots = 4;
-constexpr size_t kFirstPieceBytes = size_t{16} << 10;
 
 struct Codes {
     alignas(128) int32_t words[kMaximumK / 4];
@@ -69,10 +68,6 @@ struct RunArguments : Arguments {
     size_t slot_bytes;
 };
 
-struct ColumnSlots : schedule::Staging<uint8_t> {
-    static size_t count(const RunArguments & a) { return kSlots * a.slot_bytes; }
-};
-
 inline size_t block_bytes(Format format, int k) {
     return format == Format::kInt8 ? static_cast<size_t>(k / 32) * tile::int8::kWeightBytes + 1024
                                    : static_cast<size_t>(k) * 16 + static_cast<size_t>(k / 64) * 128;
@@ -80,6 +75,10 @@ inline size_t block_bytes(Format format, int k) {
 
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr size_t kFirstPieceBytes = size_t{16} << 10;
+    struct ColumnSlots : schedule::Staging<uint8_t> {
+        static size_t count(const RunArguments & a) { return kSlots * a.slot_bytes; }
+    };
 
     static void run(const RunArguments & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
                     schedule::Local<ColumnSlots> slots) {

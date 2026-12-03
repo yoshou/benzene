@@ -169,6 +169,16 @@ template <class Lane>
 BENZENE_VECTOR_FUNCTION void store_masked(void * address, Mask mask, Vector<Lane> v) {
     Q6_vmem_QRIV(mask.bits, reinterpret_cast<HVX_Vector *>(address), v.bits);
 }
+template <class Lane>
+BENZENE_VECTOR_FUNCTION void store_first_bytes(void * address, Vector<Lane> v, int bytes) {
+    const auto at = reinterpret_cast<uintptr_t>(address);
+    const int offset = static_cast<int>(at & 127);
+    auto * base = reinterpret_cast<HVX_Vector *>(at - static_cast<uintptr_t>(offset));
+    const HVX_Vector rotated = Q6_V_vlalign_VVR(v.bits, v.bits, offset);
+    const int end = offset + bytes;
+    Q6_vmem_QRIV(Q6_Q_and_QQn(Q6_Q_vsetq2_R(end < 128 ? end : 128), Q6_Q_vsetq_R(offset)), base, rotated);
+    if (end > 128) Q6_vmem_QRIV(Q6_Q_vsetq_R(end - 128), base + 1, rotated);
+}
 
 template <class Lane>
 BENZENE_VECTOR_FUNCTION void gather_halfwords(Vector<Lane> * destination, uint32_t region,

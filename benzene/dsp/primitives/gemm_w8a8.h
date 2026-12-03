@@ -80,34 +80,29 @@ struct GroupArguments : L::Arguments {
 };
 
 template <GroupLayout L>
-struct RowTiles : schedule::Weights<static_cast<size_t>(L::kRowBlocks) * (L::kK / 32) * kBytes> {
-    static const uint8_t * source(const GroupArguments<L> & a) { return L::tiles(a); }
-    static uint32_t bytes(const GroupArguments<L> & a) {
-        return static_cast<uint32_t>((L::rows(a) + 63) / 64 * (L::kK / 32) * kBytes);
-    }
-};
-
-template <GroupLayout L>
-    requires(L::kRunBlocks > 0)
-struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * column_block_bytes<L::kK>()> {
-    static const uint8_t * source(const GroupArguments<L> & a) {
-        return L::stream(a) + static_cast<size_t>(a.first_block) * column_block_bytes<L::kK>();
-    }
-    static uint32_t bytes(const GroupArguments<L> & a) {
-        return static_cast<uint32_t>(static_cast<size_t>(a.blocks) * column_block_bytes<L::kK>());
-    }
-};
-
-template <GroupLayout L>
 struct GroupSums : tile::int8::SumBuffer<L::kRowBlocks * L::kGroup> {};
 
 template <GroupLayout L>
     requires(L::kRunBlocks > 0)
 struct GroupMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+    struct RowTiles : schedule::Weights<static_cast<size_t>(L::kRowBlocks) * (L::kK / 32) * kBytes> {
+        static const uint8_t * source(const GroupArguments<L> & a) { return L::tiles(a); }
+        static uint32_t bytes(const GroupArguments<L> & a) {
+            return static_cast<uint32_t>((L::rows(a) + 63) / 64 * (L::kK / 32) * kBytes);
+        }
+    };
+    struct ColumnWeights : schedule::Weights<static_cast<size_t>(L::kRunBlocks) * column_block_bytes<L::kK>()> {
+        static const uint8_t * source(const GroupArguments<L> & a) {
+            return L::stream(a) + static_cast<size_t>(a.first_block) * column_block_bytes<L::kK>();
+        }
+        static uint32_t bytes(const GroupArguments<L> & a) {
+            return static_cast<uint32_t>(static_cast<size_t>(a.blocks) * column_block_bytes<L::kK>());
+        }
+    };
 
-    static void run(const GroupArguments<L> & a, schedule::Unit unit, schedule::Resident<RowTiles<L>> tiles,
-                    schedule::Resident<ColumnWeights<L>> weights, schedule::Out<GroupSums<L>> sums) {
+    static void run(const GroupArguments<L> & a, schedule::Unit unit, schedule::Resident<RowTiles> tiles,
+                    schedule::Resident<ColumnWeights> weights, schedule::Out<GroupSums<L>> sums) {
         tile::clear_integer_accumulator();
         const int row_blocks = (L::rows(a) + 63) / 64;
         const uint8_t * group =
@@ -268,21 +263,19 @@ inline int next_quad_row(int unit, int quad, int first_quad, int end_quad) {
 }
 
 template <DeepLayout L>
-struct DeepWeights : schedule::Weights<static_cast<size_t>(L::kN / 32 + 1) / 2 * 2 * column_block_bytes<L::kK>()> {
-    static constexpr bool kProgressive = true;
-    static int transfers(const typename L::Arguments &) { return L::kN / 32; }
-    static schedule::Transfer transfer(const typename L::Arguments & a, int block) {
-        return deep_transfer<L::kK>(L::stream(a), block);
-    }
-};
-
-template <DeepLayout L>
 struct DeepMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     static constexpr int kBlocks = L::kN / 32;
+    struct DeepWeights : schedule::Weights<static_cast<size_t>(L::kN / 32 + 1) / 2 * 2 * column_block_bytes<L::kK>()> {
+        static constexpr bool kProgressive = true;
+        static int transfers(const typename L::Arguments &) { return L::kN / 32; }
+        static schedule::Transfer transfer(const typename L::Arguments & a, int block) {
+            return deep_transfer<L::kK>(L::stream(a), block);
+        }
+    };
 
-    static void run(schedule::Unit unit, schedule::In<typename L::Tiles> tiles,
-                    schedule::Resident<DeepWeights<L>> weights, schedule::Out<typename L::Sums> sums) {
+    static void run(schedule::Unit unit, schedule::In<typename L::Tiles> tiles, schedule::Resident<DeepWeights> weights,
+                    schedule::Out<typename L::Sums> sums) {
         tile::clear_integer_accumulator();
         if (unit.index != 0) {
             multiply_deep<L::kK>(tiles.data, weights.data, 0, kBlocks, sums.data);

@@ -16,8 +16,6 @@ using primitives::depthwise_int8::Filter;
 using primitives::depthwise_int8::Layer;
 using primitives::depthwise_int8::Shape;
 
-constexpr size_t kRunBytes = size_t{7} << 20;
-
 template <Layer L>
 using Schedule = schedule::Pipeline<
     primitives::depthwise_int8::RunArguments<L>,
@@ -35,6 +33,7 @@ runtime::Status run(runtime::Session & session, const typename L::Arguments & a)
         return std::unexpected(runtime::Error::kBadParameter);
     }
     const size_t slot_bytes = (band_memory<L::kChannels>(L::width(a)).bytes() + 3 * 128 - 1) / (3 * 128) * 128;
+    constexpr size_t kRunBytes = size_t{7} << 20;
     constexpr size_t kPackedBytes = (sizeof(PackedFilter<L::kChannels>) + 127) / 128 * 128;
     const int blocks = (L::height(a) + 3) / 4;
     const int bands = blocks < schedule::kLanes ? blocks : schedule::kLanes;

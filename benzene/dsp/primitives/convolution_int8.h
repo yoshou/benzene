@@ -132,8 +132,6 @@ inline constexpr bool kStaged =
     L::kTaps == 1 && L::kStride == 1 && !L::kPool && L::kChannels >= 256 && kPairChannels<L::kChannels>;
 template <Layer L>
 inline constexpr size_t kStageBytes = static_cast<size_t>(64) * L::kChannels;
-template <Layer L>
-struct StageSlots : schedule::LaneSlots<kStageBytes<L>> {};
 
 template <Layer L>
 [[gnu::always_inline]] inline int output_height(const typename L::Arguments & a) {
@@ -159,6 +157,19 @@ struct RasterTiles {
         const int pixels = output_height<L>(a) * output_width<L>(a);
         const int tiles = (pixels - unit * L::kRowBlocks * L::kTilePixels + L::kTilePixels - 1) / L::kTilePixels;
         return tiles < kOutputTiles ? tiles : kOutputTiles;
+    }
+    [[gnu::always_inline]] static bool tile_pixel(const typename L::Arguments & a, int block, int row, int & y,
+                                                  int & x) {
+        const int width = output_width<L>(a);
+        const int pixel = block * L::kTilePixels + (L::kPool ? row / 4 : row);
+        if (pixel >= output_height<L>(a) * width) return false;
+        y = pixel / width;
+        x = pixel % width;
+        if constexpr (L::kPool) {
+            y = 2 * y + (row % 4) / 2;
+            x = 2 * x + row % 2;
+        }
+        return true;
     }
 };
 
@@ -192,276 +203,17 @@ struct StripTiles {
     }
 };
 
-template <Layer L>
-[[gnu::always_inline]] inline bool tile_pixel(const typename L::Arguments & a, int block, int row, int & y, int & x) {
-    const int width = output_width<L>(a);
-    const int pixel = block * L::kTilePixels + (L::kPool ? row / 4 : row);
-    if (pixel >= output_height<L>(a) * width) return false;
-    y = pixel / width;
-    x = pixel % width;
-    if constexpr (L::kPool) {
-        y = 2 * y + (row % 4) / 2;
-        x = 2 * x + row % 2;
-    }
-    return true;
-}
-
-template <InputLayer L>
-[[gnu::always_inline]] inline const uint8_t * tap_pixel(const typename L::Arguments & a, int y, int x, int tap) {
-    int row = L::kStride * y;
-    int column = L::kStride * x;
-    if constexpr (L::kTaps == 9) {
-        row += tap / 3 - 1;
-        column += tap % 3 - 1;
-        if (row < 0 || row >= L::height(a) || column < 0 || column >= L::width(a)) return nullptr;
-    }
-    return L::input(a) + (static_cast<size_t>(row) * L::width(a) + column) * L::kChannels;
-}
-
-template <InputLayer L>
-inline bool single_channel_row(const typename L::Arguments & a, int block, Vector<uint8_t> * tile) {
-    const int width = L::width(a);
-    const int height = L::height(a);
-    const long total = static_cast<long>(height) * width;
-    const int first = block * 64;
-    const int y = first / width;
-    const int x = first % width;
-    const int n = width - x;
-    if (first + 64 > total || (n < 64 && width < 64)) return false;
-    const Vector<uint8_t> padding = L::padding(a, 0);
-    const auto lane = [](int i) { return vector::and_not(Mask::first_bytes_up_to_128(i + 1), Mask::first_bytes(i)); };
-    constexpr int kRowOfTap[9] = {0, 8, 4, 12, 2, 10, 6, 14, 1};
-    Vector<uint8_t> rows[16];
-#pragma clang loop unroll(full)
-    for (int t = 0; t < 16; t++) rows[t] = padding;
-#pragma clang loop unroll(full)
-    for (int dy = 0; dy < 3; dy++) {
-        const int upper = y + dy - 1;
-        const bool upper_inside = upper >= 0 && upper < height;
-        const bool lower_inside = n < 64 && upper + 1 < height;
-        if (!upper_inside && !lower_inside) continue;
-#pragma clang loop unroll(full)
-        for (int dx = 0; dx < 3; dx++) {
-            const long start = static_cast<long>(upper) * width + x + dx - 1;
-            if (start < 0 || start + 256 > total) return false;
-            Vector<uint8_t> taps = vector::load_unaligned<uint8_t>(L::input(a) + start);
-            if (!upper_inside) taps = select(Mask::first_bytes(n), padding, taps);
-            if (n < 64 && !lower_inside) taps = select(Mask::first_bytes(n), taps, padding);
-            if (dx == 0) {
-                if (x == 0) taps = select(lane(0), padding, taps);
-                if (n < 64) taps = select(lane(n), padding, taps);
-            } else if (dx == 2 && n <= 64) {
-                taps = select(lane(n - 1), padding, taps);
-            }
-            rows[kRowOfTap[3 * dy + dx]] = taps;
-        }
-    }
-    Vector<uint8_t> words[8];
-#pragma clang loop unroll(full)
-    for (int t = 0; t < 8; t++) words[t] = interleave_chunks<4>(rows[t + 8], rows[t]).low();
-    Vector<uint8_t> quads[8];
-#pragma clang loop unroll(full)
-    for (int t = 0; t < 4; t++) {
-        const VectorPair<uint8_t> both = interleave_chunks<8>(words[t + 4], words[t]);
-        quads[t] = both.low();
-        quads[t + 4] = both.high();
-    }
-    Vector<uint8_t> octets[8];
-#pragma clang loop unroll(full)
-    for (int h = 0; h < 2; h++) {
-#pragma clang loop unroll(full)
-        for (int t = 0; t < 2; t++) {
-            const VectorPair<uint8_t> both = interleave_chunks<16>(quads[4 * h + t + 2], quads[4 * h + t]);
-            octets[4 * h + t] = both.low();
-            octets[4 * h + t + 2] = both.high();
-        }
-    }
-#pragma clang loop unroll(full)
-    for (int i = 0; i < 4; i++) {
-        const VectorPair<uint8_t> both = interleave_chunks<32>(octets[2 * i + 1], octets[2 * i]);
-        tile[4 * i] = both.low();
-        tile[4 * i + 1] = rotate_right_bytes(both.low(), 64);
-        tile[4 * i + 2] = both.high();
-        tile[4 * i + 3] = rotate_right_bytes(both.high(), 64);
-    }
-    return true;
-}
-
-template <int kChannels>
-struct Pairs {
-    static constexpr int kCount = kChannels / 64;
-    Vector<uint8_t> v[kCount > 0 ? kCount : 1];
-};
-
-template <int kChannels>
-[[gnu::always_inline]] inline Pairs<kChannels> load_pairs(const uint8_t * __restrict row, int s) {
-    Pairs<kChannels> pairs;
-    if constexpr (kChannels == 64) {
-        pairs.v[0] = interleave_halves(vector::load<uint8_t>(row + static_cast<size_t>(s) * 64));
-    } else {
-#pragma clang loop unroll(full)
-        for (int h = 0; h < kChannels / 128; h++) {
-            const VectorPair<uint8_t> both =
-                interleave(vector::load<uint8_t>(row + static_cast<size_t>(s + 1) * kChannels + 128 * h),
-                           vector::load<uint8_t>(row + static_cast<size_t>(s) * kChannels + 128 * h));
-            pairs.v[2 * h] = both.low();
-            pairs.v[2 * h + 1] = both.high();
-        }
-    }
-    return pairs;
-}
-
-template <int kChannels>
-[[gnu::always_inline]] inline Pairs<kChannels> middle_pairs(const Pairs<kChannels> & first,
-                                                            const Pairs<kChannels> & second) {
-    Pairs<kChannels> pairs;
-#pragma clang loop unroll(full)
-    for (int j = 0; j < Pairs<kChannels>::kCount; j++) {
-        pairs.v[j] = interleave_even_lanes(second.v[j], interleave_odd_lanes(first.v[j], first.v[j]));
-    }
-    return pairs;
-}
-
-template <InputLayer L>
-[[gnu::always_inline]] inline Pairs<L::kChannels> padding_pairs(const typename L::Arguments & a) {
-    Pairs<L::kChannels> pairs;
-    if constexpr (L::kChannels == 64) {
-        const Vector<uint8_t> padding = L::padding(a, 0);
-        pairs.v[0] = interleave_halves(select(Mask::first_bytes(64), padding, rotate_right_bytes(padding, 64)));
-    } else {
-        for (int h = 0; h < L::kChannels / 128; h++) {
-            const Vector<uint8_t> padding = L::padding(a, h);
-            const VectorPair<uint8_t> both = interleave(padding, padding);
-            pairs.v[2 * h] = both.low();
-            pairs.v[2 * h + 1] = both.high();
-        }
-    }
-    return pairs;
-}
-
-template <int kChannels>
-[[gnu::always_inline]] inline void store_tap_lines(const Pairs<kChannels> & first, const Pairs<kChannels> & last,
-                                                   Vector<uint8_t> * __restrict tap_tiles, int quad) {
-#pragma clang loop unroll(full)
-    for (int j = 0; j < Pairs<kChannels>::kCount; j++) {
-        const VectorPair<uint8_t> lines = interleave_chunks<2>(last.v[j], first.v[j]);
-        tap_tiles[static_cast<size_t>(2 * j) * kVectors + quad] = lines.low();
-        tap_tiles[static_cast<size_t>(2 * j + 1) * kVectors + quad] = lines.high();
-    }
-}
-
-template <int kChannels>
-inline void padding_lines(const Pairs<kChannels> & padding, Vector<uint8_t> * __restrict tiles, int taps, int quad,
-                          int quads) {
-    for (int tap = 0; tap < taps; tap++) {
-        for (int i = 0; i < quads; i++) {
-            store_tap_lines<kChannels>(padding, padding, tiles + static_cast<size_t>(tap) * kChannels / 32 * kVectors,
-                                       quad + i);
-        }
-    }
-}
-
-template <int kChannels>
-inline void row_taps(const uint8_t * __restrict row, int width, int x, int quads, const Pairs<kChannels> & padding,
-                     Vector<uint8_t> * __restrict tap_tiles, int quad) {
-    using P = Pairs<kChannels>;
-    constexpr size_t kTapVectors = static_cast<size_t>(kChannels) / 32 * kVectors;
-    P even = load_pairs<kChannels>(row, x);
-    P odd = middle_pairs(x >= 2 ? load_pairs<kChannels>(row, x - 2) : padding, even);
-    const auto quad_taps = [&](int i, const P & second, const P & next) __attribute__((always_inline)) {
-        const P first_middle = middle_pairs(even, second);
-        const P second_middle = middle_pairs(second, next);
-        store_tap_lines<kChannels>(odd, first_middle, tap_tiles, quad + i);
-        store_tap_lines<kChannels>(even, second, tap_tiles + kTapVectors, quad + i);
-        store_tap_lines<kChannels>(first_middle, second_middle, tap_tiles + 2 * kTapVectors, quad + i);
-        odd = second_middle;
-        even = next;
-    };
-    for (int i = 0; i + 1 < quads; i++) {
-        const int s = x + 4 * i;
-        quad_taps(i, load_pairs<kChannels>(row, s + 2), load_pairs<kChannels>(row, s + 4));
-    }
-    const int s = x + 4 * (quads - 1);
-    quad_taps(quads - 1, load_pairs<kChannels>(row, s + 2),
-              s + 4 < width ? load_pairs<kChannels>(row, s + 4) : padding);
-}
-
-[[gnu::always_inline]] inline Vector<uint8_t> line_of_pixels(Vector<uint8_t> pixels) {
-    return interleave_halves(interleave_halves(pixels));
-}
-
-[[gnu::always_inline]] inline Vector<uint8_t> padding_quad(Vector<uint8_t> padding) {
-    const Vector<uint8_t> doubled = interleave_chunks<32>(padding, padding).low();
-    return interleave_chunks<64>(doubled, doubled).low();
-}
-
-inline void row_taps32(const uint8_t * __restrict row, int width, int x, int quads, Vector<uint8_t> padding,
-                       Vector<uint8_t> * __restrict tap_tiles, int quad) {
-    Vector<uint8_t> previous = x >= 4 ? vector::load<uint8_t>(row + static_cast<size_t>(x - 4) * 32) : padding;
-    Vector<uint8_t> current = vector::load<uint8_t>(row + static_cast<size_t>(x) * 32);
-    const auto quad_taps = [&](int i, Vector<uint8_t> next) __attribute__((always_inline)) {
-        tap_tiles[quad + i] = line_of_pixels(slide_down(current, previous, 96));
-        tap_tiles[kVectors + quad + i] = line_of_pixels(current);
-        tap_tiles[2 * kVectors + quad + i] = line_of_pixels(slide_down(next, current, 32));
-        previous = current;
-        current = next;
-    };
-    for (int i = 0; i + 1 < quads; i++)
-        quad_taps(i, vector::load<uint8_t>(row + static_cast<size_t>(x + 4 * i + 4) * 32));
-    const int s = x + 4 * (quads - 1);
-    quad_taps(quads - 1, s + 4 < width ? vector::load<uint8_t>(row + static_cast<size_t>(s + 4) * 32) : padding);
-}
-
-inline void row_taps32_stride2(const uint8_t * __restrict row, int x, int quads, Vector<uint8_t> padding,
-                               Vector<uint8_t> * __restrict tap_tiles, int quad) {
-    Vector<uint8_t> previous = x > 0 ? vector::load<uint8_t>(row + static_cast<size_t>(2 * x - 4) * 32) : padding;
-    for (int i = 0; i < quads; i++) {
-        const size_t s = static_cast<size_t>(2 * (x + 4 * i));
-        const VectorPair<uint8_t> dealt =
-            deinterleave_chunks<32>(vector::load<uint8_t>(row + (s + 4) * 32), vector::load<uint8_t>(row + s * 32));
-        tap_tiles[quad + i] = line_of_pixels(slide_down(dealt.high(), previous, 96));
-        tap_tiles[kVectors + quad + i] = line_of_pixels(dealt.low());
-        tap_tiles[2 * kVectors + quad + i] = line_of_pixels(dealt.high());
-        previous = dealt.high();
-    }
-}
-
-inline void row_taps64_stride2(const uint8_t * __restrict row, int x, int quads, const Pairs<64> & padding,
-                               Vector<uint8_t> * __restrict tap_tiles, int quad) {
-    using P = Pairs<64>;
-    constexpr size_t kTapVectors = 2 * kVectors;
-    const auto pixel_pairs = [&](size_t k)
-                                 __attribute__((always_inline)) { return vector::load<uint8_t>(row + k * 128); };
-    P odd = padding;
-    if (x > 0) {
-        odd.v[0] = interleave_halves(interleave_chunks<64>(pixel_pairs(x - 1), pixel_pairs(x - 2)).high());
-    }
-    for (int i = 0; i < quads; i++) {
-        const size_t k = static_cast<size_t>(x + 4 * i);
-        const VectorPair<uint8_t> first = interleave_chunks<64>(pixel_pairs(k + 1), pixel_pairs(k));
-        const VectorPair<uint8_t> second = interleave_chunks<64>(pixel_pairs(k + 3), pixel_pairs(k + 2));
-        P even0, even1, odd0, odd1;
-        even0.v[0] = interleave_halves(first.low());
-        even1.v[0] = interleave_halves(second.low());
-        odd0.v[0] = interleave_halves(first.high());
-        odd1.v[0] = interleave_halves(second.high());
-        store_tap_lines<64>(middle_pairs(odd, odd0), middle_pairs(odd0, odd1), tap_tiles, quad + i);
-        store_tap_lines<64>(even0, even1, tap_tiles + kTapVectors, quad + i);
-        store_tap_lines<64>(odd0, odd1, tap_tiles + 2 * kTapVectors, quad + i);
-        odd = odd1;
-    }
-}
-
-template <int kChannels, int kStride>
-inline constexpr bool kGridRows = kStride == 1 ? (kChannels == 32 || kPairChannels<kChannels>)
-                                               : (kStride == 2 && (kChannels == 32 || kChannels == 64));
-
 template <InputLayer L, Tiling<L> G>
 struct Im2col {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kTapTiles = L::kChannels / 32;
     static constexpr size_t kTapVectors = static_cast<size_t>(kTapTiles) * kVectors;
-    using Pairs = convolution_int8::Pairs<L::kChannels>;
+    static constexpr bool kGridRows = L::kStride == 1 ? (L::kChannels == 32 || kPairChannels<L::kChannels>)
+                                                      : (L::kStride == 2 && (L::kChannels == 32 || L::kChannels == 64));
+    struct Pairs {
+        static constexpr int kCount = L::kChannels / 64;
+        Vector<uint8_t> v[kCount > 0 ? kCount : 1];
+    };
 
     static void run(const typename L::Arguments & a, schedule::Unit unit,
                     schedule::Out<typename G::Activations> activations) {
@@ -472,20 +224,177 @@ struct Im2col {
         }
     }
 
+    [[gnu::always_inline]] static Pairs padding_pairs(const typename L::Arguments & a) {
+        Pairs pairs;
+        if constexpr (L::kChannels == 64) {
+            const Vector<uint8_t> padding = L::padding(a, 0);
+            pairs.v[0] = interleave_halves(select(Mask::first_bytes(64), padding, rotate_right_bytes(padding, 64)));
+        } else {
+            for (int h = 0; h < L::kChannels / 128; h++) {
+                const Vector<uint8_t> padding = L::padding(a, h);
+                const VectorPair<uint8_t> both = interleave(padding, padding);
+                pairs.v[2 * h] = both.low();
+                pairs.v[2 * h + 1] = both.high();
+            }
+        }
+        return pairs;
+    }
+
+    [[gnu::always_inline]] static Vector<uint8_t> padding_quad(const typename L::Arguments & a) {
+        const Vector<uint8_t> padding = L::padding(a, 0);
+        const Vector<uint8_t> doubled = interleave_chunks<32>(padding, padding).low();
+        return interleave_chunks<64>(doubled, doubled).low();
+    }
+
+    [[gnu::always_inline]] static const uint8_t * tap_pixel(const typename L::Arguments & a, int y, int x, int tap) {
+        int row = L::kStride * y;
+        int column = L::kStride * x;
+        if constexpr (L::kTaps == 9) {
+            row += tap / 3 - 1;
+            column += tap % 3 - 1;
+            if (row < 0 || row >= L::height(a) || column < 0 || column >= L::width(a)) return nullptr;
+        }
+        return L::input(a) + (static_cast<size_t>(row) * L::width(a) + column) * L::kChannels;
+    }
+
+    [[gnu::always_inline]] static Pairs load_pairs(const uint8_t * __restrict row, int s) {
+        Pairs pairs;
+        if constexpr (L::kChannels == 64) {
+            pairs.v[0] = interleave_halves(vector::load<uint8_t>(row + static_cast<size_t>(s) * 64));
+        } else {
+#pragma clang loop unroll(full)
+            for (int h = 0; h < L::kChannels / 128; h++) {
+                const VectorPair<uint8_t> both =
+                    interleave(vector::load<uint8_t>(row + static_cast<size_t>(s + 1) * L::kChannels + 128 * h),
+                               vector::load<uint8_t>(row + static_cast<size_t>(s) * L::kChannels + 128 * h));
+                pairs.v[2 * h] = both.low();
+                pairs.v[2 * h + 1] = both.high();
+            }
+        }
+        return pairs;
+    }
+
+    [[gnu::always_inline]] static Pairs middle_pairs(const Pairs & first, const Pairs & second) {
+        Pairs pairs;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < Pairs::kCount; j++) {
+            pairs.v[j] = interleave_even_lanes(second.v[j], interleave_odd_lanes(first.v[j], first.v[j]));
+        }
+        return pairs;
+    }
+
+    [[gnu::always_inline]] static void store_tap_lines(const Pairs & first, const Pairs & last,
+                                                       Vector<uint8_t> * __restrict tap_tiles, int quad) {
+#pragma clang loop unroll(full)
+        for (int j = 0; j < Pairs::kCount; j++) {
+            const VectorPair<uint8_t> lines = interleave_chunks<2>(last.v[j], first.v[j]);
+            tap_tiles[static_cast<size_t>(2 * j) * kVectors + quad] = lines.low();
+            tap_tiles[static_cast<size_t>(2 * j + 1) * kVectors + quad] = lines.high();
+        }
+    }
+
+    static inline void padding_lines(const Pairs & padding, Vector<uint8_t> * __restrict tiles, int taps, int quad,
+                                     int quads) {
+        for (int tap = 0; tap < taps; tap++) {
+            for (int i = 0; i < quads; i++) {
+                store_tap_lines(padding, padding, tiles + tap * kTapVectors, quad + i);
+            }
+        }
+    }
+
+    static inline void row_taps(const uint8_t * __restrict row, int width, int x, int quads, const Pairs & padding,
+                                Vector<uint8_t> * __restrict tap_tiles, int quad) {
+        Pairs even = load_pairs(row, x);
+        Pairs odd = middle_pairs(x >= 2 ? load_pairs(row, x - 2) : padding, even);
+        const auto quad_taps = [&](int i, const Pairs & second, const Pairs & next) __attribute__((always_inline)) {
+            const Pairs first_middle = middle_pairs(even, second);
+            const Pairs second_middle = middle_pairs(second, next);
+            store_tap_lines(odd, first_middle, tap_tiles, quad + i);
+            store_tap_lines(even, second, tap_tiles + kTapVectors, quad + i);
+            store_tap_lines(first_middle, second_middle, tap_tiles + 2 * kTapVectors, quad + i);
+            odd = second_middle;
+            even = next;
+        };
+        for (int i = 0; i + 1 < quads; i++) {
+            const int s = x + 4 * i;
+            quad_taps(i, load_pairs(row, s + 2), load_pairs(row, s + 4));
+        }
+        const int s = x + 4 * (quads - 1);
+        quad_taps(quads - 1, load_pairs(row, s + 2), s + 4 < width ? load_pairs(row, s + 4) : padding);
+    }
+
+    [[gnu::always_inline]] static Vector<uint8_t> line_of_pixels(Vector<uint8_t> pixels) {
+        return interleave_halves(interleave_halves(pixels));
+    }
+
+    static inline void row_taps32(const uint8_t * __restrict row, int width, int x, int quads, Vector<uint8_t> padding,
+                                  Vector<uint8_t> * __restrict tap_tiles, int quad) {
+        Vector<uint8_t> previous = x >= 4 ? vector::load<uint8_t>(row + static_cast<size_t>(x - 4) * 32) : padding;
+        Vector<uint8_t> current = vector::load<uint8_t>(row + static_cast<size_t>(x) * 32);
+        const auto quad_taps = [&](int i, Vector<uint8_t> next) __attribute__((always_inline)) {
+            tap_tiles[quad + i] = line_of_pixels(slide_down(current, previous, 96));
+            tap_tiles[kVectors + quad + i] = line_of_pixels(current);
+            tap_tiles[2 * kVectors + quad + i] = line_of_pixels(slide_down(next, current, 32));
+            previous = current;
+            current = next;
+        };
+        for (int i = 0; i + 1 < quads; i++)
+            quad_taps(i, vector::load<uint8_t>(row + static_cast<size_t>(x + 4 * i + 4) * 32));
+        const int s = x + 4 * (quads - 1);
+        quad_taps(quads - 1, s + 4 < width ? vector::load<uint8_t>(row + static_cast<size_t>(s + 4) * 32) : padding);
+    }
+
+    static inline void row_taps32_stride2(const uint8_t * __restrict row, int x, int quads, Vector<uint8_t> padding,
+                                          Vector<uint8_t> * __restrict tap_tiles, int quad) {
+        Vector<uint8_t> previous = x > 0 ? vector::load<uint8_t>(row + static_cast<size_t>(2 * x - 4) * 32) : padding;
+        for (int i = 0; i < quads; i++) {
+            const size_t s = static_cast<size_t>(2 * (x + 4 * i));
+            const VectorPair<uint8_t> dealt =
+                deinterleave_chunks<32>(vector::load<uint8_t>(row + (s + 4) * 32), vector::load<uint8_t>(row + s * 32));
+            tap_tiles[quad + i] = line_of_pixels(slide_down(dealt.high(), previous, 96));
+            tap_tiles[kVectors + quad + i] = line_of_pixels(dealt.low());
+            tap_tiles[2 * kVectors + quad + i] = line_of_pixels(dealt.high());
+            previous = dealt.high();
+        }
+    }
+
+    static inline void row_taps64_stride2(const uint8_t * __restrict row, int x, int quads, const Pairs & padding,
+                                          Vector<uint8_t> * __restrict tap_tiles, int quad) {
+        const auto pixel_pairs = [&](size_t k)
+                                     __attribute__((always_inline)) { return vector::load<uint8_t>(row + k * 128); };
+        Pairs odd = padding;
+        if (x > 0) {
+            odd.v[0] = interleave_halves(interleave_chunks<64>(pixel_pairs(x - 1), pixel_pairs(x - 2)).high());
+        }
+        for (int i = 0; i < quads; i++) {
+            const size_t k = static_cast<size_t>(x + 4 * i);
+            const VectorPair<uint8_t> first = interleave_chunks<64>(pixel_pairs(k + 1), pixel_pairs(k));
+            const VectorPair<uint8_t> second = interleave_chunks<64>(pixel_pairs(k + 3), pixel_pairs(k + 2));
+            Pairs even0, even1, odd0, odd1;
+            even0.v[0] = interleave_halves(first.low());
+            even1.v[0] = interleave_halves(second.low());
+            odd0.v[0] = interleave_halves(first.high());
+            odd1.v[0] = interleave_halves(second.high());
+            store_tap_lines(middle_pairs(odd, odd0), middle_pairs(odd0, odd1), tap_tiles, quad + i);
+            store_tap_lines(even0, even1, tap_tiles + kTapVectors, quad + i);
+            store_tap_lines(odd0, odd1, tap_tiles + 2 * kTapVectors, quad + i);
+            odd = odd1;
+        }
+    }
+
     static void strip(const typename L::Arguments & a, int unit, Vector<uint8_t> * __restrict activations) {
         prefetch_strip(a, unit + runtime::kHvxThreads);
         const auto [y, x] = G::origin(a, unit);
         const int height = L::height(a);
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
-        const Pairs padding = padding_pairs<L>(a);
+        const Pairs padding = padding_pairs(a);
         for (int k = 0; k < G::kOutputTiles + 2; k++) {
             const int row = y - 1 + k;
             Vector<uint8_t> * row_tiles = activations + static_cast<size_t>(k) * G::kRowTiles * kVectors;
             if (row < 0 || row >= height) {
-                padding_lines<L::kChannels>(padding, row_tiles, 3, 0, 16);
+                padding_lines(padding, row_tiles, 3, 0, 16);
             } else {
-                row_taps<L::kChannels>(L::input(a) + static_cast<size_t>(row) * row_bytes, L::width(a), x, 16, padding,
-                                       row_tiles, 0);
+                row_taps(L::input(a) + static_cast<size_t>(row) * row_bytes, L::width(a), x, 16, padding, row_tiles, 0);
             }
         }
     }
@@ -516,7 +425,7 @@ struct Im2col {
             const int block = unit * L::kRowBlocks + rb;
             Vector<uint8_t> * tiles = activations + static_cast<size_t>(rb) * L::kKTiles * kVectors;
             if constexpr (L::kChannels == 1) {
-                if (!single_channel_row<L>(a, block, tiles)) single_channel_pixels(a, block, tiles);
+                if (!single_channel_row(a, block, tiles)) single_channel_pixels(a, block, tiles);
             } else if constexpr (L::kTaps == 1 && (L::kChannels == 32 || kPairChannels<L::kChannels>) &&
                                  L::kStride == 1 && !L::kPool) {
                 if (reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0) {
@@ -530,7 +439,7 @@ struct Im2col {
                 } else {
                     gather(a, block, tiles);
                 }
-            } else if constexpr (L::kTaps == 9 && !L::kPool && kGridRows<L::kChannels, L::kStride>) {
+            } else if constexpr (L::kTaps == 9 && !L::kPool && kGridRows) {
                 if (rows_aligned(a)) {
                     grid_rows(a, block, tiles);
                 } else {
@@ -586,15 +495,14 @@ struct Im2col {
             if constexpr (L::kChannels == 32) {
                 tiles[quad] = line_of_pixels(vector::load<uint8_t>(source + static_cast<size_t>(s) * 32));
             } else {
-                store_tap_lines<L::kChannels>(load_pairs<L::kChannels>(source, s),
-                                              load_pairs<L::kChannels>(source, s + 2), tiles, quad);
+                store_tap_lines(load_pairs(source, s), load_pairs(source, s + 2), tiles, quad);
             }
         }
         if (quads < 16 && first + 4 * quads < pixels) border_quad(a, block, quads++, tiles);
         if constexpr (L::kChannels == 32) {
             for (int quad = quads; quad < 16; quad++) tiles[quad] = Vector<uint8_t>::zero();
         } else {
-            if (quads < 16) padding_lines<L::kChannels>(padding_pairs<L>(a), tiles, 1, quads, 16 - quads);
+            if (quads < 16) padding_lines(padding_pairs(a), tiles, 1, quads, 16 - quads);
         }
     }
 
@@ -604,9 +512,9 @@ struct Im2col {
         const size_t row_bytes = static_cast<size_t>(width) * L::kChannels;
         const int columns = output_width<L>(a);
         const int pixels = output_height<L>(a) * columns;
-        const Pairs padding = padding_pairs<L>(a);
+        const Pairs padding = padding_pairs(a);
         Vector<uint8_t> padding32 = Vector<uint8_t>::zero();
-        if constexpr (L::kChannels == 32) padding32 = padding_quad(L::padding(a, 0));
+        if constexpr (L::kChannels == 32) padding32 = padding_quad(a);
         int quad = 0;
         while (quad < 16) {
             const int pixel = block * 64 + 4 * quad;
@@ -616,7 +524,7 @@ struct Im2col {
                         if constexpr (L::kChannels == 32) {
                             tiles[static_cast<size_t>(tap) * kVectors + q] = line_of_pixels(padding32);
                         } else {
-                            store_tap_lines<L::kChannels>(padding, padding, tiles + tap * kTapVectors, q);
+                            store_tap_lines(padding, padding, tiles + tap * kTapVectors, q);
                         }
                     }
                 }
@@ -638,7 +546,7 @@ struct Im2col {
                             if constexpr (L::kChannels == 32) {
                                 tap_tiles[static_cast<size_t>(dx) * kVectors + quad + i] = line_of_pixels(padding32);
                             } else {
-                                store_tap_lines<L::kChannels>(padding, padding, tap_tiles + dx * kTapVectors, quad + i);
+                                store_tap_lines(padding, padding, tap_tiles + dx * kTapVectors, quad + i);
                             }
                         }
                     }
@@ -652,7 +560,7 @@ struct Im2col {
                 } else if constexpr (L::kChannels == 32) {
                     row_taps32(input_row, width, x, quads, padding32, tap_tiles, quad);
                 } else {
-                    row_taps<L::kChannels>(input_row, width, x, quads, padding, tap_tiles, quad);
+                    row_taps(input_row, width, x, quads, padding, tap_tiles, quad);
                 }
             }
             quad += quads;
@@ -664,9 +572,9 @@ struct Im2col {
                            Vector<uint8_t> * __restrict tiles, int quad) {
         const auto pairs_at = [&](int m, int s) __attribute__((always_inline)) {
             if constexpr (kRows) {
-                return load_pairs<L::kChannels>(rows[m], s);
+                return load_pairs(rows[m], s);
             } else {
-                return rows[m] != nullptr ? load_pairs<L::kChannels>(rows[m], s) : padding;
+                return rows[m] != nullptr ? load_pairs(rows[m], s) : padding;
             }
         };
         Pairs even[4];
@@ -688,9 +596,9 @@ struct Im2col {
 #pragma clang loop unroll(full)
             for (int dy = 0; dy < 3; dy++) {
                 Vector<uint8_t> * tap_tiles = tiles + 3 * dy * kTapVectors;
-                store_tap_lines<L::kChannels>(odd[dy], odd[dy + 1], tap_tiles, quad + i);
-                store_tap_lines<L::kChannels>(even[dy], even[dy + 1], tap_tiles + kTapVectors, quad + i);
-                store_tap_lines<L::kChannels>(middle[dy], middle[dy + 1], tap_tiles + 2 * kTapVectors, quad + i);
+                store_tap_lines(odd[dy], odd[dy + 1], tap_tiles, quad + i);
+                store_tap_lines(even[dy], even[dy + 1], tap_tiles + kTapVectors, quad + i);
+                store_tap_lines(middle[dy], middle[dy + 1], tap_tiles + 2 * kTapVectors, quad + i);
             }
 #pragma clang loop unroll(full)
             for (int m = 0; m < 4; m++) {
@@ -706,12 +614,12 @@ struct Im2col {
         const size_t row_bytes = static_cast<size_t>(width) * L::kChannels;
         const int columns = width / 2;
         const int pixels = height / 2 * columns;
-        const Pairs padding = padding_pairs<L>(a);
+        const Pairs padding = padding_pairs(a);
         int quad = 0;
         while (quad < 16) {
             const int pixel = block * 16 + quad;
             if (pixel >= pixels) {
-                padding_lines<L::kChannels>(padding, tiles, 9, quad, 16 - quad);
+                padding_lines(padding, tiles, 9, quad, 16 - quad);
                 return;
             }
             const int y = pixel / columns;
@@ -761,15 +669,85 @@ struct Im2col {
                                static_cast<uint32_t>(end_row - first_row));
     }
 
+    static bool single_channel_row(const typename L::Arguments & a, int block, Vector<uint8_t> * tile) {
+        const int width = L::width(a);
+        const int height = L::height(a);
+        const long total = static_cast<long>(height) * width;
+        const int first = block * 64;
+        const int y = first / width;
+        const int x = first % width;
+        const int n = width - x;
+        if (first + 64 > total || (n < 64 && width < 64)) return false;
+        const Vector<uint8_t> padding = L::padding(a, 0);
+        const auto lane = [](int i) {
+            return vector::and_not(Mask::first_bytes_up_to_128(i + 1), Mask::first_bytes(i));
+        };
+        constexpr int kRowOfTap[9] = {0, 8, 4, 12, 2, 10, 6, 14, 1};
+        Vector<uint8_t> rows[16];
+#pragma clang loop unroll(full)
+        for (int t = 0; t < 16; t++) rows[t] = padding;
+#pragma clang loop unroll(full)
+        for (int dy = 0; dy < 3; dy++) {
+            const int upper = y + dy - 1;
+            const bool upper_inside = upper >= 0 && upper < height;
+            const bool lower_inside = n < 64 && upper + 1 < height;
+            if (!upper_inside && !lower_inside) continue;
+#pragma clang loop unroll(full)
+            for (int dx = 0; dx < 3; dx++) {
+                const long start = static_cast<long>(upper) * width + x + dx - 1;
+                if (start < 0 || start + 256 > total) return false;
+                Vector<uint8_t> taps = vector::load_unaligned<uint8_t>(L::input(a) + start);
+                if (!upper_inside) taps = select(Mask::first_bytes(n), padding, taps);
+                if (n < 64 && !lower_inside) taps = select(Mask::first_bytes(n), taps, padding);
+                if (dx == 0) {
+                    if (x == 0) taps = select(lane(0), padding, taps);
+                    if (n < 64) taps = select(lane(n), padding, taps);
+                } else if (dx == 2 && n <= 64) {
+                    taps = select(lane(n - 1), padding, taps);
+                }
+                rows[kRowOfTap[3 * dy + dx]] = taps;
+            }
+        }
+        Vector<uint8_t> words[8];
+#pragma clang loop unroll(full)
+        for (int t = 0; t < 8; t++) words[t] = interleave_chunks<4>(rows[t + 8], rows[t]).low();
+        Vector<uint8_t> quads[8];
+#pragma clang loop unroll(full)
+        for (int t = 0; t < 4; t++) {
+            const VectorPair<uint8_t> both = interleave_chunks<8>(words[t + 4], words[t]);
+            quads[t] = both.low();
+            quads[t + 4] = both.high();
+        }
+        Vector<uint8_t> octets[8];
+#pragma clang loop unroll(full)
+        for (int h = 0; h < 2; h++) {
+#pragma clang loop unroll(full)
+            for (int t = 0; t < 2; t++) {
+                const VectorPair<uint8_t> both = interleave_chunks<16>(quads[4 * h + t + 2], quads[4 * h + t]);
+                octets[4 * h + t] = both.low();
+                octets[4 * h + t + 2] = both.high();
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; i++) {
+            const VectorPair<uint8_t> both = interleave_chunks<32>(octets[2 * i + 1], octets[2 * i]);
+            tile[4 * i] = both.low();
+            tile[4 * i + 1] = rotate_right_bytes(both.low(), 64);
+            tile[4 * i + 2] = both.high();
+            tile[4 * i + 3] = rotate_right_bytes(both.high(), 64);
+        }
+        return true;
+    }
+
     static void single_channel_pixels(const typename L::Arguments & a, int block, Vector<uint8_t> * tile) {
         alignas(128) uint8_t bytes[2048] = {};
         const auto padding = static_cast<uint8_t>(vector::extract_word(L::padding(a, 0), 0) & 0xFF);
         for (int row = 0; row < 64; row++) {
             int y;
             int x;
-            if (!tile_pixel<L>(a, block, row, y, x)) continue;
+            if (!RasterTiles<L>::tile_pixel(a, block, row, y, x)) continue;
             for (int tap = 0; tap < 9; tap++) {
-                const uint8_t * source = tap_pixel<L>(a, y, x, tap);
+                const uint8_t * source = tap_pixel(a, y, x, tap);
                 bytes[(row / 4) * 128 + tap * 4 + row % 4] = source != nullptr ? *source : padding;
             }
         }
@@ -917,10 +895,10 @@ struct Im2col {
         int ys[4];
         int xs[4];
         bool valid[4];
-        for (int r = 0; r < 4; r++) valid[r] = tile_pixel<L>(a, block, 4 * quad + r, ys[r], xs[r]);
+        for (int r = 0; r < 4; r++) valid[r] = RasterTiles<L>::tile_pixel(a, block, 4 * quad + r, ys[r], xs[r]);
         for (int tap = 0; tap < L::kTaps; tap++) {
             const uint8_t * sources[4];
-            for (int r = 0; r < 4; r++) sources[r] = valid[r] ? tap_pixel<L>(a, ys[r], xs[r], tap) : nullptr;
+            for (int r = 0; r < 4; r++) sources[r] = valid[r] ? tap_pixel(a, ys[r], xs[r], tap) : nullptr;
             for (int g = 0; g < kGroups; g++) {
                 Vector<uint8_t> v[4];
                 for (int r = 0; r < 4; r++) {
@@ -934,23 +912,23 @@ struct Im2col {
 
 template <InputLayer L, Tiling<L> G>
 struct StagedIm2col : Im2col<L, G> {
+    struct StageSlots : schedule::LaneSlots<kStageBytes<L>> {};
+
     static void run(const typename L::Arguments & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
-                    schedule::Local<StageSlots<L>> slots, schedule::Out<typename G::Activations> activations) {
+                    schedule::Local<StageSlots> slots, schedule::Out<typename G::Activations> activations) {
         Im2col<L, G>::staged_row_blocks(a, unit.index, activations.data, *lane_ring.data, slots.data);
     }
-};
-
-template <Layer L>
-struct Weights : schedule::Weights<static_cast<size_t>(L::kColumnBlocks) * L::kColumnBlockBytes> {
-    static const uint8_t * source(const typename L::Arguments & a) { return L::stream(a); }
 };
 
 template <Layer L, Tiling<L> G>
 struct Multiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+    struct Weights : schedule::Weights<static_cast<size_t>(L::kColumnBlocks) * L::kColumnBlockBytes> {
+        static const uint8_t * source(const typename L::Arguments & a) { return L::stream(a); }
+    };
 
     static void run(const typename L::Arguments & a, schedule::Unit unit,
-                    schedule::In<typename G::Activations> activations, schedule::Resident<Weights<L>> weights,
+                    schedule::In<typename G::Activations> activations, schedule::Resident<Weights> weights,
                     schedule::Out<typename G::Sums> sums) {
         tile::clear_integer_accumulator();
         const int per_load = tile::tiles_per_load(L::kKTiles);
@@ -975,11 +953,6 @@ struct Multiply {
     }
 };
 
-[[gnu::always_inline]] inline Vector<float> column_order(const float * line) {
-    const Vector<float> * v = vector::vectors(line);
-    return deinterleave(deinterleave(v[3], v[2]).low(), deinterleave(v[1], v[0]).low()).low();
-}
-
 template <Layer L>
 [[gnu::always_inline]] inline const float * stream_constants(const uint8_t * stream, int cb) {
     return reinterpret_cast<const float *>(stream + static_cast<size_t>(cb) * L::kColumnBlockBytes +
@@ -987,24 +960,6 @@ template <Layer L>
 }
 
 enum class StoreLayout : uint8_t { kWhole, kHalves, kMasked };
-
-template <int kColumnBlocks>
-StoreLayout store_layout(uint8_t * const (&maps)[kColumnBlocks], int stride) {
-    constexpr int kGroup = kColumnBlocks < 4 ? kColumnBlocks : 4;
-    if (kColumnBlocks == 1 && stride == 64 && reinterpret_cast<uintptr_t>(maps[0]) % 128 == 0) {
-        return StoreLayout::kHalves;
-    }
-    if (kColumnBlocks % kGroup != 0 || (kGroup < 4 ? stride != 32 * kGroup : stride % 128 != 0)) {
-        return StoreLayout::kMasked;
-    }
-    for (int g = 0; g < kColumnBlocks; g += kGroup) {
-        if (reinterpret_cast<uintptr_t>(maps[g]) % 128 != 0) return StoreLayout::kMasked;
-        for (int i = 1; i < kGroup; i++) {
-            if (maps[g + i] != maps[g] + 32 * i) return StoreLayout::kMasked;
-        }
-    }
-    return StoreLayout::kWhole;
-}
 
 template <int kColumnBlocks, StoreLayout kLayout>
 [[gnu::always_inline]] inline void store_pixels(const Vector<uint8_t> (&codes)[kColumnBlocks], uint8_t * const * maps,
@@ -1045,20 +1000,6 @@ template <int kColumnBlocks, StoreLayout kLayout>
     }
 }
 
-template <int kColumnBlocks>
-[[gnu::always_inline]] inline void store_first_pixels(const Vector<uint8_t> (&codes)[kColumnBlocks],
-                                                      uint8_t * const * maps, int stride, size_t pixel, int count) {
-    for (int cb = 0; cb < kColumnBlocks; cb++) {
-        for (int r = 0; r < count; r++) {
-            const auto address = reinterpret_cast<uintptr_t>(maps[cb] + (pixel + r) * stride);
-            const int offset = static_cast<int>(address & 127);
-            store_masked(reinterpret_cast<void *>(address & ~uintptr_t{127}),
-                         Mask::first_bytes_up_to_128(offset + 32) & !Mask::first_bytes(offset),
-                         rotate_right_bytes(codes[cb], (32 * r - offset) & 127));
-        }
-    }
-}
-
 template <CodesLayer L, Tiling<L> G, Requantization<L> R>
 struct WriteCodes {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -1075,7 +1016,7 @@ struct WriteCodes {
         const int stride = L::map_stride(a);
         bool increasing = L::kPool;
         for (int cb = 0; cb < kColumnBlocks && increasing; cb++) increasing = R::increasing(constants[cb]);
-        switch (store_layout<kColumnBlocks>(maps, stride)) {
+        switch (store_layout(maps, stride)) {
             case StoreLayout::kWhole:
                 if (increasing) {
                     write<StoreLayout::kWhole, true>(a, unit.index, sums.data, constants, maps, stride);
@@ -1093,6 +1034,22 @@ struct WriteCodes {
     }
 
     static constexpr int kGroup = kColumnBlocks < 4 ? kColumnBlocks : 4;
+
+    static StoreLayout store_layout(uint8_t * const (&maps)[kColumnBlocks], int stride) {
+        if (kColumnBlocks == 1 && stride == 64 && reinterpret_cast<uintptr_t>(maps[0]) % 128 == 0) {
+            return StoreLayout::kHalves;
+        }
+        if (kColumnBlocks % kGroup != 0 || (kGroup < 4 ? stride != 32 * kGroup : stride % 128 != 0)) {
+            return StoreLayout::kMasked;
+        }
+        for (int g = 0; g < kColumnBlocks; g += kGroup) {
+            if (reinterpret_cast<uintptr_t>(maps[g]) % 128 != 0) return StoreLayout::kMasked;
+            for (int i = 1; i < kGroup; i++) {
+                if (maps[g + i] != maps[g] + 32 * i) return StoreLayout::kMasked;
+            }
+        }
+        return StoreLayout::kWhole;
+    }
 
     template <StoreLayout kLayout, class StepCodes, class StepPixel>
     [[gnu::always_inline]] static void steps(int count, int last, StepCodes step_codes, StepPixel step_pixel,
@@ -1123,7 +1080,20 @@ struct WriteCodes {
             for (int cb = 0; cb < kColumnBlocks; cb += kGroup) {
                 Vector<uint8_t> codes[kGroup];
                 step_codes(step, cb, codes);
-                store_first_pixels<kGroup>(codes, maps + cb, stride, step_pixel(step), last);
+                store_first_pixels(codes, maps + cb, stride, step_pixel(step), last);
+            }
+        }
+    }
+
+    [[gnu::always_inline]] static void store_first_pixels(const Vector<uint8_t> (&codes)[kGroup],
+                                                          uint8_t * const * maps, int stride, size_t pixel, int count) {
+        for (int i = 0; i < kGroup; i++) {
+            for (int r = 0; r < count; r++) {
+                const auto address = reinterpret_cast<uintptr_t>(maps[i] + (pixel + r) * stride);
+                const int offset = static_cast<int>(address & 127);
+                store_masked(reinterpret_cast<void *>(address & ~uintptr_t{127}),
+                             Mask::first_bytes_up_to_128(offset + 32) & !Mask::first_bytes(offset),
+                             rotate_right_bytes(codes[i], (32 * r - offset) & 127));
             }
         }
     }
@@ -1277,6 +1247,10 @@ struct LinearCodes {
             if (!(m[i] > 0.0f)) return false;
         }
         return true;
+    }
+    [[gnu::always_inline]] static Vector<float> column_order(const float * line) {
+        const Vector<float> * v = vector::vectors(line);
+        return deinterleave(deinterleave(v[3], v[2]).low(), deinterleave(v[1], v[0]).low()).low();
     }
 };
 
