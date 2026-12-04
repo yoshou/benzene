@@ -6,7 +6,6 @@
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
-#include "dsp/schedule/lane.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::kernels::convolution_int8 {
@@ -29,24 +28,33 @@ bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
     return runtime::allocate_bytes(buffer, bytes + kSlack);
 }
 
-template <class A, InputLayout<A> L, Tiling<A> G, class Write,
-          class Im2col = primitives::convolution_int8::Im2col<A, L, G>>
-using Schedule =
-    schedule::Pipeline<A, schedule::Chain<schedule::Stage<Im2col, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                          schedule::Stage<primitives::convolution_int8::Multiply<A, L, G>,
-                                                          schedule::OnDriver<0>, schedule::Ring<3>>,
-                                          schedule::Stage<Write, schedule::OnWorkers<1>>>>;
+inline constexpr size_t kLeastStagedUnitBytes = 40 * 1024;
+
+template <class L, class A>
+concept StagedLayout = primitives::convolution_int8::PointwiseLayout<L, A> &&
+                       L::kRowBlocks * primitives::convolution_int8::kStageBytes<L> >= kLeastStagedUnitBytes;
+
+template <class A, class L, class G, bool kStaged = StagedLayout<L, A>>
+struct Im2colOf {
+    using Type = primitives::convolution_int8::Im2col<A, L, G>;
+};
+template <class A, class L, class G>
+struct Im2colOf<A, L, G, true> {
+    using Type = primitives::convolution_int8::StagedIm2col<A, L, G>;
+};
+
+template <class A, InputLayout<A> L, Tiling<A> G, class Write>
+using Schedule = schedule::Pipeline<
+    A,
+    schedule::Chain<
+        schedule::Stage<typename Im2colOf<A, L, G>::Type, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<primitives::convolution_int8::Multiply<A, L, G>, schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<Write, schedule::OnWorkers<1>>>,
+    G>;
 
 template <class L, class G, class Write, class A>
     requires InputLayout<L, A> && Tiling<G, A>
 runtime::Status run_units(runtime::Session & session, const A & a) {
-    using primitives::convolution_int8::PointwiseLayout;
-    using primitives::convolution_int8::StagedIm2col;
-    if constexpr (PointwiseLayout<L, A> && L::kChannels >= 256) {
-        if (schedule::lane_slots_bytes<typename StagedIm2col<A, L, G>::StageSlots>() <= session.vtcm_bytes() / 4) {
-            return Schedule<A, L, G, Write, StagedIm2col<A, L, G>>::run(session, a, G::units(a));
-        }
-    }
     return Schedule<A, L, G, Write>::run(session, a, G::units(a));
 }
 

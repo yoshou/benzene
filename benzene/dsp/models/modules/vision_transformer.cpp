@@ -757,7 +757,8 @@ struct Fc1Hidden {
 
     template <int kParts>
     static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part, schedule::In<typename L::Sums> in,
-                    schedule::Held<activations::GeluTable> gelu_table, schedule::Held<Smoothing<L::kN>> fc2_smoothing) {
+                    schedule::HeldIn<activations::GeluTable> gelu_table,
+                    schedule::HeldIn<Smoothing<L::kN>> fc2_smoothing) {
         static_assert(16 % kParts == 0);
         constexpr int kQuads = 16 / kParts;
         const int unit_index = unit.index;

@@ -9,6 +9,7 @@
 #include "dsp/models/feature_slots.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/cell_heatmap.h"
+#include "dsp/models/modules/int8_maps.h"
 #include "dsp/primitives/convolution_int8.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
@@ -16,6 +17,7 @@
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/int8.h"
 #include "dsp/vector/lane_movement.h"
@@ -45,8 +47,6 @@ struct ConvolutionArguments {
     int height;
     int width;
     const uint8_t * weights;
-    uint8_t * maps[2];
-    int map_stride;
     float * rows;
     int row_stride;
     int row_columns;
@@ -59,55 +59,129 @@ struct Layer : convolution_int8::Shape<kChannels, kTaps, 1, kColumns, kPool, kRo
     static int width(const ConvolutionArguments & a) { return a.width; }
     static Vector<uint8_t> padding(const ConvolutionArguments &, int) { return Vector<uint8_t>::zero(); }
     static const uint8_t * stream(const ConvolutionArguments & a) { return a.weights; }
-    static uint8_t * maps(const ConvolutionArguments & a, int cb) {
-        return a.maps[32 * cb / a.map_stride] + 32 * cb % a.map_stride;
-    }
-    static int map_stride(const ConvolutionArguments & a) { return a.map_stride; }
     static float * out(const ConvolutionArguments & a) { return a.rows; }
     static int out_stride(const ConvolutionArguments & a) { return a.row_stride; }
     static int out_columns(const ConvolutionArguments & a) { return a.row_columns; }
 };
 
 template <class L>
-runtime::Status codes(runtime::Session & session, const uint8_t * input, int height, int width, const uint8_t * weights,
-                      uint8_t * first_map, uint8_t * second_map, int map_stride) {
-    const ConvolutionArguments a{input, height, width, weights, {first_map, second_map}, map_stride, nullptr, 0, 0};
-    return kernels::convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
-}
-
-template <class L>
 runtime::Status float_rows(runtime::Session & session, const uint8_t * input, int height, int width,
                            const uint8_t * weights, float * rows, int columns) {
-    const ConvolutionArguments a{input, height, width, weights, {}, 0, rows, columns, columns};
+    const ConvolutionArguments a{input, height, width, weights, rows, columns, columns};
     return kernels::convolution_int8::run_rows<L>(session, a);
 }
 
-struct HeadArguments {
-    const uint8_t * input;
+struct GraphArguments {
+    LayerWeights model;
+    int height;
+    int width;
+    const uint8_t * image;
+    uint8_t * descriptors;
+    float * logits;
+    runtime::StageTimer * timer;
+};
+
+struct GraphLayout {
+    static constexpr GraphArguments planned() {
+        return GraphArguments{{}, 480, 640, nullptr, nullptr, nullptr, nullptr};
+    }
+};
+
+template <int kDivisor, int kChannels>
+struct Map : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return static_cast<size_t>(a.height / kDivisor) * (a.width / kDivisor) * kChannels + 4 * 256;
+    }
+};
+
+struct Map1a : Map<1, 64> {};
+struct Map1b : Map<2, 64> {};
+struct Map2a : Map<2, 64> {};
+struct Map2b : Map<4, 64> {};
+struct Map3a : Map<4, 128> {};
+struct Map3b : Map<8, 128> {};
+struct Map4a : Map<8, 128> {};
+struct Map4b : Map<8, 128> {};
+
+using schedule::Reads;
+using schedule::Writes;
+
+template <class... Edges>
+using With = schedule::Placed<GraphArguments, Edges...>;
+
+struct Image {
+    using Element = uint8_t;
+    static const uint8_t * address(const GraphArguments & a) { return a.image; }
+};
+
+struct ConvolutionValues {
     int height;
     int width;
     const uint8_t * weights;
-    const uint8_t * detector_weights;
-    uint8_t * descriptors;
-    float * logits;
 };
 
+template <int kConvolution, int kDivisor>
+struct ConvolutionOf {
+    static ConvolutionValues of(const GraphArguments & graph) {
+        return {graph.height / kDivisor, graph.width / kDivisor, graph.model.part<uint8_t>(kConvolution)};
+    }
+};
+
+struct Input {
+    using Element = uint8_t;
+};
+struct Output {
+    using Element = uint8_t;
+};
+
+using CodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<Output>>;
+
+template <class S>
+struct Between : S {
+    static const uint8_t * input(const CodesUses & a) { return a.read<Input>(); }
+    static int height(const ConvolutionValues & a) { return a.height; }
+    static int width(const ConvolutionValues & a) { return a.width; }
+    static Vector<uint8_t> padding(const ConvolutionValues &, int) { return Vector<uint8_t>::zero(); }
+    static const uint8_t * stream(const ConvolutionValues & a) { return a.weights; }
+    static uint8_t * maps(const CodesUses & a, int cb) { return a.write<Output>() + 32 * cb; }
+    static int map_stride(const ConvolutionValues &) { return S::kColumns; }
+};
+
+template <int kChannels, int kTaps, int kColumns, bool kPool, int kRowBlocks, int kStripRows = 0>
+using Shape = convolution_int8::Shape<kChannels, kTaps, 1, kColumns, kPool, kRowBlocks, kStripRows>;
+
+template <class S, int kConvolution, int kDivisor, class Source, class Maps>
+using Codes =
+    schedule::Bound<int8_maps::CodesEntry<CodesUses, Between<S>>, ConvolutionOf<kConvolution, kDivisor>, Source, Maps>;
+
+template <int kLayer>
+struct Lap {
+    static runtime::Status run(const GraphArguments & a) {
+        a.timer->lap(kLayer);
+        return {};
+    }
+};
+
+using HeadUses = With<Reads<Map4b>>;
+
 struct HeadA : convolution_int8::Shape<128, 9, 1, 512, false, 1> {
-    static const uint8_t * input(const HeadArguments & a) { return a.input; }
-    static int height(const HeadArguments & a) { return a.height; }
-    static int width(const HeadArguments & a) { return a.width; }
-    static Vector<uint8_t> padding(const HeadArguments &, int) { return Vector<uint8_t>::zero(); }
-    static const uint8_t * stream(const HeadArguments & a) { return a.weights; }
-    static uint8_t * descriptors(const HeadArguments & a) { return a.descriptors; }
+    static const uint8_t * input(const HeadUses & a) { return a.read<Map4b>(); }
+    static int height(const GraphArguments & a) { return a.height / 8; }
+    static int width(const GraphArguments & a) { return a.width / 8; }
+    static Vector<uint8_t> padding(const GraphArguments &, int) { return Vector<uint8_t>::zero(); }
+    static const uint8_t * stream(const GraphArguments & a) {
+        return a.model.part<uint8_t>(convolution::kDetectorAndDescriptorA);
+    }
+    static uint8_t * descriptors(const GraphArguments & a) { return a.descriptors; }
 };
 
 struct HeadB : convolution_int8::Shape<256, 1, 1, 96, false, 1> {
-    static int height(const HeadArguments & a) { return a.height; }
-    static int width(const HeadArguments & a) { return a.width; }
-    static const uint8_t * stream(const HeadArguments & a) { return a.detector_weights; }
-    static float * out(const HeadArguments & a) { return a.logits; }
-    static int out_stride(const HeadArguments &) { return 96; }
-    static int out_columns(const HeadArguments &) { return 96; }
+    static int height(const GraphArguments & a) { return a.height / 8; }
+    static int width(const GraphArguments & a) { return a.width / 8; }
+    static const uint8_t * stream(const GraphArguments & a) { return a.model.part<uint8_t>(convolution::kDetectorB); }
+    static float * out(const GraphArguments & a) { return a.logits; }
+    static int out_stride(const GraphArguments &) { return 96; }
+    static int out_columns(const GraphArguments &) { return 96; }
 };
 
 using HeadTiles = convolution_int8::RasterTiles<HeadA>;
@@ -162,21 +236,38 @@ struct HeadWrite {
     }
 };
 
-using HeadSchedule = schedule::Pipeline<
-    HeadArguments,
+using HeadsSchedule = schedule::Pipeline<
+    HeadUses,
     schedule::Chain<
-        schedule::Stage<convolution_int8::Im2col<HeadArguments, HeadA, HeadTiles>, schedule::OnWorkers<0>,
+        schedule::Stage<convolution_int8::Im2col<HeadUses, HeadA, HeadTiles>, schedule::OnWorkers<0>,
                         schedule::Ring<3>>,
-        schedule::Stage<convolution_int8::Multiply<HeadArguments, HeadA, HeadTiles>, schedule::OnDriver<0>,
+        schedule::Stage<convolution_int8::Multiply<HeadUses, HeadA, HeadTiles>, schedule::OnDriver<0>,
                         schedule::Ring<3>>,
-        schedule::Stage<HeadWrite<HeadArguments, HeadA>, schedule::OnWorkers<1>, schedule::Ring<3>>,
-        schedule::Stage<convolution_int8::Multiply<HeadArguments, HeadB, DetectorTiles>, schedule::OnDriver<1>,
+        schedule::Stage<HeadWrite<HeadUses, HeadA>, schedule::OnWorkers<1>, schedule::Ring<3>>,
+        schedule::Stage<convolution_int8::Multiply<HeadUses, HeadB, DetectorTiles>, schedule::OnDriver<1>,
                         schedule::Ring<3>>,
-        schedule::Stage<convolution_int8::WriteRows<HeadArguments, HeadB, DetectorTiles>, schedule::OnWorkers<2>>>>;
+        schedule::Stage<convolution_int8::WriteRows<HeadUses, HeadB, DetectorTiles>, schedule::OnWorkers<2>>>,
+    HeadTiles>;
 
-runtime::Status heads(runtime::Session & session, const HeadArguments & a) {
-    return HeadSchedule::run(session, a, HeadTiles::units(a));
-}
+using SuperpointGraph =
+    schedule::Graph<GraphArguments, GraphLayout,
+                    schedule::Sequence<Codes<Shape<1, 9, 64, false, 16>, convolution::kConv1a, 1, Image, Map1a>,
+                                       schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 0>>,
+                                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv1b, 1, Map1a, Map1b>,
+                                       schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 1>>,
+                                       Codes<Shape<64, 9, 64, false, 8, 16>, convolution::kConv2a, 2, Map1b, Map2a>,
+                                       schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 2>>,
+                                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv2b, 2, Map2a, Map2b>,
+                                       schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 3>>,
+                                       Codes<Shape<64, 9, 128, false, 4>, convolution::kConv3a, 4, Map2b, Map3a>,
+                                       schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 4>>,
+                                       Codes<Shape<128, 9, 128, true, 4>, convolution::kConv3b, 4, Map3a, Map3b>,
+                                       schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 5>>,
+                                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4a, 8, Map3b, Map4a>,
+                                       schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 6>>,
+                                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>,
+                                       schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 7>>, HeadsSchedule,
+                                       schedule::Serial<Lap<stat::kHeadsMicroseconds>>>>;
 
 constexpr int kLocateItemKeypoints = 32;
 
@@ -193,7 +284,6 @@ struct Workspace {
     int height;
     int width;
     runtime::HeapArray<uint8_t> image;
-    runtime::HeapArray<uint8_t> maps[8];
     runtime::HeapArray<uint8_t> descriptor_map;
     runtime::HeapArray<float> logits;
     runtime::HeapArray<uint8_t> compact_rows;
@@ -214,15 +304,9 @@ runtime::Status allocate_workspace(Workspace & workspace, int height, int width)
     const size_t pixels = static_cast<size_t>(height) * width;
     const size_t cells = pixels / 64;
     const size_t slack = 4 * 256;
-    const size_t map_bytes[8] = {pixels * 64,       pixels / 4 * 64,   pixels / 4 * 64,   pixels / 16 * 64,
-                                 pixels / 16 * 128, pixels / 64 * 128, pixels / 64 * 128, pixels / 64 * 128};
 
     workspace.image = runtime::allocate_array<uint8_t>(pixels + 256);
     bool allocated = static_cast<bool>(workspace.image);
-    for (int i = 0; i < 8; i++) {
-        workspace.maps[i] = runtime::allocate_array<uint8_t>(map_bytes[i] + slack);
-        allocated = allocated && workspace.maps[i];
-    }
     workspace.descriptor_map = runtime::allocate_array<uint8_t>(cells * 256 + slack);
     workspace.logits = runtime::allocate_array<float>(cells * 96 + 128);
     workspace.compact_rows = runtime::allocate_array<uint8_t>((cells + kCompactWidth) * 256);
@@ -680,60 +764,13 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                            static_cast<size_t>(height) * width);
     if (!status) return status;
 
-    uint8_t * maps[8];
-    for (int i = 0; i < 8; i++) maps[i] = workspace.maps[i].get();
     const int cell_rows = height / 8;
     const int cell_columns = width / 8;
-
     const auto weights = [&](int convolution) { return model.part<uint8_t>(convolution); };
-    const auto lap = [&](runtime::Status & status, int layer) {
-        if (status) timer.lap(stat::kFirstConvolutionMicroseconds + layer);
-    };
-    status = codes<Layer<1, 9, 64, false, 16>>(session, workspace.image.get(), height, width,
-                                               weights(convolution::kConv1a), maps[0], nullptr, 64);
-    lap(status, 0);
-    if (status) {
-        status = codes<Layer<64, 9, 64, true, 8, 16>>(session, maps[0], height, width, weights(convolution::kConv1b),
-                                                      maps[1], nullptr, 64);
-        lap(status, 1);
-    }
-    if (status) {
-        status = codes<Layer<64, 9, 64, false, 8, 16>>(session, maps[1], height / 2, width / 2,
-                                                       weights(convolution::kConv2a), maps[2], nullptr, 64);
-        lap(status, 2);
-    }
-    if (status) {
-        status = codes<Layer<64, 9, 64, true, 8, 16>>(session, maps[2], height / 2, width / 2,
-                                                      weights(convolution::kConv2b), maps[3], nullptr, 64);
-        lap(status, 3);
-    }
-    if (status) {
-        status = codes<Layer<64, 9, 128, false, 4>>(session, maps[3], height / 4, width / 4,
-                                                    weights(convolution::kConv3a), maps[4], nullptr, 128);
-        lap(status, 4);
-    }
-    if (status) {
-        status = codes<Layer<128, 9, 128, true, 4>>(session, maps[4], height / 4, width / 4,
-                                                    weights(convolution::kConv3b), maps[5], nullptr, 128);
-        lap(status, 5);
-    }
-    if (status) {
-        status = codes<Layer<128, 9, 128, false, 1>>(session, maps[5], cell_rows, cell_columns,
-                                                     weights(convolution::kConv4a), maps[6], nullptr, 128);
-        lap(status, 6);
-    }
-    if (status) {
-        status = codes<Layer<128, 9, 128, false, 1>>(session, maps[6], cell_rows, cell_columns,
-                                                     weights(convolution::kConv4b), maps[7], nullptr, 128);
-        lap(status, 7);
-    }
-    if (status) {
-        status =
-            heads(session, {maps[7], cell_rows, cell_columns, weights(convolution::kDetectorAndDescriptorA),
-                            weights(convolution::kDetectorB), workspace.descriptor_map.get(), workspace.logits.get()});
-    }
+    const GraphArguments graph_arguments{
+        model, height, width, workspace.image.get(), workspace.descriptor_map.get(), workspace.logits.get(), &timer};
+    status = SuperpointGraph::run(session, graph_arguments);
     if (!status) return status;
-    timer.lap(stat::kHeadsMicroseconds);
 
     const int stride = heatmap_stride(width);
     const size_t map_bytes = static_cast<size_t>(height) * stride * 4;

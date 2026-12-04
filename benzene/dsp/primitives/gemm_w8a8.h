@@ -229,7 +229,7 @@ template <class A, class S, ChunkLayout<A> L>
 struct StreamMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const A & a, schedule::Unit unit, schedule::Held<ChunkTiles<L>> tiles,
+    static void run(const A & a, schedule::Unit unit, schedule::HeldIn<ChunkTiles<L>> tiles,
                     schedule::Streamed<SliceStream<S, L>> weights, schedule::Out<StreamSums<L>> sums) {
         const StreamUnit u = stream_unit<L>(a, unit.index);
         tile::clear_integer_accumulator();

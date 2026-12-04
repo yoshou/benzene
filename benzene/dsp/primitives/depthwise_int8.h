@@ -109,7 +109,7 @@ struct Convolution {
         static size_t count(const A & a) { return kSlots * slot_bytes(a); }
     };
 
-    static void run(const A & a, schedule::Unit unit, schedule::Held<PackedFilterRegion<L::kChannels>> packed,
+    static void run(const A & a, schedule::Unit unit, schedule::HeldIn<PackedFilterRegion<L::kChannels>> packed,
                     schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<BandSlots> slots) {
         const int blocks = (L::height(a) + 3) / 4;
         const int band = unit.index;

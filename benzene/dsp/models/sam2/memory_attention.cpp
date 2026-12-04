@@ -359,8 +359,8 @@ template <class A, RotatedQueryLayout<A> L>
 struct SelfArrange {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit, schedule::In<QkvTiles> qkv, schedule::Held<KeyTileRegion> keys,
-                    schedule::Held<ValueTileRegion> values) {
+    static void run(const A & a, schedule::Unit unit, schedule::In<QkvTiles> qkv, schedule::HeldOut<KeyTileRegion> keys,
+                    schedule::HeldOut<ValueTileRegion> values) {
         write_queries(qkv.data, L::rotations(a), unit.index,
                       vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors);
         write_keys(qkv.data + kHiddenTiles * kVectors, qkv.data + 2 * kHiddenTiles * kVectors, L::rotations(a),
@@ -503,8 +503,8 @@ struct MemoryArrange {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const A & a, schedule::Unit unit, schedule::In<MemoryKeyTiles> keys,
-                    schedule::In<MemoryValueTiles> values, schedule::Held<KeyTileRegion> key_tiles,
-                    schedule::Held<ValueTileRegion> value_tiles) {
+                    schedule::In<MemoryValueTiles> values, schedule::HeldOut<KeyTileRegion> key_tiles,
+                    schedule::HeldOut<ValueTileRegion> value_tiles) {
         const int first = L::first_key(a) + 32 * unit.index;
         write_keys(keys.data, values.data, L::rotations(a), first % kTokens, first < L::spatial(a), unit.index,
                    key_tiles.data, value_tiles.data);

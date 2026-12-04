@@ -14,6 +14,7 @@
 #include "dsp/models/feature_slots.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/cell_heatmap.h"
+#include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/score_sort.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
@@ -22,6 +23,7 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/scalar/round.h"
+#include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/vector/dot_products.h"
 #include "dsp/vector/lane_movement.h"
@@ -88,7 +90,6 @@ struct Workspace {
     int width;
     runtime::HeapArray<uint8_t> image;
     runtime::HeapArray<uint8_t> block2_input;
-    runtime::HeapArray<uint8_t> maps[16];
     runtime::HeapArray<float> descriptor_map;
     runtime::HeapArray<float> reliability_rows;
     runtime::HeapArray<float> logits;
@@ -108,26 +109,6 @@ struct Workspace {
     int candidate_capacity;
 };
 
-enum MapIndex : int {
-    kBlock2First = 0,
-    kBlock2Second,
-    kBlock3First,
-    kBlock3Second,
-    kX3,
-    kBlock4First,
-    kBlock4Second,
-    kX4,
-    kBlock5First,
-    kBlock5Second,
-    kBlock5Third,
-    kX5,
-    kFusionInput,
-    kHeatmapInput,
-    kKeypointInput,
-    kHeadScratch,
-    kMapCount
-};
-
 runtime::Status allocate_workspace(Workspace & workspace, int height, int width) {
     if (workspace.height == height && workspace.width == width) return {};
 
@@ -135,19 +116,8 @@ runtime::Status allocate_workspace(Workspace & workspace, int height, int width)
     const size_t image_bytes = (static_cast<size_t>(height) + 2) * padded_image_row_bytes(width);
     const size_t pixels4 = static_cast<size_t>(height / 4) * (width / 4);
     const size_t cells = static_cast<size_t>(height / 8) * (width / 8);
-    const size_t pixels16 = static_cast<size_t>(height / 16) * (width / 16);
-    const size_t pixels32 = static_cast<size_t>(height / 32) * (width / 32);
-    const size_t map_bytes[kMapCount] = {
-        (pixels4 + kMapSlackPixels) * 32,   (pixels4 + kMapSlackPixels) * 32,   (cells + kMapSlackPixels) * 64,
-        (cells + kMapSlackPixels) * 64,     (cells + kMapSlackPixels) * 64,     (pixels16 + kMapSlackPixels) * 64,
-        (pixels16 + kMapSlackPixels) * 64,  (pixels16 + kMapSlackPixels) * 64,  (pixels32 + kMapSlackPixels) * 128,
-        (pixels32 + kMapSlackPixels) * 128, (pixels32 + kMapSlackPixels) * 128, (pixels32 + kMapSlackPixels) * 64,
-        (cells + kMapSlackPixels) * 64,     (cells + kMapSlackPixels) * 64,     (cells + kMapSlackPixels) * 64,
-        (cells + kMapSlackPixels) * 64};
-
     bool allocated = runtime::allocate(workspace.image, image_bytes);
     allocated &= runtime::allocate(workspace.block2_input, (pixels4 + kMapSlackPixels) * 32 + 256);
-    for (int map = 0; map < kMapCount; map++) allocated &= runtime::allocate(workspace.maps[map], map_bytes[map] + 256);
     allocated &= runtime::allocate(workspace.descriptor_map, (cells + kMapSlackPixels) * 64);
     allocated &= runtime::allocate(workspace.reliability_rows, (cells + kMapSlackPixels) * kReliabilityColumns);
     allocated &= runtime::allocate(workspace.logits, (cells + kMapSlackPixels) * kLogitColumns);
@@ -1102,50 +1072,270 @@ void sample_descriptors(void * context, int item, int) {
     }
 }
 
-struct ConvolutionArguments {
-    const uint8_t * input;
+struct GraphArguments {
+    LayerWeights model;
+    int height;
+    int width;
+    const uint8_t * block2_input;
+    const uint8_t * image_rows;
+    size_t image_row_bytes;
+    float * descriptor_map;
+    float * reliability_rows;
+    float * logits;
+    const float * keypoint_multipliers;
+    const float * keypoint_biases;
+    runtime::StageTimer * timer;
+};
+
+struct GraphLayout {
+    static constexpr GraphArguments planned() {
+        return GraphArguments{{}, 480, 640, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    }
+};
+
+template <int kDivisor, int kChannels>
+struct Map : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return (static_cast<size_t>(a.height / kDivisor) * (a.width / kDivisor) + kMapSlackPixels) * kChannels + 256;
+    }
+};
+
+struct Block2First : Map<4, 32> {};
+struct Block2Second : Map<4, 32> {};
+struct Block3First : Map<8, 64> {};
+struct Block3Second : Map<8, 64> {};
+struct X3 : Map<8, 64> {};
+struct Block4First : Map<16, 64> {};
+struct Block4Second : Map<16, 64> {};
+struct X4 : Map<16, 64> {};
+struct Block5First : Map<32, 128> {};
+struct Block5Second : Map<32, 128> {};
+struct Block5Third : Map<32, 128> {};
+struct X5 : Map<32, 64> {};
+struct FusionInput : Map<8, 64> {};
+struct FusionFirst : Map<8, 64> {};
+struct FusionSecond : Map<8, 64> {};
+struct HeatmapInput : Map<8, 64> {};
+struct KeypointInput : Map<8, 64> {};
+struct HeatmapFirst : Map<8, 64> {};
+struct HeatmapSecond : Map<8, 64> {};
+struct KeypointFirst : Map<8, 64> {};
+struct KeypointSecond : Map<8, 64> {};
+struct KeypointThird : Map<8, 64> {};
+
+using schedule::Reads;
+using schedule::Writes;
+
+template <class... Edges>
+using With = schedule::Placed<GraphArguments, Edges...>;
+
+template <int kChannels, int kTaps, int kStride, int kColumns, int kRowBlocks>
+using Shape = convolution_int8::Shape<kChannels, kTaps, kStride, kColumns, false, kRowBlocks>;
+using Block2Shape = Shape<32, 9, 1, 32, 4>;
+using Block3Shape = Shape<64, 9, 1, 64, 1>;
+using Block5Shape = Shape<128, 9, 1, 128, 1>;
+using PointwiseShape = Shape<64, 1, 1, 64, 1>;
+
+struct ConvolutionValues {
     int height;
     int width;
     const uint8_t * weights;
     int zero_point;
-    uint8_t * output;
-    float * rows;
     const float * multipliers;
     const float * biases;
 };
 
-template <int kChannels, int kTaps, int kStride, int kColumns, int kRowBlocks>
-struct Layer : convolution_int8::Shape<kChannels, kTaps, kStride, kColumns, false, kRowBlocks> {
-    static const uint8_t * input(const ConvolutionArguments & a) { return a.input; }
-    static int height(const ConvolutionArguments & a) { return a.height; }
-    static int width(const ConvolutionArguments & a) { return a.width; }
-    static Vector<uint8_t> padding(const ConvolutionArguments & a, int) { return Vector<uint8_t>::splat(a.zero_point); }
-    static const uint8_t * stream(const ConvolutionArguments & a) { return a.weights; }
-    static uint8_t * maps(const ConvolutionArguments & a, int cb) { return a.output + 32 * cb; }
-    static int map_stride(const ConvolutionArguments &) { return kColumns; }
-    static const float * multipliers(const ConvolutionArguments & a) { return a.multipliers; }
-    static const float * biases(const ConvolutionArguments & a) { return a.biases; }
-    static float * out(const ConvolutionArguments & a) { return a.rows; }
-    static int out_stride(const ConvolutionArguments &) { return kColumns; }
-    static int out_columns(const ConvolutionArguments &) { return kColumns; }
+template <int kTensor, int kDivisor, int kZeroPoint = 0, bool kOverridden = false>
+struct ConvolutionOf {
+    static ConvolutionValues of(const GraphArguments & graph) {
+        return {graph.height / kDivisor,
+                graph.width / kDivisor,
+                graph.model.part<uint8_t>(kTensor),
+                kZeroPoint,
+                kOverridden ? graph.keypoint_multipliers : nullptr,
+                kOverridden ? graph.keypoint_biases : nullptr};
+    }
 };
 
-using Pointwise = Layer<64, 1, 1, 64, 1>;
+struct Input {
+    using Element = uint8_t;
+};
+struct Output {
+    using Element = uint8_t;
+};
+struct RowsOutput {
+    using Element = float;
+};
 
-template <class L>
-runtime::Status codes(runtime::Session & session, const LayerWeights & model, int tensor, const uint8_t * input,
-                      int height, int width, int zero_point, uint8_t * output) {
-    const ConvolutionArguments a{input,   height,  width,  model.part<uint8_t>(tensor), zero_point, output,
-                                 nullptr, nullptr, nullptr};
-    return convolution_int8::run_codes<L, convolution_int8::LinearCodes<L>>(session, a);
-}
+template <class S>
+struct Weighted : S {
+    static int height(const ConvolutionValues & a) { return a.height; }
+    static int width(const ConvolutionValues & a) { return a.width; }
+    static Vector<uint8_t> padding(const ConvolutionValues & a, int) { return Vector<uint8_t>::splat(a.zero_point); }
+    static const uint8_t * stream(const ConvolutionValues & a) { return a.weights; }
+    static int map_stride(const ConvolutionValues &) { return S::kColumns; }
+    static const float * multipliers(const ConvolutionValues & a) { return a.multipliers; }
+    static const float * biases(const ConvolutionValues & a) { return a.biases; }
+    static int out_stride(const ConvolutionValues &) { return S::kColumns; }
+    static int out_columns(const ConvolutionValues &) { return S::kColumns; }
+};
 
-template <class L>
-runtime::Status float_rows(runtime::Session & session, const LayerWeights & model, int tensor, const uint8_t * input,
-                           int height, int width, float * rows) {
-    const ConvolutionArguments a{input, height, width, model.part<uint8_t>(tensor), 0, nullptr, rows, nullptr, nullptr};
-    return convolution_int8::run_rows<L>(session, a);
-}
+template <class S>
+struct From : Weighted<S> {
+    template <class N>
+    static const uint8_t * input(const N & a) {
+        return a.template read<Input>();
+    }
+};
+
+template <class Base>
+struct To : Base {
+    template <class N>
+    static uint8_t * maps(const N & a, int cb) {
+        return a.template write<Output>() + 32 * cb;
+    }
+};
+
+template <class Base>
+struct ToRows : Base {
+    template <class N>
+    static float * out(const N & a) {
+        return a.template write<RowsOutput>();
+    }
+};
+
+using CodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<Output>>;
+using RowsUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<RowsOutput>>;
+
+template <class S, int kTensor, int kDivisor, class Source, class Maps, int kZeroPoint = 0>
+using Codes = schedule::Bound<int8_maps::CodesEntry<CodesUses, To<From<S>>>,
+                              ConvolutionOf<kTensor, kDivisor, kZeroPoint>, Source, Maps>;
+
+template <class S, int kTensor, class Source, class Target>
+using Rows =
+    schedule::Bound<int8_maps::RowsSchedule<RowsUses, ToRows<From<S>>>, ConvolutionOf<kTensor, 8>, Source, Target>;
+
+struct Block2Image {
+    using Element = uint8_t;
+    static const uint8_t * address(const GraphArguments & a) { return a.block2_input; }
+};
+struct DescriptorMap {
+    using Element = float;
+    static float * address(const GraphArguments & a) { return a.descriptor_map; }
+};
+struct ReliabilityRows {
+    using Element = float;
+    static float * address(const GraphArguments & a) { return a.reliability_rows; }
+};
+struct Logits {
+    using Element = float;
+    static float * address(const GraphArguments & a) { return a.logits; }
+};
+
+using KeypointLayout = To<From<PointwiseShape>>;
+using KeypointLayer0 =
+    schedule::Bound<int8_maps::CodesEntry<CodesUses, KeypointLayout, convolution_int8::OverriddenCodes<KeypointLayout>>,
+                    ConvolutionOf<tensor::kKeypointLayer0, 8, 0, true>, KeypointInput, KeypointFirst>;
+
+struct CellRows {
+    static int units(const GraphArguments & a) { return a.height / 8; }
+};
+
+struct HeatmapInputItems {
+    static int units(const GraphArguments & a) {
+        return ((a.height / 8) * (a.width / 8) + kHeatmapInputItemCells - 1) / kHeatmapInputItemCells;
+    }
+};
+
+template <class A>
+struct FusionRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const auto * fusion_scales = a.model.template part<float>(tensor::kFusionScales);
+        FusionJob job{a.template read<X3>(),
+                      a.template read<X4>(),
+                      a.template read<X5>(),
+                      a.template write<FusionInput>(),
+                      a.height / 8,
+                      a.width / 8,
+                      {}};
+        for (int s = 0; s < 3; s++) {
+            for (int k = 0; k < 2; k++) job.scales[s][k] = vector::load_unaligned(fusion_scales + 64 * s + 32 * k);
+        }
+        fusion_row(&job, unit.index, 0);
+    }
+};
+using FusionUses = With<Reads<X3>, Reads<X4>, Reads<X5>, Writes<FusionInput>>;
+using FusionSchedule =
+    schedule::Pipeline<FusionUses, schedule::Chain<schedule::Stage<FusionRows<FusionUses>, schedule::OnWorkers<0>>>,
+                       CellRows>;
+
+template <class A>
+struct HeatmapInputCells {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const auto * fusion_scales = a.model.template part<float>(tensor::kFusionScales);
+        HeatmapInputJob job{
+            a.template read<DescriptorMap>(), a.template write<HeatmapInput>(), (a.height / 8) * (a.width / 8), {}};
+        for (int k = 0; k < 2; k++) job.inverse_scales[k] = vector::load_unaligned(fusion_scales + 192 + 32 * k);
+        quantize_heatmap_input(&job, unit.index, 0);
+    }
+};
+using HeatmapInputUses = With<Reads<DescriptorMap>, Writes<HeatmapInput>>;
+using HeatmapInputSchedule =
+    schedule::Pipeline<HeatmapInputUses,
+                       schedule::Chain<schedule::Stage<HeatmapInputCells<HeatmapInputUses>, schedule::OnWorkers<0>>>,
+                       HeatmapInputItems>;
+
+template <class A>
+struct SpaceToDepthRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        SpaceToDepthJob job{a.image_rows, a.image_row_bytes, a.width / 8, a.template write<KeypointInput>()};
+        space_to_depth_row(&job, unit.index, 0);
+    }
+};
+using SpaceToDepthUses = With<Writes<KeypointInput>>;
+using SpaceToDepthSchedule =
+    schedule::Pipeline<SpaceToDepthUses,
+                       schedule::Chain<schedule::Stage<SpaceToDepthRows<SpaceToDepthUses>, schedule::OnWorkers<0>>>,
+                       CellRows>;
+
+template <int kStatistic>
+struct Lap {
+    static runtime::Status run(const GraphArguments & a) {
+        a.timer->lap(kStatistic);
+        return {};
+    }
+};
+
+using XfeatGraph = schedule::Graph<
+    GraphArguments, GraphLayout,
+    schedule::Sequence<
+        Codes<Block2Shape, tensor::kBlock2Layer0, 4, Block2Image, Block2First, 128>,
+        Codes<Block2Shape, tensor::kBlock2Layer1, 4, Block2First, Block2Second>,
+        Codes<Shape<32, 9, 2, 64, 1>, tensor::kBlock3Layer0, 4, Block2Second, Block3First>,
+        Codes<Block3Shape, tensor::kBlock3Layer1, 8, Block3First, Block3Second>,
+        Codes<PointwiseShape, tensor::kBlock3Layer2, 8, Block3Second, X3>,
+        Codes<Shape<64, 9, 2, 64, 1>, tensor::kBlock4Layer0, 8, X3, Block4First>,
+        Codes<Block3Shape, tensor::kBlock4Layer1, 16, Block4First, Block4Second>,
+        Codes<Block3Shape, tensor::kBlock4Layer2, 16, Block4Second, X4>,
+        Codes<Shape<64, 9, 2, 128, 1>, tensor::kBlock5Layer0, 16, X4, Block5First>,
+        Codes<Block5Shape, tensor::kBlock5Layer1, 32, Block5First, Block5Second>,
+        Codes<Block5Shape, tensor::kBlock5Layer2, 32, Block5Second, Block5Third>,
+        Codes<Shape<128, 1, 1, 64, 1>, tensor::kBlock5Layer3, 32, Block5Third, X5>,
+        schedule::Serial<Lap<stat::kBackboneMicroseconds>>, FusionSchedule,
+        Codes<Block3Shape, tensor::kFusionLayer0, 8, FusionInput, FusionFirst>,
+        Codes<Block3Shape, tensor::kFusionLayer1, 8, FusionFirst, FusionSecond>,
+        Rows<PointwiseShape, tensor::kFusionLayer2, FusionSecond, DescriptorMap>,
+        schedule::Serial<Lap<stat::kFusionMicroseconds>>, HeatmapInputSchedule, SpaceToDepthSchedule,
+        Codes<PointwiseShape, tensor::kHeatmapLayer0, 8, HeatmapInput, HeatmapFirst, 128>,
+        Codes<PointwiseShape, tensor::kHeatmapLayer1, 8, HeatmapFirst, HeatmapSecond>,
+        Rows<Shape<64, 1, 1, kReliabilityColumns, 1>, tensor::kHeatmapLayer2, HeatmapSecond, ReliabilityRows>,
+        KeypointLayer0, Codes<PointwiseShape, tensor::kKeypointLayer1, 8, KeypointFirst, KeypointSecond>,
+        Codes<PointwiseShape, tensor::kKeypointLayer2, 8, KeypointSecond, KeypointThird>,
+        Rows<Shape<64, 1, 1, kLogitColumns, 1>, tensor::kKeypointLayer3, KeypointThird, Logits>,
+        schedule::Serial<Lap<stat::kHeadsMicroseconds>>>>;
 
 struct CallGuard {
     std::atomic<int> in_use;
@@ -1230,95 +1420,10 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     if (!status) return status;
     timer.lap(stat::kBlock1Microseconds);
 
-    uint8_t * maps[kMapCount];
-    for (int map = 0; map < kMapCount; map++) maps[map] = workspace.maps[map].get();
-    const int h4 = height / 4;
-    const int w4 = width / 4;
-    const int h8 = height / 8;
-    const int w8 = width / 8;
-    const int h16 = height / 16;
-    const int w16 = width / 16;
-
-    using Block2 = Layer<32, 9, 1, 32, 4>;
-    using Block3 = Layer<64, 9, 1, 64, 1>;
-    using Block5 = Layer<128, 9, 1, 128, 1>;
-    const uint8_t * block2_input = workspace.block2_input.get();
-    status = codes<Block2>(session, model, tensor::kBlock2Layer0, block2_input, h4, w4, 128, maps[kBlock2First]);
-    if (status)
-        status =
-            codes<Block2>(session, model, tensor::kBlock2Layer1, maps[kBlock2First], h4, w4, 0, maps[kBlock2Second]);
-    if (status) {
-        status = codes<Layer<32, 9, 2, 64, 1>>(session, model, tensor::kBlock3Layer0, maps[kBlock2Second], h4, w4, 0,
-                                               maps[kBlock3First]);
-    }
-    if (status)
-        status =
-            codes<Block3>(session, model, tensor::kBlock3Layer1, maps[kBlock3First], h8, w8, 0, maps[kBlock3Second]);
-    if (status)
-        status = codes<Pointwise>(session, model, tensor::kBlock3Layer2, maps[kBlock3Second], h8, w8, 0, maps[kX3]);
-    if (status) {
-        status = codes<Layer<64, 9, 2, 64, 1>>(session, model, tensor::kBlock4Layer0, maps[kX3], h8, w8, 0,
-                                               maps[kBlock4First]);
-    }
-    if (status)
-        status =
-            codes<Block3>(session, model, tensor::kBlock4Layer1, maps[kBlock4First], h16, w16, 0, maps[kBlock4Second]);
-    if (status)
-        status = codes<Block3>(session, model, tensor::kBlock4Layer2, maps[kBlock4Second], h16, w16, 0, maps[kX4]);
-    if (status) {
-        status = codes<Layer<64, 9, 2, 128, 1>>(session, model, tensor::kBlock5Layer0, maps[kX4], h16, w16, 0,
-                                                maps[kBlock5First]);
-    }
-    const int h32 = height / 32;
-    const int w32 = width / 32;
-    if (status)
-        status =
-            codes<Block5>(session, model, tensor::kBlock5Layer1, maps[kBlock5First], h32, w32, 0, maps[kBlock5Second]);
-    if (status)
-        status =
-            codes<Block5>(session, model, tensor::kBlock5Layer2, maps[kBlock5Second], h32, w32, 0, maps[kBlock5Third]);
-    if (status) {
-        status = codes<Layer<128, 1, 1, 64, 1>>(session, model, tensor::kBlock5Layer3, maps[kBlock5Third], h32, w32, 0,
-                                                maps[kX5]);
-    }
-    if (!status) return status;
-    timer.lap(stat::kBackboneMicroseconds);
-
-    const auto * fusion_scales = model.part<float>(tensor::kFusionScales);
-    FusionJob fusion_job{maps[kX3], maps[kX4], maps[kX5], maps[kFusionInput], h8, w8, {}};
-    for (int s = 0; s < 3; s++) {
-        for (int k = 0; k < 2; k++) fusion_job.scales[s][k] = vector::load_unaligned(fusion_scales + 64 * s + 32 * k);
-    }
-    status = runtime::parallel_for(session, runtime::kHvxThreads, h8, fusion_row, &fusion_job);
-    if (!status) return status;
-
-    status = codes<Block3>(session, model, tensor::kFusionLayer0, maps[kFusionInput], h8, w8, 0, maps[kBlock3First]);
-    if (status)
-        status =
-            codes<Block3>(session, model, tensor::kFusionLayer1, maps[kBlock3First], h8, w8, 0, maps[kBlock3Second]);
-    if (status) {
-        status = float_rows<Pointwise>(session, model, tensor::kFusionLayer2, maps[kBlock3Second], h8, w8,
-                                       workspace.descriptor_map.get());
-    }
-    if (!status) return status;
-    timer.lap(stat::kFusionMicroseconds);
-
-    const int cells = h8 * w8;
-    HeatmapInputJob heatmap_input_job{workspace.descriptor_map.get(), maps[kHeatmapInput], cells, {}};
-    for (int k = 0; k < 2; k++)
-        heatmap_input_job.inverse_scales[k] = vector::load_unaligned(fusion_scales + 192 + 32 * k);
-    status = runtime::parallel_for(session, runtime::kHvxThreads,
-                                   (cells + kHeatmapInputItemCells - 1) / kHeatmapInputItemCells,
-                                   quantize_heatmap_input, &heatmap_input_job);
-    if (!status) return status;
-    SpaceToDepthJob space_to_depth_job{image_rows, image_row_bytes, w8, maps[kKeypointInput]};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, h8, space_to_depth_row, &space_to_depth_job);
-    if (!status) return status;
-
     {
         const uint8_t * keypoint_tensor = model.part<uint8_t>(tensor::kKeypointLayer0);
-        const auto * constants =
-            reinterpret_cast<const float *>(keypoint_tensor + Pointwise::kColumnBlocks * Pointwise::kColumnBlockBytes);
+        const auto * constants = reinterpret_cast<const float *>(
+            keypoint_tensor + PointwiseShape::kColumnBlocks * PointwiseShape::kColumnBlockBytes);
         const auto * tap_sums = reinterpret_cast<const int32_t *>(constants + 128);
         for (int n = 0; n < 64; n++) {
             const float multiplier = constants[n] * normalization->inverse_std;
@@ -1328,40 +1433,23 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
             workspace.keypoint_biases[n] = constants[64 + n] - scaled_shift;
         }
     }
-
-    status =
-        codes<Pointwise>(session, model, tensor::kHeatmapLayer0, maps[kHeatmapInput], h8, w8, 128, maps[kHeadScratch]);
-    if (status)
-        status =
-            codes<Pointwise>(session, model, tensor::kHeatmapLayer1, maps[kHeadScratch], h8, w8, 0, maps[kFusionInput]);
-    if (status) {
-        status = float_rows<Layer<64, 1, 1, kReliabilityColumns, 1>>(
-            session, model, tensor::kHeatmapLayer2, maps[kFusionInput], h8, w8, workspace.reliability_rows.get());
-    }
-    if (status) {
-        const ConvolutionArguments a{maps[kKeypointInput],
-                                     h8,
-                                     w8,
-                                     model.part<uint8_t>(tensor::kKeypointLayer0),
-                                     0,
-                                     maps[kHeadScratch],
-                                     nullptr,
-                                     workspace.keypoint_multipliers.get(),
-                                     workspace.keypoint_biases.get()};
-        status = convolution_int8::run_codes<Pointwise, convolution_int8::OverriddenCodes<Pointwise>>(session, a);
-    }
-    if (status)
-        status = codes<Pointwise>(session, model, tensor::kKeypointLayer1, maps[kHeadScratch], h8, w8, 0,
-                                  maps[kFusionInput]);
-    if (status)
-        status = codes<Pointwise>(session, model, tensor::kKeypointLayer2, maps[kFusionInput], h8, w8, 0,
-                                  maps[kHeadScratch]);
-    if (status) {
-        status = float_rows<Layer<64, 1, 1, kLogitColumns, 1>>(session, model, tensor::kKeypointLayer3,
-                                                               maps[kHeadScratch], h8, w8, workspace.logits.get());
-    }
+    const GraphArguments graph_arguments{model,
+                                         height,
+                                         width,
+                                         workspace.block2_input.get(),
+                                         image_rows,
+                                         image_row_bytes,
+                                         workspace.descriptor_map.get(),
+                                         workspace.reliability_rows.get(),
+                                         workspace.logits.get(),
+                                         workspace.keypoint_multipliers.get(),
+                                         workspace.keypoint_biases.get(),
+                                         &timer};
+    status = XfeatGraph::run(session, graph_arguments);
     if (!status) return status;
-    timer.lap(stat::kHeadsMicroseconds);
+    const int h8 = height / 8;
+    const int w8 = width / 8;
+    const int cells = h8 * w8;
 
     const int stride = (width + 31) / 32 * 32;
     const size_t heatmap_bytes = static_cast<size_t>(height) * stride * 4;

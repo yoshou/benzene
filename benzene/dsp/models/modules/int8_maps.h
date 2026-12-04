@@ -6,6 +6,7 @@
 #include "dsp/kernels/depthwise_int8.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
+#include "dsp/schedule/graph.h"
 #include "dsp/vector/vector.h"
 
 namespace benzene::models::int8_maps {
@@ -55,6 +56,27 @@ runtime::Status float_rows(runtime::Session & session, const uint8_t * weights, 
     const ConvolutionArguments a{input, height, width, weights, 0, nullptr, 0, rows, row_stride, row_columns};
     return convolution_int8::run_rows<L>(session, a);
 }
+
+template <class A, class L, class R, bool kStrips = (L::kStripRows > 0)>
+struct CodesEntryOf {
+    using Raster = primitives::convolution_int8::RasterTiles<L>;
+    using Type = convolution_int8::Schedule<A, L, Raster, primitives::convolution_int8::WriteCodes<A, L, Raster, R>>;
+};
+template <class A, class L, class R>
+struct CodesEntryOf<A, L, R, true> {
+    using Strips = primitives::convolution_int8::StripTiles<L>;
+    using Type = schedule::Either<
+        Strips, convolution_int8::Schedule<A, L, Strips, primitives::convolution_int8::WriteCodes<A, L, Strips, R>>,
+        typename CodesEntryOf<A, L, R, false>::Type>;
+};
+
+template <class A, class L, class R = convolution_int8::LinearCodes<L>>
+using CodesEntry = typename CodesEntryOf<A, L, R>::Type;
+
+template <class A, class L>
+using RowsSchedule = convolution_int8::Schedule<
+    A, L, primitives::convolution_int8::RasterTiles<L>,
+    primitives::convolution_int8::WriteRows<A, L, primitives::convolution_int8::RasterTiles<L>>>;
 
 struct DepthwiseArguments {
     depthwise_int8::Filter filter;

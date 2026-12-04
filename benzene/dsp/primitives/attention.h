@@ -97,7 +97,7 @@ struct HeldScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
     static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Queries> queries,
-                    schedule::Held<typename L::KeyTiles> key_tiles, schedule::Out<typename L::Scores> scores) {
+                    schedule::HeldIn<typename L::KeyTiles> key_tiles, schedule::Out<typename L::Scores> scores) {
         const KeyRange range = L::keys(a, unit.index);
         tile::clear_fp16_accumulator();
         multiply_keys(key_tiles.data + range.key_tile * kVectors, queries.data, L::kDTiles, range.blocks, scores.data);
@@ -147,7 +147,7 @@ struct HeldValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
     static void run(const A & a, schedule::Unit unit, schedule::In<typename L::Probabilities> probabilities,
-                    schedule::Held<typename L::ValueTiles> value_tiles, schedule::Out<typename L::Outputs> outputs) {
+                    schedule::HeldIn<typename L::ValueTiles> value_tiles, schedule::Out<typename L::Outputs> outputs) {
         const KeyRange range = L::keys(a, unit.index);
         tile::clear_fp16_accumulator();
         multiply_values(value_tiles.data + range.value_tile * kVectors,

@@ -481,7 +481,8 @@ struct ArrangeImage {
     static constexpr int kKeyQueryTiles = kQueries ? 2 * kInternal / 32 : kInternal / 32;
 
     static void run(const A & a, schedule::Unit unit, schedule::In<KeyQueryOutput<kKeyQueryTiles>> kq,
-                    schedule::In<ValueOutput> v, schedule::Held<ImageKeys> keys, schedule::Held<ImageValues> values) {
+                    schedule::In<ValueOutput> v, schedule::HeldOut<ImageKeys> keys,
+                    schedule::HeldOut<ImageValues> values) {
         const int block = unit.index;
         Vector<_Float16> transposed[16];
         for (int pair = 0; pair < kHeads / 2; pair++) {
@@ -680,7 +681,7 @@ struct CopyHeadQueries {
 struct HeadScoresOf {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(schedule::In<HeadQueries> queries, schedule::Held<TokenKeys> keys,
+    static void run(schedule::In<HeadQueries> queries, schedule::HeldIn<TokenKeys> keys,
                     schedule::Out<HeadScores> scores) {
         tile::clear_fp16_accumulator();
         for (int head = 0; head < kHeads; head++) {
@@ -710,7 +711,7 @@ struct HeadSoftmax {
 struct HeadValues {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(schedule::In<HeadProbabilities> probabilities, schedule::Held<TokenValues> values,
+    static void run(schedule::In<HeadProbabilities> probabilities, schedule::HeldIn<TokenValues> values,
                     schedule::Out<HeadOutputs> outputs) {
         tile::clear_fp16_accumulator();
         for (int head = 0; head < kHeads; head++) {

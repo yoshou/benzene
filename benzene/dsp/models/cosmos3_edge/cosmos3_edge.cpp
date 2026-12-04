@@ -153,7 +153,7 @@ struct NormTiles {
         return L::rows(a) != nullptr ? L::rows(a)[r] : r;
     }
 
-    static void run(const A & a, schedule::Unit unit, schedule::Held<Tiles> chunk_tiles,
+    static void run(const A & a, schedule::Unit unit, schedule::HeldOut<Tiles> chunk_tiles,
                     schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<QuadSlots> slots) {
         schedule::Lane lane(*lane_ring.data, slots, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
@@ -311,7 +311,7 @@ template <class A, HandoverRowsLayout<A> L, class Tiles>
 struct HandoverTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit, schedule::Held<Tiles> chunk_tiles,
+    static void run(const A & a, schedule::Unit unit, schedule::HeldOut<Tiles> chunk_tiles,
                     schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<HandoverSlots> slots) {
         const Handover & h = *L::handover(a);
         const int block = unit.index / kHandoverRanges;
@@ -480,7 +480,7 @@ template <class A, HiddenLayout<A> L>
 struct Gelu : WriteHidden<L, Activation::kGelu> {
     template <int kParts>
     static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<gemm_w8a8::StreamSums<L>> in, schedule::Held<activations::GeluTable> table) {
+                    schedule::In<gemm_w8a8::StreamSums<L>> in, schedule::HeldIn<activations::GeluTable> table) {
         WriteHidden<L, Activation::kGelu>::write(a, unit, part, in, table.data);
     }
 };

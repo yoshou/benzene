@@ -214,7 +214,13 @@ struct Streamed {
 };
 
 template <class R>
-struct Held {
+struct HeldIn {
+    using Resource = R;
+    const typename R::Element * data;
+};
+
+template <class R>
+struct HeldOut {
     using Resource = R;
     typename R::Element * data;
 };
@@ -403,12 +409,26 @@ struct StreamedOf<Streamed<W>> {
 };
 
 template <class P>
-struct HeldOf {
+struct HeldInOf {
     using Type = List<>;
 };
 template <class R>
-struct HeldOf<Held<R>> {
+struct HeldInOf<HeldIn<R>> {
     using Type = List<R>;
+};
+
+template <class P>
+struct HeldOutOf {
+    using Type = List<>;
+};
+template <class R>
+struct HeldOutOf<HeldOut<R>> {
+    using Type = List<R>;
+};
+
+template <class P>
+struct HeldOf {
+    using Type = typename Concat<typename HeldInOf<P>::Type, typename HeldOutOf<P>::Type>::Type;
 };
 
 template <class P>
@@ -879,6 +899,8 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     using Streams = Distinct<WeightsOf, Used<Stages>...>;
     using StreamedList = Distinct<StreamedOf, Used<Stages>...>;
     using HeldRegions = Distinct<HeldOf, Used<Stages>...>;
+    using HeldInRegions = Distinct<HeldInOf, Used<Stages>...>;
+    using HeldOutRegions = Distinct<HeldOutOf, Used<Stages>...>;
     using AllScratches = Distinct<ScratchOf, Used<Stages>...>;
     using Scratches = typename Filter<InDdr, AllScratches>::Type;
     using FixedStagings = typename Filter<FixedStaging, AllScratches>::Type;
@@ -1258,7 +1280,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
             using W = typename P::Resource;
             constexpr int kIndex = index_of<W>(typename F::StreamList{});
             return P{state->slot_data[kIndex], state->slot_segment[kIndex]};
-        } else if constexpr (kIs<P, Held>) {
+        } else if constexpr (kIs<P, HeldIn> || kIs<P, HeldOut>) {
             using R = typename P::Resource;
             return P{reinterpret_cast<typename R::Element *>(run.held[index_of<R>(HeldRegions{})])};
         } else {
@@ -1517,9 +1539,28 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
             if (!waiting) return;
         }
     }
+
+  public:
+    using ArgumentsType = Arguments;
+    using HeldList = HeldRegions;
+    using HeldInList = HeldInRegions;
+    using HeldOutList = HeldOutRegions;
+    using StreamedRegions = StreamedList;
+    static constexpr int kOptionalStages = kStages - kAlwaysStages;
+    static constexpr size_t kFixedVtcmBytes = size(SizedStagings{}) > 0 ? kSizedStagingOffset : Layout::kTotal;
 };
 
-template <class Arguments, class StageChain>
+template <class P, class U>
+struct Counted : P {
+    static int units(const typename P::ArgumentsType & a) { return U::units(a); }
+    static int stages(const typename P::ArgumentsType & a)
+        requires(P::kOptionalStages > 0)
+    {
+        return U::stages(a);
+    }
+};
+
+template <class Arguments, class StageChain, class... Units>
 struct PipelineOf;
 
 template <class Arguments, class... Stages>
@@ -1528,9 +1569,14 @@ struct PipelineOf<Arguments, Chain<Stages...>> {
                           typename PriorityOrder<false, Stages...>::Type>;
 };
 
+template <class Arguments, class... Stages, class U>
+struct PipelineOf<Arguments, Chain<Stages...>, U> {
+    using Type = Counted<typename PipelineOf<Arguments, Chain<Stages...>>::Type, U>;
+};
+
 }
 
-template <class Arguments, class StageChain>
-using Pipeline = typename detail::PipelineOf<Arguments, StageChain>::Type;
+template <class Arguments, class StageChain, class... Units>
+using Pipeline = typename detail::PipelineOf<Arguments, StageChain, Units...>::Type;
 
 }
