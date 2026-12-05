@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -10,10 +9,6 @@
 #include "benzene/protocol.h"
 
 namespace benzene::models::sam2 {
-
-struct CallGuard {
-    std::atomic<int> in_use;
-};
 
 struct FrameFeatures {
     bool valid;

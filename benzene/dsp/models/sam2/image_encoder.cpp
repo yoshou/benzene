@@ -2,7 +2,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/sam2/sam2.h"
@@ -13,8 +15,8 @@
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
-#include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/attention.h"
 #include "dsp/tile/fp16.h"
@@ -49,6 +51,9 @@ using protocol::sam2::kHieraPatchKernel;
 using protocol::sam2::kHieraPatchStrip;
 using protocol::sam2::kImageSize;
 using protocol::sam2::kTokens;
+using schedule::Reads;
+using schedule::Updates;
+using schedule::Writes;
 using vector::Vector;
 using vector::VectorPair;
 using Words = vector::transpose_network::Words;
@@ -60,6 +65,8 @@ constexpr float kNormEpsilon = 1e-6f;
 constexpr int kPatchTokens = kHieraPatchGrid * kHieraPatchGrid;
 constexpr int kStripValues = kHieraPatchKernel * 3;
 constexpr int kStrips = kImageSize * kHieraPatchGrid;
+constexpr int kFusedUnits = 128;
+constexpr int kMlpUnits = 128;
 
 template <int kGridValue, int kChannelsValue, int kOutputChannelsValue, int kWindowValue, bool kPoolsValue>
 struct Block {
@@ -538,6 +545,20 @@ struct WriteAttended {
     }
 };
 
+struct FusedUnits {
+    static int units(const WindowArguments &) { return kFusedUnits; }
+};
+
+template <class B>
+struct WindowUnits {
+    static int units(const WindowArguments &) { return B::kWindows; }
+};
+
+template <class B>
+struct WindowHeadUnits {
+    static int units(const WindowArguments &) { return B::kWindows * B::kHeads; }
+};
+
 template <class B, Input kInput, int kWindowsPerUnit>
 using FusedWindowSchedule = schedule::Pipeline<
     WindowArguments,
@@ -563,7 +584,8 @@ using FusedWindowSchedule = schedule::Pipeline<
         schedule::Stage<WindowSoftmax<B, kWindowsPerUnit * B::kHeads>, schedule::OnWorkers<2>, schedule::Ring<2>>,
         schedule::Stage<WindowValues<B, kWindowsPerUnit * B::kHeads>, schedule::OnDriver<2>, schedule::Ring<2>>,
         schedule::Stage<WriteAttended<WindowArguments, WindowLayout, B, kWindowsPerUnit * B::kHeads, false>,
-                        schedule::OnWorkers<3>>>>;
+                        schedule::OnWorkers<3>>>,
+    FusedUnits>;
 
 template <class B, Input kInput>
 using WindowQkvSchedule = schedule::Pipeline<
@@ -582,7 +604,8 @@ using WindowQkvSchedule = schedule::Pipeline<
                             schedule::OnDriver<0>, schedule::Ring<2>>>,
         schedule::Stage<std::conditional_t<B::kPools, ArrangePooledToMemory<WindowArguments, WindowLayout, B>,
                                            ArrangeToMemory<WindowArguments, WindowLayout, B>>,
-                        schedule::OnWorkers<1>>>>;
+                        schedule::OnWorkers<1>>>,
+    WindowUnits<B>>;
 
 template <class B>
 using WindowAttentionSchedule = schedule::Pipeline<
@@ -592,7 +615,8 @@ using WindowAttentionSchedule = schedule::Pipeline<
         schedule::Stage<WindowScores<B, 1>, schedule::OnDriver<0>, schedule::Ring<3>>,
         schedule::Stage<WindowSoftmax<B, 1>, schedule::OnWorkers<1>, schedule::Ring<3>>,
         schedule::Stage<WindowValues<B, 1>, schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteAttended<WindowArguments, WindowLayout, B, 1, true>, schedule::OnWorkers<2>>>>;
+        schedule::Stage<WriteAttended<WindowArguments, WindowLayout, B, 1, true>, schedule::OnWorkers<2>>>,
+    WindowHeadUnits<B>>;
 
 struct GlobalArguments {
     const _Float16 * rows;
@@ -702,13 +726,19 @@ struct GlobalArrange {
 };
 
 template <class B>
+struct KeyBlockUnits {
+    static int units(const GlobalArguments &) { return B::kKeyBlocks; }
+};
+
+template <class B>
 using GlobalQkvSchedule = schedule::Pipeline<
     GlobalArguments,
     schedule::Chain<
         schedule::Stage<GlobalNorm<GlobalArguments, GlobalLayout<B>, B>, schedule::OnWorkers<0>, schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<GlobalNormTiles<B>, GlobalQkvWeights<B>, GlobalQkvTiles<B>>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<GlobalArrange<GlobalArguments, GlobalLayout<B>, B>, schedule::OnWorkers<1>>>>;
+        schedule::Stage<GlobalArrange<GlobalArguments, GlobalLayout<B>, B>, schedule::OnWorkers<1>>>,
+    KeyBlockUnits<B>>;
 
 template <class L, class A>
 concept HeadQueryLayout = requires(const A & a) {
@@ -757,7 +787,8 @@ using GlobalAttentionSchedule = schedule::Pipeline<
                         schedule::Ring<3>>,
         schedule::Stage<attention::ResidentValues<GlobalArguments, GlobalLayout<B>>, schedule::OnDriver<1>,
                         schedule::Ring<3>>,
-        schedule::Stage<GlobalWrite<GlobalArguments, GlobalLayout<B>, B>, schedule::OnWorkers<2>>>>;
+        schedule::Stage<GlobalWrite<GlobalArguments, GlobalLayout<B>, B>, schedule::OnWorkers<2>>>,
+    KeyBlockUnits<B>>;
 
 struct MlpArguments {
     const _Float16 * attended;
@@ -905,6 +936,14 @@ struct Residual {
     }
 };
 
+template <class B, int kRowBlocks>
+struct MlpUnits {
+    static int units(const MlpArguments &) { return B::kOutputTokens / 32 / kRowBlocks; }
+};
+
+template <class B>
+constexpr int kMlpRowBlocks = B::kOutputTokens / 32 / kMlpUnits > 0 ? B::kOutputTokens / 32 / kMlpUnits : 1;
+
 template <class B, int kRowBlocks, bool kResidual32>
 using MlpSchedule = schedule::Pipeline<
     MlpArguments,
@@ -924,7 +963,8 @@ using MlpSchedule = schedule::Pipeline<
         schedule::Stage<gemm_fp16::Multiply<ActivatedTiles<B, kRowBlocks>, Fc2Weights<B, kRowBlocks>,
                                             Fc2Output<B, kRowBlocks>, kRowBlocks>,
                         schedule::OnDriver<2>, schedule::Ring<3>>,
-        schedule::Stage<Residual<MlpArguments, MlpLayout, B, kRowBlocks, kResidual32>, schedule::OnWorkers<3>>>>;
+        schedule::Stage<Residual<MlpArguments, MlpLayout, B, kRowBlocks, kResidual32>, schedule::OnWorkers<3>>>,
+    MlpUnits<B, kRowBlocks>>;
 
 template <class L, class A>
 concept HiddenLayout = requires(const A & a) {
@@ -982,7 +1022,8 @@ using MlpUpSchedule = schedule::Pipeline<
                         schedule::OnDriver<1>, schedule::Ring<2>>,
         schedule::Stage<activations::Gelu<HiddenTiles<B, 1>, ActivatedTiles<B, 1>>, schedule::OnWorkers<2>,
                         schedule::Ring<2>>,
-        schedule::Stage<WriteActivated<MlpArguments, MlpLayout, B>, schedule::OnWorkers<3>>>>;
+        schedule::Stage<WriteActivated<MlpArguments, MlpLayout, B>, schedule::OnWorkers<3>>>,
+    MlpUnits<B, 1>>;
 
 template <class B>
 using MlpDownSchedule = schedule::Pipeline<
@@ -991,7 +1032,8 @@ using MlpDownSchedule = schedule::Pipeline<
         schedule::Stage<GatherHidden<MlpArguments, MlpLayout, B>, schedule::OnWorkers<0>, schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<ActivatedTiles<B, 1>, Fc2Weights<B, 1>, Fc2Output<B, 1>, 1>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<Residual<MlpArguments, MlpLayout, B, 1, false>, schedule::OnWorkers<1>>>>;
+        schedule::Stage<Residual<MlpArguments, MlpLayout, B, 1, false>, schedule::OnWorkers<1>>>,
+    MlpUnits<B, 1>>;
 
 struct RowsArguments {
     const _Float16 * input;
@@ -1120,7 +1162,12 @@ struct WriteTopDown {
     }
 };
 
-template <int kInputChannels, int kOutputChannels, int kRowBlocks,
+template <int kRows, int kRowBlocks>
+struct RowUnits {
+    static int units(const RowsArguments &) { return kRows / 32 / kRowBlocks; }
+};
+
+template <int kInputChannels, int kOutputChannels, int kRowBlocks, int kRows,
           class Gather = GatherRows<RowsArguments, RowsLayout, kInputChannels, kRowBlocks>,
           class Write = WriteRows<RowsArguments, RowsLayout, kOutputChannels, kRowBlocks>>
 using RowsSchedule = schedule::Pipeline<
@@ -1130,7 +1177,8 @@ using RowsSchedule = schedule::Pipeline<
                                                         RowWeights<kInputChannels, kOutputChannels, kRowBlocks>,
                                                         OutputTiles<kOutputChannels, kRowBlocks>, kRowBlocks>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<Write, schedule::OnWorkers<1>>>>;
+                    schedule::Stage<Write, schedule::OnWorkers<1>>>,
+    RowUnits<kRows, kRowBlocks>>;
 
 constexpr int kStageEnds[4] = {0, 2, 13, 15};
 constexpr int kStageGrids[4] = {256, 128, 64, 32};
@@ -1141,233 +1189,508 @@ constexpr size_t kGlobalQueryValues =
     static_cast<size_t>(Block7::kHeads) * Block7::kKeyBlocks * (kHeadTiles + 1) * 1024;
 constexpr size_t kGlobalKeyValues = static_cast<size_t>(Block7::kHeads) * Block7::kKeyBlocks * kHeadTiles * 1024;
 constexpr size_t kSlack = 64;
-
-struct Workspace {
-    bool ready;
-    runtime::HeapArray<float> residual32;
-    runtime::HeapArray<_Float16> stages[4];
-    runtime::HeapArray<_Float16> strips;
-    runtime::HeapArray<_Float16> patches;
-    runtime::HeapArray<_Float16> attended;
-    runtime::HeapArray<_Float16> chunks;
-    runtime::HeapArray<_Float16> queries;
-    runtime::HeapArray<_Float16> keys;
-    runtime::HeapArray<_Float16> values;
-    runtime::HeapArray<_Float16> hidden;
-    runtime::HeapArray<_Float16> lateral3;
-};
-
-runtime::Status prepare_workspace(Workspace * w) {
-    if (w->ready) return {};
-    bool allocated = runtime::allocate(w->residual32, static_cast<size_t>(kPatchTokens) * 96);
-    for (int stage = 0; stage < 4; stage++) {
-        allocated &= runtime::allocate(
-            w->stages[stage],
-            static_cast<size_t>(kStageGrids[stage]) * kStageGrids[stage] * kStageChannels[stage] + kSlack);
-    }
-    allocated &= runtime::allocate(w->strips, static_cast<size_t>(kStrips) * kHieraPatchStrip + kSlack);
-    allocated &= runtime::allocate(w->patches, static_cast<size_t>(kPatchTokens) * 96 + kSlack);
-    allocated &= runtime::allocate(w->attended, kAttendedValues);
-    allocated &= runtime::allocate(w->chunks, kChunkValues);
-    allocated &= runtime::allocate(w->queries, kGlobalQueryValues);
-    allocated &= runtime::allocate(w->keys, kGlobalKeyValues);
-    allocated &= runtime::allocate(w->values, kGlobalKeyValues);
-    allocated &= runtime::allocate(w->hidden, static_cast<size_t>(32 * 32) * 4 * 768);
-    allocated &= runtime::allocate(w->lateral3, static_cast<size_t>(32 * 32) * kHidden + kSlack);
-    if (!allocated) {
-        *w = Workspace{};
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-    w->ready = true;
-    return {};
-}
-
-struct StripJob {
-    const uint8_t * image;
-    const _Float16 * pixel_values;
-    _Float16 * strips;
-};
-
 constexpr int kRowLead = 16;
 
-void make_strips(void * context, int y, int) {
-    const auto * job = static_cast<const StripJob *>(context);
-    const uint8_t * row = job->image + static_cast<size_t>(y) * kImageSize * 3;
-    alignas(128) _Float16 values[kRowLead + kImageSize * 3 + 64];
-    const _Float16 zero = static_cast<_Float16>(0.0f);
-    for (int j = 0; j < kRowLead; j++) values[j] = zero;
-    for (int j = 0; j < kImageSize * 3; j += 3) {
-        values[kRowLead + j] = job->pixel_values[row[j]];
-        values[kRowLead + j + 1] = job->pixel_values[256 + row[j + 1]];
-        values[kRowLead + j + 2] = job->pixel_values[512 + row[j + 2]];
-    }
-    const Vector<_Float16> nothing = Vector<_Float16>::zero();
-    const vector::Mask first = vector::Mask::first_bytes(kStripValues * 2);
-    const vector::Mask second = vector::Mask::first_bytes(64 + kStripValues * 2) & !vector::Mask::first_bytes(64);
-    Vector<_Float16> * strips =
-        vector::vectors(job->strips + static_cast<size_t>(y) * kHieraPatchGrid * kHieraPatchStrip);
-    const _Float16 * start = values + kRowLead - 3 * (kHieraPatchKernel / 2);
-    for (int pair = 0; pair < kHieraPatchGrid / 2; pair++) {
-        const Vector<_Float16> a = vector::load_unaligned(start + 24 * pair);
-        const Vector<_Float16> b = vector::load_unaligned(start + 24 * pair + 12);
-        strips[pair] = select(first, a, select(second, rotate_right_bytes(b, 64), nothing));
-    }
-}
-
-struct EncoderRun {
-    schedule::Frame<activations::GeluTable> & frame;
-    Workspace & w;
-    const float * positions;
-    int32_t * statistics;
-};
-
-int stage_of(int index) {
+constexpr int stage_of(int index) {
     int stage = 0;
     while (kStageEnds[stage] < index) stage++;
     return stage;
 }
 
-template <class B, Input kInput>
-WindowArguments window_arguments(EncoderRun & run, const LayerWeights & weights, int index) {
-    Workspace & w = run.w;
-    const int stage = stage_of(index);
-    WindowArguments a{};
-    a.rows = B::kPools ? w.stages[stage - 1].get() : w.stages[stage].get();
-    a.patches = w.patches.get();
-    a.positions = run.positions;
-    a.residual32 = w.residual32.get();
-    a.stage_rows = w.stages[0].get();
-    a.gamma = weights.part<float>(block_part::kNorm1Gamma);
-    a.beta = weights.part<float>(block_part::kNorm1Beta);
-    a.qkv = weights.part<uint8_t>(block_part::kQkv);
-    a.shortcut = weights.part<uint8_t>(block_part::kShortcut);
-    a.shortcut_rows = w.stages[stage].get();
-    a.chunks = w.chunks.get();
-    a.attended = w.attended.get();
-    return a;
+using HieraBlocks = std::tuple<Block0, Block1, Block2, Block3, Block4, Block4, Block4, Block7, Block4, Block4, Block7,
+                               Block4, Block4, Block7, Block14, Block15>;
+static_assert(std::tuple_size_v<HieraBlocks> == kHieraBlocks);
+
+template <int kIndex>
+using HieraBlock = std::tuple_element_t<kIndex, HieraBlocks>;
+
+template <int kIndex>
+constexpr int kInputStage = HieraBlock<kIndex>::kPools ? stage_of(kIndex) - 1 : stage_of(kIndex);
+
+struct EncoderArguments {
+    const LayerWeights * blocks;
+    LayerWeights encoder;
+    const uint8_t * image;
+    FrameFeatures * features;
+    float * embedding;
+    _Float16 * feat_s0;
+    _Float16 * feat_s1;
+    runtime::StageTimer * timer;
+};
+
+struct EncoderLayout {
+    static constexpr EncoderArguments planned() { return {}; }
+};
+
+template <class... Edges>
+using Encoder = schedule::Placed<EncoderArguments, Edges...>;
+
+struct Image {
+    using Element = uint8_t;
+    static const uint8_t * address(const EncoderArguments & a) { return a.image; }
+};
+
+struct Embedding {
+    using Element = float;
+    static float * address(const EncoderArguments & a) { return a.features->embedding.get(); }
+};
+
+struct EmbeddingHalves {
+    using Element = _Float16;
+    static _Float16 * address(const EncoderArguments & a) { return a.features->embedding_f16.get(); }
+};
+
+struct FeatS0 {
+    using Element = _Float16;
+    static _Float16 * address(const EncoderArguments & a) { return a.features->feat_s0.get(); }
+};
+
+struct FeatS1 {
+    using Element = _Float16;
+    static _Float16 * address(const EncoderArguments & a) { return a.features->feat_s1.get(); }
+};
+
+struct ImageStrips : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = static_cast<size_t>(kStrips) * kHieraPatchStrip + kSlack;
+};
+
+struct PatchRows : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = static_cast<size_t>(kPatchTokens) * kStageChannels[0] + kSlack;
+};
+
+struct ResidualRows : schedule::Tensor<float> {
+    static constexpr size_t kCount = static_cast<size_t>(kPatchTokens) * kStageChannels[0];
+};
+
+template <int kStage>
+struct StageRows : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount =
+        static_cast<size_t>(kStageGrids[kStage]) * kStageGrids[kStage] * kStageChannels[kStage] + kSlack;
+};
+
+struct AttendedRows : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = kAttendedValues;
+};
+
+struct WindowChunks : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = kChunkValues;
+};
+
+struct HeadQueries : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = kGlobalQueryValues;
+};
+
+struct HeadKeys : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = kGlobalKeyValues;
+};
+
+struct HeadValues : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = kGlobalKeyValues;
+};
+
+struct ActivatedRows : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = static_cast<size_t>(Block14::kOutputTokens) * 4 * Block14::kOutputChannels;
+};
+
+struct LateralRows : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = static_cast<size_t>(Block15::kOutputTokens) * kHidden + kSlack;
+};
+
+struct GeluPlacement {
+    static runtime::Status run(const Encoder<Writes<activations::GeluTable>> & a) {
+        vector::place_gelu_table(a.write<activations::GeluTable>());
+        return {};
+    }
+};
+
+template <int kStatistic>
+struct Lap {
+    static runtime::Status run(const EncoderArguments & a) {
+        a.timer->lap(kStatistic);
+        return {};
+    }
+};
+
+struct ImageArrival {
+    static runtime::Status run(const EncoderArguments & a) {
+        runtime::invalidate_host_input(a.image, static_cast<size_t>(kImageSize) * kImageSize * 3);
+        return {};
+    }
+};
+
+using StripUses = Encoder<Reads<Image>, Writes<ImageStrips>>;
+
+struct StripLayout {
+    static const uint8_t * image(const StripUses & a) { return a.read<Image>(); }
+    static const _Float16 * pixel_values(const StripUses & a) {
+        return a.encoder.part<_Float16>(encoder_part::kPixelValues);
+    }
+    static _Float16 * image_strips(const StripUses & a) { return a.write<ImageStrips>(); }
+};
+
+template <class L, class A>
+concept ImageStripsLayout = requires(const A & a) {
+    { L::image(a) } -> std::convertible_to<const uint8_t *>;
+    { L::pixel_values(a) } -> std::convertible_to<const _Float16 *>;
+    { L::image_strips(a) } -> std::convertible_to<_Float16 *>;
+};
+
+template <class A, ImageStripsLayout<A> L>
+struct StripRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const A & a, schedule::Unit unit) {
+        const int y = unit.index;
+        const uint8_t * row = L::image(a) + static_cast<size_t>(y) * kImageSize * 3;
+        const _Float16 * pixel_values = L::pixel_values(a);
+        alignas(128) _Float16 values[kRowLead + kImageSize * 3 + 64];
+        const _Float16 zero = static_cast<_Float16>(0.0f);
+        for (int j = 0; j < kRowLead; j++) values[j] = zero;
+        for (int j = 0; j < kImageSize * 3; j += 3) {
+            values[kRowLead + j] = pixel_values[row[j]];
+            values[kRowLead + j + 1] = pixel_values[256 + row[j + 1]];
+            values[kRowLead + j + 2] = pixel_values[512 + row[j + 2]];
+        }
+        const Vector<_Float16> nothing = Vector<_Float16>::zero();
+        const vector::Mask first = vector::Mask::first_bytes(kStripValues * 2);
+        const vector::Mask second = vector::Mask::first_bytes(64 + kStripValues * 2) & !vector::Mask::first_bytes(64);
+        Vector<_Float16> * strips =
+            vector::vectors(L::image_strips(a) + static_cast<size_t>(y) * kHieraPatchGrid * kHieraPatchStrip);
+        const _Float16 * start = values + kRowLead - 3 * (kHieraPatchKernel / 2);
+        for (int pair = 0; pair < kHieraPatchGrid / 2; pair++) {
+            const Vector<_Float16> even = vector::load_unaligned(start + 24 * pair);
+            const Vector<_Float16> odd = vector::load_unaligned(start + 24 * pair + 12);
+            strips[pair] = select(first, even, select(second, rotate_right_bytes(odd, 64), nothing));
+        }
+    }
+};
+
+struct ImageRows {
+    static int units(const EncoderArguments &) { return kImageSize; }
+};
+
+using StripSchedule = schedule::Pipeline<
+    StripUses, schedule::Chain<schedule::Stage<StripRows<StripUses, StripLayout>, schedule::OnWorkers<0>>>, ImageRows>;
+
+using StemSchedule = RowsSchedule<kHieraPatchKernel * kHieraPatchStrip, kStageChannels[0], 16, kPatchTokens,
+                                  GatherStrips<RowsArguments, RowsLayout, 16>>;
+
+struct StemOf {
+    static RowsArguments of(const Encoder<Reads<ImageStrips>, Writes<PatchRows>> & a) {
+        RowsArguments r{};
+        r.input = a.read<ImageStrips>();
+        r.weights = a.encoder.part<uint8_t>(encoder_part::kPatchEmbedding);
+        r.output = a.write<PatchRows>();
+        return r;
+    }
+};
+
+WindowArguments window_arguments(const LayerWeights & weights) {
+    WindowArguments w{};
+    w.gamma = weights.part<float>(block_part::kNorm1Gamma);
+    w.beta = weights.part<float>(block_part::kNorm1Beta);
+    w.qkv = weights.part<uint8_t>(block_part::kQkv);
+    w.shortcut = weights.part<uint8_t>(block_part::kShortcut);
+    return w;
 }
 
-constexpr int kFusedUnits = 128;
-constexpr int kMlpUnits = 128;
-
-template <class B, Input kInput>
-runtime::Status run_attention(EncoderRun & run, const LayerWeights & weights, int index) {
-    const WindowArguments a = window_arguments<B, kInput>(run, weights, index);
-    if constexpr (B::kWindows >= 1024) {
-        constexpr int kWindowsPerUnit = B::kWindows / kFusedUnits;
-        return FusedWindowSchedule<B, kInput, kWindowsPerUnit>::run(run.frame, a, kFusedUnits);
-    } else {
-        const runtime::Status status = WindowQkvSchedule<B, kInput>::run(run.frame, a, B::kWindows);
-        if (!status) return status;
-        return WindowAttentionSchedule<B>::run(run.frame, a, B::kWindows * B::kHeads);
+struct PatchWindowOf {
+    static WindowArguments of(const Encoder<Reads<PatchRows>, Writes<ResidualRows>, Writes<AttendedRows>> & a) {
+        WindowArguments w = window_arguments(a.blocks[0]);
+        w.patches = a.read<PatchRows>();
+        w.positions = a.encoder.part<float>(encoder_part::kPositions);
+        w.residual32 = a.write<ResidualRows>();
+        w.attended = a.write<AttendedRows>();
+        return w;
     }
+};
+
+struct ResidualWindowOf {
+    static WindowArguments of(
+        const Encoder<Reads<ResidualRows>, Writes<StageRows<0>>, Writes<StageRows<1>>, Writes<AttendedRows>> & a) {
+        WindowArguments w = window_arguments(a.blocks[1]);
+        w.residual32 = const_cast<float *>(a.read<ResidualRows>());
+        w.stage_rows = a.write<StageRows<0>>();
+        w.shortcut_rows = a.write<StageRows<1>>();
+        w.attended = a.write<AttendedRows>();
+        return w;
+    }
+};
+
+template <int kIndex, class... Edges>
+using StageWindow =
+    std::conditional_t<HieraBlock<kIndex>::kPools,
+                       Encoder<Reads<StageRows<kInputStage<kIndex>>>, Writes<StageRows<stage_of(kIndex)>>, Edges...>,
+                       Encoder<Reads<StageRows<kInputStage<kIndex>>>, Edges...>>;
+
+template <int kIndex, class A>
+WindowArguments stage_window(const A & a) {
+    WindowArguments w = window_arguments(a.blocks[kIndex]);
+    w.rows = a.template read<StageRows<kInputStage<kIndex>>>();
+    if constexpr (HieraBlock<kIndex>::kPools) w.shortcut_rows = a.template write<StageRows<stage_of(kIndex)>>();
+    return w;
 }
 
-template <class B>
-runtime::Status run_global_attention(EncoderRun & run, const LayerWeights & weights, int index) {
-    Workspace & w = run.w;
-    GlobalArguments a{};
-    a.rows = w.stages[stage_of(index)].get();
-    a.gamma = weights.part<float>(block_part::kNorm1Gamma);
-    a.beta = weights.part<float>(block_part::kNorm1Beta);
-    a.qkv = weights.part<uint8_t>(block_part::kQkv);
-    a.queries = w.queries.get();
-    a.keys = w.keys.get();
-    a.values = w.values.get();
-    a.attended = w.attended.get();
-    runtime::Status status = GlobalQkvSchedule<B>::run(run.frame, a, B::kKeyBlocks);
-    runtime::flush_data_cache();
-    for (int head = 0; status && head < B::kHeads; head++) {
-        a.head = head;
-        status = GlobalAttentionSchedule<B>::run(run.frame, a, B::kKeyBlocks);
+template <int kIndex>
+struct FusedWindowOf {
+    static WindowArguments of(const StageWindow<kIndex, Writes<AttendedRows>> & a) {
+        WindowArguments w = stage_window<kIndex>(a);
+        w.attended = a.template write<AttendedRows>();
+        return w;
     }
-    return status;
+};
+
+template <int kIndex>
+struct ChunkWindowOf {
+    static WindowArguments of(const StageWindow<kIndex, Writes<WindowChunks>> & a) {
+        WindowArguments w = stage_window<kIndex>(a);
+        w.chunks = a.template write<WindowChunks>();
+        return w;
+    }
+};
+
+struct ChunkAttentionOf {
+    static WindowArguments of(const Encoder<Reads<WindowChunks>, Writes<AttendedRows>> & a) {
+        WindowArguments w{};
+        w.chunks = const_cast<_Float16 *>(a.read<WindowChunks>());
+        w.attended = a.write<AttendedRows>();
+        return w;
+    }
+};
+
+template <int kIndex>
+struct GlobalQkvOf {
+    static GlobalArguments of(const Encoder<Reads<StageRows<stage_of(kIndex)>>, Writes<HeadQueries>, Writes<HeadKeys>,
+                                            Writes<HeadValues>> & a) {
+        const LayerWeights & weights = a.blocks[kIndex];
+        GlobalArguments g{};
+        g.rows = a.template read<StageRows<stage_of(kIndex)>>();
+        g.gamma = weights.part<float>(block_part::kNorm1Gamma);
+        g.beta = weights.part<float>(block_part::kNorm1Beta);
+        g.qkv = weights.part<uint8_t>(block_part::kQkv);
+        g.queries = a.template write<HeadQueries>();
+        g.keys = a.template write<HeadKeys>();
+        g.values = a.template write<HeadValues>();
+        return g;
+    }
+};
+
+struct CacheFlush {
+    static runtime::Status run(const EncoderArguments &) {
+        runtime::flush_data_cache();
+        return {};
+    }
+};
+
+struct GlobalHeadsOf {
+    static GlobalArguments of(
+        const Encoder<Reads<HeadQueries>, Reads<HeadKeys>, Reads<HeadValues>, Writes<AttendedRows>> & a) {
+        GlobalArguments g{};
+        g.queries = const_cast<_Float16 *>(a.read<HeadQueries>());
+        g.keys = const_cast<_Float16 *>(a.read<HeadKeys>());
+        g.values = const_cast<_Float16 *>(a.read<HeadValues>());
+        g.attended = a.write<AttendedRows>();
+        return g;
+    }
+};
+
+struct GlobalHeads {
+    static constexpr int count(const GlobalArguments &) { return Block7::kHeads; }
+};
+
+struct GlobalHead {
+    static GlobalArguments of(const GlobalArguments & a, int head) {
+        GlobalArguments g = a;
+        g.head = head;
+        return g;
+    }
+};
+
+template <int kIndex, class B = HieraBlock<kIndex>, bool kFused = (B::kWindows >= 1024)>
+struct AttentionEntry {
+    using Type = schedule::Sequence<schedule::Bound<WindowQkvSchedule<B, Input::kRows>, ChunkWindowOf<kIndex>>,
+                                    schedule::Bound<WindowAttentionSchedule<B>, ChunkAttentionOf>>;
+};
+
+template <int kIndex, class B>
+struct AttentionEntry<kIndex, B, true> {
+    using Type =
+        schedule::Bound<FusedWindowSchedule<B, Input::kRows, B::kWindows / kFusedUnits>, FusedWindowOf<kIndex>>;
+};
+
+template <int kIndex>
+struct AttentionEntry<kIndex, Block7, false> {
+    using Type = schedule::Sequence<
+        schedule::Bound<GlobalQkvSchedule<Block7>, GlobalQkvOf<kIndex>>, schedule::Serial<CacheFlush>,
+        schedule::With<GlobalHeadsOf,
+                       schedule::Repeat<GlobalHeads, schedule::Bound<GlobalAttentionSchedule<Block7>, GlobalHead>>>>;
+};
+
+template <>
+struct AttentionEntry<0, Block0, true> {
+    using Type =
+        schedule::Bound<FusedWindowSchedule<Block0, Input::kPatches, Block0::kWindows / kFusedUnits>, PatchWindowOf>;
+};
+
+template <>
+struct AttentionEntry<1, Block1, true> {
+    using Type = schedule::Bound<FusedWindowSchedule<Block1, Input::kResidual32, Block1::kWindows / kFusedUnits>,
+                                 ResidualWindowOf>;
+};
+
+MlpArguments mlp_arguments(const LayerWeights & weights) {
+    MlpArguments m{};
+    m.gamma = weights.part<float>(block_part::kNorm2Gamma);
+    m.beta = weights.part<float>(block_part::kNorm2Beta);
+    m.projection = weights.part<uint8_t>(block_part::kOutput);
+    m.fc1 = weights.part<uint8_t>(block_part::kFc1);
+    m.fc2 = weights.part<uint8_t>(block_part::kFc2);
+    return m;
 }
 
-template <class B, bool kResidual32>
-runtime::Status run_mlp(EncoderRun & run, const LayerWeights & weights, int index) {
-    MlpArguments a{};
-    a.attended = run.w.attended.get();
-    a.x = run.w.stages[stage_of(index)].get();
-    a.residual32 = run.w.residual32.get();
-    a.gamma = weights.part<float>(block_part::kNorm2Gamma);
-    a.beta = weights.part<float>(block_part::kNorm2Beta);
-    a.projection = weights.part<uint8_t>(block_part::kOutput);
-    a.fc1 = weights.part<uint8_t>(block_part::kFc1);
-    a.fc2 = weights.part<uint8_t>(block_part::kFc2);
-    a.hidden = run.w.hidden.get();
-    if constexpr (B::kOutputChannels == 768) {
-        const runtime::Status status = MlpUpSchedule<B>::run(run.frame, a, B::kOutputTokens / 32);
-        if (!status) return status;
-        return MlpDownSchedule<B>::run(run.frame, a, B::kOutputTokens / 32);
-    } else {
-        constexpr int kRowBlocks = B::kOutputTokens / 32 / kMlpUnits > 0 ? B::kOutputTokens / 32 / kMlpUnits : 1;
-        return MlpSchedule<B, kRowBlocks, kResidual32>::run(run.frame, a, B::kOutputTokens / 32 / kRowBlocks);
+struct ResidualMlpOf {
+    static MlpArguments of(const Encoder<Reads<AttendedRows>, Updates<ResidualRows>> & a) {
+        MlpArguments m = mlp_arguments(a.blocks[0]);
+        m.attended = a.read<AttendedRows>();
+        m.residual32 = a.write<ResidualRows>();
+        return m;
     }
-}
+};
 
-template <class B, Input kInput>
-runtime::Status run_block(EncoderRun & run, const LayerWeights & weights, int index) {
-    runtime::StageTimer timer(run.statistics);
-    runtime::Status status;
-    if constexpr (B::kWindow == 0) {
-        status = run_global_attention<B>(run, weights, index);
-    } else {
-        status = run_attention<B, kInput>(run, weights, index);
+template <int kIndex>
+struct RowsMlpOf {
+    static MlpArguments of(const Encoder<Reads<AttendedRows>, Updates<StageRows<stage_of(kIndex)>>> & a) {
+        MlpArguments m = mlp_arguments(a.blocks[kIndex]);
+        m.attended = a.template read<AttendedRows>();
+        m.x = a.template write<StageRows<stage_of(kIndex)>>();
+        return m;
     }
-    if (!status) return status;
-    timer.lap(block_stat::kAttentionMicroseconds);
-    status = run_mlp<B, kInput == Input::kPatches>(run, weights, index);
-    if (!status) return status;
-    timer.lap(block_stat::kFc1Microseconds);
-    return {};
-}
+};
 
-runtime::Status run_blocks(EncoderRun & run, const LayerWeights * blocks) {
-    runtime::Status status = run_block<Block0, Input::kPatches>(run, blocks[0], 0);
-    if (status) status = run_block<Block1, Input::kResidual32>(run, blocks[1], 1);
-    if (status) status = run_block<Block2, Input::kRows>(run, blocks[2], 2);
-    if (status) status = run_block<Block3, Input::kRows>(run, blocks[3], 3);
-    for (int b = 4; status && b < 14; b++) {
-        status = b == 7 || b == 10 || b == 13 ? run_block<Block7, Input::kRows>(run, blocks[b], b)
-                                              : run_block<Block4, Input::kRows>(run, blocks[b], b);
+template <int kIndex>
+struct MlpUpOf {
+    static MlpArguments of(
+        const Encoder<Reads<AttendedRows>, Updates<StageRows<stage_of(kIndex)>>, Writes<ActivatedRows>> & a) {
+        MlpArguments m = mlp_arguments(a.blocks[kIndex]);
+        m.attended = a.template read<AttendedRows>();
+        m.x = a.template write<StageRows<stage_of(kIndex)>>();
+        m.hidden = a.template write<ActivatedRows>();
+        return m;
     }
-    if (status) status = run_block<Block14, Input::kRows>(run, blocks[14], 14);
-    if (status) status = run_block<Block15, Input::kRows>(run, blocks[15], 15);
-    return status;
-}
+};
 
-runtime::Status run_neck(EncoderRun & run, const LayerWeights & encoder, FrameFeatures & features) {
-    Workspace & w = run.w;
-    const auto stream = [&](int part) { return encoder.part<uint8_t>(part); };
-    RowsArguments a{};
-    a.input = w.stages[0].get();
-    a.weights = stream(encoder_part::kFeatS0);
-    a.output = features.feat_s0.get();
-    runtime::Status status = RowsSchedule<96, kFeatS0Channels, 16>::run(run.frame, a, kPatchTokens / 512);
-    if (status) {
-        a.input = w.stages[1].get();
-        a.weights = stream(encoder_part::kFeatS1);
-        a.output = features.feat_s1.get();
-        status = RowsSchedule<192, kFeatS1Channels, 4>::run(run.frame, a, 128 * 128 / 128);
+template <int kIndex>
+struct MlpDownOf {
+    static MlpArguments of(const Encoder<Reads<ActivatedRows>, Updates<StageRows<stage_of(kIndex)>>> & a) {
+        MlpArguments m = mlp_arguments(a.blocks[kIndex]);
+        m.x = a.template write<StageRows<stage_of(kIndex)>>();
+        m.hidden = const_cast<_Float16 *>(a.template read<ActivatedRows>());
+        return m;
     }
-    if (status) {
-        a.input = w.stages[3].get();
-        a.weights = stream(encoder_part::kLateral3);
-        a.output = w.lateral3.get();
-        status = RowsSchedule<768, kHidden, 1>::run(run.frame, a, 32 * 32 / 32);
+};
+
+template <int kIndex, class B = HieraBlock<kIndex>, bool kSplit = (B::kOutputChannels == 768)>
+struct MlpEntry {
+    using Type = schedule::Bound<MlpSchedule<B, kMlpRowBlocks<B>, false>, RowsMlpOf<kIndex>>;
+};
+
+template <int kIndex, class B>
+struct MlpEntry<kIndex, B, true> {
+    using Type = schedule::Sequence<schedule::Bound<MlpUpSchedule<B>, MlpUpOf<kIndex>>,
+                                    schedule::Bound<MlpDownSchedule<B>, MlpDownOf<kIndex>>>;
+};
+
+template <>
+struct MlpEntry<0, Block0, false> {
+    using Type = schedule::Bound<MlpSchedule<Block0, kMlpRowBlocks<Block0>, true>, ResidualMlpOf>;
+};
+
+template <int kIndex>
+using HieraBlockEntries =
+    schedule::Sequence<typename AttentionEntry<kIndex>::Type, schedule::Serial<Lap<block_stat::kAttentionMicroseconds>>,
+                       typename MlpEntry<kIndex>::Type, schedule::Serial<Lap<block_stat::kFc1Microseconds>>>;
+
+template <int... kIndex>
+schedule::Sequence<HieraBlockEntries<kIndex>...> hiera_entries(std::integer_sequence<int, kIndex...>);
+
+using HieraEntries = decltype(hiera_entries(std::make_integer_sequence<int, kHieraBlocks>{}));
+
+using FeatS0Schedule = RowsSchedule<kStageChannels[0], kFeatS0Channels, 16, kPatchTokens>;
+using FeatS1Schedule = RowsSchedule<kStageChannels[1], kFeatS1Channels, 4, kStageGrids[1] * kStageGrids[1]>;
+using LateralSchedule = RowsSchedule<kStageChannels[3], kHidden, 1, kStageGrids[3] * kStageGrids[3]>;
+using TopDownSchedule =
+    RowsSchedule<kStageChannels[2], kHidden, 1, kTokens, GatherRows<RowsArguments, RowsLayout, kStageChannels[2], 1>,
+                 WriteTopDown<RowsArguments, RowsLayout>>;
+
+struct FeatS0Of {
+    static RowsArguments of(const Encoder<Reads<StageRows<0>>, Writes<FeatS0>> & a) {
+        RowsArguments r{};
+        r.input = a.read<StageRows<0>>();
+        r.weights = a.encoder.part<uint8_t>(encoder_part::kFeatS0);
+        r.output = a.write<FeatS0>();
+        return r;
     }
-    if (status) {
-        a.input = w.stages[2].get();
-        a.weights = stream(encoder_part::kLateral2);
-        a.output = features.embedding_f16.get();
-        a.output32 = features.embedding.get();
-        a.lateral = w.lateral3.get();
-        status = RowsSchedule<384, kHidden, 1, GatherRows<RowsArguments, RowsLayout, 384, 1>,
-                              WriteTopDown<RowsArguments, RowsLayout>>::run(run.frame, a, kTokens / 32);
+};
+
+struct FeatS1Of {
+    static RowsArguments of(const Encoder<Reads<StageRows<1>>, Writes<FeatS1>> & a) {
+        RowsArguments r{};
+        r.input = a.read<StageRows<1>>();
+        r.weights = a.encoder.part<uint8_t>(encoder_part::kFeatS1);
+        r.output = a.write<FeatS1>();
+        return r;
     }
-    return status;
-}
+};
+
+struct LateralOf {
+    static RowsArguments of(const Encoder<Reads<StageRows<3>>, Writes<LateralRows>> & a) {
+        RowsArguments r{};
+        r.input = a.read<StageRows<3>>();
+        r.weights = a.encoder.part<uint8_t>(encoder_part::kLateral3);
+        r.output = a.write<LateralRows>();
+        return r;
+    }
+};
+
+struct TopDownOf {
+    static RowsArguments of(
+        const Encoder<Reads<StageRows<2>>, Reads<LateralRows>, Writes<EmbeddingHalves>, Writes<Embedding>> & a) {
+        RowsArguments r{};
+        r.input = a.read<StageRows<2>>();
+        r.weights = a.encoder.part<uint8_t>(encoder_part::kLateral2);
+        r.output = a.write<EmbeddingHalves>();
+        r.output32 = a.write<Embedding>();
+        r.lateral = a.read<LateralRows>();
+        return r;
+    }
+};
+
+struct HostCopies {
+    static runtime::Status run(runtime::Session & session,
+                               const Encoder<Reads<Embedding>, Reads<FeatS0>, Reads<FeatS1>> & a) {
+        if (a.embedding == nullptr) return {};
+        runtime::Status status = runtime::copy_memory(session, a.embedding, a.read<Embedding>(),
+                                                      static_cast<size_t>(kTokens) * kHidden * sizeof(float));
+        if (status) {
+            status = runtime::copy_memory(session, a.feat_s0, a.read<FeatS0>(),
+                                          static_cast<size_t>(kPatchTokens) * kFeatS0Channels * 2);
+        }
+        if (status) {
+            status = runtime::copy_memory(session, a.feat_s1, a.read<FeatS1>(),
+                                          static_cast<size_t>(kStageGrids[1]) * kStageGrids[1] * kFeatS1Channels * 2);
+        }
+        return status;
+    }
+};
+
+using EncoderGraph = schedule::Graph<
+    EncoderArguments, EncoderLayout,
+    schedule::Sequence<schedule::Serial<GeluPlacement>, schedule::Serial<Lap<encoder_stat::kWorkspaceMicroseconds>>,
+                       schedule::Serial<ImageArrival>, StripSchedule, schedule::Bound<StemSchedule, StemOf>,
+                       schedule::Serial<Lap<encoder_stat::kPatchEmbeddingMicroseconds>>, HieraEntries,
+                       schedule::Bound<FeatS0Schedule, FeatS0Of>, schedule::Bound<FeatS1Schedule, FeatS1Of>,
+                       schedule::Bound<LateralSchedule, LateralOf>, schedule::Bound<TopDownSchedule, TopDownOf>,
+                       schedule::Serial<Lap<encoder_stat::kNeckMicroseconds>>, schedule::Serial<HostCopies>>>;
 
 runtime::Status allocate_features(FrameFeatures * f) {
     if (f->embedding) return {};
@@ -1386,11 +1709,8 @@ runtime::Status allocate_features(FrameFeatures * f) {
 
 runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoderArguments & arguments) {
     runtime::StageTimer call_timer(arguments.statistics);
-    CallGuard * guard = session.state<CallGuard>();
-    if (guard == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const runtime::ExclusiveUse use(guard->in_use);
-    if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
-
+    const schedule::GraphUse use(session);
+    if (const runtime::Status taken = use.status(); !taken) return taken;
     LayerWeights blocks[kHieraBlocks];
     for (int b = 0; b < kHieraBlocks; b++) {
         const runtime::Result<LayerWeights> block =
@@ -1403,55 +1723,14 @@ runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoder
     if (!encoder) return std::unexpected(encoder.error());
 
     runtime::StageTimer timer(arguments.statistics);
-    Workspace * w = session.state<Workspace>();
     FrameFeatures * features = frame_features(session);
-    if (w == nullptr || features == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    if (features == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     features->valid = false;
-    runtime::Status status = prepare_workspace(w);
-    if (status) status = allocate_features(features);
-    schedule::Frame<activations::GeluTable> frame(session);
-    if (status) status = frame.status();
-    if (status) vector::place_gelu_table(frame.get<activations::GeluTable>());
-    timer.lap(encoder_stat::kWorkspaceMicroseconds);
+    runtime::Status status = allocate_features(features);
     if (!status) return status;
-
-    EncoderRun run{frame, *w, encoder->part<float>(encoder_part::kPositions), arguments.statistics};
-
-    runtime::invalidate_host_input(arguments.image, static_cast<size_t>(kImageSize) * kImageSize * 3);
-    StripJob strip_job{arguments.image, encoder->part<_Float16>(encoder_part::kPixelValues), w->strips.get()};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, kImageSize, make_strips, &strip_job);
-    if (status) {
-        RowsArguments stem{};
-        stem.input = w->strips.get();
-        stem.weights = encoder->part<uint8_t>(encoder_part::kPatchEmbedding);
-        stem.output = w->patches.get();
-        status = RowsSchedule<kHieraPatchKernel * kHieraPatchStrip, 96, 16,
-                              GatherStrips<RowsArguments, RowsLayout, 16>>::run(run.frame, stem, kPatchTokens / 512);
-    }
+    status = EncoderGraph::run(use, {blocks, *encoder, arguments.image, features, arguments.embedding,
+                                     arguments.feat_s0, arguments.feat_s1, &timer});
     if (!status) return status;
-    timer.lap(encoder_stat::kPatchEmbeddingMicroseconds);
-
-    status = run_blocks(run, blocks);
-    if (!status) return status;
-
-    runtime::StageTimer neck_timer(arguments.statistics);
-    status = run_neck(run, *encoder, *features);
-    if (!status) return status;
-    neck_timer.lap(encoder_stat::kNeckMicroseconds);
-
-    if (arguments.embedding != nullptr) {
-        status = runtime::copy_memory(session, arguments.embedding, features->embedding.get(),
-                                      static_cast<size_t>(kTokens) * kHidden * sizeof(float));
-        if (status) {
-            status = runtime::copy_memory(session, arguments.feat_s0, features->feat_s0.get(),
-                                          static_cast<size_t>(kPatchTokens) * kFeatS0Channels * 2);
-        }
-        if (status) {
-            status = runtime::copy_memory(session, arguments.feat_s1, features->feat_s1.get(),
-                                          static_cast<size_t>(128 * 128) * kFeatS1Channels * 2);
-        }
-        if (!status) return status;
-    }
     features->valid = true;
     call_timer.lap(encoder_stat::kTotalMicroseconds);
     return {};

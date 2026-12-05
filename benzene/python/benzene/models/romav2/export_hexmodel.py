@@ -18,8 +18,8 @@ Contents (tensor names):
                              after)
   romav2.fine.image          the image's padding codes: its zero points round(255 mean_c) in a vector's first lanes
   romav2.ref<s>.proj         refiner s's proj (int8, fp32 rows S, B; N padded to 32)
-  romav2.ref<s>.block<j>.dw  block j's 5x5 depthwise layer (kernels::depthwise_int8: weights int8 [25][C], initial int32
-                             [C], multipliers, biases fp32 [C], zero points uint8 [C])
+  romav2.ref<s>.block<j>.dw  block j's 5x5 depthwise layer (primitives::depthwise_int8: weights int8 [25][C], initial
+                             int32 [C], multipliers, biases fp32 [C], zero points uint8 [C])
   romav2.ref<s>.block<j>.pw  block j's 1x1 convolution (int8, uint8 outputs)
   romav2.ref<s>.head         the warp and confidence heads (int8, fp32 rows; 6 of 32 columns)
   romav2.ref<s>.own          the displacement embedding (weights [D][2], bias [D]) and the blocks' input quantizer (R =

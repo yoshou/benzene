@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
+#include <utility>
 
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/sam2/sam2.h"
@@ -12,8 +14,7 @@
 #include "dsp/primitives/gemm_fp16.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
-#include "dsp/runtime/synchronization.h"
-#include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/attention.h"
 #include "dsp/tile/fp16.h"
@@ -41,8 +42,12 @@ using protocol::sam2::kMaximumPointers;
 using protocol::sam2::kMemoryDimensions;
 using protocol::sam2::kMemoryFrames;
 using protocol::sam2::kMemoryLayers;
+using protocol::sam2::kPointerFrames;
 using protocol::sam2::kPointerTokens;
 using protocol::sam2::kTokens;
+using schedule::Reads;
+using schedule::Updates;
+using schedule::Writes;
 using vector::Vector;
 using vector::VectorPair;
 using Words = vector::transpose_network::Words;
@@ -56,83 +61,12 @@ constexpr int kMlpTiles = kMlpHidden / 32;
 constexpr int kBlocks = kTokens / 32;
 constexpr int kPassKeys = kBlocks * 32;
 constexpr int kPointerValues = kMaximumPointers * kPointerTokens * kMemoryDimensions;
-constexpr int kMaximumMemoryTokens = kMaximumMemories * kTokens + kMaximumPointers * kPointerTokens;
 constexpr int kRowsPerItem = 16;
 constexpr int kLayerReferences = protocol::blob_references(layer_part::kCount);
 constexpr int kSineDimensions = kHidden / 2;
 constexpr size_t kKeyTiles = static_cast<size_t>(kBlocks) * kHiddenTiles;
 struct KeyTileRegion : schedule::Region<Vector<_Float16>, kKeyTiles * kVectors> {};
 struct ValueTileRegion : schedule::Region<Vector<_Float16>, kKeyTiles * kVectors> {};
-using LayerFrame = schedule::Frame<KeyTileRegion, ValueTileRegion>;
-
-struct Workspace {
-    runtime::HeapArray<float> x;
-    runtime::HeapArray<_Float16> queries;
-    runtime::HeapArray<float> state;
-    runtime::HeapArray<float> statistics;
-    runtime::HeapArray<_Float16> key_inputs;
-    runtime::HeapArray<int> value_rows;
-};
-
-runtime::Status allocate_workspace(Workspace * w) {
-    if (w->x) return {};
-    bool allocated = runtime::allocate(w->x, static_cast<size_t>(kTokens) * kHidden);
-    allocated &= runtime::allocate(w->queries, static_cast<size_t>(kBlocks) * (kHiddenTiles + 1) * 1024);
-    allocated &= runtime::allocate(w->state, static_cast<size_t>(kTokens) * kHidden);
-    allocated &= runtime::allocate(w->statistics, static_cast<size_t>(kBlocks) * 4 * 32);
-    allocated &= runtime::allocate(w->key_inputs, static_cast<size_t>(kMaximumMemoryTokens) * kMemoryDimensions);
-    allocated &= runtime::allocate(w->value_rows, static_cast<size_t>(kMaximumMemoryTokens));
-    if (!allocated) {
-        *w = Workspace{};
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-    return {};
-}
-
-struct MemoryInputJob {
-    const _Float16 * bank;
-    int pointer_slot;
-    int count;
-    const int32_t * slots;
-    const int32_t * times;
-    int memories;
-    const float * memory_position;
-    const float * temporal_encodings;
-    const float * pointer_positions;
-    _Float16 * key_inputs;
-    int * value_rows;
-};
-
-void make_memory_inputs(void * context, int item, int) {
-    const auto * job = static_cast<const MemoryInputJob *>(context);
-    const int spatial = job->memories * kTokens;
-    const int end = (item + 1) * kRowsPerItem < job->count ? (item + 1) * kRowsPerItem : job->count;
-    for (int row = item * kRowsPerItem; row < end; row++) {
-        const Vector<float> * position;
-        Vector<float> addend[2];
-        int bank_row;
-        if (row < spatial) {
-            const int memory = row / kTokens;
-            const int token = row % kTokens;
-            const Vector<float> * time =
-                vector::vectors(job->temporal_encodings + (kMemoryFrames - 1 - job->times[memory]) * kMemoryDimensions);
-            position = vector::vectors(job->memory_position + static_cast<size_t>(token) * kMemoryDimensions);
-            addend[0] = position[0] + time[0];
-            addend[1] = position[1] + time[1];
-            bank_row = job->slots[memory] * kTokens + token;
-        } else {
-            const int pointer_token = row - spatial;
-            position = vector::vectors(job->pointer_positions + (pointer_token / kPointerTokens) * kMemoryDimensions);
-            addend[0] = position[0];
-            addend[1] = position[1];
-            bank_row = job->pointer_slot * kTokens + pointer_token;
-        }
-        const VectorPair<float> memory = to_float32(vector::vectors(job->bank + static_cast<size_t>(bank_row) * 64)[0]);
-        vector::vectors(job->key_inputs + static_cast<size_t>(row) * kMemoryDimensions)[0] =
-            to_float16(memory.low() + addend[0], memory.high() + addend[1]);
-        job->value_rows[row] = bank_row;
-    }
-}
 
 void pointer_position(const float * weights, const float * bias, int distance, int scale, float * out) {
     const float t = static_cast<float>(distance) / static_cast<float>(scale);
@@ -146,22 +80,6 @@ void pointer_position(const float * weights, const float * bias, int distance, i
         float sum = bias[o];
         for (int i = 0; i < kHidden; i++) sum += weights[o * kHidden + i] * encoding[i];
         out[o] = sum;
-    }
-}
-
-struct AddJob {
-    const float * embedding;
-    const float * vector;
-    float * out;
-};
-
-void add_vector(void * context, int item, int) {
-    const auto * job = static_cast<const AddJob *>(context);
-    const Vector<float> * added = vector::vectors(job->vector);
-    for (int row = item * kRowsPerItem; row < (item + 1) * kRowsPerItem; row++) {
-        const Vector<float> * x = vector::vectors(job->embedding + static_cast<size_t>(row) * kHidden);
-        Vector<float> * out = vector::vectors(job->out + static_cast<size_t>(row) * kHidden);
-        for (int i = 0; i < kHidden / 32; i++) out[i] = x[i] + added[i];
     }
 }
 
@@ -247,6 +165,14 @@ using MemoryKeyWeights = LayerWeightsOf<kMemoryTiles, kHiddenTiles>;
 using MemoryValueWeights = LayerWeights2Of<kMemoryTiles, kHiddenTiles>;
 using Fc1Weights = LayerWeightsOf<kHiddenTiles, kMlpTiles>;
 using Fc2Weights = LayerWeights2Of<kMlpTiles, kHiddenTiles>;
+
+struct BlockUnits {
+    static int units(const LayerArguments &) { return kBlocks; }
+};
+
+struct KeyBlockUnits {
+    static int units(const LayerArguments & a) { return (a.keys + 31) / 32; }
+};
 
 [[gnu::always_inline]] inline Vector<_Float16> rotate(Vector<_Float16> values, const float * rotations, int position,
                                                       int group) {
@@ -379,18 +305,22 @@ struct QueryArrange {
 };
 
 using SelfQkvSchedule = schedule::Pipeline<
-    LayerArguments, schedule::Chain<schedule::Stage<NormalizeX<LayerArguments, LayerLayout, false>,
-                                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>,
-                                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                                    schedule::Stage<SelfArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
+    LayerArguments,
+    schedule::Chain<
+        schedule::Stage<NormalizeX<LayerArguments, LayerLayout, false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>, schedule::OnDriver<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<SelfArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
+    BlockUnits>;
 
 using FirstSelfQkvSchedule = schedule::Pipeline<
-    LayerArguments, schedule::Chain<schedule::Stage<NormalizeX<LayerArguments, LayerLayout, true>,
-                                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>,
-                                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                                    schedule::Stage<SelfArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
+    LayerArguments,
+    schedule::Chain<
+        schedule::Stage<NormalizeX<LayerArguments, LayerLayout, true>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>, schedule::OnDriver<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<SelfArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
+    BlockUnits>;
 
 using CrossQuerySchedule = schedule::Pipeline<
     LayerArguments,
@@ -398,7 +328,8 @@ using CrossQuerySchedule = schedule::Pipeline<
         schedule::Stage<NormalizeX<LayerArguments, LayerLayout, false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<HiddenTiles, SquareWeights, QueryOutputTiles>, schedule::OnDriver<0>,
                         schedule::Ring<3>>,
-        schedule::Stage<QueryArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
+        schedule::Stage<QueryArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
+    BlockUnits>;
 
 template <class A, QueryLayout<A> L>
     requires attention::Shaped<L>
@@ -454,7 +385,8 @@ using SelfAttentionSchedule = schedule::Pipeline<
         schedule::Stage<OutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<2>>,
         schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>, schedule::OnDriver<2>,
                         schedule::Ring<2>>,
-        schedule::Stage<AccumulateProjection<LayerArguments, LayerLayout>, schedule::OnWorkers<3>>>>;
+        schedule::Stage<AccumulateProjection<LayerArguments, LayerLayout>, schedule::OnWorkers<3>>>,
+    BlockUnits>;
 
 template <class L, class A>
 concept MemoryLayout = requires(const A & a) {
@@ -518,7 +450,8 @@ using MemoryKvSchedule = schedule::Pipeline<
         schedule::Stage<schedule::Fuse<gemm_fp16::Multiply<KeyInputTiles, MemoryKeyWeights, MemoryKeyTiles>,
                                        gemm_fp16::Multiply<ValueInputTiles, MemoryValueWeights, MemoryValueTiles>>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<MemoryArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
+        schedule::Stage<MemoryArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
+    KeyBlockUnits>;
 
 template <class L, class A>
 concept StatisticsLayout = requires(const A & a) {
@@ -577,7 +510,8 @@ using PassSchedule = schedule::Pipeline<
         schedule::Stage<attention::HeldScores<LayerArguments, LayerLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
         schedule::Stage<PassSoftmax<LayerArguments, LayerLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
         schedule::Stage<attention::HeldValues<LayerArguments, LayerLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
-        schedule::Stage<MergePass<LayerArguments, LayerLayout>, schedule::OnWorkers<2>>>>;
+        schedule::Stage<MergePass<LayerArguments, LayerLayout>, schedule::OnWorkers<2>>>,
+    BlockUnits>;
 
 template <class A, StateLayout<A> L>
 struct StateTiles {
@@ -603,7 +537,8 @@ using CrossProjectionSchedule = schedule::Pipeline<
     schedule::Chain<schedule::Stage<StateTiles<LayerArguments, LayerLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
                     schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<AccumulateProjection<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>>;
+                    schedule::Stage<AccumulateProjection<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
+    BlockUnits>;
 
 template <class L, class A>
 concept ConditionedLayout = requires(const A & a) {
@@ -650,107 +585,423 @@ using MlpSchedule = schedule::Pipeline<
                         schedule::Ring<2>>,
         schedule::Stage<gemm_fp16::Multiply<MlpActivatedTiles, Fc2Weights, MlpOutputTiles>, schedule::OnDriver<1>,
                         schedule::Ring<3>>,
-        schedule::Stage<AccumulateMlp<LayerArguments, LayerLayout, kLast>, schedule::OnWorkers<2>>>>;
+        schedule::Stage<AccumulateMlp<LayerArguments, LayerLayout, kLast>, schedule::OnWorkers<2>>>,
+    BlockUnits>;
 
-struct LayerRun {
-    runtime::Session & session;
-    Workspace & w;
-    const LayerWeights & own;
-    const FrameFeatures * features;
-    const _Float16 * bank;
-    float * conditioned;
-    int memory_tokens;
-    int memories;
-    int32_t * statistics;
+struct Timing {
+    runtime::StageTimer * timer;
 };
 
-LayerArguments layer_arguments(LayerRun & run) {
-    LayerArguments a{};
-    Workspace & w = run.w;
-    a.x = w.x.get();
-    a.embedding = run.features->embedding.get();
-    a.positions = run.own.part<float>(attention_part::kEmbeddingPosition);
-    a.rotations = run.own.part<float>(attention_part::kRotations);
-    a.queries = w.queries.get();
-    a.key_inputs = w.key_inputs.get();
-    a.bank = run.bank;
-    a.value_rows = w.value_rows.get();
-    a.spatial = run.memories * kTokens;
-    a.state = w.state.get();
-    a.statistics = w.statistics.get();
-    a.conditioned = run.conditioned;
-    a.final_gamma = run.own.part<float>(attention_part::kNormGamma);
-    a.final_beta = run.own.part<float>(attention_part::kNormBeta);
-    return a;
-}
-
-runtime::Status attend_layer(LayerRun & run, const LayerWeights & layer, bool first, LayerArguments & a,
-                             runtime::StageTimer & timer) {
-    LayerFrame frame(run.session);
-    if (const runtime::Status placed = frame.status(); !placed) return placed;
-    a.gamma = layer.part<float>(layer_part::kNorm1Gamma);
-    a.beta = layer.part<float>(layer_part::kNorm1Beta);
-    a.weights = layer.part<uint8_t>(layer_part::kSelfQkv);
-    runtime::Status status =
-        first ? FirstSelfQkvSchedule::run(frame, a, kBlocks) : SelfQkvSchedule::run(frame, a, kBlocks);
-    if (!status) return status;
-    timer.lap(stat::kSelfProjectionsMicroseconds);
-    a.keys = kTokens;
-    a.weights = layer.part<uint8_t>(layer_part::kSelfOutput);
-    status = SelfAttentionSchedule::run(frame, a, kBlocks);
-    if (!status) return status;
-    timer.lap(stat::kSelfAttentionMicroseconds);
-
-    a.gamma = layer.part<float>(layer_part::kNorm2Gamma);
-    a.beta = layer.part<float>(layer_part::kNorm2Beta);
-    a.weights = layer.part<uint8_t>(layer_part::kCrossQuery);
-    status = CrossQuerySchedule::run(frame, a, kBlocks);
-    if (!status) return status;
-    timer.lap(stat::kCrossProjectionsMicroseconds);
-    for (int first_key = 0; first_key < run.memory_tokens; first_key += kPassKeys) {
-        a.first_key = first_key;
-        a.keys = run.memory_tokens - first_key < kPassKeys ? run.memory_tokens - first_key : kPassKeys;
-        a.first_pass = first_key == 0;
-        a.weights = layer.part<uint8_t>(layer_part::kCrossKey);
-        a.weights2 = layer.part<uint8_t>(layer_part::kCrossValue);
-        status = MemoryKvSchedule::run(frame, a, (a.keys + 31) / 32);
-        if (!status) return status;
-        timer.lap(stat::kCrossProjectionsMicroseconds);
-        status = PassSchedule::run(frame, a, kBlocks);
-        if (!status) return status;
-        timer.lap(stat::kCrossAttentionMicroseconds);
+template <int kStatistic>
+struct Lap {
+    static runtime::Status run(const Timing & a) {
+        a.timer->lap(kStatistic);
+        return {};
     }
-    a.weights = layer.part<uint8_t>(layer_part::kCrossOutput);
-    status = CrossProjectionSchedule::run(frame, a, kBlocks);
-    if (!status) return status;
-    timer.lap(stat::kOutputsMicroseconds);
-    return {};
+};
+
+struct ConditioningArguments : Timing {
+    const LayerWeights * layers;
+    LayerWeights own;
+    const FrameFeatures * features;
+    MemoryBank * bank;
+    Conditioned * conditioned;
+    const int32_t * memory_slots;
+    const int32_t * memory_times;
+    int memories;
+    const float * pointers;
+    const int32_t * pointer_distances;
+    int pointer_count;
+    int distance_scale;
+    float * host_conditioned;
+};
+
+constexpr int memory_tokens(const ConditioningArguments & a) {
+    return a.memories * kTokens + a.pointer_count * kPointerTokens;
 }
 
-runtime::Status run_layer(LayerRun & run, const LayerWeights & layer, bool first, bool last) {
-    runtime::StageTimer timer(run.statistics);
-    LayerArguments a = layer_arguments(run);
-    runtime::Status status = attend_layer(run, layer, first, a, timer);
-    if (!status) return status;
+struct ConditioningLayout {
+    static constexpr ConditioningArguments planned() {
+        ConditioningArguments a{};
+        a.memories = kMemoryFrames;
+        a.pointer_count = kPointerFrames;
+        return a;
+    }
+};
 
-    a.gamma = layer.part<float>(layer_part::kNorm3Gamma);
-    a.beta = layer.part<float>(layer_part::kNorm3Beta);
-    a.weights = layer.part<uint8_t>(layer_part::kFc1);
-    a.weights2 = layer.part<uint8_t>(layer_part::kFc2);
-    status = last ? MlpSchedule<true>::run(run.session, a, kBlocks) : MlpSchedule<false>::run(run.session, a, kBlocks);
-    if (!status) return status;
-    timer.lap(stat::kMlpMicroseconds);
-    return {};
+template <class... Edges>
+using Conditioning = schedule::Placed<ConditioningArguments, Edges...>;
+
+struct Embedding {
+    using Element = float;
+    static const float * address(const ConditioningArguments & a) { return a.features->embedding.get(); }
+};
+
+struct ConditionedRows {
+    using Element = float;
+    static float * address(const ConditioningArguments & a) { return a.conditioned->embedding.get(); }
+};
+
+struct Bank {
+    using Element = _Float16;
+    static _Float16 * address(const ConditioningArguments & a) { return a.bank->features.get(); }
+};
+
+struct PointerPositions : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = static_cast<size_t>(kMaximumPointers) * kMemoryDimensions;
+};
+
+struct KeyInputs : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const ConditioningArguments & a) {
+        return static_cast<size_t>(memory_tokens(a)) * kMemoryDimensions * sizeof(_Float16);
+    }
+};
+
+struct ValueRows : schedule::Tensor<int, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const ConditioningArguments & a) {
+        return static_cast<size_t>(memory_tokens(a)) * sizeof(int);
+    }
+};
+
+struct TokenRows : schedule::Tensor<float> {
+    static constexpr size_t kCount = static_cast<size_t>(kTokens) * kHidden;
+};
+
+struct QueryTiles : schedule::Tensor<_Float16> {
+    static constexpr size_t kCount = static_cast<size_t>(kBlocks) * (kHiddenTiles + 1) * 1024;
+};
+
+struct StateRows : schedule::Tensor<float> {
+    static constexpr size_t kCount = static_cast<size_t>(kTokens) * kHidden;
+};
+
+struct PassStatistics : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = static_cast<size_t>(kBlocks) * 4 * 32;
+};
+
+using NoMemoryUses = Conditioning<Reads<Embedding>, Writes<ConditionedRows>>;
+
+struct NoMemoryLayout {
+    static const float * no_memory_embedding(const NoMemoryUses & a) {
+        return a.own.part<float>(attention_part::kNoMemoryEmbedding);
+    }
+    static const float * embedding(const NoMemoryUses & a) { return a.read<Embedding>(); }
+    static float * conditioned_rows(const NoMemoryUses & a) { return a.write<ConditionedRows>(); }
+};
+
+template <class L, class A>
+concept NoMemoryRowsLayout = requires(const A & a) {
+    { L::no_memory_embedding(a) } -> std::convertible_to<const float *>;
+    { L::embedding(a) } -> std::convertible_to<const float *>;
+    { L::conditioned_rows(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+    requires NoMemoryRowsLayout<L, A>
+[[gnu::noinline]] void no_memory_row_block(const A & a, int block) {
+    const Vector<float> * added = vector::vectors(L::no_memory_embedding(a));
+    for (int row = block * kRowsPerItem; row < (block + 1) * kRowsPerItem; row++) {
+        const Vector<float> * x = vector::vectors(L::embedding(a) + static_cast<size_t>(row) * kHidden);
+        Vector<float> * out = vector::vectors(L::conditioned_rows(a) + static_cast<size_t>(row) * kHidden);
+        for (int i = 0; i < kHidden / 32; i++) out[i] = x[i] + added[i];
+    }
 }
+
+template <class A, NoMemoryRowsLayout<A> L>
+struct NoMemoryRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { no_memory_row_block<L>(a, unit.index); }
+};
+
+struct TokenItemUnits {
+    static int units(const ConditioningArguments &) { return kTokens / kRowsPerItem; }
+};
+
+using NoMemorySchedule = schedule::Pipeline<
+    NoMemoryUses, schedule::Chain<schedule::Stage<NoMemoryRows<NoMemoryUses, NoMemoryLayout>, schedule::OnWorkers<0>>>,
+    TokenItemUnits>;
+
+struct WithoutMemories {
+    static bool usable(const ConditioningArguments & a) { return a.memories == 0; }
+};
+
+struct PointerSetup {
+    static runtime::Status run(const Conditioning<Updates<Bank>, Writes<PointerPositions>> & a) {
+        _Float16 * pointer_rows = a.write<Bank>() + static_cast<size_t>(a.bank->slots) * kTokens * kMemoryDimensions;
+        float * positions = a.write<PointerPositions>();
+        for (int p = 0; p < a.pointer_count; p++) {
+            for (int v = 0; v < kHidden / 64; v++) {
+                const float * values = a.pointers + p * kHidden + 64 * v;
+                vector::vectors(pointer_rows + p * kHidden)[v] =
+                    to_float16(vector::load_unaligned(values), vector::load_unaligned(values + 32));
+            }
+            pointer_position(a.own.part<float>(attention_part::kPointerPositionWeights),
+                             a.own.part<float>(attention_part::kPointerPositionBias), a.pointer_distances[p],
+                             a.distance_scale, positions + p * kMemoryDimensions);
+        }
+        return {};
+    }
+};
+
+using MemoryInputUses = Conditioning<Reads<Bank>, Reads<PointerPositions>, Writes<KeyInputs>, Writes<ValueRows>>;
+
+struct MemoryInputLayout {
+    static int memory_tokens(const MemoryInputUses & a) { return sam2::memory_tokens(a); }
+    static int memories(const MemoryInputUses & a) { return a.memories; }
+    static const float * memory_position(const MemoryInputUses & a) {
+        return a.own.part<float>(attention_part::kMemoryPosition);
+    }
+    static const float * temporal_encodings(const MemoryInputUses & a) {
+        return a.own.part<float>(attention_part::kTemporalEncodings);
+    }
+    static const int32_t * memory_times(const MemoryInputUses & a) { return a.memory_times; }
+    static const int32_t * memory_slots(const MemoryInputUses & a) { return a.memory_slots; }
+    static int bank_slots(const MemoryInputUses & a) { return a.bank->slots; }
+    static const _Float16 * bank(const MemoryInputUses & a) { return a.read<Bank>(); }
+    static const float * pointer_positions(const MemoryInputUses & a) { return a.read<PointerPositions>(); }
+    static _Float16 * key_inputs(const MemoryInputUses & a) { return a.write<KeyInputs>(); }
+    static int * value_rows(const MemoryInputUses & a) { return a.write<ValueRows>(); }
+};
+
+template <class L, class A>
+concept MemoryInputRowsLayout = requires(const A & a) {
+    { L::memory_tokens(a) } -> std::convertible_to<int>;
+    { L::memories(a) } -> std::convertible_to<int>;
+    { L::memory_position(a) } -> std::convertible_to<const float *>;
+    { L::temporal_encodings(a) } -> std::convertible_to<const float *>;
+    { L::memory_times(a) } -> std::convertible_to<const int32_t *>;
+    { L::memory_slots(a) } -> std::convertible_to<const int32_t *>;
+    { L::bank_slots(a) } -> std::convertible_to<int>;
+    { L::bank(a) } -> std::convertible_to<const _Float16 *>;
+    { L::pointer_positions(a) } -> std::convertible_to<const float *>;
+    { L::key_inputs(a) } -> std::convertible_to<_Float16 *>;
+    { L::value_rows(a) } -> std::convertible_to<int *>;
+};
+
+template <class A, MemoryInputRowsLayout<A> L>
+struct MemoryInputRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const A & a, schedule::Unit unit) {
+        const int count = L::memory_tokens(a);
+        const int spatial = L::memories(a) * kTokens;
+        const int end = (unit.index + 1) * kRowsPerItem < count ? (unit.index + 1) * kRowsPerItem : count;
+        const float * memory_position = L::memory_position(a);
+        const float * temporal_encodings = L::temporal_encodings(a);
+        for (int row = unit.index * kRowsPerItem; row < end; row++) {
+            const Vector<float> * position;
+            Vector<float> addend[2];
+            int bank_row;
+            if (row < spatial) {
+                const int memory = row / kTokens;
+                const int token = row % kTokens;
+                const Vector<float> * time = vector::vectors(
+                    temporal_encodings + (kMemoryFrames - 1 - L::memory_times(a)[memory]) * kMemoryDimensions);
+                position = vector::vectors(memory_position + static_cast<size_t>(token) * kMemoryDimensions);
+                addend[0] = position[0] + time[0];
+                addend[1] = position[1] + time[1];
+                bank_row = L::memory_slots(a)[memory] * kTokens + token;
+            } else {
+                const int pointer_token = row - spatial;
+                position =
+                    vector::vectors(L::pointer_positions(a) + (pointer_token / kPointerTokens) * kMemoryDimensions);
+                addend[0] = position[0];
+                addend[1] = position[1];
+                bank_row = L::bank_slots(a) * kTokens + pointer_token;
+            }
+            const VectorPair<float> memory =
+                to_float32(vector::vectors(L::bank(a) + static_cast<size_t>(bank_row) * 64)[0]);
+            vector::vectors(L::key_inputs(a) + static_cast<size_t>(row) * kMemoryDimensions)[0] =
+                to_float16(memory.low() + addend[0], memory.high() + addend[1]);
+            L::value_rows(a)[row] = bank_row;
+        }
+    }
+};
+
+struct MemoryInputUnits {
+    static int units(const ConditioningArguments & a) { return (memory_tokens(a) + kRowsPerItem - 1) / kRowsPerItem; }
+};
+
+using MemoryInputSchedule = schedule::Pipeline<
+    MemoryInputUses,
+    schedule::Chain<schedule::Stage<MemoryInputRows<MemoryInputUses, MemoryInputLayout>, schedule::OnWorkers<0>>>,
+    MemoryInputUnits>;
+
+LayerArguments norm_arguments(const ConditioningArguments & a, const LayerWeights & layer, int gamma, int beta,
+                              int weights) {
+    LayerArguments b{};
+    b.gamma = layer.part<float>(gamma);
+    b.beta = layer.part<float>(beta);
+    b.weights = layer.part<uint8_t>(weights);
+    b.rotations = a.own.part<float>(attention_part::kRotations);
+    return b;
+}
+
+struct FirstSelfQkvOf {
+    static LayerArguments of(const Conditioning<Reads<Embedding>, Writes<TokenRows>, Writes<QueryTiles>> & a) {
+        LayerArguments b =
+            norm_arguments(a, a.layers[0], layer_part::kNorm1Gamma, layer_part::kNorm1Beta, layer_part::kSelfQkv);
+        b.x = a.write<TokenRows>();
+        b.embedding = a.read<Embedding>();
+        b.positions = a.own.part<float>(attention_part::kEmbeddingPosition);
+        b.queries = a.write<QueryTiles>();
+        return b;
+    }
+};
+
+template <int kLayer>
+struct SelfQkvOf {
+    static LayerArguments of(const Conditioning<Reads<TokenRows>, Writes<QueryTiles>> & a) {
+        LayerArguments b =
+            norm_arguments(a, a.layers[kLayer], layer_part::kNorm1Gamma, layer_part::kNorm1Beta, layer_part::kSelfQkv);
+        b.x = const_cast<float *>(a.read<TokenRows>());
+        b.queries = a.write<QueryTiles>();
+        return b;
+    }
+};
+
+template <int kLayer>
+struct SelfAttentionOf {
+    static LayerArguments of(const Conditioning<Reads<QueryTiles>, Updates<TokenRows>> & a) {
+        LayerArguments b{};
+        b.x = a.write<TokenRows>();
+        b.weights = a.layers[kLayer].part<uint8_t>(layer_part::kSelfOutput);
+        b.queries = const_cast<_Float16 *>(a.read<QueryTiles>());
+        b.keys = kTokens;
+        return b;
+    }
+};
+
+template <int kLayer>
+struct CrossQueryOf {
+    static LayerArguments of(const Conditioning<Reads<TokenRows>, Writes<QueryTiles>> & a) {
+        LayerArguments b = norm_arguments(a, a.layers[kLayer], layer_part::kNorm2Gamma, layer_part::kNorm2Beta,
+                                          layer_part::kCrossQuery);
+        b.x = const_cast<float *>(a.read<TokenRows>());
+        b.queries = a.write<QueryTiles>();
+        return b;
+    }
+};
+
+struct PassValues : LayerArguments, Timing {
+    int memory_tokens;
+};
+
+template <int kLayer>
+struct CrossPassesOf {
+    static PassValues of(const Conditioning<Reads<QueryTiles>, Reads<KeyInputs>, Reads<Bank>, Reads<ValueRows>,
+                                            Writes<PassStatistics>, Writes<StateRows>> & a) {
+        const LayerWeights & layer = a.layers[kLayer];
+        LayerArguments b{};
+        b.weights = layer.part<uint8_t>(layer_part::kCrossKey);
+        b.weights2 = layer.part<uint8_t>(layer_part::kCrossValue);
+        b.rotations = a.own.part<float>(attention_part::kRotations);
+        b.queries = const_cast<_Float16 *>(a.read<QueryTiles>());
+        b.key_inputs = a.read<KeyInputs>();
+        b.bank = a.read<Bank>();
+        b.value_rows = a.read<ValueRows>();
+        b.spatial = a.memories * kTokens;
+        b.state = a.write<StateRows>();
+        b.statistics = a.write<PassStatistics>();
+        return {b, {a.timer}, memory_tokens(a)};
+    }
+};
+
+struct Passes {
+    static constexpr int count(const PassValues & a) { return (a.memory_tokens + kPassKeys - 1) / kPassKeys; }
+};
+
+struct PassOf {
+    static LayerArguments of(const PassValues & a, int pass) {
+        LayerArguments b = a;
+        b.first_key = pass * kPassKeys;
+        b.keys = a.memory_tokens - b.first_key < kPassKeys ? a.memory_tokens - b.first_key : kPassKeys;
+        b.first_pass = pass == 0;
+        return b;
+    }
+};
+
+template <int kLayer>
+using CrossPassEntries =
+    schedule::With<CrossPassesOf<kLayer>, schedule::Repeat<Passes, schedule::Bound<MemoryKvSchedule, PassOf>,
+                                                           schedule::Serial<Lap<stat::kCrossProjectionsMicroseconds>>,
+                                                           schedule::Bound<PassSchedule, PassOf>,
+                                                           schedule::Serial<Lap<stat::kCrossAttentionMicroseconds>>>>;
+
+template <int kLayer>
+struct CrossProjectionOf {
+    static LayerArguments of(const Conditioning<Reads<StateRows>, Updates<TokenRows>> & a) {
+        LayerArguments b{};
+        b.x = a.write<TokenRows>();
+        b.weights = a.layers[kLayer].part<uint8_t>(layer_part::kCrossOutput);
+        b.state = const_cast<float *>(a.read<StateRows>());
+        return b;
+    }
+};
+
+constexpr bool last_layer(int layer) {
+    return layer == kMemoryLayers - 1;
+}
+
+template <int kLayer>
+struct MlpOf {
+    static LayerArguments of(
+        const std::conditional_t<last_layer(kLayer), Conditioning<Updates<TokenRows>, Writes<ConditionedRows>>,
+                                 Conditioning<Updates<TokenRows>>> & a) {
+        LayerArguments b =
+            norm_arguments(a, a.layers[kLayer], layer_part::kNorm3Gamma, layer_part::kNorm3Beta, layer_part::kFc1);
+        b.x = a.template write<TokenRows>();
+        b.weights2 = a.layers[kLayer].template part<uint8_t>(layer_part::kFc2);
+        if constexpr (last_layer(kLayer)) {
+            b.conditioned = a.template write<ConditionedRows>();
+            b.final_gamma = a.own.template part<float>(attention_part::kNormGamma);
+            b.final_beta = a.own.template part<float>(attention_part::kNormBeta);
+        }
+        return b;
+    }
+};
+
+template <int kLayer>
+using SelfQkvEntry = std::conditional_t<kLayer == 0, schedule::Bound<FirstSelfQkvSchedule, FirstSelfQkvOf>,
+                                        schedule::Bound<SelfQkvSchedule, SelfQkvOf<kLayer>>>;
+
+template <int kLayer>
+using LayerEntries = schedule::Sequence<
+    SelfQkvEntry<kLayer>, schedule::Serial<Lap<stat::kSelfProjectionsMicroseconds>>,
+    schedule::Bound<SelfAttentionSchedule, SelfAttentionOf<kLayer>>,
+    schedule::Serial<Lap<stat::kSelfAttentionMicroseconds>>, schedule::Bound<CrossQuerySchedule, CrossQueryOf<kLayer>>,
+    schedule::Serial<Lap<stat::kCrossProjectionsMicroseconds>>, CrossPassEntries<kLayer>,
+    schedule::Bound<CrossProjectionSchedule, CrossProjectionOf<kLayer>>,
+    schedule::Serial<Lap<stat::kOutputsMicroseconds>>, schedule::Bound<MlpSchedule<last_layer(kLayer)>, MlpOf<kLayer>>,
+    schedule::Serial<Lap<stat::kMlpMicroseconds>>>;
+
+template <int... kLayer>
+schedule::Sequence<LayerEntries<kLayer>...> layer_entries(std::integer_sequence<int, kLayer...>);
+
+using MemoryEntries = schedule::Sequence<schedule::Serial<PointerSetup>, MemoryInputSchedule,
+                                         schedule::Serial<Lap<stat::kMemoryInputsMicroseconds>>,
+                                         decltype(layer_entries(std::make_integer_sequence<int, kMemoryLayers>{}))>;
+
+struct HostCopy {
+    static runtime::Status run(runtime::Session & session, const Conditioning<Reads<ConditionedRows>> & a) {
+        if (a.host_conditioned == nullptr) return {};
+        return runtime::copy_memory(session, a.host_conditioned, a.read<ConditionedRows>(),
+                                    static_cast<size_t>(kTokens) * kHidden * sizeof(float));
+    }
+};
+
+using ConditioningGraph = schedule::Graph<
+    ConditioningArguments, ConditioningLayout,
+    schedule::Sequence<schedule::Either<WithoutMemories, NoMemorySchedule, MemoryEntries>, schedule::Serial<HostCopy>>>;
 
 }
 
 runtime::Status allocate_memory_bank(runtime::Session & session, int slots) {
-    CallGuard * guard = session.state<CallGuard>();
+    const schedule::GraphUse use(session);
+    if (const runtime::Status taken = use.status(); !taken) return taken;
     MemoryBank * bank = memory_bank(session);
-    if (guard == nullptr || bank == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const runtime::ExclusiveUse use(guard->in_use);
-    if (!use.taken() || slots < 0) return std::unexpected(runtime::Error::kBadParameter);
+    if (bank == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    if (slots < 0) return std::unexpected(runtime::Error::kBadParameter);
     bank->features.reset();
     bank->slots = 0;
     if (slots == 0) return {};
@@ -765,18 +1016,13 @@ runtime::Status allocate_memory_bank(runtime::Session & session, int slots) {
 
 runtime::Status run_memory_attention(runtime::Session & session, const MemoryAttentionArguments & a) {
     runtime::StageTimer call_timer(a.statistics);
-    CallGuard * guard = session.state<CallGuard>();
-    if (guard == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const runtime::ExclusiveUse use(guard->in_use);
-    if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
-
+    const schedule::GraphUse use(session);
+    if (const runtime::Status taken = use.status(); !taken) return taken;
     FrameFeatures * features = frame_features(session);
     MemoryBank * bank = memory_bank(session);
     Conditioned * conditioned = conditioned_embedding(session);
-    Workspace * w = session.state<Workspace>();
-    if (features == nullptr || bank == nullptr || conditioned == nullptr || w == nullptr) {
+    if (features == nullptr || bank == nullptr || conditioned == nullptr)
         return std::unexpected(runtime::Error::kNoMemory);
-    }
     if (!features->valid || a.memories < 0 || a.memories > kMaximumMemories || a.pointer_count < 0 ||
         a.pointer_count > kMaximumPointers || (a.memories == 0 && a.pointer_count != 0) || a.distance_scale < 1) {
         return std::unexpected(runtime::Error::kBadParameter);
@@ -801,60 +1047,24 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
     if (!conditioned->embedding && !runtime::allocate(conditioned->embedding, static_cast<size_t>(kTokens) * kHidden)) {
         return std::unexpected(runtime::Error::kNoMemory);
     }
-    runtime::Status status;
-    if (a.memories == 0) {
-        AddJob job{features->embedding.get(), own->part<float>(attention_part::kNoMemoryEmbedding),
-                   conditioned->embedding.get()};
-        status = runtime::parallel_for(session, runtime::kHvxThreads, kTokens / kRowsPerItem, add_vector, &job);
-    } else {
-        status = allocate_workspace(w);
-        if (!status) return status;
-        runtime::StageTimer inputs_timer(a.statistics);
-        _Float16 * pointer_rows = bank->features.get() + static_cast<size_t>(bank->slots) * kTokens * kMemoryDimensions;
-        alignas(128) float pointer_positions[kMaximumPointers * kMemoryDimensions];
-        for (int p = 0; p < a.pointer_count; p++) {
-            for (int v = 0; v < kHidden / 64; v++) {
-                const float * values = a.pointers + p * kHidden + 64 * v;
-                vector::vectors(pointer_rows + p * kHidden)[v] =
-                    to_float16(vector::load_unaligned(values), vector::load_unaligned(values + 32));
-            }
-            pointer_position(own->part<float>(attention_part::kPointerPositionWeights),
-                             own->part<float>(attention_part::kPointerPositionBias), a.pointer_distances[p],
-                             a.distance_scale, pointer_positions + p * kMemoryDimensions);
-        }
-        const int spatial = a.memories * kTokens;
-        const int memory_tokens = spatial + a.pointer_count * kPointerTokens;
-        MemoryInputJob input_job{bank->features.get(),
-                                 bank->slots,
-                                 memory_tokens,
-                                 a.memory_slots,
-                                 a.memory_times,
-                                 a.memories,
-                                 own->part<float>(attention_part::kMemoryPosition),
-                                 own->part<float>(attention_part::kTemporalEncodings),
-                                 pointer_positions,
-                                 w->key_inputs.get(),
-                                 w->value_rows.get()};
-        status = runtime::parallel_for(session, runtime::kHvxThreads, (memory_tokens + kRowsPerItem - 1) / kRowsPerItem,
-                                       make_memory_inputs, &input_job);
-        if (!status) return status;
-        a.statistics[stat::kMemoryTokens] = memory_tokens;
-        inputs_timer.lap(stat::kMemoryInputsMicroseconds);
-
-        LayerRun run{
-            session,       *w,         *own,        features, bank->features.get(), conditioned->embedding.get(),
-            memory_tokens, a.memories, a.statistics};
-        for (int l = 0; l < kMemoryLayers; l++) {
-            status = run_layer(run, layers[l], l == 0, l == kMemoryLayers - 1);
-            if (!status) return status;
-        }
-    }
+    runtime::StageTimer timer(a.statistics);
+    const ConditioningArguments arguments{{&timer},
+                                          layers,
+                                          *own,
+                                          features,
+                                          bank,
+                                          conditioned,
+                                          a.memory_slots,
+                                          a.memory_times,
+                                          a.memories,
+                                          a.pointers,
+                                          a.pointer_distances,
+                                          a.pointer_count,
+                                          a.distance_scale,
+                                          a.conditioned};
+    if (a.memories > 0) a.statistics[stat::kMemoryTokens] = memory_tokens(arguments);
+    const runtime::Status status = ConditioningGraph::run(use, arguments);
     if (!status) return status;
-    if (a.conditioned != nullptr) {
-        status = runtime::copy_memory(session, a.conditioned, conditioned->embedding.get(),
-                                      static_cast<size_t>(kTokens) * kHidden * sizeof(float));
-        if (!status) return status;
-    }
     conditioned->valid = true;
     call_timer.lap(stat::kTotalMicroseconds);
     return {};

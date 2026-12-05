@@ -3,8 +3,6 @@
 #include <cstddef>
 
 #include "dsp/primitives/convolution_fp16.h"
-#include "dsp/runtime/session.h"
-#include "dsp/runtime/status.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::kernels::convolution_fp16 {
@@ -46,26 +44,34 @@ struct Runs : L {
     }
 };
 
+template <Shaped L>
+struct RunUnits {
+    template <class A>
+    static int units(const RunArguments<A> & a) {
+        return primitives::convolution_fp16::units<L>(a);
+    }
+};
+
 template <class A, Layout<A> L>
 using Schedule = schedule::Pipeline<
-    RunArguments<A>, schedule::Chain<schedule::Stage<primitives::convolution_fp16::Im2col<RunArguments<A>, Runs<L>>,
-                                                     schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<kRing>>,
-                                     schedule::Stage<primitives::convolution_fp16::Multiply<RunArguments<A>, Runs<L>>,
-                                                     schedule::OnDriver<0>, schedule::Ring<kRing>>,
-                                     schedule::Stage<primitives::convolution_fp16::Write<RunArguments<A>, Runs<L>>,
-                                                     schedule::OnWorkers<1>>>>;
+    RunArguments<A>,
+    schedule::Chain<
+        schedule::Stage<primitives::convolution_fp16::Im2col<RunArguments<A>, Runs<L>>, schedule::OnWorkers<0>,
+                        schedule::Split<4>, schedule::Ring<kRing>>,
+        schedule::Stage<primitives::convolution_fp16::Multiply<RunArguments<A>, Runs<L>>, schedule::OnDriver<0>,
+                        schedule::Ring<kRing>>,
+        schedule::Stage<primitives::convolution_fp16::Write<RunArguments<A>, Runs<L>>, schedule::OnWorkers<1>>>,
+    RunUnits<L>>;
+
+template <Shaped L>
+constexpr int kRuns = (L::kColumns / 32 + Runs<L>::kRunBlocks - 1) / Runs<L>::kRunBlocks;
 
 template <class L, class A>
     requires Layout<L, A>
-runtime::Status run(runtime::Session & session, const A & a) {
+RunArguments<A> run_arguments(const A & a, int run) {
     constexpr int kRunBlocks = Runs<L>::kRunBlocks;
-    const int units = primitives::convolution_fp16::units<L>(a);
-    for (int first_block = 0; first_block < L::kColumns / 32; first_block += kRunBlocks) {
-        const int blocks = L::kColumns / 32 - first_block < kRunBlocks ? L::kColumns / 32 - first_block : kRunBlocks;
-        const RunArguments<A> arguments{a, first_block, blocks};
-        if (const runtime::Status status = Schedule<A, L>::run(session, arguments, units); !status) return status;
-    }
-    return {};
+    const int first = run * kRunBlocks;
+    return {a, first, L::kColumns / 32 - first < kRunBlocks ? L::kColumns / 32 - first : kRunBlocks};
 }
 
 }

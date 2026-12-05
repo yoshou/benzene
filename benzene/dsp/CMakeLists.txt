@@ -29,14 +29,12 @@ set(MODEL_SOURCES
     models/feature_slots.cpp
     models/horizonstream/aggregator.cpp
     models/horizonstream/heads.cpp
-    models/horizonstream/kda.cpp
     models/lightglue/layer_norm_gelu.cpp
     models/lightglue/lightglue.cpp
     models/loma/loma.cpp
     models/modules/camera_head.cpp
     models/modules/cell_heatmap.cpp
     models/modules/dpt_head.cpp
-    models/modules/segment_attention.cpp
     models/modules/vision_transformer.cpp
     models/romav2/features.cpp
     models/romav2/fine.cpp

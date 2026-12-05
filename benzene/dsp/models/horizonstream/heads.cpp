@@ -4,10 +4,11 @@
 
 #include "dsp/models/horizonstream/horizonstream.h"
 #include "dsp/models/horizonstream/state.h"
+#include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/camera_head.h"
 #include "dsp/models/modules/dpt_head.h"
 #include "dsp/runtime/stage_timer.h"
-#include "dsp/runtime/synchronization.h"
+#include "dsp/schedule/graph.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::horizonstream {
@@ -31,28 +32,28 @@ void linear(const float * weights, const float * bias, const float * x, int in, 
 }
 
 runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArguments & a) {
+    const schedule::GraphUse use(session);
+    if (const runtime::Status taken = use.status(); !taken) return taken;
     State * state = session.state<State>();
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const runtime::ExclusiveUse use(state->in_use);
-    if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
     if (state->frames < 1 || a.pose_values != protocol::camera_head::kIterations * state->frames * state->window *
                                                   protocol::camera_head::kPoseValues) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
-    return camera_head::run(session, {.references = a.references,
-                                      .tokens = state->pose.get(),
-                                      .groups = state->frames,
-                                      .group_tokens = state->window,
-                                      .first_window_mask = state->first_chunk,
-                                      .pose = a.pose,
-                                      .statistics = a.statistics});
+    return camera_head::run(use, {.references = a.references,
+                                  .tokens = state->pose.get(),
+                                  .groups = state->frames,
+                                  .group_tokens = state->window,
+                                  .first_window_mask = state->first_chunk,
+                                  .pose = a.pose,
+                                  .statistics = a.statistics});
 }
 
 runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments & a) {
+    const schedule::GraphUse use(session);
+    if (const runtime::Status taken = use.status(); !taken) return taken;
     State * state = session.state<State>();
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const runtime::ExclusiveUse use(state->in_use);
-    if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
     runtime::StageTimer call_timer(a.statistics);
     const int height = state->patch_rows * kPatchSize;
     const int width = state->patch_columns * kPatchSize;
@@ -60,35 +61,33 @@ runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments 
         a.position_values != dpt_head::position_table_values(state->patch_rows, state->patch_columns, kPatchSize)) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
-    dpt_head::HeadWeights head{};
-    if (const runtime::Status loaded = dpt_head::load_head(session, a.references, &head); !loaded) return loaded;
 
-    runtime::StageTimer workspace_timer(a.statistics);
-    const runtime::Result<dpt_head::Workspace *> workspace =
-        dpt_head::session_workspace(session, state->patch_rows, state->patch_columns, kPatchSize, a.position_tables);
-    if (!workspace) return std::unexpected(workspace.error());
-    workspace_timer.lap(protocol::dpt_head::stat::kWorkspaceMicroseconds);
-
-    for (int frame = 0; frame < state->frames; frame++) {
-        const _Float16 * kept[dpt_head::kKeptOutputs];
-        for (int k = 0; k < kKeptOutputs; k++) {
-            kept[k] = state->kept[k].get() + static_cast<size_t>(frame) * state->patch_tokens * kKeptWidth;
-        }
-        const runtime::Status ran =
-            dpt_head::run_prediction(session, head, *workspace, kept, 1, 2,
-                                     a.out + static_cast<size_t>(frame) * height * width * 2, a.statistics);
-        if (!ran) return ran;
-    }
+    static_assert(kKeptOutputs == dpt_head::kKeptOutputs && kKeptWidth == dpt_head::kPredictionTokenWidth);
+    dpt_head::PredictionArguments prediction{};
+    prediction.references = a.references;
+    for (int k = 0; k < kKeptOutputs; k++) prediction.kept[k] = state->kept[k].get();
+    prediction.frames = state->frames;
+    prediction.frame_tokens = state->patch_tokens;
+    prediction.first_token = 1;
+    prediction.patch_rows = state->patch_rows;
+    prediction.patch_columns = state->patch_columns;
+    prediction.patch_size = kPatchSize;
+    prediction.position_tables = a.position_tables;
+    prediction.channels = 2;
+    prediction.out = a.out;
+    prediction.statistics = a.statistics;
+    const runtime::Status status = dpt_head::run_prediction(use, prediction);
+    if (!status) return status;
     call_timer.lap(protocol::dpt_head::stat::kTotalMicroseconds);
     return {};
 }
 
 runtime::Status metric_scale(runtime::Session & session, const int32_t * references, float * scale,
                              int32_t * statistics) {
+    const schedule::GraphUse use(session);
+    if (const runtime::Status taken = use.status(); !taken) return taken;
     State * state = session.state<State>();
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const runtime::ExclusiveUse use(state->in_use);
-    if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
     if (state->readout_frames < 1) return std::unexpected(runtime::Error::kBadParameter);
     const runtime::Result<LayerWeights> head = layer_in_model(session, references);
     if (!head) return std::unexpected(head.error());

@@ -75,7 +75,7 @@ static_assert(std::is_trivially_destructible_v<Session>, "freed without a destru
 
 void * Session::state(const void * key, size_t bytes, size_t alignment, void (*make)(void *),
                       void (*destroy)(void *)) const {
-    States & states = *states_;
+    States & states = *shared_->states;
     const int published = states.count.load(std::memory_order_acquire);
     for (int i = 0; i < published; i++) {
         if (states.entries[i].key == key) return states.entries[i].object;
@@ -101,20 +101,18 @@ void * Session::state(const void * key, size_t bytes, size_t alignment, void (*m
     return object;
 }
 
-Session Session::with_vtcm_bytes(uint32_t bytes) const {
-    Session limited(*this);
-    limited.vtcm_bytes_ = bytes < vtcm_bytes_ ? bytes : vtcm_bytes_;
-    return limited;
-}
-
 Result<Session::Owner> Session::open() {
     static_assert(std::is_trivially_destructible_v<States>, "freed without a destructor call");
+    static_assert(std::is_trivially_destructible_v<Shared>, "freed without a destructor call");
     HeapObject<Session> memory = allocate_object<Session>();
     if (!memory) return std::unexpected(Error::kNoMemory);
+    HeapObject<Shared> shared = allocate_object<Shared>();
+    if (!shared) return std::unexpected(Error::kNoMemory);
     HeapObject<States> states = allocate_object<States>();
     if (!states) return std::unexpected(Error::kNoMemory);
     Owner created(new (memory.release()) Session());
-    created->states_ = new (states.release()) States();
+    created->shared_ = new (shared.release()) Shared();
+    created->shared_->states = new (states.release()) States();
 
     if (const Status powered = pin_power_to_maximum(created.get()); !powered) {
         FARF(ERROR, "benzene: power setup failed 0x%x", aee_code(powered));
@@ -132,9 +130,10 @@ Result<Session::Owner> Session::open() {
     HAP_compute_res_attr_set_serialize(&attributes, 0);
     HAP_compute_res_attr_set_vtcm_param_v2(&attributes, vtcm_bytes, vtcm_bytes, vtcm_bytes);
     HAP_compute_res_attr_set_hmx_param(&attributes, 1);
-    created->compute_resource_ = HAP_compute_res_acquire(&attributes, kAcquireTimeoutMicroseconds);
+    created->shared_->compute_resource = HAP_compute_res_acquire(&attributes, kAcquireTimeoutMicroseconds);
     void * vtcm = nullptr;
-    if (created->compute_resource_ == 0 || HAP_compute_res_attr_get_vtcm_ptr_v2(&attributes, &vtcm, &vtcm_bytes) != 0) {
+    if (created->shared_->compute_resource == 0 ||
+        HAP_compute_res_attr_get_vtcm_ptr_v2(&attributes, &vtcm, &vtcm_bytes) != 0) {
         FARF(ERROR, "benzene: VTCM/HMX acquire failed");
         return std::unexpected(Error::kNoMemory);
     }
@@ -145,14 +144,17 @@ Result<Session::Owner> Session::open() {
 }
 
 void Session::Closer::operator()(Session * session) const {
-    if (States * states = session->states_; states != nullptr) {
-        for (int i = states->count.load() - 1; i >= 0; i--) {
-            states->entries[i].destroy(states->entries[i].object);
-            FreeDeleter{}(states->entries[i].object);
+    if (Shared * shared = session->shared_; shared != nullptr) {
+        if (States * states = shared->states; states != nullptr) {
+            for (int i = states->count.load() - 1; i >= 0; i--) {
+                states->entries[i].destroy(states->entries[i].object);
+                FreeDeleter{}(states->entries[i].object);
+            }
+            FreeDeleter{}(states);
         }
-        FreeDeleter{}(states);
+        if (shared->compute_resource != 0) HAP_compute_res_release(shared->compute_resource);
+        FreeDeleter{}(shared);
     }
-    if (session->compute_resource_ != 0) HAP_compute_res_release(session->compute_resource_);
     FreeDeleter{}(session);
 }
 
@@ -160,26 +162,26 @@ Status Session::map_model(int slot, int file_descriptor, uint32_t bytes) {
     if (slot < 0 || slot >= kModelSlots || model_mapped(slot)) return std::unexpected(Error::kBadParameter);
     void * mapped = HAP_mmap2(nullptr, bytes, HAP_PROT_READ | HAP_PROT_WRITE, 0, file_descriptor, 0);
     if (mapped == nullptr || mapped == reinterpret_cast<void *>(-1)) return std::unexpected(Error::kNoMemory);
-    model_base_[slot] = static_cast<uint8_t *>(mapped);
-    model_bytes_[slot] = bytes;
+    shared_->model_base[slot] = static_cast<uint8_t *>(mapped);
+    shared_->model_bytes[slot] = bytes;
     return {};
 }
 
 Status Session::unmap_model(int slot) {
     if (!model_mapped(slot)) return std::unexpected(Error::kBadParameter);
-    const int error = HAP_munmap2(model_base_[slot], model_bytes_[slot]);
-    model_base_[slot] = nullptr;
-    model_bytes_[slot] = 0;
+    const int error = HAP_munmap2(shared_->model_base[slot], shared_->model_bytes[slot]);
+    shared_->model_base[slot] = nullptr;
+    shared_->model_bytes[slot] = 0;
     if (error != 0) return std::unexpected(Error::kFailed);
     return {};
 }
 
 void Session::lock_hmx() const {
-    HAP_compute_res_hmx_lock(compute_resource_);
+    HAP_compute_res_hmx_lock(shared_->compute_resource);
 }
 
 void Session::unlock_hmx() const {
-    HAP_compute_res_hmx_unlock(compute_resource_);
+    HAP_compute_res_hmx_unlock(shared_->compute_resource);
 }
 
 }

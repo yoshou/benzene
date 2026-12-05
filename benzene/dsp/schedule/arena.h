@@ -42,6 +42,19 @@ constexpr bool member(uint64_t set, int tensor) {
     return (set >> tensor & 1) != 0;
 }
 
+constexpr uint64_t top_members(uint64_t set, uint64_t placed, const uint64_t * below) {
+    uint64_t top = set & placed;
+    for (uint64_t left = top; left != 0; left &= left - 1) top &= ~below[std::countr_zero(left)];
+    return top;
+}
+
+template <size_t kSets>
+constexpr std::array<uint64_t, kSets> top_members(const uint64_t * sets, uint64_t placed, const uint64_t * below) {
+    std::array<uint64_t, kSets> tops{};
+    for (size_t k = 0; k < kSets; k++) tops[k] = top_members(sets[k], placed, below);
+    return tops;
+}
+
 constexpr int tier(const Tiers & tiers, int tensor) {
     return member(tiers.first, tensor) ? 0 : member(tiers.last, tensor) ? 3 : member(tiers.rest, tensor) ? 2 : 1;
 }
@@ -55,8 +68,8 @@ template <int kTensors, int kSteps>
 constexpr Overlaps<kTensors> overlaps(const Lives<kTensors, kSteps> & lives) {
     Overlaps<kTensors> overlaps{};
     for (int step = 0; step < kSteps; step++) {
-        for (int t = 0; t < kTensors; t++) {
-            if (!member(lives.in_use[step], t)) continue;
+        for (uint64_t here = lives.in_use[step]; here != 0; here &= here - 1) {
+            const int t = std::countr_zero(here);
             overlaps.with[t] |= lives.in_use[step];
             overlaps.steps[t]++;
         }
@@ -64,29 +77,49 @@ constexpr Overlaps<kTensors> overlaps(const Lives<kTensors, kSteps> & lives) {
     return overlaps;
 }
 
+template <int kTensors>
+struct Ranking {
+    std::array<int, kTensors> tiers;
+    std::array<int, kTensors> order;
+    int count;
+};
+
 template <int kTensors, int kSteps>
-constexpr Plan<kTensors> plan(const Lives<kTensors, kSteps> & lives, const Overlaps<kTensors> & overlaps,
-                              uint64_t members, const Tiers & tiers) {
-    Plan<kTensors> plan{};
-    uint64_t placed = 0;
+constexpr Ranking<kTensors> ranking(const Lives<kTensors, kSteps> & lives, uint64_t members, const Tiers & tiers) {
+    Ranking<kTensors> ranking{};
+    for (int t = 0; t < kTensors; t++) ranking.tiers[t] = tier(tiers, t);
+    uint64_t ranked = 0;
     while (true) {
         int next = -1;
-        for (int t = 0; t < kTensors; t++) {
-            if (!member(members, t) || member(placed, t)) continue;
-            const bool sooner = next < 0 || tier(tiers, t) < tier(tiers, next) ||
-                                (tier(tiers, t) == tier(tiers, next) && lives.bytes[t] > lives.bytes[next]);
+        for (uint64_t left = members & ~ranked; left != 0; left &= left - 1) {
+            const int t = std::countr_zero(left);
+            const bool sooner = next < 0 || ranking.tiers[t] < ranking.tiers[next] ||
+                                (ranking.tiers[t] == ranking.tiers[next] && lives.bytes[t] > lives.bytes[next]);
             if (sooner) next = t;
         }
-        if (next < 0) break;
+        if (next < 0) return ranking;
+        ranked |= uint64_t{1} << next;
+        ranking.order[ranking.count++] = next;
+    }
+}
+
+template <int kTensors, int kSteps>
+constexpr void place(const Lives<kTensors, kSteps> & lives, const Overlaps<kTensors> & overlaps,
+                     const Ranking<kTensors> & ranking, uint64_t members, Plan<kTensors> & plan) {
+    uint64_t placed = 0;
+    for (int k = 0; k < ranking.count; k++) {
+        const int next = ranking.order[k];
+        if (!member(members, next)) continue;
         const uint64_t around = placed & overlaps.with[next];
+        const int level = ranking.tiers[next];
         size_t offset = 0;
         bool moved = true;
         while (moved) {
             moved = false;
-            for (int t = 0; t < kTensors; t++) {
-                if (!member(around, t)) continue;
+            for (uint64_t left = around; left != 0; left &= left - 1) {
+                const int t = std::countr_zero(left);
                 const size_t end = plan.offsets[t] + lives.bytes[t];
-                const bool above = tier(tiers, next) >= 2 || tier(tiers, t) < tier(tiers, next);
+                const bool above = level >= 2 || ranking.tiers[t] < level;
                 const bool blocks = above ? offset < end : offset < end && plan.offsets[t] < offset + lives.bytes[next];
                 if (blocks) {
                     offset = end;
@@ -98,13 +131,21 @@ constexpr Plan<kTensors> plan(const Lives<kTensors, kSteps> & lives, const Overl
         placed |= uint64_t{1} << next;
         if (offset + lives.bytes[next] > plan.peak) plan.peak = offset + lives.bytes[next];
     }
+}
+
+template <int kTensors, int kSteps>
+constexpr Plan<kTensors> plan(const Lives<kTensors, kSteps> & lives, const Overlaps<kTensors> & overlaps,
+                              uint64_t members, const Tiers & tiers) {
+    const Ranking<kTensors> ranked = ranking(lives, members, tiers);
+    Plan<kTensors> plan{};
+    place(lives, overlaps, ranked, members, plan);
     uint64_t ordered = 0;
     while (true) {
         int next = -1;
-        for (int t = 0; t < kTensors; t++) {
-            if (!member(members, t) || member(ordered, t)) continue;
+        for (uint64_t left = members & ~ordered; left != 0; left &= left - 1) {
+            const int t = std::countr_zero(left);
             const bool sooner = next < 0 || plan.offsets[t] < plan.offsets[next] ||
-                                (plan.offsets[t] == plan.offsets[next] && tier(tiers, t) < tier(tiers, next));
+                                (plan.offsets[t] == plan.offsets[next] && ranked.tiers[t] < ranked.tiers[next]);
             if (sooner) next = t;
         }
         if (next < 0) break;
@@ -124,10 +165,9 @@ template <int kTensors, int kSteps>
 constexpr bool fits(const Lives<kTensors, kSteps> & lives, const Plan<kTensors> & plan, uint64_t members,
                     size_t total) {
     for (int step = 0; step < kSteps; step++) {
-        const uint64_t here = members & lives.in_use[step];
         size_t extent = 0;
-        for (int t = 0; t < kTensors; t++) {
-            if (!member(here, t)) continue;
+        for (uint64_t here = members & lives.in_use[step]; here != 0; here &= here - 1) {
+            const int t = std::countr_zero(here);
             const size_t end = plan.offsets[t] + lives.bytes[t];
             if (end > extent) extent = end;
         }
@@ -153,8 +193,9 @@ constexpr bool sooner(const Lives<kTensors, kSteps> & lives, const Overlaps<kTen
 template <int kTensors, int kSteps>
 constexpr uint64_t traffic(const Lives<kTensors, kSteps> & lives, uint64_t members) {
     uint64_t sum = 0;
-    for (int t = 0; t < kTensors; t++) {
-        if (member(members, t)) sum += static_cast<uint64_t>(lives.bytes[t]) * static_cast<uint64_t>(lives.uses[t]);
+    for (uint64_t left = members; left != 0; left &= left - 1) {
+        const int t = std::countr_zero(left);
+        sum += static_cast<uint64_t>(lives.bytes[t]) * static_cast<uint64_t>(lives.uses[t]);
     }
     return sum;
 }
@@ -162,19 +203,21 @@ constexpr uint64_t traffic(const Lives<kTensors, kSteps> & lives, uint64_t membe
 template <int kTensors, int kSteps>
 constexpr uint64_t chosen(const Lives<kTensors, kSteps> & lives, const Overlaps<kTensors> & overlaps, uint64_t kept,
                           uint64_t candidates, uint64_t last_members, size_t total, Order order) {
+    const Ranking<kTensors> ranked = ranking(lives, kept | candidates, Tiers{kept & ~last_members, 0, last_members});
     uint64_t set = kept;
     uint64_t tried = 0;
     while (true) {
         int next = -1;
-        for (int t = 0; t < kTensors; t++) {
-            if (!member(candidates, t) || member(tried, t)) continue;
+        for (uint64_t left = candidates & ~tried; left != 0; left &= left - 1) {
+            const int t = std::countr_zero(left);
             if (next < 0 || sooner(lives, overlaps, order, t, next)) next = t;
         }
         if (next < 0) break;
         tried |= uint64_t{1} << next;
         const uint64_t with = set | uint64_t{1} << next;
-        const Tiers tiers{kept & ~last_members, 0, last_members};
-        if (fits(lives, plan(lives, overlaps, with, tiers), with, total)) set = with;
+        Plan<kTensors> trial{};
+        place(lives, overlaps, ranked, with, trial);
+        if (fits(lives, trial, with, total)) set = with;
     }
     return set;
 }
@@ -266,26 +309,95 @@ inline size_t highest_end(uint64_t set, const size_t * ends) {
     return fit;
 }
 
-[[gnu::noinline]] inline size_t place_outside(const Steps & steps, uint64_t in_vtcm, const size_t * bytes,
-                                              size_t * begins, size_t * ends) {
-    size_t total = 0;
-    for (int step = 0; step < steps.count; step++) {
-        const int t = steps.order[step];
-        if (member(in_vtcm, t)) continue;
-        begins[t] = highest_end(steps.below[t], ends);
-        ends[t] = begins[t] + bytes[t];
-        if (ends[t] > total) total = ends[t];
+struct Stacks {
+    std::array<int, kMaximumTensors> of;
+    std::array<size_t, kMaximumTensors> offsets;
+    std::array<size_t, kMaximumTensors> ends;
+    std::array<uint64_t, kMaximumTensors> sets;
+    std::array<size_t, kMaximumTensors> extents;
+    std::array<int, kMaximumTensors> slots;
+    uint64_t stacked = 0;
+    uint64_t taken = 0;
+    int count = 0;
+    int slotted = 0;
+};
+
+[[gnu::noinline]] inline void stack(uint64_t members, const size_t * bytes, const uint64_t * overlaps,
+                                    Stacks & stacks) {
+    std::array<int, kMaximumTensors> order;
+    int count = 0;
+    size_t cap = 0;
+    for (uint64_t left = members & ~stacks.stacked; left != 0; left &= left - 1) {
+        const int t = std::countr_zero(left);
+        if (bytes[t] > cap) cap = bytes[t];
+        int at = count++;
+        for (; at > 0 && bytes[order[at - 1]] < bytes[t]; at--) order[at] = order[at - 1];
+        order[at] = t;
     }
-    return total;
+    const int reserved = stacks.count;
+    for (int k = 0; k < count; k++) {
+        const int t = order[k];
+        int at = 0;
+        size_t offset = 0;
+        for (; at < stacks.count; at++) {
+            offset = highest_end(stacks.sets[at] & overlaps[t], stacks.ends.data());
+            if (offset + bytes[t] <= (at < reserved ? stacks.extents[at] : cap)) break;
+        }
+        if (at == stacks.count) {
+            offset = 0;
+            stacks.sets[at] = 0;
+            stacks.extents[at] = 0;
+            stacks.count++;
+        }
+        stacks.sets[at] |= uint64_t{1} << t;
+        stacks.ends[t] = offset + bytes[t];
+        stacks.of[t] = at;
+        stacks.offsets[t] = offset;
+        if (stacks.ends[t] > stacks.extents[at]) stacks.extents[at] = stacks.ends[t];
+    }
+    stacks.stacked |= members;
 }
 
-[[gnu::noinline]] inline void locate(uint64_t members, uint64_t in_vtcm, const Spans & inside, const Spans & outside,
-                                     uintptr_t top, uint8_t * memory, uint8_t ** bases, size_t * sizes) {
+[[gnu::noinline]] inline void choose_slots(const size_t * capacities, int reach, Stacks & stacks) {
+    std::array<int, kMaximumTensors> order;
+    int count = 0;
+    for (int k = stacks.slotted; k < stacks.count; k++) {
+        int at = count++;
+        for (; at > 0 && stacks.extents[order[at - 1]] < stacks.extents[k]; at--) order[at] = order[at - 1];
+        order[at] = k;
+    }
+    for (int i = 0; i < count; i++) {
+        const int k = order[i];
+        const size_t extent = stacks.extents[k];
+        int fit = -1;
+        int empty = -1;
+        int largest = -1;
+        for (int s = 0; extent != 0 && s < kMaximumTensors; s++) {
+            if (member(stacks.taken, s)) continue;
+            const size_t capacity = s < reach ? capacities[s] : 0;
+            if (capacity == 0) {
+                if (empty < 0) empty = s;
+                if (s >= reach) break;
+                continue;
+            }
+            if (capacity >= extent && (fit < 0 || capacity < capacities[fit])) fit = s;
+            if (largest < 0 || capacity > capacities[largest]) largest = s;
+        }
+        const int slot = fit >= 0 ? fit : empty >= 0 ? empty : largest;
+        stacks.slots[k] = slot;
+        if (slot >= 0) stacks.taken |= uint64_t{1} << slot;
+    }
+    stacks.slotted = stacks.count;
+}
+
+[[gnu::noinline]] inline void locate(uint64_t members, uint64_t in_vtcm, const Spans & inside, const size_t * bytes,
+                                     uintptr_t top, uint8_t * const * memory, const Stacks & stacks, uint8_t ** bases,
+                                     size_t * sizes) {
     for (; members != 0; members &= members - 1) {
         const int t = std::countr_zero(members);
-        const Spans & spans = member(in_vtcm, t) ? inside : outside;
-        bases[t] = member(in_vtcm, t) ? reinterpret_cast<uint8_t *>(top - inside.ends[t]) : memory + outside.begins[t];
-        sizes[t] = spans.ends[t] - spans.begins[t];
+        bases[t] = member(in_vtcm, t) ? reinterpret_cast<uint8_t *>(top - inside.ends[t])
+                                      : memory[stacks.of[t]] + stacks.offsets[t];
+        sizes[t] = member(in_vtcm, t) ? inside.ends[t] - inside.begins[t] : bytes[t];
     }
 }
 

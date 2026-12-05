@@ -1,8 +1,8 @@
 #include "dsp/models/xfeat/xfeat.h"
 
-#include <atomic>
 #include <bit>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstring>
 #include <utility>
@@ -17,10 +17,8 @@
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/score_sort.h"
 #include "dsp/runtime/cache.h"
-#include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
-#include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/scalar/round.h"
 #include "dsp/schedule/graph.h"
@@ -48,6 +46,7 @@ constexpr int kMapSlackPixels = 8;
 constexpr int kLogitColumns = 96;
 constexpr int kReliabilityColumns = 32;
 constexpr int kMaximumSide = 4096;
+constexpr int kBands = runtime::kHvxThreads;
 
 constexpr int kHeatmapInputItemCells = 64;
 constexpr int kReliabilityItemCells = 256;
@@ -76,78 +75,14 @@ struct SampleTaps {
 
 SampleTaps sample_taps(int k, int size) {
     SampleTaps taps;
-    taps.nearest = static_cast<int>(nearbyintf(sample_coordinate(k, size, size)));
+    taps.nearest = Q6_R_convert_sf2w_R(sample_coordinate(k, size, size));
     const float position = sample_coordinate(k, size, size / 8);
-    const float first = floorf(position);
-    taps.first = static_cast<int>(first);
+    const int truncated = static_cast<int>(position);
+    taps.first = static_cast<float>(truncated) > position ? truncated - 1 : truncated;
+    const float first = static_cast<float>(taps.first);
     taps.first_weight = (first + 1.0f) - position;
     taps.second_weight = position - first;
     return taps;
-}
-
-struct Workspace {
-    int height;
-    int width;
-    runtime::HeapArray<uint8_t> image;
-    runtime::HeapArray<uint8_t> block2_input;
-    runtime::HeapArray<float> descriptor_map;
-    runtime::HeapArray<float> reliability_rows;
-    runtime::HeapArray<float> logits;
-    runtime::HeapArray<float> reliability;
-    runtime::HeapArray<float> keypoint_multipliers;
-    runtime::HeapArray<float> keypoint_biases;
-    runtime::HeapArray<SampleTaps> column_taps;
-    runtime::HeapArray<SampleTaps> row_taps;
-    runtime::HeapArray<float> row_buffers;
-    runtime::HeapArray<float> candidate_scores[runtime::kHvxThreads];
-    runtime::HeapArray<int32_t> candidate_positions[runtime::kHvxThreads];
-    runtime::HeapArray<float> candidate_scratch_scores[runtime::kHvxThreads];
-    runtime::HeapArray<int32_t> candidate_scratch_positions[runtime::kHvxThreads];
-    const float * sorted_scores[runtime::kHvxThreads];
-    const int32_t * sorted_positions[runtime::kHvxThreads];
-    int candidate_counts[runtime::kHvxThreads];
-    int candidate_capacity;
-};
-
-runtime::Status allocate_workspace(Workspace & workspace, int height, int width) {
-    if (workspace.height == height && workspace.width == width) return {};
-
-    workspace = Workspace{};
-    const size_t image_bytes = (static_cast<size_t>(height) + 2) * padded_image_row_bytes(width);
-    const size_t pixels4 = static_cast<size_t>(height / 4) * (width / 4);
-    const size_t cells = static_cast<size_t>(height / 8) * (width / 8);
-    bool allocated = runtime::allocate(workspace.image, image_bytes);
-    allocated &= runtime::allocate(workspace.block2_input, (pixels4 + kMapSlackPixels) * 32 + 256);
-    allocated &= runtime::allocate(workspace.descriptor_map, (cells + kMapSlackPixels) * 64);
-    allocated &= runtime::allocate(workspace.reliability_rows, (cells + kMapSlackPixels) * kReliabilityColumns);
-    allocated &= runtime::allocate(workspace.logits, (cells + kMapSlackPixels) * kLogitColumns);
-    allocated &= runtime::allocate(workspace.reliability, cells + 32);
-    allocated &= runtime::allocate(workspace.keypoint_multipliers, 64);
-    allocated &= runtime::allocate(workspace.keypoint_biases, 64);
-    allocated &= runtime::allocate(workspace.column_taps, width);
-    allocated &= runtime::allocate(workspace.row_taps, height);
-    allocated &= runtime::allocate(workspace.row_buffers, static_cast<size_t>(4) * 2 * ((width + 31) / 32 * 32));
-
-    workspace.candidate_capacity = static_cast<int>(static_cast<size_t>(height) * width / 4 / 4);
-    const auto candidates = static_cast<size_t>(workspace.candidate_capacity);
-    for (int thread = 0; thread < runtime::kHvxThreads; thread++) {
-        allocated &= runtime::allocate(workspace.candidate_scores[thread], candidates);
-        allocated &= runtime::allocate(workspace.candidate_positions[thread], candidates);
-        allocated &= runtime::allocate(workspace.candidate_scratch_scores[thread], candidates);
-        allocated &= runtime::allocate(workspace.candidate_scratch_positions[thread], candidates);
-    }
-
-    if (!allocated) {
-        workspace = Workspace{};
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-
-    memset(workspace.image.get(), 0, image_bytes);
-    for (int x = 0; x < width; x++) workspace.column_taps[x] = sample_taps(x, width);
-    for (int y = 0; y < height; y++) workspace.row_taps[y] = sample_taps(y, height);
-    workspace.height = height;
-    workspace.width = width;
-    return {};
 }
 
 struct ImageCopyJob {
@@ -158,36 +93,21 @@ struct ImageCopyJob {
     int width;
 };
 
-void copy_image_band(void * job_pointer, int thread) {
-    const auto * job = static_cast<const ImageCopyJob *>(job_pointer);
-    for (int y = job->height * thread / runtime::kHvxThreads; y < job->height * (thread + 1) / runtime::kHvxThreads;
-         y++) {
-        memcpy(job->rows + static_cast<size_t>(y) * job->row_bytes, job->source + static_cast<size_t>(y) * job->width,
-               static_cast<size_t>(job->width));
+void copy_image_band(const ImageCopyJob & job, int band) {
+    if (band == 0) memset(job.rows - job.row_bytes, 0, job.row_bytes);
+    if (band == kBands - 1) memset(job.rows + static_cast<size_t>(job.height) * job.row_bytes, 0, job.row_bytes);
+    for (int y = job.height * band / kBands; y < job.height * (band + 1) / kBands; y++) {
+        uint8_t * row = job.rows + static_cast<size_t>(y) * job.row_bytes;
+        memcpy(row, job.source + static_cast<size_t>(y) * job.width, static_cast<size_t>(job.width));
+        memset(row + job.width, 0, job.row_bytes - job.width);
     }
 }
 
 constexpr int kOnes = 0x01010101;
 
-constexpr int block1_padded_image_row_bytes(int width) {
-    return scalar::round_up(width, kVectorBytes) + kVectorBytes;
-}
-
 struct ImageNormalization {
     float mean;
     float inverse_std;
-};
-
-struct Block1Arguments {
-    const uint8_t * image;
-    int height;
-    int width;
-    ImageNormalization normalization;
-    const uint8_t * tensors[4];
-    uint8_t * map0;
-    uint8_t * map1;
-    uint8_t * map2;
-    uint8_t * output;
 };
 
 struct LayerTensor {
@@ -216,24 +136,20 @@ inline Vector<uint8_t> next_pixels(Vector<uint8_t> current, Vector<uint8_t> next
     return slide_down(next, current, 4);
 }
 
-struct SumJob {
-    const uint8_t * rows;
-    int row_bytes;
-    int height;
-    uint64_t sums[runtime::kHvxThreads];
-    uint64_t squares[runtime::kHvxThreads];
+struct ImageSums {
+    uint64_t sums[kBands];
+    uint64_t squares[kBands];
 };
 
-void sum_band(void * job_pointer, int thread) {
-    auto * job = static_cast<SumJob *>(job_pointer);
-    const int first = job->height * thread / runtime::kHvxThreads;
-    const int end = job->height * (thread + 1) / runtime::kHvxThreads;
+void sum_band(const uint8_t * rows, int row_bytes, int height, int band, ImageSums * image_sums) {
+    const int first = height * band / kBands;
+    const int end = height * (band + 1) / kBands;
     Vector<uint32_t> sums = Vector<uint32_t>::zero();
     Vector<uint32_t> squares = Vector<uint32_t>::zero();
 
     for (int y = first; y < end; y++) {
-        const auto * row = vector::vectors(job->rows + static_cast<size_t>(y) * job->row_bytes);
-        for (int v = 0; v < job->row_bytes / kVectorBytes; v++) {
+        const auto * row = vector::vectors(rows + static_cast<size_t>(y) * row_bytes);
+        for (int v = 0; v < row_bytes / kVectorBytes; v++) {
             sums = dot_product_accumulate_scalar(sums, row[v], kOnes);
             squares = dot_product_accumulate(squares, row[v], row[v]);
         }
@@ -249,9 +165,15 @@ void sum_band(void * job_pointer, int thread) {
         sum += sum_lanes[lane];
         square += square_lanes[lane];
     }
-    job->sums[thread] = sum;
-    job->squares[thread] = square;
+    image_sums->sums[band] = sum;
+    image_sums->squares[band] = square;
 }
+
+struct Layer0Constants {
+    int32_t weights[4][3];
+    float multipliers[4];
+    float biases[4][9];
+};
 
 struct Layer0Job {
     const uint8_t * image;
@@ -259,9 +181,7 @@ struct Layer0Job {
     int height;
     int width;
     uint8_t * output;
-    int32_t weights[4][3];
-    float multipliers[4];
-    float biases[4][9];
+    const Layer0Constants * constants;
 };
 
 inline void window_words(const uint8_t * row, int x0, Vector<uint8_t> words[4]) {
@@ -281,8 +201,8 @@ inline void window_words(const uint8_t * row, int x0, Vector<uint8_t> words[4]) 
     words[3] = high.high();
 }
 
-void layer0_row(void * context, int y, int) {
-    const auto * job = static_cast<const Layer0Job *>(context);
+void layer0_row(const Layer0Job * job, int y) {
+    const Layer0Constants * constants = job->constants;
     const int width = job->width;
     const int row_class = y == 0 ? 0 : y == job->height - 1 ? 2 : 1;
 
@@ -293,10 +213,10 @@ void layer0_row(void * context, int y, int) {
     Vector<float> first[4];
     Vector<float> last[4];
     for (int n = 0; n < 4; n++) {
-        multipliers[n] = Vector<float>::splat(job->multipliers[n]);
-        middle[n] = Vector<float>::splat(job->biases[n][3 * row_class + 1]);
-        first[n] = select(first_lane, Vector<float>::splat(job->biases[n][3 * row_class]), middle[n]);
-        last[n] = select(last_lane, Vector<float>::splat(job->biases[n][3 * row_class + 2]), middle[n]);
+        multipliers[n] = Vector<float>::splat(constants->multipliers[n]);
+        middle[n] = Vector<float>::splat(constants->biases[n][3 * row_class + 1]);
+        first[n] = select(first_lane, Vector<float>::splat(constants->biases[n][3 * row_class]), middle[n]);
+        last[n] = select(last_lane, Vector<float>::splat(constants->biases[n][3 * row_class + 2]), middle[n]);
     }
 
     const uint8_t * rows[3];
@@ -315,7 +235,8 @@ void layer0_row(void * context, int y, int) {
             for (int n = 0; n < 4; n++) {
                 Vector<int32_t> acc = Vector<int32_t>::zero();
 #pragma clang loop unroll(full)
-                for (int r = 0; r < 3; r++) acc = dot_product_accumulate_scalar(acc, windows[r][g], job->weights[n][r]);
+                for (int r = 0; r < 3; r++)
+                    acc = dot_product_accumulate_scalar(acc, windows[r][g], constants->weights[n][r]);
                 q[n] = requantize_clamped(acc, multipliers[n], biases[n]);
             }
             output[x / 32] = pack_to_uint8_interleaved(q[0], q[1], q[2], q[3]);
@@ -323,21 +244,25 @@ void layer0_row(void * context, int y, int) {
     }
 }
 
+struct EightChannelConstants {
+    Vector<float> multipliers[8];
+    Vector<float> biases[8];
+};
+
 struct EightChannelJob {
     const uint8_t * input;
     int input_width;
     uint8_t * output;
     int output_width;
     const int32_t * weights;
-    Vector<float> multipliers[8];
-    Vector<float> biases[8];
+    const EightChannelConstants * constants;
 };
 
 inline void store_eight_channels(const EightChannelJob * job, const Vector<int32_t> acc[8], Vector<uint8_t> * output,
                                  int pixels) {
     Vector<int32_t> q[8];
 #pragma clang loop unroll(full)
-    for (int n = 0; n < 8; n++) q[n] = requantize(acc[n], job->multipliers[n], job->biases[n]);
+    for (int n = 0; n < 8; n++) q[n] = requantize(acc[n], job->constants->multipliers[n], job->constants->biases[n]);
     const Vector<uint8_t> low = pack_to_uint8_interleaved(q[0], q[1], q[2], q[3]);
     const Vector<uint8_t> high = pack_to_uint8_interleaved(q[4], q[5], q[6], q[7]);
     const VectorPair<uint8_t> words = interleave_chunks<4>(high, low);
@@ -345,8 +270,7 @@ inline void store_eight_channels(const EightChannelJob * job, const Vector<int32
     if (pixels > 16) output[1] = words.high();
 }
 
-void layer1_row(void * context, int y, int) {
-    const auto * job = static_cast<const EightChannelJob *>(context);
+void layer1_row(const EightChannelJob * job, int y) {
     const size_t input_row_words = static_cast<size_t>(job->input_width);
     const int32_t * weights = job->weights;
     const Vector<uint8_t> * rows[3];
@@ -381,8 +305,7 @@ void layer1_row(void * context, int y, int) {
     }
 }
 
-void layer2_row(void * context, int y, int) {
-    const auto * job = static_cast<const EightChannelJob *>(context);
+void layer2_row(const EightChannelJob * job, int y) {
     const int32_t * weights = job->weights;
     const int groups = (job->output_width + 31) / 32;
     const int last_pixels = job->output_width - 32 * (groups - 1);
@@ -462,6 +385,14 @@ void layer2_row(void * context, int y, int) {
     }
 }
 
+struct Layer3Constants {
+    Vector<float> scales[24];
+    Vector<float> biases[24];
+    Vector<float> skip_multipliers[24];
+    Vector<float> skip_offsets[24];
+    Vector<float> inverse_scales[24];
+};
+
 struct Layer3Job {
     const uint8_t * input;
     int input_width;
@@ -470,24 +401,22 @@ struct Layer3Job {
     uint8_t * output;
     int output_width;
     const int32_t * weights;
-    Vector<float> scales[24];
-    Vector<float> biases[24];
-    Vector<float> skip_multipliers[24];
-    Vector<float> skip_offsets[24];
-    Vector<float> inverse_scales[24];
+    const Layer3Constants * constants;
 };
 
 inline void store_block2_input(const Layer3Job * job, const Vector<int32_t> acc[24], HVX_Vector block_sums,
                                Vector<uint8_t> * output, int pixels) {
     const Vector<float> sums = to_float(Vector<int32_t>{block_sums});
     const Vector<float> half_offset = Vector<float>::splat(128.5f);
+    const Layer3Constants * constants = job->constants;
     Vector<int32_t> q[24];
 #pragma clang loop unroll(full)
     for (int n = 0; n < 24; n++) {
-        const Vector<float> x1 = max(to_float(acc[n]) * job->scales[n] + job->biases[n], Vector<float>::zero());
-        const Vector<float> skip = sums * job->skip_multipliers[n] + job->skip_offsets[n];
+        const Vector<float> x1 =
+            max(to_float(acc[n]) * constants->scales[n] + constants->biases[n], Vector<float>::zero());
+        const Vector<float> skip = sums * constants->skip_multipliers[n] + constants->skip_offsets[n];
         const Vector<float> t = x1 + skip;
-        q[n] = truncate_to_int32(t * job->inverse_scales[n] + half_offset);
+        q[n] = truncate_to_int32(t * constants->inverse_scales[n] + half_offset);
     }
 
     Vector<uint8_t> words[8];
@@ -529,8 +458,7 @@ inline void store_block2_input(const Layer3Job * job, const Vector<int32_t> acc[
     }
 }
 
-void layer3_row(void * context, int y, int) {
-    const auto * job = static_cast<const Layer3Job *>(context);
+void layer3_row(const Layer3Job * job, int y) {
     const int32_t * weights = job->weights;
     const Vector<uint8_t> * rows[3];
     for (int r = 0; r < 3; r++) {
@@ -583,107 +511,6 @@ void layer3_row(void * context, int y, int) {
     }
 }
 
-runtime::Result<ImageNormalization> normalize_image(runtime::Session & session, const uint8_t * image, int height,
-                                                    int width) {
-    SumJob job{image, block1_padded_image_row_bytes(width), height, {}, {}};
-    const runtime::Status status = runtime::run_parallel(session, runtime::kHvxThreads, sum_band, &job);
-    if (!status) return std::unexpected(status.error());
-
-    uint64_t s1 = 0;
-    uint64_t s2 = 0;
-    for (int thread = 0; thread < runtime::kHvxThreads; thread++) {
-        s1 += job.sums[thread];
-        s2 += job.squares[thread];
-    }
-
-    const auto n = static_cast<int64_t>(height) * width;
-    const int64_t numerator = n * static_cast<int64_t>(s2) - static_cast<int64_t>(s1) * static_cast<int64_t>(s1);
-    const double variance = static_cast<double>(numerator) / static_cast<double>(n * n);
-    ImageNormalization normalization;
-    normalization.mean = static_cast<float>(static_cast<double>(s1) / static_cast<double>(n));
-    normalization.inverse_std = static_cast<float>(1.0 / sqrt(variance + 1e-5));
-    return normalization;
-}
-
-runtime::Status run_block1(runtime::Session & session, const Block1Arguments & arguments) {
-    const int image_row_bytes = block1_padded_image_row_bytes(arguments.width);
-
-    {
-        const LayerTensor tensor = layer_tensor(arguments.tensors[0], 12);
-        const auto * tap_sums = reinterpret_cast<const int32_t *>(tensor.constants + 64);
-        Layer0Job job{arguments.image, image_row_bytes, arguments.height, arguments.width, arguments.map0, {}, {}, {}};
-        memcpy(job.weights, tensor.weights, sizeof job.weights);
-        for (int n = 0; n < 4; n++) {
-            const float multiplier = tensor.constants[n] * arguments.normalization.inverse_std;
-            job.multipliers[n] = multiplier;
-            for (int border_class = 0; border_class < 9; border_class++) {
-                const float shift = arguments.normalization.mean * static_cast<float>(tap_sums[32 * border_class + n]);
-                const float scaled_shift = shift * multiplier;
-                job.biases[n][border_class] = tensor.constants[32 + n] - scaled_shift;
-            }
-        }
-        const runtime::Status status =
-            runtime::parallel_for(session, runtime::kHvxThreads, arguments.height, layer0_row, &job);
-        if (!status) return status;
-    }
-
-    {
-        const LayerTensor tensor = layer_tensor(arguments.tensors[1], 72);
-        EightChannelJob job{
-            arguments.map0, arguments.width, arguments.map1, arguments.width / 2, tensor.weights, {}, {}};
-        for (int n = 0; n < 8; n++) {
-            job.multipliers[n] = Vector<float>::splat(tensor.constants[n]);
-            job.biases[n] = Vector<float>::splat(tensor.constants[32 + n]);
-        }
-        const runtime::Status status =
-            runtime::parallel_for(session, runtime::kHvxThreads, arguments.height / 2, layer1_row, &job);
-        if (!status) return status;
-    }
-
-    {
-        const LayerTensor tensor = layer_tensor(arguments.tensors[2], 144);
-        EightChannelJob job{
-            arguments.map1, arguments.width / 2, arguments.map2, arguments.width / 2, tensor.weights, {}, {}};
-        for (int n = 0; n < 8; n++) {
-            job.multipliers[n] = Vector<float>::splat(tensor.constants[n]);
-            job.biases[n] = Vector<float>::splat(tensor.constants[32 + n]);
-        }
-        const runtime::Status status =
-            runtime::parallel_for(session, runtime::kHvxThreads, arguments.height / 2, layer2_row, &job);
-        if (!status) return status;
-    }
-
-    {
-        const LayerTensor tensor = layer_tensor(arguments.tensors[3], 432);
-        Layer3Job job{arguments.map2,
-                      arguments.width / 2,
-                      arguments.image,
-                      image_row_bytes,
-                      arguments.output,
-                      arguments.width / 4,
-                      tensor.weights,
-                      {},
-                      {},
-                      {},
-                      {},
-                      {}};
-        for (int n = 0; n < 24; n++) {
-            job.scales[n] = Vector<float>::splat(tensor.constants[n]);
-            job.biases[n] = Vector<float>::splat(tensor.constants[32 + n]);
-            const float multiplier = tensor.constants[64 + n] * arguments.normalization.inverse_std;
-            const float weighted_mean = tensor.constants[96 + n] * arguments.normalization.mean;
-            const float scaled_mean = weighted_mean * arguments.normalization.inverse_std;
-            job.skip_multipliers[n] = Vector<float>::splat(multiplier);
-            job.skip_offsets[n] = Vector<float>::splat(tensor.constants[128 + n] - scaled_mean);
-            job.inverse_scales[n] = Vector<float>::splat(tensor.constants[160 + n]);
-        }
-        const runtime::Status status =
-            runtime::parallel_for(session, runtime::kHvxThreads, arguments.height / 4, layer3_row, &job);
-        if (!status) return status;
-    }
-    return {};
-}
-
 struct SpaceToDepthJob {
     const uint8_t * image;
     size_t row_bytes;
@@ -691,8 +518,7 @@ struct SpaceToDepthJob {
     uint8_t * cells;
 };
 
-void space_to_depth_row(void * context, int cell_y, int) {
-    const auto * job = static_cast<const SpaceToDepthJob *>(context);
+void space_to_depth_row(const SpaceToDepthJob * job, int cell_y) {
     const uint8_t * rows = job->image + static_cast<size_t>(8 * cell_y) * job->row_bytes;
     auto * output = vector::vectors(job->cells + static_cast<size_t>(cell_y) * job->cell_columns * 64);
 
@@ -780,8 +606,7 @@ inline void bilinear_channels(const uint8_t * map, int width, const UpsampleTap 
     }
 }
 
-void fusion_row(void * context, int y, int) {
-    const auto * job = static_cast<const FusionJob *>(context);
+void fusion_row(const FusionJob * job, int y) {
     const int width = job->width;
     const UpsampleTap row4 = upsample_tap(y, 2, job->height / 2);
     const UpsampleTap row5 = upsample_tap(y, 4, job->height / 4);
@@ -818,8 +643,7 @@ struct HeatmapInputJob {
     Vector<float> inverse_scales[2];
 };
 
-void quantize_heatmap_input(void * context, int item, int) {
-    const auto * job = static_cast<const HeatmapInputJob *>(context);
+void quantize_heatmap_input(const HeatmapInputJob * job, int item) {
     const Vector<float> offset = Vector<float>::splat(128.5f);
     const int first = kHeatmapInputItemCells * item;
 
@@ -841,8 +665,7 @@ struct ReliabilityJob {
     int cells;
 };
 
-void compute_reliability(void * context, int item, int) {
-    const auto * job = static_cast<const ReliabilityJob *>(context);
+void compute_reliability(const ReliabilityJob * job, int item) {
     const int first = kReliabilityItemCells * item;
     const int cells = job->cells - first < kReliabilityItemCells ? job->cells - first : kReliabilityItemCells;
     vector::prefetch_to_l2(job->rows + static_cast<size_t>(first) * kReliabilityColumns, 4 * kReliabilityColumns,
@@ -861,9 +684,13 @@ struct CandidateJob {
     int stride;
     float threshold;
     const float * reliability;
-    float * rings[runtime::kHvxThreads];
-    float * row_buffers[runtime::kHvxThreads];
-    Workspace * workspace;
+    const SampleTaps * column_taps;
+    const SampleTaps * row_taps;
+    float * row_buffers;
+    float * candidate_scores;
+    int32_t * candidate_positions;
+    int * candidate_counts;
+    int capacity;
 };
 
 void horizontal_maxima(const Vector<float> * row, Vector<float> * out, int vectors) {
@@ -880,8 +707,8 @@ void horizontal_maxima(const Vector<float> * row, Vector<float> * out, int vecto
 }
 
 float keypoint_score(const CandidateJob * job, int x, int y, const float * row_values) {
-    const SampleTaps & column = job->workspace->column_taps[x];
-    const SampleTaps & row = job->workspace->row_taps[y];
+    const SampleTaps & column = job->column_taps[x];
+    const SampleTaps & row = job->row_taps[y];
 
     const bool inside =
         column.nearest >= 0 && column.nearest < job->width && row.nearest >= 0 && row.nearest < job->height;
@@ -911,22 +738,19 @@ float keypoint_score(const CandidateJob * job, int x, int y, const float * row_v
     return nearest * bilinear;
 }
 
-void collect_candidates(void * job_pointer, int thread) {
-    const auto * job = static_cast<const CandidateJob *>(job_pointer);
-    Workspace & workspace = *job->workspace;
+void collect_candidates(const CandidateJob * job, int band, float * ring) {
     const int height = job->height;
     const int vectors = job->stride / 32;
-    const int first_y = height * thread / runtime::kHvxThreads;
-    const int end_y = height * (thread + 1) / runtime::kHvxThreads;
+    const int first_y = height * band / kBands;
+    const int end_y = height * (band + 1) / kBands;
     const Vector<float> threshold = Vector<float>::splat(job->threshold);
     const Vector<uint32_t> lane_bits = vector::load(vector::kWordLaneBits.bits);
-    float * ring = job->rings[thread];
     const auto ring_row = [&](int y) { return vector::vectors(ring + static_cast<size_t>((y + 5) % 5) * job->stride); };
     const auto heatmap_row = [&](int y) {
         return vector::vectors(job->heatmap + static_cast<size_t>(y) * job->stride);
     };
-    float * candidate_scores = workspace.candidate_scores[thread].get();
-    int32_t * candidate_positions = workspace.candidate_positions[thread].get();
+    float * candidate_scores = job->candidate_scores + static_cast<size_t>(band) * job->capacity;
+    int32_t * candidate_positions = job->candidate_positions + static_cast<size_t>(band) * job->capacity;
     int count = 0;
 
     for (int y = first_y - 2; y < first_y + 2; y++) {
@@ -934,7 +758,7 @@ void collect_candidates(void * job_pointer, int thread) {
     }
 
     alignas(128) uint32_t row_masks[kMaximumSide / 32];
-    float * row_buffer = job->row_buffers[thread];
+    float * row_buffer = job->row_buffers + static_cast<size_t>(band) * job->stride;
     auto * row_values = vector::vectors(row_buffer);
     for (int y = first_y; y < end_y; y++) {
         if (y + 2 < height) horizontal_maxima(heatmap_row(y + 2), ring_row(y + 2), vectors);
@@ -961,7 +785,7 @@ void collect_candidates(void * job_pointer, int thread) {
             for (uint32_t mask = row_masks[v]; mask != 0; mask &= mask - 1) {
                 const int x = 32 * v + static_cast<int>(Q6_R_ct0_R(mask));
                 const float score = (x == 0 && y == 0) ? -1.0f : keypoint_score(job, x, y, row_buffer);
-                if (score > 0.0f && count < workspace.candidate_capacity) {
+                if (score > 0.0f && count < job->capacity) {
                     candidate_scores[count] = score;
                     candidate_positions[count++] = (y << 16) | x;
                 }
@@ -969,39 +793,36 @@ void collect_candidates(void * job_pointer, int thread) {
         }
     }
 
-    workspace.candidate_counts[thread] = count;
+    job->candidate_counts[band] = count;
 }
 
-void sort_band(void * job_pointer, int thread) {
-    Workspace & workspace = *static_cast<Workspace *>(job_pointer);
-    const int count = workspace.candidate_counts[thread];
-    float * scores = workspace.candidate_scores[thread].get();
-    int32_t * positions = workspace.candidate_positions[thread].get();
-    float * other_scores = workspace.candidate_scratch_scores[thread].get();
-    int32_t * other_positions = workspace.candidate_scratch_positions[thread].get();
-
-    float * sorted_scores;
-    int32_t * sorted_positions;
-    sort_descending(scores, positions, other_scores, other_positions, count, &sorted_scores, &sorted_positions);
-    workspace.sorted_scores[thread] = sorted_scores;
-    workspace.sorted_positions[thread] = sorted_positions;
-}
-
-struct DescriptorJob {
-    float * descriptor_map;
-    int cells;
-    int cell_width;
-    int cell_height;
-    const float * keypoints;
-    int keypoint_count;
-    _Float16 * descriptors;
-    const Workspace * workspace;
+struct SortedBand {
+    const float * scores;
+    const int32_t * positions;
 };
 
-void normalize_cells(void * context, int item, int) {
-    const auto * job = static_cast<const DescriptorJob *>(context);
-    const int count = job->cells - 32 * item < 32 ? job->cells - 32 * item : 32;
-    auto * rows = vector::vectors(job->descriptor_map + static_cast<size_t>(32 * item) * 64);
+struct SortJob {
+    float * scores;
+    int32_t * positions;
+    float * other_scores;
+    int32_t * other_positions;
+    const int * counts;
+    int capacity;
+    SortedBand * sorted;
+};
+
+void sort_band(const SortJob * job, int band) {
+    const size_t offset = static_cast<size_t>(band) * job->capacity;
+    float * sorted_scores;
+    int32_t * sorted_positions;
+    sort_descending(job->scores + offset, job->positions + offset, job->other_scores + offset,
+                    job->other_positions + offset, job->counts[band], &sorted_scores, &sorted_positions);
+    job->sorted[band] = {sorted_scores, sorted_positions};
+}
+
+void normalize_cells(float * descriptor_map, int cells, int item) {
+    const int count = cells - 32 * item < 32 ? cells - 32 * item : 32;
+    auto * rows = vector::vectors(descriptor_map + static_cast<size_t>(32 * item) * 64);
 
     Vector<float> sums = Vector<float>::zero();
     for (int c = 0; c < 32; c++) {
@@ -1032,13 +853,23 @@ inline void cubic_coefficients(float t, float coefficients[4]) {
     coefficients[3] = outer(1.0f - t + 1.0f);
 }
 
-void sample_descriptors(void * context, int item, int) {
-    const auto * job = static_cast<const DescriptorJob *>(context);
+struct SampleJob {
+    const float * descriptor_map;
+    int cell_width;
+    int cell_height;
+    const float * keypoints;
+    int keypoint_count;
+    _Float16 * descriptors;
+    const SampleTaps * column_taps;
+    const SampleTaps * row_taps;
+};
+
+void sample_descriptors(const SampleJob * job, int item) {
     const int first = kSampleItemKeypoints * item;
 
     for (int k = first; k < first + kSampleItemKeypoints && k < job->keypoint_count; k++) {
-        const SampleTaps & column = job->workspace->column_taps[static_cast<int>(job->keypoints[2 * k])];
-        const SampleTaps & row = job->workspace->row_taps[static_cast<int>(job->keypoints[2 * k + 1])];
+        const SampleTaps & column = job->column_taps[static_cast<int>(job->keypoints[2 * k])];
+        const SampleTaps & row = job->row_taps[static_cast<int>(job->keypoints[2 * k + 1])];
         float column_weights[4];
         float row_weights[4];
         cubic_coefficients(column.second_weight, column_weights);
@@ -1076,21 +907,154 @@ struct GraphArguments {
     LayerWeights model;
     int height;
     int width;
-    const uint8_t * block2_input;
-    const uint8_t * image_rows;
-    size_t image_row_bytes;
-    float * descriptor_map;
-    float * reliability_rows;
-    float * logits;
-    const float * keypoint_multipliers;
-    const float * keypoint_biases;
+    int max_keypoints;
+    float threshold;
+    const uint8_t * image;
+    Features * features;
+    float * keypoints;
+    float * scores;
+    _Float16 * descriptors;
+    int32_t * statistics;
     runtime::StageTimer * timer;
+    runtime::StageTimer * part_timer;
 };
 
 struct GraphLayout {
     static constexpr GraphArguments planned() {
-        return GraphArguments{{}, 480, 640, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        return GraphArguments{{},      480,     640,     1024,    0.0f,    nullptr, nullptr,
+                              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     }
+};
+
+constexpr size_t cell_count(const GraphArguments & a) {
+    return static_cast<size_t>(a.height / 8) * (a.width / 8);
+}
+
+constexpr int heatmap_stride(int width) {
+    return (width + 31) / 32 * 32;
+}
+
+constexpr size_t band_capacity(const GraphArguments & a) {
+    return static_cast<size_t>(a.height) * a.width / 4 / 4;
+}
+
+struct Image : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return (static_cast<size_t>(a.height) + 2) * padded_image_row_bytes(a.width);
+    }
+};
+
+struct BandSums : schedule::Tensor<ImageSums, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = 1;
+};
+
+struct ImageScaling {
+    Layer0Constants layer0;
+    EightChannelConstants layer1;
+    EightChannelConstants layer2;
+    Layer3Constants layer3;
+    float keypoint_multipliers[64];
+    float keypoint_biases[64];
+};
+
+struct Scaling : schedule::Tensor<ImageScaling, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = 1;
+};
+
+struct Block1First : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return (static_cast<size_t>(a.height) + 2) * a.width * 4;
+    }
+};
+
+struct HalfMap : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return (static_cast<size_t>(a.height / 2) + 2) * (a.width / 2) * 8;
+    }
+};
+
+struct Block1Second : HalfMap {};
+struct Block1Third : HalfMap {};
+
+struct DescriptorMap : schedule::Tensor<float> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return (cell_count(a) + kMapSlackPixels) * 64 * sizeof(float);
+    }
+};
+
+struct ReliabilityRows : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return (cell_count(a) + kMapSlackPixels) * kReliabilityColumns * sizeof(float);
+    }
+};
+
+struct Logits : schedule::Tensor<float> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return (cell_count(a) + kMapSlackPixels) * kLogitColumns * sizeof(float);
+    }
+};
+
+struct Heatmap : schedule::Tensor<float> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return static_cast<size_t>(a.height) * heatmap_stride(a.width) * sizeof(float);
+    }
+};
+
+struct Reliability : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const GraphArguments & a) { return (cell_count(a) + 32) * sizeof(float); }
+};
+
+struct ColumnTaps : schedule::Tensor<SampleTaps, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return static_cast<size_t>(a.width) * sizeof(SampleTaps);
+    }
+};
+
+struct RowTaps : schedule::Tensor<SampleTaps, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return static_cast<size_t>(a.height) * sizeof(SampleTaps);
+    }
+};
+
+struct RowValues : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return static_cast<size_t>(kBands) * heatmap_stride(a.width) * sizeof(float);
+    }
+};
+
+struct BandScores : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const GraphArguments & a) { return kBands * band_capacity(a) * sizeof(float); }
+};
+
+struct BandPositions : schedule::Tensor<int32_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const GraphArguments & a) { return kBands * band_capacity(a) * sizeof(int32_t); }
+};
+
+struct CandidateScores : BandScores {};
+struct CandidatePositions : BandPositions {};
+struct ScratchScores : BandScores {};
+struct ScratchPositions : BandPositions {};
+
+struct CandidateCounts : schedule::Tensor<int, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = kBands;
+};
+
+struct SortedBands : schedule::Tensor<SortedBand, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = kBands;
+};
+
+struct SelectedCount : schedule::Tensor<int, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = 1;
+};
+
+struct Keypoints {
+    using Element = float;
+    static float * address(const GraphArguments & a) { return a.features->keypoints.get(); }
+};
+
+struct Descriptors {
+    using Element = _Float16;
+    static _Float16 * address(const GraphArguments & a) { return a.features->descriptors.get(); }
 };
 
 template <int kDivisor, int kChannels>
@@ -1122,8 +1086,10 @@ struct HeatmapSecond : Map<8, 64> {};
 struct KeypointFirst : Map<8, 64> {};
 struct KeypointSecond : Map<8, 64> {};
 struct KeypointThird : Map<8, 64> {};
+struct Block2Input : Map<4, 32> {};
 
 using schedule::Reads;
+using schedule::Updates;
 using schedule::Writes;
 
 template <class... Edges>
@@ -1145,15 +1111,15 @@ struct ConvolutionValues {
     const float * biases;
 };
 
-template <int kTensor, int kDivisor, int kZeroPoint = 0, bool kOverridden = false>
+template <int kTensor, int kDivisor, int kZeroPoint = 0>
 struct ConvolutionOf {
     static ConvolutionValues of(const GraphArguments & graph) {
         return {graph.height / kDivisor,
                 graph.width / kDivisor,
                 graph.model.part<uint8_t>(kTensor),
                 kZeroPoint,
-                kOverridden ? graph.keypoint_multipliers : nullptr,
-                kOverridden ? graph.keypoint_biases : nullptr};
+                nullptr,
+                nullptr};
     }
 };
 
@@ -1215,91 +1181,22 @@ template <class S, int kTensor, class Source, class Target>
 using Rows =
     schedule::Bound<int8_maps::RowsSchedule<RowsUses, ToRows<From<S>>>, ConvolutionOf<kTensor, 8>, Source, Target>;
 
-struct Block2Image {
-    using Element = uint8_t;
-    static const uint8_t * address(const GraphArguments & a) { return a.block2_input; }
-};
-struct DescriptorMap {
-    using Element = float;
-    static float * address(const GraphArguments & a) { return a.descriptor_map; }
-};
-struct ReliabilityRows {
-    using Element = float;
-    static float * address(const GraphArguments & a) { return a.reliability_rows; }
-};
-struct Logits {
-    using Element = float;
-    static float * address(const GraphArguments & a) { return a.logits; }
+struct KeypointConvolution {
+    static ConvolutionValues of(const With<Reads<Scaling>> & graph) {
+        const ImageScaling * scaling = graph.read<Scaling>();
+        return {graph.height / 8,
+                graph.width / 8,
+                graph.model.part<uint8_t>(tensor::kKeypointLayer0),
+                0,
+                scaling->keypoint_multipliers,
+                scaling->keypoint_biases};
+    }
 };
 
 using KeypointLayout = To<From<PointwiseShape>>;
 using KeypointLayer0 =
     schedule::Bound<int8_maps::CodesEntry<CodesUses, KeypointLayout, convolution_int8::OverriddenCodes<KeypointLayout>>,
-                    ConvolutionOf<tensor::kKeypointLayer0, 8, 0, true>, KeypointInput, KeypointFirst>;
-
-struct CellRows {
-    static int units(const GraphArguments & a) { return a.height / 8; }
-};
-
-struct HeatmapInputItems {
-    static int units(const GraphArguments & a) {
-        return ((a.height / 8) * (a.width / 8) + kHeatmapInputItemCells - 1) / kHeatmapInputItemCells;
-    }
-};
-
-template <class A>
-struct FusionRows {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const auto * fusion_scales = a.model.template part<float>(tensor::kFusionScales);
-        FusionJob job{a.template read<X3>(),
-                      a.template read<X4>(),
-                      a.template read<X5>(),
-                      a.template write<FusionInput>(),
-                      a.height / 8,
-                      a.width / 8,
-                      {}};
-        for (int s = 0; s < 3; s++) {
-            for (int k = 0; k < 2; k++) job.scales[s][k] = vector::load_unaligned(fusion_scales + 64 * s + 32 * k);
-        }
-        fusion_row(&job, unit.index, 0);
-    }
-};
-using FusionUses = With<Reads<X3>, Reads<X4>, Reads<X5>, Writes<FusionInput>>;
-using FusionSchedule =
-    schedule::Pipeline<FusionUses, schedule::Chain<schedule::Stage<FusionRows<FusionUses>, schedule::OnWorkers<0>>>,
-                       CellRows>;
-
-template <class A>
-struct HeatmapInputCells {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const auto * fusion_scales = a.model.template part<float>(tensor::kFusionScales);
-        HeatmapInputJob job{
-            a.template read<DescriptorMap>(), a.template write<HeatmapInput>(), (a.height / 8) * (a.width / 8), {}};
-        for (int k = 0; k < 2; k++) job.inverse_scales[k] = vector::load_unaligned(fusion_scales + 192 + 32 * k);
-        quantize_heatmap_input(&job, unit.index, 0);
-    }
-};
-using HeatmapInputUses = With<Reads<DescriptorMap>, Writes<HeatmapInput>>;
-using HeatmapInputSchedule =
-    schedule::Pipeline<HeatmapInputUses,
-                       schedule::Chain<schedule::Stage<HeatmapInputCells<HeatmapInputUses>, schedule::OnWorkers<0>>>,
-                       HeatmapInputItems>;
-
-template <class A>
-struct SpaceToDepthRows {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        SpaceToDepthJob job{a.image_rows, a.image_row_bytes, a.width / 8, a.template write<KeypointInput>()};
-        space_to_depth_row(&job, unit.index, 0);
-    }
-};
-using SpaceToDepthUses = With<Writes<KeypointInput>>;
-using SpaceToDepthSchedule =
-    schedule::Pipeline<SpaceToDepthUses,
-                       schedule::Chain<schedule::Stage<SpaceToDepthRows<SpaceToDepthUses>, schedule::OnWorkers<0>>>,
-                       CellRows>;
+                    KeypointConvolution, KeypointInput, KeypointFirst>;
 
 template <int kStatistic>
 struct Lap {
@@ -1309,10 +1206,813 @@ struct Lap {
     }
 };
 
+struct PartStart {
+    static runtime::Status run(const GraphArguments & a) {
+        *a.part_timer = runtime::StageTimer(a.statistics);
+        return {};
+    }
+};
+
+template <int kStatistic>
+struct PartLap {
+    static runtime::Status run(const GraphArguments & a) {
+        a.part_timer->lap(kStatistic);
+        return {};
+    }
+};
+
+void zero_row(uint8_t * row, size_t bytes) {
+    for (size_t v = 0; v < bytes / kVectorBytes; v++) vector::vectors(row)[v] = Vector<uint8_t>::zero();
+}
+
+struct BandUnits {
+    static int units(const GraphArguments &) { return kBands; }
+};
+
+struct ImageRowUnits {
+    static int units(const GraphArguments & a) { return a.height; }
+};
+
+struct HalfRowUnits {
+    static int units(const GraphArguments & a) { return a.height / 2; }
+};
+
+struct QuarterRowUnits {
+    static int units(const GraphArguments & a) { return a.height / 4; }
+};
+
+struct CellRowUnits {
+    static int units(const GraphArguments & a) { return a.height / 8; }
+};
+
+struct ImageArrival {
+    static runtime::Status run(const GraphArguments & a) {
+        runtime::invalidate_host_input(a.image, static_cast<size_t>(a.height) * a.width);
+        return {};
+    }
+};
+
+using ImageUses = With<Writes<Image>>;
+
+struct ImageLayout {
+    static const uint8_t * image(const ImageUses & a) { return a.image; }
+    static int height(const ImageUses & a) { return a.height; }
+    static int width(const ImageUses & a) { return a.width; }
+    static uint8_t * image_rows(const ImageUses & a) { return a.write<Image>(); }
+};
+
+template <class L, class A>
+concept ImageCopyLayout = requires(const A & a) {
+    { L::image(a) } -> std::convertible_to<const uint8_t *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::image_rows(a) } -> std::convertible_to<uint8_t *>;
+};
+
+template <class A, ImageCopyLayout<A> L>
+struct ImageBands {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const size_t row_bytes = padded_image_row_bytes(L::width(a));
+        const ImageCopyJob job{L::image(a), L::image_rows(a) + row_bytes, row_bytes, L::height(a), L::width(a)};
+        copy_image_band(job, unit.index);
+    }
+};
+
+using ImageSchedule = schedule::Pipeline<
+    ImageUses, schedule::Chain<schedule::Stage<ImageBands<ImageUses, ImageLayout>, schedule::OnWorkers<0>>>, BandUnits>;
+
+using SumUses = With<Reads<Image>, Writes<BandSums>>;
+
+struct SumLayout {
+    static const uint8_t * image_rows(const SumUses & a) { return a.read<Image>(); }
+    static int height(const SumUses & a) { return a.height; }
+    static int width(const SumUses & a) { return a.width; }
+    static ImageSums * band_sums(const SumUses & a) { return a.write<BandSums>(); }
+};
+
+template <class L, class A>
+concept BandSumsLayout = requires(const A & a) {
+    { L::image_rows(a) } -> std::convertible_to<const uint8_t *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::band_sums(a) } -> std::convertible_to<ImageSums *>;
+};
+
+template <class A, BandSumsLayout<A> L>
+struct SumBands {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const size_t row_bytes = padded_image_row_bytes(L::width(a));
+        sum_band(L::image_rows(a) + row_bytes, static_cast<int>(row_bytes), L::height(a), unit.index, L::band_sums(a));
+    }
+};
+
+using SumSchedule =
+    schedule::Pipeline<SumUses, schedule::Chain<schedule::Stage<SumBands<SumUses, SumLayout>, schedule::OnWorkers<0>>>,
+                       BandUnits>;
+
+ImageNormalization image_normalization(const ImageSums & sums, int height, int width) {
+    uint64_t s1 = 0;
+    uint64_t s2 = 0;
+    for (int band = 0; band < kBands; band++) {
+        s1 += sums.sums[band];
+        s2 += sums.squares[band];
+    }
+
+    const auto n = static_cast<int64_t>(height) * width;
+    const int64_t numerator = n * static_cast<int64_t>(s2) - static_cast<int64_t>(s1) * static_cast<int64_t>(s1);
+    const double variance = static_cast<double>(numerator) / static_cast<double>(n * n);
+    ImageNormalization normalization;
+    normalization.mean = static_cast<float>(static_cast<double>(s1) / static_cast<double>(n));
+    normalization.inverse_std = static_cast<float>(1.0 / sqrt(variance + 1e-5));
+    return normalization;
+}
+
+void eight_channel_constants(const LayerTensor & layer, EightChannelConstants & constants) {
+    for (int n = 0; n < 8; n++) {
+        constants.multipliers[n] = Vector<float>::splat(layer.constants[n]);
+        constants.biases[n] = Vector<float>::splat(layer.constants[32 + n]);
+    }
+}
+
+struct ScalingSetup {
+    static runtime::Status run(const With<Reads<BandSums>, Writes<Scaling>> & a) {
+        const ImageNormalization normalization = image_normalization(*a.read<BandSums>(), a.height, a.width);
+        a.statistics[stat::kImageMeanBits] = std::bit_cast<int32_t>(normalization.mean);
+        a.statistics[stat::kImageInverseStdBits] = std::bit_cast<int32_t>(normalization.inverse_std);
+        ImageScaling & scaling = *a.write<Scaling>();
+
+        {
+            const LayerTensor layer = layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer0), 12);
+            const auto * tap_sums = reinterpret_cast<const int32_t *>(layer.constants + 64);
+            memcpy(scaling.layer0.weights, layer.weights, sizeof scaling.layer0.weights);
+            for (int n = 0; n < 4; n++) {
+                const float multiplier = layer.constants[n] * normalization.inverse_std;
+                scaling.layer0.multipliers[n] = multiplier;
+                for (int border_class = 0; border_class < 9; border_class++) {
+                    const float shift = normalization.mean * static_cast<float>(tap_sums[32 * border_class + n]);
+                    const float scaled_shift = shift * multiplier;
+                    scaling.layer0.biases[n][border_class] = layer.constants[32 + n] - scaled_shift;
+                }
+            }
+        }
+
+        eight_channel_constants(layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer1), 72), scaling.layer1);
+        eight_channel_constants(layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer2), 144), scaling.layer2);
+
+        {
+            const LayerTensor layer = layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer3), 432);
+            for (int n = 0; n < 24; n++) {
+                scaling.layer3.scales[n] = Vector<float>::splat(layer.constants[n]);
+                scaling.layer3.biases[n] = Vector<float>::splat(layer.constants[32 + n]);
+                const float multiplier = layer.constants[64 + n] * normalization.inverse_std;
+                const float weighted_mean = layer.constants[96 + n] * normalization.mean;
+                const float scaled_mean = weighted_mean * normalization.inverse_std;
+                scaling.layer3.skip_multipliers[n] = Vector<float>::splat(multiplier);
+                scaling.layer3.skip_offsets[n] = Vector<float>::splat(layer.constants[128 + n] - scaled_mean);
+                scaling.layer3.inverse_scales[n] = Vector<float>::splat(layer.constants[160 + n]);
+            }
+        }
+
+        {
+            const uint8_t * keypoint_layer = a.model.part<uint8_t>(tensor::kKeypointLayer0);
+            const auto * constants = reinterpret_cast<const float *>(
+                keypoint_layer + PointwiseShape::kColumnBlocks * PointwiseShape::kColumnBlockBytes);
+            const auto * tap_sums = reinterpret_cast<const int32_t *>(constants + 128);
+            for (int n = 0; n < 64; n++) {
+                const float multiplier = constants[n] * normalization.inverse_std;
+                const float shift = normalization.mean * static_cast<float>(tap_sums[n]);
+                const float scaled_shift = shift * multiplier;
+                scaling.keypoint_multipliers[n] = multiplier;
+                scaling.keypoint_biases[n] = constants[64 + n] - scaled_shift;
+            }
+        }
+        return {};
+    }
+};
+
+using Layer0Uses = With<Reads<Image>, Reads<Scaling>, Writes<Block1First>>;
+
+struct Layer0Layout {
+    static const uint8_t * image_rows(const Layer0Uses & a) { return a.read<Image>(); }
+    static const ImageScaling * scaling(const Layer0Uses & a) { return a.read<Scaling>(); }
+    static uint8_t * block1_first(const Layer0Uses & a) { return a.write<Block1First>(); }
+    static int height(const Layer0Uses & a) { return a.height; }
+    static int width(const Layer0Uses & a) { return a.width; }
+};
+
+template <class L, class A>
+concept Block1FirstLayout = requires(const A & a) {
+    { L::image_rows(a) } -> std::convertible_to<const uint8_t *>;
+    { L::scaling(a) } -> std::convertible_to<const ImageScaling *>;
+    { L::block1_first(a) } -> std::convertible_to<uint8_t *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+};
+
+template <class A, Block1FirstLayout<A> L>
+struct Layer0Rows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const size_t row_bytes = padded_image_row_bytes(L::width(a));
+        const size_t map_row = static_cast<size_t>(L::width(a)) * 4;
+        uint8_t * map = L::block1_first(a) + map_row;
+        if (unit.index == 0) zero_row(map - map_row, map_row);
+        if (unit.index == L::height(a) - 1) zero_row(map + L::height(a) * map_row, map_row);
+        const Layer0Job job{L::image_rows(a) + row_bytes, static_cast<int>(row_bytes), L::height(a), L::width(a), map,
+                            &L::scaling(a)->layer0};
+        layer0_row(&job, unit.index);
+    }
+};
+
+using Layer0Schedule =
+    schedule::Pipeline<Layer0Uses,
+                       schedule::Chain<schedule::Stage<Layer0Rows<Layer0Uses, Layer0Layout>, schedule::OnWorkers<0>>>,
+                       ImageRowUnits>;
+
+using Layer1Uses = With<Reads<Block1First>, Reads<Scaling>, Writes<Block1Second>>;
+
+struct Layer1Layout {
+    static const uint8_t * block1_first(const Layer1Uses & a) { return a.read<Block1First>(); }
+    static const ImageScaling * scaling(const Layer1Uses & a) { return a.read<Scaling>(); }
+    static uint8_t * block1_second(const Layer1Uses & a) { return a.write<Block1Second>(); }
+    static const int32_t * weights(const Layer1Uses & a) {
+        return layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer1), 72).weights;
+    }
+    static int height(const Layer1Uses & a) { return a.height; }
+    static int width(const Layer1Uses & a) { return a.width; }
+};
+
+template <class L, class A>
+concept Block1SecondLayout = requires(const A & a) {
+    { L::block1_first(a) } -> std::convertible_to<const uint8_t *>;
+    { L::scaling(a) } -> std::convertible_to<const ImageScaling *>;
+    { L::block1_second(a) } -> std::convertible_to<uint8_t *>;
+    { L::weights(a) } -> std::convertible_to<const int32_t *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+};
+
+template <class A, Block1SecondLayout<A> L>
+struct Layer1Rows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const size_t input_row = static_cast<size_t>(L::width(a)) * 4;
+        const size_t output_row = static_cast<size_t>(L::width(a) / 2) * 8;
+        uint8_t * output = L::block1_second(a) + output_row;
+        if (unit.index == 0) zero_row(output - output_row, output_row);
+        if (unit.index == L::height(a) / 2 - 1) zero_row(output + (L::height(a) / 2) * output_row, output_row);
+        const EightChannelJob job{L::block1_first(a) + input_row, L::width(a), output, L::width(a) / 2, L::weights(a),
+                                  &L::scaling(a)->layer1};
+        layer1_row(&job, unit.index);
+    }
+};
+
+using Layer1Schedule =
+    schedule::Pipeline<Layer1Uses,
+                       schedule::Chain<schedule::Stage<Layer1Rows<Layer1Uses, Layer1Layout>, schedule::OnWorkers<0>>>,
+                       HalfRowUnits>;
+
+using Layer2Uses = With<Reads<Block1Second>, Reads<Scaling>, Writes<Block1Third>>;
+
+struct Layer2Layout {
+    static const uint8_t * block1_second(const Layer2Uses & a) { return a.read<Block1Second>(); }
+    static const ImageScaling * scaling(const Layer2Uses & a) { return a.read<Scaling>(); }
+    static uint8_t * block1_third(const Layer2Uses & a) { return a.write<Block1Third>(); }
+    static const int32_t * weights(const Layer2Uses & a) {
+        return layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer2), 144).weights;
+    }
+    static int height(const Layer2Uses & a) { return a.height; }
+    static int width(const Layer2Uses & a) { return a.width; }
+};
+
+template <class L, class A>
+concept Block1ThirdLayout = requires(const A & a) {
+    { L::block1_second(a) } -> std::convertible_to<const uint8_t *>;
+    { L::scaling(a) } -> std::convertible_to<const ImageScaling *>;
+    { L::block1_third(a) } -> std::convertible_to<uint8_t *>;
+    { L::weights(a) } -> std::convertible_to<const int32_t *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+};
+
+template <class A, Block1ThirdLayout<A> L>
+struct Layer2Rows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const size_t map_row = static_cast<size_t>(L::width(a) / 2) * 8;
+        uint8_t * output = L::block1_third(a) + map_row;
+        if (unit.index == 0) zero_row(output - map_row, map_row);
+        if (unit.index == L::height(a) / 2 - 1) zero_row(output + (L::height(a) / 2) * map_row, map_row);
+        const EightChannelJob job{
+            L::block1_second(a) + map_row, L::width(a) / 2, output, L::width(a) / 2, L::weights(a),
+            &L::scaling(a)->layer2};
+        layer2_row(&job, unit.index);
+    }
+};
+
+using Layer2Schedule =
+    schedule::Pipeline<Layer2Uses,
+                       schedule::Chain<schedule::Stage<Layer2Rows<Layer2Uses, Layer2Layout>, schedule::OnWorkers<0>>>,
+                       HalfRowUnits>;
+
+using Layer3Uses = With<Reads<Block1Third>, Reads<Image>, Reads<Scaling>, Writes<Block2Input>>;
+
+struct Layer3Layout {
+    static const uint8_t * block1_third(const Layer3Uses & a) { return a.read<Block1Third>(); }
+    static const uint8_t * image_rows(const Layer3Uses & a) { return a.read<Image>(); }
+    static const ImageScaling * scaling(const Layer3Uses & a) { return a.read<Scaling>(); }
+    static uint8_t * block2_input(const Layer3Uses & a) { return a.write<Block2Input>(); }
+    static const int32_t * weights(const Layer3Uses & a) {
+        return layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer3), 432).weights;
+    }
+    static int width(const Layer3Uses & a) { return a.width; }
+};
+
+template <class L, class A>
+concept Block2InputLayout = requires(const A & a) {
+    { L::block1_third(a) } -> std::convertible_to<const uint8_t *>;
+    { L::image_rows(a) } -> std::convertible_to<const uint8_t *>;
+    { L::scaling(a) } -> std::convertible_to<const ImageScaling *>;
+    { L::block2_input(a) } -> std::convertible_to<uint8_t *>;
+    { L::weights(a) } -> std::convertible_to<const int32_t *>;
+    { L::width(a) } -> std::convertible_to<int>;
+};
+
+template <class A, Block2InputLayout<A> L>
+struct Layer3Rows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const size_t map_row = static_cast<size_t>(L::width(a) / 2) * 8;
+        const size_t row_bytes = padded_image_row_bytes(L::width(a));
+        const Layer3Job job{L::block1_third(a) + map_row,
+                            L::width(a) / 2,
+                            L::image_rows(a) + row_bytes,
+                            static_cast<int>(row_bytes),
+                            L::block2_input(a),
+                            L::width(a) / 4,
+                            L::weights(a),
+                            &L::scaling(a)->layer3};
+        layer3_row(&job, unit.index);
+    }
+};
+
+using Layer3Schedule =
+    schedule::Pipeline<Layer3Uses,
+                       schedule::Chain<schedule::Stage<Layer3Rows<Layer3Uses, Layer3Layout>, schedule::OnWorkers<0>>>,
+                       QuarterRowUnits>;
+
+struct HeatmapInputItemUnits {
+    static int units(const GraphArguments & a) {
+        return (static_cast<int>(cell_count(a)) + kHeatmapInputItemCells - 1) / kHeatmapInputItemCells;
+    }
+};
+
+using FusionUses = With<Reads<X3>, Reads<X4>, Reads<X5>, Writes<FusionInput>>;
+
+struct FusionLayout {
+    static const float * fusion_scales(const FusionUses & a) { return a.model.part<float>(tensor::kFusionScales); }
+    static const uint8_t * x3(const FusionUses & a) { return a.read<X3>(); }
+    static const uint8_t * x4(const FusionUses & a) { return a.read<X4>(); }
+    static const uint8_t * x5(const FusionUses & a) { return a.read<X5>(); }
+    static uint8_t * fusion_input(const FusionUses & a) { return a.write<FusionInput>(); }
+    static int height(const FusionUses & a) { return a.height; }
+    static int width(const FusionUses & a) { return a.width; }
+};
+
+template <class L, class A>
+concept FusionInputLayout = requires(const A & a) {
+    { L::fusion_scales(a) } -> std::convertible_to<const float *>;
+    { L::x3(a) } -> std::convertible_to<const uint8_t *>;
+    { L::x4(a) } -> std::convertible_to<const uint8_t *>;
+    { L::x5(a) } -> std::convertible_to<const uint8_t *>;
+    { L::fusion_input(a) } -> std::convertible_to<uint8_t *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+};
+
+template <class A, FusionInputLayout<A> L>
+struct FusionRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const auto * fusion_scales = L::fusion_scales(a);
+        FusionJob job{L::x3(a), L::x4(a), L::x5(a), L::fusion_input(a), L::height(a) / 8, L::width(a) / 8, {}};
+        for (int s = 0; s < 3; s++) {
+            for (int k = 0; k < 2; k++) job.scales[s][k] = vector::load_unaligned(fusion_scales + 64 * s + 32 * k);
+        }
+        fusion_row(&job, unit.index);
+    }
+};
+
+using FusionSchedule =
+    schedule::Pipeline<FusionUses,
+                       schedule::Chain<schedule::Stage<FusionRows<FusionUses, FusionLayout>, schedule::OnWorkers<0>>>,
+                       CellRowUnits>;
+
+using HeatmapInputUses = With<Reads<DescriptorMap>, Writes<HeatmapInput>>;
+
+struct HeatmapInputLayout {
+    static const float * fusion_scales(const HeatmapInputUses & a) {
+        return a.model.part<float>(tensor::kFusionScales);
+    }
+    static const float * descriptor_map(const HeatmapInputUses & a) { return a.read<DescriptorMap>(); }
+    static uint8_t * heatmap_input(const HeatmapInputUses & a) { return a.write<HeatmapInput>(); }
+    static int cells(const HeatmapInputUses & a) { return static_cast<int>(cell_count(a)); }
+};
+
+template <class L, class A>
+concept QuantizedHeatmapInputLayout = requires(const A & a) {
+    { L::fusion_scales(a) } -> std::convertible_to<const float *>;
+    { L::descriptor_map(a) } -> std::convertible_to<const float *>;
+    { L::heatmap_input(a) } -> std::convertible_to<uint8_t *>;
+    { L::cells(a) } -> std::convertible_to<int>;
+};
+
+template <class A, QuantizedHeatmapInputLayout<A> L>
+struct HeatmapInputCells {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const auto * fusion_scales = L::fusion_scales(a);
+        HeatmapInputJob job{L::descriptor_map(a), L::heatmap_input(a), L::cells(a), {}};
+        for (int k = 0; k < 2; k++) job.inverse_scales[k] = vector::load_unaligned(fusion_scales + 192 + 32 * k);
+        quantize_heatmap_input(&job, unit.index);
+    }
+};
+
+using HeatmapInputSchedule = schedule::Pipeline<
+    HeatmapInputUses,
+    schedule::Chain<schedule::Stage<HeatmapInputCells<HeatmapInputUses, HeatmapInputLayout>, schedule::OnWorkers<0>>>,
+    HeatmapInputItemUnits>;
+
+using SpaceToDepthUses = With<Reads<Image>, Writes<KeypointInput>>;
+
+struct SpaceToDepthLayout {
+    static const uint8_t * image_rows(const SpaceToDepthUses & a) { return a.read<Image>(); }
+    static uint8_t * keypoint_input(const SpaceToDepthUses & a) { return a.write<KeypointInput>(); }
+    static int width(const SpaceToDepthUses & a) { return a.width; }
+};
+
+template <class L, class A>
+concept KeypointInputLayout = requires(const A & a) {
+    { L::image_rows(a) } -> std::convertible_to<const uint8_t *>;
+    { L::keypoint_input(a) } -> std::convertible_to<uint8_t *>;
+    { L::width(a) } -> std::convertible_to<int>;
+};
+
+template <class A, KeypointInputLayout<A> L>
+struct SpaceToDepthRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const size_t row_bytes = padded_image_row_bytes(L::width(a));
+        const SpaceToDepthJob job{L::image_rows(a) + row_bytes, row_bytes, L::width(a) / 8, L::keypoint_input(a)};
+        space_to_depth_row(&job, unit.index);
+    }
+};
+
+using SpaceToDepthSchedule = schedule::Pipeline<
+    SpaceToDepthUses,
+    schedule::Chain<schedule::Stage<SpaceToDepthRows<SpaceToDepthUses, SpaceToDepthLayout>, schedule::OnWorkers<0>>>,
+    CellRowUnits>;
+
+using HeatmapUses = With<Reads<Logits>, Writes<Heatmap>>;
+
+struct HeatmapLayout {
+    static const float * logits(const HeatmapUses & a) { return a.read<Logits>(); }
+    static float * heatmap(const HeatmapUses & a) { return a.write<Heatmap>(); }
+    static int width(const HeatmapUses & a) { return a.width; }
+};
+
+template <class L, class A>
+concept CellSoftmaxLayout = requires(const A & a) {
+    { L::logits(a) } -> std::convertible_to<const float *>;
+    { L::heatmap(a) } -> std::convertible_to<float *>;
+    { L::width(a) } -> std::convertible_to<int>;
+};
+
+template <class A, CellSoftmaxLayout<A> L>
+struct HeatmapRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const CellHeatmapJob job{L::logits(a), L::heatmap(a), L::width(a) / 8, heatmap_stride(L::width(a))};
+        softmax_cell_row(job, unit.index);
+    }
+};
+
+using HeatmapSchedule = schedule::Pipeline<
+    HeatmapUses, schedule::Chain<schedule::Stage<HeatmapRows<HeatmapUses, HeatmapLayout>, schedule::OnWorkers<0>>>,
+    CellRowUnits>;
+
+struct ReliabilityItemUnits {
+    static int units(const GraphArguments & a) {
+        return (static_cast<int>(cell_count(a)) + kReliabilityItemCells - 1) / kReliabilityItemCells;
+    }
+};
+
+using ReliabilityUses = With<Reads<ReliabilityRows>, Writes<Reliability>>;
+
+struct ReliabilityLayout {
+    static const float * reliability_rows(const ReliabilityUses & a) { return a.read<ReliabilityRows>(); }
+    static float * reliability(const ReliabilityUses & a) { return a.write<Reliability>(); }
+    static int cells(const ReliabilityUses & a) { return static_cast<int>(cell_count(a)); }
+};
+
+template <class L, class A>
+concept CellReliabilityLayout = requires(const A & a) {
+    { L::reliability_rows(a) } -> std::convertible_to<const float *>;
+    { L::reliability(a) } -> std::convertible_to<float *>;
+    { L::cells(a) } -> std::convertible_to<int>;
+};
+
+template <class A, CellReliabilityLayout<A> L>
+struct ReliabilityItems {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const ReliabilityJob job{L::reliability_rows(a), L::reliability(a), L::cells(a)};
+        compute_reliability(&job, unit.index);
+    }
+};
+
+using ReliabilitySchedule = schedule::Pipeline<
+    ReliabilityUses,
+    schedule::Chain<schedule::Stage<ReliabilityItems<ReliabilityUses, ReliabilityLayout>, schedule::OnWorkers<0>>>,
+    ReliabilityItemUnits>;
+
+void fill_taps(SampleTaps * taps, int first, int end, int size) {
+    for (int k = first; k < end; k++) taps[k] = sample_taps(k, size);
+}
+
+using TapUses = With<Writes<ColumnTaps>, Writes<RowTaps>>;
+
+struct TapLayout {
+    static SampleTaps * column_taps(const TapUses & a) { return a.write<ColumnTaps>(); }
+    static SampleTaps * row_taps(const TapUses & a) { return a.write<RowTaps>(); }
+    static int height(const TapUses & a) { return a.height; }
+    static int width(const TapUses & a) { return a.width; }
+};
+
+template <class L, class A>
+concept SampleTapsLayout = requires(const A & a) {
+    { L::column_taps(a) } -> std::convertible_to<SampleTaps *>;
+    { L::row_taps(a) } -> std::convertible_to<SampleTaps *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+};
+
+template <class A, SampleTapsLayout<A> L>
+struct TapBands {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const int band = unit.index;
+        fill_taps(L::column_taps(a), L::width(a) * band / kBands, L::width(a) * (band + 1) / kBands, L::width(a));
+        fill_taps(L::row_taps(a), L::height(a) * band / kBands, L::height(a) * (band + 1) / kBands, L::height(a));
+    }
+};
+
+using TapSchedule =
+    schedule::Pipeline<TapUses, schedule::Chain<schedule::Stage<TapBands<TapUses, TapLayout>, schedule::OnWorkers<0>>>,
+                       BandUnits>;
+
+struct CandidateRing : schedule::Staging<float> {
+    static size_t count(const GraphArguments & a) { return static_cast<size_t>(5) * heatmap_stride(a.width); }
+};
+
+using CandidateUses = With<Reads<Heatmap>, Reads<Reliability>, Reads<ColumnTaps>, Reads<RowTaps>, Writes<RowValues>,
+                           Writes<CandidateScores>, Writes<CandidatePositions>, Writes<CandidateCounts>>;
+
+struct CandidateLayout {
+    static const float * heatmap(const CandidateUses & a) { return a.read<Heatmap>(); }
+    static int height(const CandidateUses & a) { return a.height; }
+    static int width(const CandidateUses & a) { return a.width; }
+    static float threshold(const CandidateUses & a) { return a.threshold; }
+    static const float * reliability(const CandidateUses & a) { return a.read<Reliability>(); }
+    static const SampleTaps * column_taps(const CandidateUses & a) { return a.read<ColumnTaps>(); }
+    static const SampleTaps * row_taps(const CandidateUses & a) { return a.read<RowTaps>(); }
+    static float * row_values(const CandidateUses & a) { return a.write<RowValues>(); }
+    static float * candidate_scores(const CandidateUses & a) { return a.write<CandidateScores>(); }
+    static int32_t * candidate_positions(const CandidateUses & a) { return a.write<CandidatePositions>(); }
+    static int * candidate_counts(const CandidateUses & a) { return a.write<CandidateCounts>(); }
+    static int capacity(const CandidateUses & a) { return static_cast<int>(band_capacity(a)); }
+};
+
+template <class L, class A>
+concept CandidateListsLayout = requires(const A & a) {
+    { L::heatmap(a) } -> std::convertible_to<const float *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::threshold(a) } -> std::convertible_to<float>;
+    { L::reliability(a) } -> std::convertible_to<const float *>;
+    { L::column_taps(a) } -> std::convertible_to<const SampleTaps *>;
+    { L::row_taps(a) } -> std::convertible_to<const SampleTaps *>;
+    { L::row_values(a) } -> std::convertible_to<float *>;
+    { L::candidate_scores(a) } -> std::convertible_to<float *>;
+    { L::candidate_positions(a) } -> std::convertible_to<int32_t *>;
+    { L::candidate_counts(a) } -> std::convertible_to<int *>;
+    { L::capacity(a) } -> std::convertible_to<int>;
+};
+
+template <class A, CandidateListsLayout<A> L>
+struct CandidateBands {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit, schedule::Local<CandidateRing> ring) {
+        const CandidateJob job{L::heatmap(a),
+                               L::height(a),
+                               L::width(a),
+                               heatmap_stride(L::width(a)),
+                               L::threshold(a),
+                               L::reliability(a),
+                               L::column_taps(a),
+                               L::row_taps(a),
+                               L::row_values(a),
+                               L::candidate_scores(a),
+                               L::candidate_positions(a),
+                               L::candidate_counts(a),
+                               L::capacity(a)};
+        collect_candidates(&job, unit.index, ring.data);
+    }
+};
+
+using CandidateSchedule = schedule::Pipeline<
+    CandidateUses,
+    schedule::Chain<schedule::Stage<CandidateBands<CandidateUses, CandidateLayout>, schedule::OnWorkers<0>>>,
+    BandUnits>;
+
+using SortUses = With<Updates<CandidateScores>, Updates<CandidatePositions>, Reads<CandidateCounts>,
+                      Writes<ScratchScores>, Writes<ScratchPositions>, Writes<SortedBands>>;
+
+struct SortLayout {
+    static float * candidate_scores(const SortUses & a) { return a.write<CandidateScores>(); }
+    static int32_t * candidate_positions(const SortUses & a) { return a.write<CandidatePositions>(); }
+    static float * scratch_scores(const SortUses & a) { return a.write<ScratchScores>(); }
+    static int32_t * scratch_positions(const SortUses & a) { return a.write<ScratchPositions>(); }
+    static const int * candidate_counts(const SortUses & a) { return a.read<CandidateCounts>(); }
+    static int capacity(const SortUses & a) { return static_cast<int>(band_capacity(a)); }
+    static SortedBand * sorted_bands(const SortUses & a) { return a.write<SortedBands>(); }
+};
+
+template <class L, class A>
+concept SortedBandsLayout = requires(const A & a) {
+    { L::candidate_scores(a) } -> std::convertible_to<float *>;
+    { L::candidate_positions(a) } -> std::convertible_to<int32_t *>;
+    { L::scratch_scores(a) } -> std::convertible_to<float *>;
+    { L::scratch_positions(a) } -> std::convertible_to<int32_t *>;
+    { L::candidate_counts(a) } -> std::convertible_to<const int *>;
+    { L::capacity(a) } -> std::convertible_to<int>;
+    { L::sorted_bands(a) } -> std::convertible_to<SortedBand *>;
+};
+
+template <class A, SortedBandsLayout<A> L>
+struct SortBands {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const SortJob job{L::candidate_scores(a),  L::candidate_positions(a), L::scratch_scores(a),
+                          L::scratch_positions(a), L::candidate_counts(a),    L::capacity(a),
+                          L::sorted_bands(a)};
+        sort_band(&job, unit.index);
+    }
+};
+
+using SortSchedule = schedule::Pipeline<
+    SortUses, schedule::Chain<schedule::Stage<SortBands<SortUses, SortLayout>, schedule::OnWorkers<0>>>, BandUnits>;
+
+struct KeypointMerge {
+    static runtime::Status run(
+        const With<Reads<CandidateCounts>, Reads<SortedBands>, Reads<CandidateScores>, Reads<CandidatePositions>,
+                   Reads<ScratchScores>, Reads<ScratchPositions>, Writes<SelectedCount>, Writes<Keypoints>> & a) {
+        const int * counts = a.read<CandidateCounts>();
+        const SortedBand * sorted = a.read<SortedBands>();
+        const float * band_scores[kBands];
+        const int32_t * band_positions[kBands];
+        int band_left[kBands];
+        float heads[kBands];
+        int candidates = 0;
+        for (int band = 0; band < kBands; band++) {
+            candidates += counts[band];
+            band_scores[band] = sorted[band].scores;
+            band_positions[band] = sorted[band].positions;
+            band_left[band] = counts[band];
+            heads[band] = band_left[band] > 0 ? band_scores[band][0] : 0.0f;
+        }
+        a.statistics[stat::kCandidates] = candidates;
+
+        float * keypoints = a.write<Keypoints>();
+        int count = 0;
+        while (count < a.max_keypoints) {
+            int best = -1;
+            for (int band = 0; band < kBands; band++) {
+                if (band_left[band] > 0 && (best < 0 || heads[band] > heads[best])) best = band;
+            }
+            if (best < 0) break;
+
+            const float best_score = heads[best];
+            const int32_t position = *band_positions[best]++;
+            band_scores[best]++;
+            if (--band_left[best] > 0) heads[best] = *band_scores[best];
+            keypoints[2 * count] = static_cast<float>(position & 0xffff);
+            keypoints[2 * count + 1] = static_cast<float>(position >> 16);
+            a.scores[count++] = best_score;
+        }
+        memcpy(a.keypoints, keypoints, static_cast<size_t>(count) * 8);
+        a.statistics[stat::kKeypoints] = count;
+        *a.write<SelectedCount>() = count;
+        return {};
+    }
+};
+
+struct CellItemUnits {
+    static int units(const GraphArguments & a) { return (static_cast<int>(cell_count(a)) + 31) / 32; }
+};
+
+using NormalizeUses = With<Updates<DescriptorMap>>;
+
+struct NormalizeLayout {
+    static float * descriptor_map(const NormalizeUses & a) { return a.write<DescriptorMap>(); }
+    static int cells(const NormalizeUses & a) { return static_cast<int>(cell_count(a)); }
+};
+
+template <class L, class A>
+concept CellNormsLayout = requires(const A & a) {
+    { L::descriptor_map(a) } -> std::convertible_to<float *>;
+    { L::cells(a) } -> std::convertible_to<int>;
+};
+
+template <class A, CellNormsLayout<A> L>
+struct NormalizedCells {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        normalize_cells(L::descriptor_map(a), L::cells(a), unit.index);
+    }
+};
+
+using NormalizeSchedule = schedule::Pipeline<
+    NormalizeUses,
+    schedule::Chain<schedule::Stage<NormalizedCells<NormalizeUses, NormalizeLayout>, schedule::OnWorkers<0>>>,
+    CellItemUnits>;
+
+using SampleUses = With<Reads<SelectedCount>, Reads<DescriptorMap>, Reads<Keypoints>, Reads<ColumnTaps>, Reads<RowTaps>,
+                        Writes<Descriptors>>;
+
+struct KeypointItemUnits {
+    static int units(const SampleUses & a) {
+        return (*a.read<SelectedCount>() + kSampleItemKeypoints - 1) / kSampleItemKeypoints;
+    }
+};
+
+struct SampleLayout {
+    static const float * descriptor_map(const SampleUses & a) { return a.read<DescriptorMap>(); }
+    static int height(const SampleUses & a) { return a.height; }
+    static int width(const SampleUses & a) { return a.width; }
+    static const float * keypoints(const SampleUses & a) { return a.read<Keypoints>(); }
+    static const int * selected_count(const SampleUses & a) { return a.read<SelectedCount>(); }
+    static _Float16 * descriptors(const SampleUses & a) { return a.write<Descriptors>(); }
+    static const SampleTaps * column_taps(const SampleUses & a) { return a.read<ColumnTaps>(); }
+    static const SampleTaps * row_taps(const SampleUses & a) { return a.read<RowTaps>(); }
+};
+
+template <class L, class A>
+concept KeypointDescriptorsLayout = requires(const A & a) {
+    { L::descriptor_map(a) } -> std::convertible_to<const float *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::keypoints(a) } -> std::convertible_to<const float *>;
+    { L::selected_count(a) } -> std::convertible_to<const int *>;
+    { L::descriptors(a) } -> std::convertible_to<_Float16 *>;
+    { L::column_taps(a) } -> std::convertible_to<const SampleTaps *>;
+    { L::row_taps(a) } -> std::convertible_to<const SampleTaps *>;
+};
+
+template <class A, KeypointDescriptorsLayout<A> L>
+struct SampledDescriptors {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const SampleJob job{L::descriptor_map(a),  L::width(a) / 8,   L::height(a) / 8,  L::keypoints(a),
+                            *L::selected_count(a), L::descriptors(a), L::column_taps(a), L::row_taps(a)};
+        sample_descriptors(&job, unit.index);
+    }
+};
+
+using SampleSchedule = schedule::Pipeline<
+    SampleUses, schedule::Chain<schedule::Stage<SampledDescriptors<SampleUses, SampleLayout>, schedule::OnWorkers<0>>>,
+    KeypointItemUnits>;
+
+struct DescriptorCopy {
+    static runtime::Status run(runtime::Session & session, const With<Reads<SelectedCount>, Reads<Descriptors>> & a) {
+        const int count = *a.read<SelectedCount>();
+        const runtime::Status status =
+            runtime::copy_memory_parallel(session, a.descriptors, a.read<Descriptors>(),
+                                          static_cast<size_t>(count) * protocol::xfeat::kDescriptorDimensions * 2);
+        if (!status) return status;
+        a.features->count = count;
+        return {};
+    }
+};
+
 using XfeatGraph = schedule::Graph<
     GraphArguments, GraphLayout,
     schedule::Sequence<
-        Codes<Block2Shape, tensor::kBlock2Layer0, 4, Block2Image, Block2First, 128>,
+        schedule::Serial<ImageArrival>, ImageSchedule, SumSchedule, schedule::Serial<ScalingSetup>, Layer0Schedule,
+        Layer1Schedule, Layer2Schedule, Layer3Schedule, schedule::Serial<Lap<stat::kBlock1Microseconds>>,
+        Codes<Block2Shape, tensor::kBlock2Layer0, 4, Block2Input, Block2First, 128>,
         Codes<Block2Shape, tensor::kBlock2Layer1, 4, Block2First, Block2Second>,
         Codes<Shape<32, 9, 2, 64, 1>, tensor::kBlock3Layer0, 4, Block2Second, Block3First>,
         Codes<Block3Shape, tensor::kBlock3Layer1, 8, Block3First, Block3Second>,
@@ -1335,19 +2035,22 @@ using XfeatGraph = schedule::Graph<
         KeypointLayer0, Codes<PointwiseShape, tensor::kKeypointLayer1, 8, KeypointFirst, KeypointSecond>,
         Codes<PointwiseShape, tensor::kKeypointLayer2, 8, KeypointSecond, KeypointThird>,
         Rows<Shape<64, 1, 1, kLogitColumns, 1>, tensor::kKeypointLayer3, KeypointThird, Logits>,
-        schedule::Serial<Lap<stat::kHeadsMicroseconds>>>>;
-
-struct CallGuard {
-    std::atomic<int> in_use;
-};
+        schedule::Serial<Lap<stat::kHeadsMicroseconds>>, HeatmapSchedule, schedule::Serial<PartStart>,
+        ReliabilitySchedule, schedule::Serial<PartLap<stat::kReliabilityMicroseconds>>,
+        schedule::Serial<Lap<stat::kHeatmapMicroseconds>>, TapSchedule, CandidateSchedule,
+        schedule::Serial<Lap<stat::kNmsMicroseconds>>, SortSchedule, schedule::Serial<KeypointMerge>,
+        schedule::Serial<Lap<stat::kKeypointSelectionMicroseconds>>, schedule::Serial<PartStart>, NormalizeSchedule,
+        schedule::Serial<PartLap<stat::kCellNormalizationMicroseconds>>, SampleSchedule,
+        schedule::Serial<DescriptorCopy>, schedule::Serial<Lap<stat::kDescriptorsMicroseconds>>>>;
 
 }
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {
+    const schedule::GraphUse use(session);
+    if (const runtime::Status taken = use.status(); !taken) return taken;
     const int height = arguments.height;
     const int width = arguments.width;
     const int max_keypoints = arguments.max_keypoints;
-    int32_t * const statistics = arguments.statistics;
     Features * features = feature_slot(session, arguments.slot);
     const int model_slot = arguments.references[0];
     if (!session.model_mapped(model_slot) || height % 32 != 0 || width % 32 != 0 || height < 64 || width < 64 ||
@@ -1355,185 +2058,28 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
 
-    runtime::Status status = reserve_features(features, max_keypoints, protocol::xfeat::kDescriptorDimensions);
+    const runtime::Status status = reserve_features(features, max_keypoints, protocol::xfeat::kDescriptorDimensions);
     if (!status) return status;
     features->count = 0;
     features->height = height;
     features->width = width;
     const LayerWeights model{session.model_base(model_slot), arguments.references + 1};
-    runtime::StageTimer timer(statistics);
-
-    CallGuard * guard = session.state<CallGuard>();
-    if (guard == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const runtime::ExclusiveUse use(guard->in_use);
-    if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
-    Workspace * kept = session.state<Workspace>();
-    if (kept == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    Workspace & workspace = *kept;
-    status = allocate_workspace(workspace, height, width);
-    if (!status) return status;
-
-    const size_t image_row_bytes = padded_image_row_bytes(width);
-    uint8_t * const image_rows = workspace.image.get() + image_row_bytes;
-    runtime::invalidate_host_input(arguments.image, static_cast<size_t>(height) * width);
-    ImageCopyJob copy_job{arguments.image, image_rows, image_row_bytes, height, width};
-    status = runtime::run_parallel(session, runtime::kHvxThreads, copy_image_band, &copy_job);
-    if (!status) return status;
-
-    const runtime::Result<ImageNormalization> normalization = normalize_image(session, image_rows, height, width);
-    if (!normalization) return std::unexpected(normalization.error());
-    statistics[stat::kImageMeanBits] = std::bit_cast<int32_t>(normalization->mean);
-    statistics[stat::kImageInverseStdBits] = std::bit_cast<int32_t>(normalization->inverse_std);
-
-    const size_t map0_row = static_cast<size_t>(width) * 4;
-    const size_t map1_row = static_cast<size_t>(width / 2) * 8;
-    const size_t map0_bytes = (static_cast<size_t>(height) + 2) * map0_row;
-    const size_t map1_bytes = (static_cast<size_t>(height / 2) + 2) * map1_row;
-    if (map0_bytes + 2 * map1_bytes > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    uint8_t * vtcm = session.vtcm();
-    uint8_t * map0 = vtcm + map0_row;
-    uint8_t * map1 = vtcm + map0_bytes + map1_row;
-    uint8_t * map2 = vtcm + map0_bytes + map1_bytes + map1_row;
-
-    for (size_t v = 0; v < map0_row / kVectorBytes; v++) {
-        vector::vectors(map0 - map0_row)[v] = Vector<uint8_t>::zero();
-        vector::vectors(map0 + height * map0_row)[v] = Vector<uint8_t>::zero();
-    }
-    for (size_t v = 0; v < map1_row / kVectorBytes; v++) {
-        vector::vectors(map1 - map1_row)[v] = Vector<uint8_t>::zero();
-        vector::vectors(map1 + (height / 2) * map1_row)[v] = Vector<uint8_t>::zero();
-        vector::vectors(map2 - map1_row)[v] = Vector<uint8_t>::zero();
-        vector::vectors(map2 + (height / 2) * map1_row)[v] = Vector<uint8_t>::zero();
-    }
-
-    Block1Arguments block1{image_rows,
-                           height,
-                           width,
-                           *normalization,
-                           {model.part<uint8_t>(tensor::kBlock1Layer0), model.part<uint8_t>(tensor::kBlock1Layer1),
-                            model.part<uint8_t>(tensor::kBlock1Layer2), model.part<uint8_t>(tensor::kBlock1Layer3)},
-                           map0,
-                           map1,
-                           map2,
-                           workspace.block2_input.get()};
-    status = run_block1(session, block1);
-    if (!status) return status;
-    timer.lap(stat::kBlock1Microseconds);
-
-    {
-        const uint8_t * keypoint_tensor = model.part<uint8_t>(tensor::kKeypointLayer0);
-        const auto * constants = reinterpret_cast<const float *>(
-            keypoint_tensor + PointwiseShape::kColumnBlocks * PointwiseShape::kColumnBlockBytes);
-        const auto * tap_sums = reinterpret_cast<const int32_t *>(constants + 128);
-        for (int n = 0; n < 64; n++) {
-            const float multiplier = constants[n] * normalization->inverse_std;
-            const float shift = normalization->mean * static_cast<float>(tap_sums[n]);
-            const float scaled_shift = shift * multiplier;
-            workspace.keypoint_multipliers[n] = multiplier;
-            workspace.keypoint_biases[n] = constants[64 + n] - scaled_shift;
-        }
-    }
+    runtime::StageTimer timer(arguments.statistics);
+    runtime::StageTimer part_timer(arguments.statistics);
     const GraphArguments graph_arguments{model,
                                          height,
                                          width,
-                                         workspace.block2_input.get(),
-                                         image_rows,
-                                         image_row_bytes,
-                                         workspace.descriptor_map.get(),
-                                         workspace.reliability_rows.get(),
-                                         workspace.logits.get(),
-                                         workspace.keypoint_multipliers.get(),
-                                         workspace.keypoint_biases.get(),
-                                         &timer};
-    status = XfeatGraph::run(session, graph_arguments);
-    if (!status) return status;
-    const int h8 = height / 8;
-    const int w8 = width / 8;
-    const int cells = h8 * w8;
-
-    const int stride = (width + 31) / 32 * 32;
-    const size_t heatmap_bytes = static_cast<size_t>(height) * stride * 4;
-    const size_t ring_bytes = static_cast<size_t>(5) * stride * 4;
-    if (heatmap_bytes + 4 * ring_bytes > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
-    auto * heatmap = reinterpret_cast<float *>(vtcm);
-    CellHeatmapJob heatmap_job{workspace.logits.get(), heatmap, w8, stride};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, h8, softmax_cell_row, &heatmap_job);
-    if (!status) return status;
-
-    runtime::StageTimer reliability_timer(statistics);
-    ReliabilityJob reliability_job{workspace.reliability_rows.get(), workspace.reliability.get(), cells};
-    status = runtime::parallel_for(session, runtime::kHvxThreads,
-                                   (cells + kReliabilityItemCells - 1) / kReliabilityItemCells, compute_reliability,
-                                   &reliability_job);
-    if (!status) return status;
-    reliability_timer.lap(stat::kReliabilityMicroseconds);
-    timer.lap(stat::kHeatmapMicroseconds);
-
-    CandidateJob candidate_job{heatmap, height, width,     stride, arguments.threshold, workspace.reliability.get(),
-                               {},      {},     &workspace};
-    for (int thread = 0; thread < runtime::kHvxThreads; thread++) {
-        candidate_job.rings[thread] = reinterpret_cast<float *>(vtcm + heatmap_bytes + thread * ring_bytes);
-        candidate_job.row_buffers[thread] = workspace.row_buffers.get() + static_cast<size_t>(thread) * 2 * stride;
-    }
-    status = runtime::run_parallel(session, runtime::kHvxThreads, collect_candidates, &candidate_job);
-    if (!status) return status;
-    int candidates = 0;
-    for (int thread = 0; thread < runtime::kHvxThreads; thread++) candidates += workspace.candidate_counts[thread];
-    statistics[stat::kCandidates] = candidates;
-    timer.lap(stat::kNmsMicroseconds);
-
-    status = runtime::run_parallel(session, runtime::kHvxThreads, sort_band, &workspace);
-    if (!status) return status;
-
-    const float * band_scores[runtime::kHvxThreads];
-    const int32_t * band_positions[runtime::kHvxThreads];
-    int band_left[runtime::kHvxThreads];
-    float heads[runtime::kHvxThreads];
-    for (int band = 0; band < runtime::kHvxThreads; band++) {
-        band_scores[band] = workspace.sorted_scores[band];
-        band_positions[band] = workspace.sorted_positions[band];
-        band_left[band] = workspace.candidate_counts[band];
-        heads[band] = band_left[band] > 0 ? band_scores[band][0] : 0.0f;
-    }
-    float * keypoints = features->keypoints.get();
-    float * scores = arguments.scores;
-    int count = 0;
-    while (count < max_keypoints) {
-        int best = -1;
-        for (int band = 0; band < runtime::kHvxThreads; band++) {
-            if (band_left[band] > 0 && (best < 0 || heads[band] > heads[best])) best = band;
-        }
-        if (best < 0) break;
-
-        const float best_score = heads[best];
-        const int32_t position = *band_positions[best]++;
-        band_scores[best]++;
-        if (--band_left[best] > 0) heads[best] = *band_scores[best];
-        keypoints[2 * count] = static_cast<float>(position & 0xffff);
-        keypoints[2 * count + 1] = static_cast<float>(position >> 16);
-        scores[count++] = best_score;
-    }
-    memcpy(arguments.keypoints, features->keypoints.get(), static_cast<size_t>(count) * 8);
-    statistics[stat::kKeypoints] = count;
-    timer.lap(stat::kKeypointSelectionMicroseconds);
-
-    runtime::StageTimer normalization_timer(statistics);
-    DescriptorJob descriptor_job{workspace.descriptor_map.get(), cells,     w8, h8, features->keypoints.get(), count,
-                                 features->descriptors.get(),    &workspace};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, (cells + 31) / 32, normalize_cells, &descriptor_job);
-    if (!status) return status;
-    normalization_timer.lap(stat::kCellNormalizationMicroseconds);
-
-    status =
-        runtime::parallel_for(session, runtime::kHvxThreads, (count + kSampleItemKeypoints - 1) / kSampleItemKeypoints,
-                              sample_descriptors, &descriptor_job);
-    if (!status) return status;
-    status = runtime::copy_memory_parallel(session, arguments.descriptors, features->descriptors.get(),
-                                           static_cast<size_t>(count) * protocol::xfeat::kDescriptorDimensions * 2);
-    if (!status) return status;
-    features->count = count;
-    timer.lap(stat::kDescriptorsMicroseconds);
-    return {};
+                                         max_keypoints,
+                                         arguments.threshold,
+                                         arguments.image,
+                                         features,
+                                         arguments.keypoints,
+                                         arguments.scores,
+                                         arguments.descriptors,
+                                         arguments.statistics,
+                                         &timer,
+                                         &part_timer};
+    return XfeatGraph::run(use, graph_arguments);
 }
 
 }

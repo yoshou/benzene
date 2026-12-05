@@ -1,8 +1,6 @@
 #pragma once
 
 #include "dsp/primitives/gated_delta_rule.h"
-#include "dsp/runtime/session.h"
-#include "dsp/runtime/status.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::kernels::gated_delta_rule {
@@ -33,13 +31,14 @@ struct Layout {
     static float * o(const Arguments & a) { return a.o; }
 };
 
+struct HeadUnits {
+    static int units(const Arguments & a) { return a.heads; }
+};
+
 using Schedule =
     schedule::Pipeline<Arguments,
                        schedule::Chain<schedule::Stage<primitives::gated_delta_rule::Recurrence<Arguments, Layout>,
-                                                       schedule::OnWorkers<0>>>>;
-
-inline runtime::Status run(runtime::Session & session, const Arguments & a) {
-    return Schedule::run(session, a, a.heads);
-}
+                                                       schedule::OnWorkers<0>>>,
+                       HeadUnits>;
 
 }

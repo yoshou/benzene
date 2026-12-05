@@ -9,6 +9,6 @@ struct CellHeatmapJob {
     int stride;
 };
 
-void softmax_cell_row(void * context, int cell_y, int thread);
+void softmax_cell_row(const CellHeatmapJob & job, int cell_y);
 
 }

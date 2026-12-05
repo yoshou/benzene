@@ -49,6 +49,7 @@ class GrowingArray {
         return data_.get();
     }
     T * get() const { return data_.get(); }
+    size_t capacity() const { return capacity_; }
     void reset() {
         data_.reset();
         capacity_ = 0;

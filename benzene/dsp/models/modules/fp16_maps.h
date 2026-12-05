@@ -3,8 +3,7 @@
 #include <cstdint>
 
 #include "dsp/kernels/convolution_fp16.h"
-#include "dsp/runtime/session.h"
-#include "dsp/runtime/status.h"
+#include "dsp/schedule/graph.h"
 #include "dsp/vector/vector.h"
 
 namespace benzene::models::fp16_maps {
@@ -38,10 +37,21 @@ struct Layer : S {
 };
 
 template <class S, convolution_fp16::Writer W>
-runtime::Status convolve(runtime::Session & session, const uint8_t * weights, const _Float16 * input, int height,
-                         int width, int output_height, int output_width, const typename W::Arguments & out) {
-    const ConvolutionArguments<W> a{input, height, width, output_height, output_width, weights, out};
-    return convolution_fp16::run<Layer<S, W>>(session, a);
-}
+struct ConvolutionRuns {
+    static constexpr int count(const ConvolutionArguments<W> &) { return convolution_fp16::kRuns<Layer<S, W>>; }
+};
+
+template <class S, convolution_fp16::Writer W>
+struct ConvolutionRun {
+    static convolution_fp16::RunArguments<ConvolutionArguments<W>> of(const ConvolutionArguments<W> & a, int run) {
+        return convolution_fp16::run_arguments<Layer<S, W>>(a, run);
+    }
+};
+
+template <class S, convolution_fp16::Writer W, class Of>
+using ConvolutionEntries = schedule::With<
+    Of, schedule::Repeat<
+            ConvolutionRuns<S, W>,
+            schedule::Bound<convolution_fp16::Schedule<ConvolutionArguments<W>, Layer<S, W>>, ConvolutionRun<S, W>>>>;
 
 }

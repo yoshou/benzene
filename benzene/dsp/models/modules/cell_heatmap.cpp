@@ -15,8 +15,8 @@ using vector::Mask;
 using vector::Vector;
 using vector::VectorPair;
 
-inline void softmax_cells(const CellHeatmapJob * job, int cell, int count, Vector<float> * probabilities) {
-    const auto * logits = vector::vectors(job->logits + static_cast<size_t>(cell) * 96);
+inline void softmax_cells(const CellHeatmapJob & job, int cell, int count, Vector<float> * probabilities) {
+    const auto * logits = vector::vectors(job.logits + static_cast<size_t>(cell) * 96);
     const Mask dustbin_lane = Mask::first_bytes(4);
     const Vector<float> minus_infinity = Vector<float>::splat_bits(0xff800000u);
     const Vector<float> log2e = Vector<float>::splat(1.4426950408889634f);
@@ -71,9 +71,9 @@ inline void softmax_cells(const CellHeatmapJob * job, int cell, int count, Vecto
     }
 }
 
-void write_heatmap_cell(const CellHeatmapJob * job, int cell_y, int cell_x, const Vector<float> * p) {
+void write_heatmap_cell(const CellHeatmapJob & job, int cell_y, int cell_x, const Vector<float> * p) {
     for (int row = 0; row < 8; row++) {
-        float * destination = job->heatmap + static_cast<size_t>(8 * cell_y + row) * job->stride + 8 * cell_x;
+        float * destination = job.heatmap + static_cast<size_t>(8 * cell_y + row) * job.stride + 8 * cell_x;
         const int offset = static_cast<int>(reinterpret_cast<uintptr_t>(destination) & 127);
         const Mask lanes = and_not(Mask::first_bytes_up_to_128(offset + 32), Mask::first_bytes(offset));
         store_masked(reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(destination) & ~uintptr_t{127}), lanes,
@@ -83,30 +83,29 @@ void write_heatmap_cell(const CellHeatmapJob * job, int cell_y, int cell_x, cons
 
 }
 
-void softmax_cell_row(void * context, int cell_y, int) {
-    const auto * job = static_cast<const CellHeatmapJob *>(context);
+void softmax_cell_row(const CellHeatmapJob & job, int cell_y) {
     int cell_x = 0;
 
-    for (; cell_x + 4 <= job->cell_columns; cell_x += 4) {
+    for (; cell_x + 4 <= job.cell_columns; cell_x += 4) {
         Vector<float> probabilities[8];
-        softmax_cells(job, cell_y * job->cell_columns + cell_x, 2, probabilities);
-        softmax_cells(job, cell_y * job->cell_columns + cell_x + 2, 2, probabilities + 4);
+        softmax_cells(job, cell_y * job.cell_columns + cell_x, 2, probabilities);
+        softmax_cells(job, cell_y * job.cell_columns + cell_x + 2, 2, probabilities + 4);
         for (int half = 0; half < 2; half++) {
             const VectorPair<float> a = interleave_chunks<32>(probabilities[2 + half], probabilities[half]);
             const VectorPair<float> b = interleave_chunks<32>(probabilities[6 + half], probabilities[4 + half]);
             const VectorPair<float> low = interleave_chunks<64>(b.low(), a.low());
             const VectorPair<float> high = interleave_chunks<64>(b.high(), a.high());
-            float * destination = job->heatmap + static_cast<size_t>(8 * cell_y + 4 * half) * job->stride + 8 * cell_x;
+            float * destination = job.heatmap + static_cast<size_t>(8 * cell_y + 4 * half) * job.stride + 8 * cell_x;
             store(destination, low.low());
-            store(destination + job->stride, low.high());
-            store(destination + 2 * job->stride, high.low());
-            store(destination + 3 * job->stride, high.high());
+            store(destination + job.stride, low.high());
+            store(destination + 2 * job.stride, high.low());
+            store(destination + 3 * job.stride, high.high());
         }
     }
 
-    for (; cell_x < job->cell_columns; cell_x++) {
+    for (; cell_x < job.cell_columns; cell_x++) {
         Vector<float> probabilities[4];
-        softmax_cells(job, cell_y * job->cell_columns + cell_x, 1, probabilities);
+        softmax_cells(job, cell_y * job.cell_columns + cell_x, 1, probabilities);
         write_heatmap_cell(job, cell_y, cell_x, probabilities);
     }
 }

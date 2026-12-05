@@ -1,25 +1,27 @@
 #include "dsp/models/loma/loma.h"
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cmath>
+#include <concepts>
 #include <cstring>
+#include <type_traits>
+#include <utility>
 
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/kernels/depthwise_int8.h"
-#include "dsp/kernels/max_pool_int8.h"
 #include "dsp/models/feature_slots.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/vision_transformer.h"
+#include "dsp/primitives/depthwise_int8.h"
+#include "dsp/primitives/max_pool_int8.h"
 #include "dsp/runtime/cache.h"
-#include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
-#include "dsp/runtime/synchronization.h"
-#include "dsp/runtime/thread_pool.h"
 #include "dsp/scalar/bilinear.h"
+#include "dsp/schedule/graph.h"
+#include "dsp/schedule/lane.h"
+#include "dsp/schedule/pipeline.h"
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/math.h"
 #include "dsp/vector/prefetch.h"
@@ -38,15 +40,14 @@ namespace depthwise_part = protocol::loma::depthwise_part;
 namespace quantizer_part = protocol::loma::quantizer_part;
 namespace tail_part = protocol::loma::dinov2_tail_part;
 namespace convolution_int8 = kernels::convolution_int8;
-namespace depthwise_int8 = kernels::depthwise_int8;
-namespace max_pool_int8 = kernels::max_pool_int8;
-using convolution_int8::allocate_with_slack;
+namespace depthwise_int8 = primitives::depthwise_int8;
+namespace max_pool_int8 = primitives::max_pool_int8;
 using convolution_int8::kSlack;
-using int8_maps::codes;
-using int8_maps::float_rows;
-using int8_maps::Layer;
 using scalar::bilinear_taps;
 using scalar::BilinearTap;
+using schedule::Reads;
+using schedule::Updates;
+using schedule::Writes;
 using vector::Mask;
 using vector::Vector;
 using vector::VectorPair;
@@ -54,63 +55,79 @@ using vision_transformer::kHidden;
 
 constexpr int kDimensions = loma::kDescriptorDimensions;
 constexpr int kMaximumKeypoints = 8192;
+constexpr int kMaximumSide = 4096;
+constexpr int kMaximumContextChannels = 1024;
+constexpr int kLanes = schedule::kLanes;
+constexpr int kBuckets = 65536;
+constexpr int kItemKeypoints = 32;
+constexpr int kCopyLogitsItemPixels = 1024;
+constexpr int kConcatenateItemPixels = 256;
+constexpr int kItemDescriptions = 32;
+constexpr int kCorners = 4;
+constexpr int kSources = 4;
+constexpr int kGatherWidth = 64;
+constexpr float kLog2e = 1.4426950408889634f;
 
-struct ContextArguments {
-    const float * rows = nullptr;
-    int height = 0;
-    int width = 0;
-    int row_stride = 0;
-    int channels = 0;
-    const float * R = nullptr;
-    const float * Zq = nullptr;
-    const uint8_t * feature = nullptr;
-    int feature_channels = 0;
-    int output_height = 0;
-    int output_width = 0;
-    uint8_t * output = nullptr;
-    int output_channels = 0;
+template <class A, class S, class U>
+using Rowwise = schedule::Pipeline<A, schedule::Chain<schedule::Stage<S, schedule::OnWorkers<0>>>, U>;
+
+struct Size {
+    int height;
+    int width;
 };
 
-struct RefinerBuffers {
-    uint8_t * middle;
-    uint8_t * hidden_a;
-    uint8_t * hidden_b;
-    uint8_t * x0;
-    uint8_t * x_and_x0;
-};
-
-struct RefinerMemory {
-    runtime::HeapArray<uint8_t> middle;
-    runtime::HeapArray<uint8_t> hidden_a;
-    runtime::HeapArray<uint8_t> hidden_b;
-    runtime::HeapArray<uint8_t> x0;
-    runtime::HeapArray<uint8_t> x_and_x0;
-
-    RefinerBuffers buffers() const { return {middle.get(), hidden_a.get(), hidden_b.get(), x0.get(), x_and_x0.get()}; }
-};
-
-struct RefinerArguments {
-    const int32_t * references = nullptr;
-    const uint8_t * input = nullptr;
-    int height = 0;
-    int width = 0;
-    int input_channels = 0;
-    int hidden = 0;
-    int hidden_blocks = 0;
-    int context_columns = 0;
-    int delta_columns = 0;
-    bool logit = false;
-    float * context_rows = nullptr;
-    float * delta_rows = nullptr;
-    RefinerBuffers buffers{};
-};
-
-const int32_t * reference(const int32_t * references, int tensor) {
-    return references + tensor * loma::kReferenceStride;
+constexpr size_t pixels(int height, int width, int divisor) {
+    return static_cast<size_t>(height / divisor) * (width / divisor);
 }
 
-runtime::Result<LayerWeights> tensor(const runtime::Session & session, const int32_t * references, int index) {
-    return layer_in_model(session, reference(references, index));
+constexpr size_t round_rows(size_t rows) {
+    return (rows + kGatherWidth - 1) / kGatherWidth * kGatherWidth;
+}
+
+struct Timing {
+    runtime::StageTimer * timer;
+    runtime::StageTimer * part_timer;
+    int32_t * statistics;
+};
+
+struct Restart {
+    static runtime::Status run(const Timing & a) {
+        *a.timer = runtime::StageTimer(a.statistics);
+        return {};
+    }
+};
+
+template <int kStatistic>
+struct Lap {
+    static runtime::Status run(const Timing & a) {
+        a.timer->lap(kStatistic);
+        return {};
+    }
+};
+
+struct PartStart {
+    static runtime::Status run(const Timing & a) {
+        *a.part_timer = runtime::StageTimer(a.statistics);
+        return {};
+    }
+};
+
+template <int kStatistic>
+struct PartLap {
+    static runtime::Status run(const Timing & a) {
+        a.part_timer->lap(kStatistic);
+        return {};
+    }
+};
+
+const uint8_t * convolution_weights(const LayerWeights & weights) {
+    return weights.part<uint8_t>(convolution_part::kWeights);
+}
+
+depthwise_int8::Filter depthwise_filter(const LayerWeights & weights) {
+    return {weights.part<int8_t>(depthwise_part::kWeights), weights.part<int32_t>(depthwise_part::kInitial),
+            weights.part<float>(depthwise_part::kMultipliers), weights.part<float>(depthwise_part::kBiases),
+            weights.part<uint8_t>(depthwise_part::kZeroPoints)};
 }
 
 struct Quantizer {
@@ -118,38 +135,199 @@ struct Quantizer {
     const float * Zq;
 };
 
-runtime::Result<Quantizer> quantizer(const runtime::Session & session, const int32_t * references, int index) {
-    const runtime::Result<LayerWeights> weights = tensor(session, references, index);
-    if (!weights) return std::unexpected(weights.error());
-    return Quantizer{weights->part<float>(quantizer_part::kReciprocalScales),
-                     weights->part<float>(quantizer_part::kOffsets)};
+Quantizer quantizer_of(const LayerWeights & weights) {
+    return {weights.part<float>(quantizer_part::kReciprocalScales), weights.part<float>(quantizer_part::kOffsets)};
 }
 
-constexpr int kMaximumSide = 4096;
-constexpr int kMaximumContextChannels = 1024;
-
-struct ContextJob {
-    const ContextArguments * a;
-    const BilinearTap * columns;
-    const BilinearTap * rows;
-    float * horizontal;
-    size_t horizontal_floats;
-    Vector<float> R[kMaximumContextChannels / 32];
-    Vector<float> Zq[kMaximumContextChannels / 32];
+struct Input {
+    using Element = uint8_t;
 };
 
-void horizontal_context_row(const ContextJob & job, int r, float * out) {
-    const ContextArguments & a = *job.a;
-    const int groups = a.channels / 32;
-    const float * row = a.rows + static_cast<size_t>(r) * a.width * a.row_stride;
+struct Output {
+    using Element = uint8_t;
+};
 
-    for (int j = 0; j < a.output_width; j++) {
+struct RowsOutput {
+    using Element = float;
+};
+
+struct ConvolutionValues {
+    int height;
+    int width;
+    const uint8_t * weights;
+    int zero_point;
+    int offset;
+    int stride;
+    int columns;
+};
+
+using CodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<Output>>;
+using UpdatedCodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Updates<Output>>;
+using RowsUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<RowsOutput>>;
+
+template <class S>
+struct MapLayout : S {
+    template <class U>
+    static const uint8_t * input(const U & a) {
+        return a.template read<Input>();
+    }
+    static int height(const ConvolutionValues & a) { return a.height; }
+    static int width(const ConvolutionValues & a) { return a.width; }
+    static Vector<uint8_t> padding(const ConvolutionValues & a, int) {
+        return Vector<uint8_t>::splat(static_cast<uint8_t>(a.zero_point));
+    }
+    static const uint8_t * stream(const ConvolutionValues & a) { return a.weights; }
+    template <class U>
+    static uint8_t * maps(const U & a, int column_block) {
+        return a.template write<Output>() + a.offset + 32 * column_block;
+    }
+    static int map_stride(const ConvolutionValues & a) { return a.stride; }
+    static float * out(const RowsUses & a) { return a.write<RowsOutput>(); }
+    static int out_stride(const ConvolutionValues & a) { return a.stride; }
+    static int out_columns(const ConvolutionValues & a) { return a.columns; }
+};
+
+template <int kChannels, int kTaps, int kColumns>
+using LayerShape =
+    convolution_int8::Shape<kChannels, kTaps, 1, kColumns, false, convolution_int8::kRowBlocks<kChannels, kTaps>>;
+
+template <int kChannels, int kTaps, int kColumns>
+using Codes = int8_maps::CodesEntry<CodesUses, MapLayout<LayerShape<kChannels, kTaps, kColumns>>>;
+
+template <int kChannels, int kColumns>
+using UpdatedCodes = int8_maps::CodesEntry<UpdatedCodesUses, MapLayout<LayerShape<kChannels, 1, kColumns>>>;
+
+template <int kChannels, int kColumns>
+using Rows = int8_maps::RowsSchedule<RowsUses, MapLayout<LayerShape<kChannels, 1, kColumns>>>;
+
+struct PoolValues {
+    int height;
+    int width;
+    int channels;
+    int stride;
+};
+
+using PoolUses = schedule::Placed<PoolValues, Reads<Input>, Writes<Output>>;
+
+struct PoolLayout {
+    static const uint8_t * input(const PoolUses & a) { return a.read<Input>(); }
+    static int width(const PoolValues & a) { return a.width; }
+    static int channels(const PoolValues & a) { return a.channels; }
+    static int input_stride(const PoolValues & a) { return a.stride; }
+    static uint8_t * out(const PoolUses & a) { return a.write<Output>(); }
+};
+
+struct PoolRows {
+    static int units(const PoolValues & a) { return a.height / 2; }
+};
+
+using PoolSchedule = Rowwise<PoolUses, max_pool_int8::Pool<PoolUses, PoolLayout>, PoolRows>;
+
+struct DepthwiseValues {
+    int height;
+    int width;
+    int offset;
+    int stride;
+    depthwise_int8::Filter filter;
+};
+
+using DepthwiseUses = schedule::Placed<DepthwiseValues, Reads<Input>, Writes<Output>>;
+
+template <int kChannels>
+struct DepthwiseLayout : depthwise_int8::Shape<kChannels> {
+    static const depthwise_int8::Filter & filter(const DepthwiseValues & a) { return a.filter; }
+    static const uint8_t * input(const DepthwiseUses & a) { return a.read<Input>() + a.offset; }
+    static int height(const DepthwiseValues & a) { return a.height; }
+    static int width(const DepthwiseValues & a) { return a.width; }
+    static int input_stride(const DepthwiseValues & a) { return a.stride; }
+    static uint8_t * out(const DepthwiseUses & a) { return a.write<Output>(); }
+};
+
+template <int kChannels>
+using DepthwiseConvolution = depthwise_int8::Convolution<DepthwiseUses, DepthwiseLayout<kChannels>>;
+
+template <int kChannels>
+struct DepthwiseBands {
+    static int units(const DepthwiseUses & a) { return DepthwiseConvolution<kChannels>::bands(a); }
+};
+
+template <int kChannels>
+using DepthwiseSchedule = Rowwise<DepthwiseUses, DepthwiseConvolution<kChannels>, DepthwiseBands<kChannels>>;
+
+struct ContextArguments {
+    const float * rows;
+    int height;
+    int width;
+    int row_stride;
+    int channels;
+    const float * R;
+    const float * Zq;
+    const uint8_t * feature;
+    int feature_channels;
+    int output_height;
+    int output_width;
+    uint8_t * output;
+    int output_channels;
+    const BilinearTap * taps;
+};
+
+struct ContextLayout {
+    static const float * rows(const ContextArguments & a) { return a.rows; }
+    static int width(const ContextArguments & a) { return a.width; }
+    static int row_stride(const ContextArguments & a) { return a.row_stride; }
+    static int channels(const ContextArguments & a) { return a.channels; }
+    static const float * R(const ContextArguments & a) { return a.R; }
+    static const float * Zq(const ContextArguments & a) { return a.Zq; }
+    static const uint8_t * feature(const ContextArguments & a) { return a.feature; }
+    static int feature_channels(const ContextArguments & a) { return a.feature_channels; }
+    static int output_height(const ContextArguments & a) { return a.output_height; }
+    static int output_width(const ContextArguments & a) { return a.output_width; }
+    static uint8_t * output(const ContextArguments & a) { return a.output; }
+    static int output_channels(const ContextArguments & a) { return a.output_channels; }
+    static const BilinearTap * taps(const ContextArguments & a) { return a.taps; }
+};
+
+template <class L, class A>
+concept ContextCodesLayout = requires(const A & a) {
+    { L::rows(a) } -> std::convertible_to<const float *>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::row_stride(a) } -> std::convertible_to<int>;
+    { L::channels(a) } -> std::convertible_to<int>;
+    { L::R(a) } -> std::convertible_to<const float *>;
+    { L::Zq(a) } -> std::convertible_to<const float *>;
+    { L::feature(a) } -> std::convertible_to<const uint8_t *>;
+    { L::feature_channels(a) } -> std::convertible_to<int>;
+    { L::output_height(a) } -> std::convertible_to<int>;
+    { L::output_width(a) } -> std::convertible_to<int>;
+    { L::output(a) } -> std::convertible_to<uint8_t *>;
+    { L::output_channels(a) } -> std::convertible_to<int>;
+    { L::taps(a) } -> std::convertible_to<const BilinearTap *>;
+};
+
+size_t horizontal_floats(int output_width, int channels) {
+    return static_cast<size_t>(output_width) * channels;
+}
+
+struct ContextJob {
+    const BilinearTap * columns;
+    const BilinearTap * rows;
+    const Vector<float> * R;
+    const Vector<float> * Zq;
+};
+
+template <class L, class A>
+    requires ContextCodesLayout<L, A>
+void horizontal_context_row(const A & a, const ContextJob & job, int r, float * out) {
+    const int groups = L::channels(a) / 32;
+    const float * row = L::rows(a) + static_cast<size_t>(r) * L::width(a) * L::row_stride(a);
+
+    for (int j = 0; j < L::output_width(a); j++) {
         const BilinearTap column = job.columns[j];
         const Vector<float> a0 = Vector<float>::splat(column.l0);
         const Vector<float> a1 = Vector<float>::splat(column.l1);
-        const float * x0 = row + static_cast<size_t>(column.i0) * a.row_stride;
-        const float * x1 = row + static_cast<size_t>(column.i1) * a.row_stride;
-        auto * h = vector::vectors(out + static_cast<size_t>(j) * a.channels);
+        const float * x0 = row + static_cast<size_t>(column.i0) * L::row_stride(a);
+        const float * x1 = row + static_cast<size_t>(column.i1) * L::row_stride(a);
+        auto * h = vector::vectors(out + static_cast<size_t>(j) * L::channels(a));
         for (int g = 0; g < groups; g++) {
             const Vector<float> v0 = vector::load_unaligned(x0 + 32 * g);
             const Vector<float> v1 = vector::load_unaligned(x1 + 32 * g);
@@ -166,36 +344,39 @@ inline Vector<int32_t> context_words(Vector<float> t0, Vector<float> t1, Vector<
     return truncate_to_int32(q);
 }
 
-void vertical_context_row(const ContextJob & job, int i, const float * h0, const float * h1) {
-    const ContextArguments & a = *job.a;
+template <class L, class A>
+    requires ContextCodesLayout<L, A>
+void vertical_context_row(const A & a, const ContextJob & job, int i, const float * h0, const float * h1) {
     const BilinearTap row = job.rows[i];
     const Vector<float> b0 = Vector<float>::splat(row.l0);
     const Vector<float> b1 = Vector<float>::splat(row.l1);
     const Vector<int32_t> zero = Vector<int32_t>::zero();
-    const int groups = a.channels / 32;
-    const int tail = a.output_channels - a.feature_channels - a.channels;
+    const int groups = L::channels(a) / 32;
+    const int tail = L::output_channels(a) - L::feature_channels(a) - L::channels(a);
     const auto * t0 = reinterpret_cast<const Vector<float> *>(h0);
     const auto * t1 = reinterpret_cast<const Vector<float> *>(h1);
-    const size_t first_pixel = static_cast<size_t>(i) * a.output_width;
+    const size_t first_pixel = static_cast<size_t>(i) * L::output_width(a);
 
-    const bool aligned = reinterpret_cast<uintptr_t>(a.output) % 128 == 0;
-    if (aligned && a.feature != nullptr && a.feature_channels == 64 && a.channels == 32 && a.output_channels == 128) {
+    const bool aligned = reinterpret_cast<uintptr_t>(L::output(a)) % 128 == 0;
+    if (aligned && L::feature(a) != nullptr && L::feature_channels(a) == 64 && L::channels(a) == 32 &&
+        L::output_channels(a) == 128) {
         const Mask first_half = Mask::first_bytes(64);
-        for (int j = 0; j < a.output_width; j++) {
+        for (int j = 0; j < L::output_width(a); j++) {
             const Vector<int32_t> words = context_words(t0[j], t1[j], b0, b1, job.R[0], job.Zq[0]);
             const Vector<uint8_t> codes =
                 pack_to_uint8_saturating(reinterpret<int16_t>(zero), pack_to_int16_saturating(zero, words));
             const size_t pixel = first_pixel + j;
-            const Vector<uint8_t> feature = vector::load_unaligned(a.feature + pixel * 64);
-            vector::store(a.output + pixel * 128, select(first_half, feature, rotate_right_bytes(codes, 64)));
+            const Vector<uint8_t> feature = vector::load_unaligned(L::feature(a) + pixel * 64);
+            vector::store(L::output(a) + pixel * 128, select(first_half, feature, rotate_right_bytes(codes, 64)));
         }
         return;
     }
 
-    if (aligned && a.feature == nullptr && a.channels % 128 == 0 && a.feature_channels % 128 == 0 && tail == 0) {
-        for (int j = 0; j < a.output_width; j++) {
+    if (aligned && L::feature(a) == nullptr && L::channels(a) % 128 == 0 && L::feature_channels(a) % 128 == 0 &&
+        tail == 0) {
+        for (int j = 0; j < L::output_width(a); j++) {
             const size_t pixel = first_pixel + j;
-            uint8_t * out = a.output + pixel * a.output_channels + a.feature_channels;
+            uint8_t * out = L::output(a) + pixel * L::output_channels(a) + L::feature_channels(a);
             const Vector<float> * u0 = t0 + static_cast<size_t>(j) * groups;
             const Vector<float> * u1 = t1 + static_cast<size_t>(j) * groups;
             for (int v = 0; v < groups / 4; v++) {
@@ -212,10 +393,12 @@ void vertical_context_row(const ContextJob & job, int i, const float * h0, const
         return;
     }
 
-    for (int j = 0; j < a.output_width; j++) {
+    for (int j = 0; j < L::output_width(a); j++) {
         const size_t pixel = first_pixel + j;
-        uint8_t * out = a.output + pixel * a.output_channels;
-        if (a.feature != nullptr) memcpy(out, a.feature + pixel * a.feature_channels, a.feature_channels);
+        uint8_t * out = L::output(a) + pixel * L::output_channels(a);
+        if (L::feature(a) != nullptr) {
+            memcpy(out, L::feature(a) + pixel * L::feature_channels(a), L::feature_channels(a));
+        }
         alignas(128) uint8_t codes[kMaximumContextChannels];
         for (int g = 0; g < groups; g++) {
             const Vector<int32_t> words =
@@ -225,30 +408,29 @@ void vertical_context_row(const ContextJob & job, int i, const float * h0, const
                 pack_to_uint8_saturating(reinterpret<int16_t>(zero), pack_to_int16_saturating(zero, words));
             store_unaligned(codes + 32 * g, bytes);
         }
-        memcpy(out + a.feature_channels, codes, a.channels);
-        if (tail > 0) memset(out + a.feature_channels + a.channels, 0, tail);
+        memcpy(out + L::feature_channels(a), codes, L::channels(a));
+        if (tail > 0) memset(out + L::feature_channels(a) + L::channels(a), 0, tail);
     }
 }
 
-void context_band(void * job_pointer, int thread) {
-    const auto & job = *static_cast<const ContextJob *>(job_pointer);
-    const ContextArguments & a = job.a[0];
-    const int first = a.output_height * thread / runtime::kHvxThreads;
-    const int end = a.output_height * (thread + 1) / runtime::kHvxThreads;
-    float * slots[2] = {job.horizontal + static_cast<size_t>(thread) * 2 * job.horizontal_floats,
-                        job.horizontal + (static_cast<size_t>(thread) * 2 + 1) * job.horizontal_floats};
+template <class L, class A>
+    requires ContextCodesLayout<L, A>
+void context_band(const A & a, const ContextJob & job, int band, float * horizontal) {
+    const int first = L::output_height(a) * band / kLanes;
+    const int end = L::output_height(a) * (band + 1) / kLanes;
+    float * slots[2] = {horizontal, horizontal + horizontal_floats(L::output_width(a), L::channels(a))};
     int held[2] = {-1, -1};
-    const size_t input_row_bytes = static_cast<size_t>(a.width) * a.row_stride * 4;
-    const size_t feature_row_bytes = static_cast<size_t>(a.output_width) * a.feature_channels;
+    const size_t input_row_bytes = static_cast<size_t>(L::width(a)) * L::row_stride(a) * 4;
+    const size_t feature_row_bytes = static_cast<size_t>(L::output_width(a)) * L::feature_channels(a);
 
     for (int i = first; i < end; i++) {
         const BilinearTap row = job.rows[i];
         if (i + 1 < end) {
             const BilinearTap next = job.rows[i + 1];
-            vector::prefetch_to_l2(a.rows + static_cast<size_t>(next.i1) * a.width * a.row_stride, 4096, 4096,
-                                   static_cast<uint32_t>((input_row_bytes + 4095) / 4096));
-            if (a.feature != nullptr) {
-                vector::prefetch_to_l2(a.feature + static_cast<size_t>(i + 1) * feature_row_bytes, 4096, 4096,
+            vector::prefetch_to_l2(L::rows(a) + static_cast<size_t>(next.i1) * L::width(a) * L::row_stride(a), 4096,
+                                   4096, static_cast<uint32_t>((input_row_bytes + 4095) / 4096));
+            if (L::feature(a) != nullptr) {
+                vector::prefetch_to_l2(L::feature(a) + static_cast<size_t>(i + 1) * feature_row_bytes, 4096, 4096,
                                        static_cast<uint32_t>((feature_row_bytes + 4095) / 4096));
             }
         }
@@ -263,38 +445,78 @@ void context_band(void * job_pointer, int thread) {
             }
 
             const int victim = held[0] != needed[1 - n] ? 0 : 1;
-            horizontal_context_row(job, needed[n], slots[victim]);
+            horizontal_context_row<L>(a, job, needed[n], slots[victim]);
             held[victim] = needed[n];
             h[n] = slots[victim];
         }
 
-        vertical_context_row(job, i, h[0], h[1]);
+        vertical_context_row<L>(a, job, i, h[0], h[1]);
     }
 }
+
+struct ContextSlots : schedule::Staging<float> {
+    static size_t count(const ContextArguments & a) {
+        return 2 * horizontal_floats(a.output_width, a.channels) + 2 * static_cast<size_t>(a.channels);
+    }
+};
+
+template <class A, ContextCodesLayout<A> L>
+struct ContextBands {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit, schedule::Local<ContextSlots> slots) {
+        float * horizontal = slots.data;
+        auto * quantizer =
+            reinterpret_cast<Vector<float> *>(horizontal + 2 * horizontal_floats(L::output_width(a), L::channels(a)));
+        const int groups = L::channels(a) / 32;
+        for (int g = 0; g < groups; g++) {
+            quantizer[g] = vector::load_unaligned(L::R(a) + 32 * g);
+            quantizer[groups + g] = vector::load_unaligned(L::Zq(a) + 32 * g);
+        }
+        const ContextJob job{L::taps(a), L::taps(a) + L::output_width(a), quantizer, quantizer + groups};
+        context_band<L>(a, job, unit.index, horizontal);
+    }
+};
+
+struct ContextLanes {
+    static int units(const ContextArguments &) { return kLanes; }
+};
+
+using ContextSchedule = Rowwise<ContextArguments, ContextBands<ContextArguments, ContextLayout>, ContextLanes>;
 
 constexpr float kEvenCoefficients[4] = {-0.03515625f, 0.26171875f, 0.87890625f, -0.10546875f};
 constexpr float kOddCoefficients[4] = {-0.10546875f, 0.87890625f, 0.26171875f, -0.03515625f};
 
-struct LogitJob {
+struct HorizontalJob {
     const float * previous;
     int width;
     int height;
-    const float * deltas;
-    int delta_stride;
-    float * logits;
     float * horizontal;
 };
 
-void horizontal_row(void * context, int r, int) {
-    const auto * job = static_cast<const LogitJob *>(context);
-    const int input_width = job->width / 2;
-    const float * row = job->previous + static_cast<size_t>(r) * input_width;
+struct HorizontalLayout {
+    static const float * previous(const HorizontalJob & a) { return a.previous; }
+    static int width(const HorizontalJob & a) { return a.width; }
+    static float * horizontal(const HorizontalJob & a) { return a.horizontal; }
+};
+
+template <class L, class A>
+concept HorizontalLogitsLayout = requires(const A & a) {
+    { L::previous(a) } -> std::convertible_to<const float *>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::horizontal(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+    requires HorizontalLogitsLayout<L, A>
+void horizontal_row(const A & a, int r) {
+    const int input_width = L::width(a) / 2;
+    const float * row = L::previous(a) + static_cast<size_t>(r) * input_width;
 
     alignas(128) float padded[kMaximumSide / 2 + 128];
     float * x = padded + 32;
     for (int k = -2; k < input_width + 34; k++) x[k] = row[k < 0 ? 0 : k < input_width ? k : input_width - 1];
 
-    float * out = job->horizontal + static_cast<size_t>(r) * job->width;
+    float * out = L::horizontal(a) + static_cast<size_t>(r) * L::width(a);
     Vector<float> even_coefficients[4];
     Vector<float> odd_coefficients[4];
     for (int k = 0; k < 4; k++) {
@@ -325,9 +547,50 @@ void horizontal_row(void * context, int r, int) {
     }
 }
 
-void vertical_row(void * context, int i, int) {
-    const auto * job = static_cast<const LogitJob *>(context);
-    const int input_height = job->height / 2;
+template <class A, HorizontalLogitsLayout<A> L>
+struct HorizontalRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { horizontal_row<L>(a, unit.index); }
+};
+
+struct HorizontalUnits {
+    static int units(const HorizontalJob & a) { return a.height / 2; }
+};
+
+using HorizontalSchedule = Rowwise<HorizontalJob, HorizontalRows<HorizontalJob, HorizontalLayout>, HorizontalUnits>;
+
+struct VerticalJob {
+    const float * horizontal;
+    int width;
+    int height;
+    const float * deltas;
+    int delta_stride;
+    float * logits;
+};
+
+struct VerticalLayout {
+    static const float * horizontal(const VerticalJob & a) { return a.horizontal; }
+    static int width(const VerticalJob & a) { return a.width; }
+    static int height(const VerticalJob & a) { return a.height; }
+    static const float * deltas(const VerticalJob & a) { return a.deltas; }
+    static int delta_stride(const VerticalJob & a) { return a.delta_stride; }
+    static float * logits(const VerticalJob & a) { return a.logits; }
+};
+
+template <class L, class A>
+concept UpsampledLogitsLayout = requires(const A & a) {
+    { L::horizontal(a) } -> std::convertible_to<const float *>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::deltas(a) } -> std::convertible_to<const float *>;
+    { L::delta_stride(a) } -> std::convertible_to<int>;
+    { L::logits(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+    requires UpsampledLogitsLayout<L, A>
+void vertical_row(const A & a, int i) {
+    const int input_height = L::height(a) / 2;
     const int m = i / 2;
     const bool even = i % 2 == 0;
     const float * coefficients = even ? kEvenCoefficients : kOddCoefficients;
@@ -336,20 +599,20 @@ void vertical_row(void * context, int i, int) {
     for (int k = 0; k < 4; k++) {
         int r = m + (even ? k - 2 : k - 1);
         r = r < 0 ? 0 : r >= input_height ? input_height - 1 : r;
-        rows[k] = job->horizontal + static_cast<size_t>(r) * job->width;
+        rows[k] = L::horizontal(a) + static_cast<size_t>(r) * L::width(a);
     }
     Vector<float> c[4];
     for (int k = 0; k < 4; k++) c[k] = Vector<float>::splat(coefficients[k]);
-    float * out = job->logits + static_cast<size_t>(i) * job->width;
-    const float * delta_row = job->deltas + static_cast<size_t>(i) * job->width * job->delta_stride;
+    float * out = L::logits(a) + static_cast<size_t>(i) * L::width(a);
+    const float * delta_row = L::deltas(a) + static_cast<size_t>(i) * L::width(a) * L::delta_stride(a);
 
-    for (int j = 0; j < job->width; j += 32) {
+    for (int j = 0; j < L::width(a); j += 32) {
         const auto at = [&](int k) { return vector::load_unaligned(rows[k] + j); };
         Vector<float> v = c[0] * at(0);
         for (int k = 1; k < 4; k++) v = v + c[k] * at(k);
-        const int count = job->width - j < 32 ? job->width - j : 32;
+        const int count = L::width(a) - j < 32 ? L::width(a) - j : 32;
 
-        if (job->delta_stride == 8) {
+        if (L::delta_stride(a) == 8) {
             const float * d = delta_row + static_cast<size_t>(j) * 8;
             Vector<float> quarters[4];
             for (int k = 0; k < 4; k++) {
@@ -361,7 +624,7 @@ void vertical_row(void * context, int i, int) {
             v = v + deinterleave(halves[1], halves[0]).low();
         } else {
             alignas(128) float deltas[32] = {};
-            for (int k = 0; k < count; k++) deltas[k] = delta_row[static_cast<size_t>(j + k) * job->delta_stride];
+            for (int k = 0; k < count; k++) deltas[k] = delta_row[static_cast<size_t>(j + k) * L::delta_stride(a)];
             v = v + vector::load(deltas);
         }
 
@@ -375,32 +638,111 @@ void vertical_row(void * context, int i, int) {
     }
 }
 
+template <class A, UpsampledLogitsLayout<A> L>
+struct VerticalRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { vertical_row<L>(a, unit.index); }
+};
+
+struct VerticalUnits {
+    static int units(const VerticalJob & a) { return a.height; }
+};
+
+using VerticalSchedule = Rowwise<VerticalJob, VerticalRows<VerticalJob, VerticalLayout>, VerticalUnits>;
+
+struct CopyLogitsJob {
+    const float * deltas;
+    int pixels;
+    int delta_stride;
+    float * logits;
+};
+
+struct CopyLogitsLayout {
+    static const float * deltas(const CopyLogitsJob & a) { return a.deltas; }
+    static int pixels(const CopyLogitsJob & a) { return a.pixels; }
+    static int delta_stride(const CopyLogitsJob & a) { return a.delta_stride; }
+    static float * logits(const CopyLogitsJob & a) { return a.logits; }
+};
+
+template <class L, class A>
+concept CopiedLogitsLayout = requires(const A & a) {
+    { L::deltas(a) } -> std::convertible_to<const float *>;
+    { L::pixels(a) } -> std::convertible_to<int>;
+    { L::delta_stride(a) } -> std::convertible_to<int>;
+    { L::logits(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+    requires CopiedLogitsLayout<L, A>
+void copy_logit_block(const A & a, int item) {
+    const int end =
+        (item + 1) * kCopyLogitsItemPixels < L::pixels(a) ? (item + 1) * kCopyLogitsItemPixels : L::pixels(a);
+    for (int p = item * kCopyLogitsItemPixels; p < end; p++) {
+        L::logits(a)[p] = L::deltas(a)[static_cast<size_t>(p) * L::delta_stride(a)];
+    }
+}
+
+template <class A, CopiedLogitsLayout<A> L>
+struct CopyLogitBlocks {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { copy_logit_block<L>(a, unit.index); }
+};
+
+struct CopyLogitsUnits {
+    static int units(const CopyLogitsJob & a) { return (a.pixels + kCopyLogitsItemPixels - 1) / kCopyLogitsItemPixels; }
+};
+
+using CopyLogitsSchedule = Rowwise<CopyLogitsJob, CopyLogitBlocks<CopyLogitsJob, CopyLogitsLayout>, CopyLogitsUnits>;
+
 struct DescriptionJob {
     const float * previous;
     int previous_width;
     const float * deltas;
     int width;
+    int height;
     float * descriptions;
     const BilinearTap * columns;
     const BilinearTap * rows;
 };
 
-void description_row(void * context, int i, int) {
-    const auto * job = static_cast<const DescriptionJob *>(context);
-    const BilinearTap row = job->rows[i];
+struct DescriptionLayout {
+    static const float * previous(const DescriptionJob & a) { return a.previous; }
+    static int previous_width(const DescriptionJob & a) { return a.previous_width; }
+    static const float * deltas(const DescriptionJob & a) { return a.deltas; }
+    static int width(const DescriptionJob & a) { return a.width; }
+    static float * descriptions(const DescriptionJob & a) { return a.descriptions; }
+    static const BilinearTap * columns(const DescriptionJob & a) { return a.columns; }
+    static const BilinearTap * rows(const DescriptionJob & a) { return a.rows; }
+};
+
+template <class L, class A>
+concept UpsampledDescriptionsLayout = requires(const A & a) {
+    { L::previous(a) } -> std::convertible_to<const float *>;
+    { L::previous_width(a) } -> std::convertible_to<int>;
+    { L::deltas(a) } -> std::convertible_to<const float *>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::descriptions(a) } -> std::convertible_to<float *>;
+    { L::columns(a) } -> std::convertible_to<const BilinearTap *>;
+    { L::rows(a) } -> std::convertible_to<const BilinearTap *>;
+};
+
+template <class L, class A>
+    requires UpsampledDescriptionsLayout<L, A>
+void description_row(const A & a, int i) {
+    const BilinearTap row = L::rows(a)[i];
     const Vector<float> b0 = Vector<float>::splat(row.l0);
     const Vector<float> b1 = Vector<float>::splat(row.l1);
 
-    for (int j = 0; j < job->width; j++) {
-        const BilinearTap column = job->columns[j];
+    for (int j = 0; j < L::width(a); j++) {
+        const BilinearTap column = L::columns(a)[j];
         const Vector<float> a0 = Vector<float>::splat(column.l0);
         const Vector<float> a1 = Vector<float>::splat(column.l1);
         const auto at = [&](int r, int c, int g) {
-            return vector::load(job->previous + (static_cast<size_t>(r) * job->previous_width + c) * 256 + 32 * g);
+            return vector::load(L::previous(a) + (static_cast<size_t>(r) * L::previous_width(a) + c) * 256 + 32 * g);
         };
-        const size_t pixel = static_cast<size_t>(i) * job->width + j;
-        const auto * d = vector::vectors(job->deltas + pixel * 256);
-        auto * out = vector::vectors(job->descriptions + pixel * 256);
+        const size_t pixel = static_cast<size_t>(i) * L::width(a) + j;
+        const auto * d = vector::vectors(L::deltas(a) + pixel * 256);
+        auto * out = vector::vectors(L::descriptions(a) + pixel * 256);
 
         for (int g = 0; g < 8; g++) {
             const Vector<float> t0 = a0 * at(row.i0, column.i0, g) + a1 * at(row.i0, column.i1, g);
@@ -411,87 +753,18 @@ void description_row(void * context, int i, int) {
     }
 }
 
-constexpr int kCopyLogitsItemPixels = 1024;
-
-struct CopyLogitsJob {
-    const float * deltas;
-    int pixels;
-    int delta_stride;
-    float * logits;
+template <class A, UpsampledDescriptionsLayout<A> L>
+struct DescriptionRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { description_row<L>(a, unit.index); }
 };
 
-void copy_logit_block(void * context, int item, int) {
-    const auto * job = static_cast<const CopyLogitsJob *>(context);
-    const int end = (item + 1) * kCopyLogitsItemPixels < job->pixels ? (item + 1) * kCopyLogitsItemPixels : job->pixels;
-    for (int p = item * kCopyLogitsItemPixels; p < end; p++) {
-        job->logits[p] = job->deltas[static_cast<size_t>(p) * job->delta_stride];
-    }
-}
+struct DescriptionUnits {
+    static int units(const DescriptionJob & a) { return a.height; }
+};
 
-runtime::Status upsample_context(runtime::Session & session, const ContextArguments & arguments) {
-    if (arguments.channels % 32 != 0 || arguments.channels > kMaximumContextChannels ||
-        arguments.output_width > kMaximumSide || arguments.output_height > kMaximumSide ||
-        arguments.feature_channels + arguments.channels > arguments.output_channels) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
-    const size_t horizontal_floats = static_cast<size_t>(arguments.output_width) * arguments.channels;
-    if (static_cast<size_t>(runtime::kHvxThreads) * 2 * horizontal_floats * 4 > session.vtcm_bytes()) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-
-    const runtime::HeapArray<BilinearTap> taps =
-        runtime::allocate_array<BilinearTap>(arguments.output_width + arguments.output_height);
-    const runtime::HeapObject<ContextJob> job = runtime::allocate_object<ContextJob>(128);
-    if (!taps || !job) return std::unexpected(runtime::Error::kNoMemory);
-    bilinear_taps(arguments.width, arguments.output_width, taps.get());
-    bilinear_taps(arguments.height, arguments.output_height, taps.get() + arguments.output_width);
-
-    job->a = &arguments;
-    job->columns = taps.get();
-    job->rows = taps.get() + arguments.output_width;
-    job->horizontal = reinterpret_cast<float *>(session.vtcm());
-    job->horizontal_floats = horizontal_floats;
-    for (int g = 0; g < arguments.channels / 32; g++) {
-        job->R[g] = vector::load_unaligned(arguments.R + 32 * g);
-        job->Zq[g] = vector::load_unaligned(arguments.Zq + 32 * g);
-    }
-    return runtime::run_parallel(session, runtime::kHvxThreads, context_band, job.get());
-}
-
-runtime::Status accumulate_logits(runtime::Session & session, const float * previous, int height, int width,
-                                  const float * deltas, int delta_stride, float * logits) {
-    if (height % 2 != 0 || width % 2 != 0 || width > kMaximumSide || height > kMaximumSide) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
-    const runtime::HeapArray<float> horizontal =
-        runtime::allocate_array<float>(static_cast<size_t>(height / 2) * width + 32);
-    if (!horizontal) return std::unexpected(runtime::Error::kNoMemory);
-    LogitJob job{previous, width, height, deltas, delta_stride, logits, horizontal.get()};
-    const runtime::Status status =
-        runtime::parallel_for(session, runtime::kHvxThreads, height / 2, horizontal_row, &job);
-    if (!status) return status;
-    return runtime::parallel_for(session, runtime::kHvxThreads, height, vertical_row, &job);
-}
-
-runtime::Status upsample_descriptions(runtime::Session & session, const float * previous, int previous_height,
-                                      int previous_width, const float * deltas, int height, int width,
-                                      float * descriptions) {
-    const runtime::HeapArray<BilinearTap> taps = runtime::allocate_array<BilinearTap>(width + height);
-    if (!taps) return std::unexpected(runtime::Error::kNoMemory);
-    bilinear_taps(previous_width, width, taps.get());
-    bilinear_taps(previous_height, height, taps.get() + width);
-    DescriptionJob job{previous, previous_width, deltas, width, descriptions, taps.get(), taps.get() + width};
-    return runtime::parallel_for(session, runtime::kHvxThreads, height, description_row, &job);
-}
-
-runtime::Status copy_logits(runtime::Session & session, const float * deltas, int pixels, int delta_stride,
-                            float * logits) {
-    CopyLogitsJob job{deltas, pixels, delta_stride, logits};
-    const int items = (pixels + kCopyLogitsItemPixels - 1) / kCopyLogitsItemPixels;
-    return runtime::parallel_for(session, runtime::kHvxThreads, items, copy_logit_block, &job);
-}
-
-constexpr int kConcatenateItemPixels = 256;
+using DescriptionSchedule =
+    Rowwise<DescriptionJob, DescriptionRows<DescriptionJob, DescriptionLayout>, DescriptionUnits>;
 
 struct ConcatenationJob {
     const uint8_t * first;
@@ -503,406 +776,166 @@ struct ConcatenationJob {
     int output_channels;
 };
 
-void concatenate_pixels(void * context, int item, int) {
-    const auto * job = static_cast<const ConcatenationJob *>(context);
+struct ConcatenationLayout {
+    static const uint8_t * first(const ConcatenationJob & a) { return a.first; }
+    static int first_channels(const ConcatenationJob & a) { return a.first_channels; }
+    static const uint8_t * second(const ConcatenationJob & a) { return a.second; }
+    static int second_channels(const ConcatenationJob & a) { return a.second_channels; }
+    static int pixels(const ConcatenationJob & a) { return a.pixels; }
+    static uint8_t * output(const ConcatenationJob & a) { return a.output; }
+    static int output_channels(const ConcatenationJob & a) { return a.output_channels; }
+};
+
+template <class L, class A>
+concept ConcatenatedPixelsLayout = requires(const A & a) {
+    { L::first(a) } -> std::convertible_to<const uint8_t *>;
+    { L::first_channels(a) } -> std::convertible_to<int>;
+    { L::second(a) } -> std::convertible_to<const uint8_t *>;
+    { L::second_channels(a) } -> std::convertible_to<int>;
+    { L::pixels(a) } -> std::convertible_to<int>;
+    { L::output(a) } -> std::convertible_to<uint8_t *>;
+    { L::output_channels(a) } -> std::convertible_to<int>;
+};
+
+template <class L, class A>
+    requires ConcatenatedPixelsLayout<L, A>
+void concatenate_pixels(const A & a, int item) {
     const int end =
-        (item + 1) * kConcatenateItemPixels < job->pixels ? (item + 1) * kConcatenateItemPixels : job->pixels;
-    const int tail = job->output_channels - job->first_channels - job->second_channels;
+        (item + 1) * kConcatenateItemPixels < L::pixels(a) ? (item + 1) * kConcatenateItemPixels : L::pixels(a);
+    const int tail = L::output_channels(a) - L::first_channels(a) - L::second_channels(a);
 
     int p = item * kConcatenateItemPixels;
-    if (job->first_channels == 64 && job->second_channels == 64 && job->output_channels == 128) {
+    if (L::first_channels(a) == 64 && L::second_channels(a) == 64 && L::output_channels(a) == 128) {
         const Mask first_half = Mask::first_bytes(64);
         for (; p < end; p++) {
-            const Vector<uint8_t> first = vector::load_unaligned(job->first + static_cast<size_t>(p) * 64);
-            const Vector<uint8_t> second = vector::load_unaligned(job->second + static_cast<size_t>(p) * 64);
-            store_unaligned(job->output + static_cast<size_t>(p) * 128,
+            const Vector<uint8_t> first = vector::load_unaligned(L::first(a) + static_cast<size_t>(p) * 64);
+            const Vector<uint8_t> second = vector::load_unaligned(L::second(a) + static_cast<size_t>(p) * 64);
+            store_unaligned(L::output(a) + static_cast<size_t>(p) * 128,
                             select(first_half, first, rotate_right_bytes(second, 64)));
         }
-    } else if (job->first_channels == 32 && job->second_channels == 32 && job->output_channels == 64) {
+    } else if (L::first_channels(a) == 32 && L::second_channels(a) == 32 && L::output_channels(a) == 64) {
         for (; p + 1 < end; p += 2) {
-            const Vector<uint8_t> first = vector::load_unaligned(job->first + static_cast<size_t>(p) * 32);
-            const Vector<uint8_t> second = vector::load_unaligned(job->second + static_cast<size_t>(p) * 32);
-            store_unaligned(job->output + static_cast<size_t>(p) * 64, interleave_chunks<32>(second, first).low());
+            const Vector<uint8_t> first = vector::load_unaligned(L::first(a) + static_cast<size_t>(p) * 32);
+            const Vector<uint8_t> second = vector::load_unaligned(L::second(a) + static_cast<size_t>(p) * 32);
+            store_unaligned(L::output(a) + static_cast<size_t>(p) * 64, interleave_chunks<32>(second, first).low());
         }
     }
 
     for (; p < end; p++) {
-        uint8_t * o = job->output + static_cast<size_t>(p) * job->output_channels;
-        memcpy(o, job->first + static_cast<size_t>(p) * job->first_channels, job->first_channels);
-        memcpy(o + job->first_channels, job->second + static_cast<size_t>(p) * job->second_channels,
-               job->second_channels);
-        if (tail > 0) memset(o + job->first_channels + job->second_channels, 0, tail);
+        uint8_t * o = L::output(a) + static_cast<size_t>(p) * L::output_channels(a);
+        memcpy(o, L::first(a) + static_cast<size_t>(p) * L::first_channels(a), L::first_channels(a));
+        memcpy(o + L::first_channels(a), L::second(a) + static_cast<size_t>(p) * L::second_channels(a),
+               L::second_channels(a));
+        if (tail > 0) memset(o + L::first_channels(a) + L::second_channels(a), 0, tail);
     }
 }
 
-runtime::Status concatenate(runtime::Session & session, const uint8_t * first, int first_channels,
-                            const uint8_t * second, int second_channels, int pixels, uint8_t * output,
-                            int output_channels) {
-    if (first_channels + second_channels > output_channels) return std::unexpected(runtime::Error::kBadParameter);
-    ConcatenationJob job{first, first_channels, second, second_channels, pixels, output, output_channels};
-    const int items = (pixels + kConcatenateItemPixels - 1) / kConcatenateItemPixels;
-    return runtime::parallel_for(session, runtime::kHvxThreads, items, concatenate_pixels, &job);
-}
-
-template <int kChannels, int kColumns>
-runtime::Status pointwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input, int height,
-                          int width, uint8_t * output, int output_channels) {
-    return codes<Layer<kChannels, 1, kColumns>>(session, weights.part<uint8_t>(convolution_part::kWeights), input,
-                                                height, width, 0, output, output_channels);
-}
-
-template <int kChannels, int kColumns>
-runtime::Status pointwise_rows(runtime::Session & session, const LayerWeights & weights, const uint8_t * input,
-                               int height, int width, float * rows, int row_columns) {
-    return float_rows<Layer<kChannels, 1, kColumns>>(session, weights.part<uint8_t>(convolution_part::kWeights), input,
-                                                     height, width, rows, row_columns, row_columns);
-}
-
-template <int kChannels>
-runtime::Status depthwise(runtime::Session & session, const LayerWeights & weights, const uint8_t * input,
-                          int input_stride, int height, int width, uint8_t * output) {
-    const depthwise_int8::Filter filter{
-        weights.part<int8_t>(depthwise_part::kWeights), weights.part<int32_t>(depthwise_part::kInitial),
-        weights.part<float>(depthwise_part::kMultipliers), weights.part<float>(depthwise_part::kBiases),
-        weights.part<uint8_t>(depthwise_part::kZeroPoints)};
-    return int8_maps::depthwise<kChannels>(session, filter, input, height, width, input_stride, output);
-}
-
-template <int kInput, int kHidden, int kContext, int kDeltas, bool kLogit>
-runtime::Status run_refiner(runtime::Session & session, const RefinerArguments & arguments, int32_t * statistics,
-                            int32_t * depthwise_statistic) {
-    constexpr bool kWide = kHidden >= 128;
-    constexpr int kBoth = 2 * kHidden;
-    runtime::Result<LayerWeights> weights;
-    runtime::StageTimer timer(statistics);
-    const RefinerBuffers & b = arguments.buffers;
-    const int height = arguments.height;
-    const int width = arguments.width;
-
-    weights = tensor(session, arguments.references, refiner_part::kBlock1Conv1);
-    if (!weights) return std::unexpected(weights.error());
-    runtime::Status status =
-        pointwise<kInput, kHidden>(session, *weights, arguments.input, height, width, b.middle, kHidden);
-    if (!status) return status;
-    weights = tensor(session, arguments.references, refiner_part::kBlock1Conv2);
-    if (!weights) return std::unexpected(weights.error());
-    uint8_t * x0 = kWide ? b.x_and_x0 + kHidden : b.x0;
-    status = pointwise<kHidden, kHidden>(session, *weights, b.middle, height, width, x0, kWide ? kBoth : kHidden);
-    if (!status) return status;
-    timer.lap(0);
-
-    const uint8_t * block_input = x0;
-    int block_input_stride = kWide ? kBoth : kHidden;
-    for (int block = 0; block < arguments.hidden_blocks; block++) {
-        weights = tensor(session, arguments.references, refiner_part::depthwise(block));
-        if (!weights) return std::unexpected(weights.error());
-        runtime::StageTimer depthwise_timer(depthwise_statistic);
-        status = depthwise<kHidden>(session, *weights, block_input, block_input_stride, height, width, b.middle);
-        if (!status) return status;
-        depthwise_timer.lap(0);
-
-        const bool last = block + 1 == arguments.hidden_blocks;
-        uint8_t * output = last && kWide ? b.x_and_x0 : block % 2 == 0 ? b.hidden_a : b.hidden_b;
-        weights = tensor(session, arguments.references, refiner_part::pointwise(block));
-        if (!weights) return std::unexpected(weights.error());
-        status = pointwise<kHidden, kHidden>(session, *weights, b.middle, height, width, output,
-                                             last && kWide ? kBoth : kHidden);
-        if (!status) return status;
-        block_input = output;
-        block_input_stride = kHidden;
-    }
-
-    const int pixels = height * width;
-    if (!kWide) {
-        status = concatenate(session, block_input, kHidden, x0, kHidden, pixels, b.x_and_x0, kBoth);
-        if (!status) return status;
-    }
-    timer.lap(1);
-
-    if constexpr (kContext > 0) {
-        weights = tensor(session, arguments.references, refiner_part::context(arguments.hidden_blocks));
-        if (!weights) return std::unexpected(weights.error());
-        status = pointwise_rows<kBoth, kContext>(session, *weights, b.x_and_x0, height, width, arguments.context_rows,
-                                                 kContext);
-        if (!status) return status;
-    }
-    if constexpr (kDeltas > 0) {
-        weights = tensor(session, arguments.references, refiner_part::deltas(arguments.hidden_blocks, kContext > 0));
-        if (!weights) return std::unexpected(weights.error());
-        const int columns = kLogit ? 8 : kDeltas;
-        status =
-            float_rows<Layer<kBoth, 1, kDeltas>>(session, weights->part<uint8_t>(convolution_part::kWeights),
-                                                 b.x_and_x0, height, width, arguments.delta_rows, columns, columns);
-        if (!status) return status;
-    }
-    timer.lap(2);
-    return {};
-}
-
-runtime::Status run_refiner(runtime::Session & session, const RefinerArguments & r, int32_t * statistics,
-                            int32_t * depthwise_statistic) {
-    const auto shape = [&](int input, int hidden, int context, int deltas, bool logit) {
-        return r.input_channels == input && r.hidden == hidden && r.context_columns == context &&
-               r.delta_columns == deltas && r.logit == logit;
-    };
-    if (shape(512, 512, 256, 32, true))
-        return run_refiner<512, 512, 256, 32, true>(session, r, statistics, depthwise_statistic);
-    if (shape(512, 256, 128, 32, true))
-        return run_refiner<512, 256, 128, 32, true>(session, r, statistics, depthwise_statistic);
-    if (shape(256, 64, 32, 32, true))
-        return run_refiner<256, 64, 32, 32, true>(session, r, statistics, depthwise_statistic);
-    if (shape(128, 32, 0, 32, true))
-        return run_refiner<128, 32, 0, 32, true>(session, r, statistics, depthwise_statistic);
-    if (shape(1024, 768, 512, 256, false)) {
-        return run_refiner<1024, 768, 512, 256, false>(session, r, statistics, depthwise_statistic);
-    }
-    if (shape(1024, 512, 256, 256, false)) {
-        return run_refiner<1024, 512, 256, 256, false>(session, r, statistics, depthwise_statistic);
-    }
-    if (shape(512, 256, 128, 256, false)) {
-        return run_refiner<512, 256, 128, 256, false>(session, r, statistics, depthwise_statistic);
-    }
-    if (shape(256, 64, 32, 0, false))
-        return run_refiner<256, 64, 32, 0, false>(session, r, statistics, depthwise_statistic);
-    if (shape(128, 32, 0, 0, false))
-        return run_refiner<128, 32, 0, 0, false>(session, r, statistics, depthwise_statistic);
-    return std::unexpected(runtime::Error::kBadParameter);
-}
-
-struct DetectorWorkspace {
-    size_t pixels;
-    runtime::HeapArray<uint8_t> e0;
-    runtime::HeapArray<uint8_t> region;
-    RefinerMemory refiner;
-    runtime::HeapArray<float> context_rows;
-    runtime::HeapArray<float> logit_rows;
-    runtime::HeapArray<float> logits[3];
+template <class A, ConcatenatedPixelsLayout<A> L>
+struct ConcatenationItems {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { concatenate_pixels<L>(a, unit.index); }
 };
 
-runtime::Status allocate_detector_workspace(DetectorWorkspace & workspace, size_t pixels) {
-    if (workspace.pixels >= pixels) return {};
-
-    workspace = DetectorWorkspace{};
-    bool ok = allocate_with_slack(workspace.e0, pixels * 64);
-    ok = ok && allocate_with_slack(workspace.region, pixels * 128 + 5 * kSlack);
-    ok = ok && allocate_with_slack(workspace.refiner.middle, pixels * 32);
-    ok = ok && allocate_with_slack(workspace.refiner.hidden_a, pixels * 32);
-    ok = ok && allocate_with_slack(workspace.refiner.hidden_b, pixels * 32);
-    ok = ok && allocate_with_slack(workspace.refiner.x0, pixels * 32);
-    ok = ok && allocate_with_slack(workspace.refiner.x_and_x0, pixels * 64);
-    ok = ok && allocate_with_slack(workspace.context_rows, pixels * 32);
-    ok = ok && allocate_with_slack(workspace.logit_rows, pixels * 32);
-    for (int s = 0; s < 3; s++)
-        ok = ok && allocate_with_slack(workspace.logits[s], pixels * 4 / (s == 0 ? 64 : s == 1 ? 16 : 4));
-    if (!ok) {
-        workspace = DetectorWorkspace{};
-        return std::unexpected(runtime::Error::kNoMemory);
+struct ConcatenationUnits {
+    static int units(const ConcatenationJob & a) {
+        return (a.pixels + kConcatenateItemPixels - 1) / kConcatenateItemPixels;
     }
-    workspace.pixels = pixels;
-    return {};
-}
-
-template <int kChannels, int kColumns>
-runtime::Status encoder_convolution(runtime::Session & session, const int32_t * references, int tensor_index,
-                                    const uint8_t * input, int height, int width, int zero_point, uint8_t * output,
-                                    int output_channels) {
-    const runtime::Result<LayerWeights> weights = tensor(session, references, tensor_index);
-    if (!weights) return std::unexpected(weights.error());
-    return codes<Layer<kChannels, 9, kColumns>>(session, weights->part<uint8_t>(convolution_part::kWeights), input,
-                                                height, width, zero_point, output, output_channels);
-}
-
-runtime::Status run_detector(runtime::Session & session, const int32_t * references, const uint8_t * gray, int height,
-                             int width, int image_zero_point, float * logits, int32_t * statistics) {
-    if (height % 8 != 0 || width % 8 != 0 || height < 16 || width < 16) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
-    DetectorWorkspace * workspace = session.state<DetectorWorkspace>();
-    if (workspace == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const size_t pixels = static_cast<size_t>(height) * width;
-    runtime::Status status = allocate_detector_workspace(*workspace, pixels);
-    if (!status) return status;
-    DetectorWorkspace & w = *workspace;
-
-    runtime::StageTimer encoder_timer(statistics);
-    const int h2 = height / 2, w2 = width / 2, h4 = height / 4, w4 = width / 4, h8 = height / 8, w8 = width / 8;
-    uint8_t * in2 = w.region.get();
-    uint8_t * in4 = in2 + pixels / 4 * 256 + kSlack;
-    uint8_t * e2 = in4 + pixels / 16 * 512 + kSlack;
-    uint8_t * e4 = e2 + pixels / 16 * 256 + kSlack;
-    uint8_t * e5 = e4 + pixels / 64 * 512 + kSlack;
-    uint8_t * pooled = w.refiner.middle.get();
-    uint8_t * e0 = w.e0.get();
-
-    status = encoder_convolution<1, 64>(session, references, loma::detector_encoder(0), gray, height, width,
-                                        image_zero_point, e0, 64);
-    if (!status) return status;
-    status = max_pool_int8::run(session, {e0, height, width, 64, 64, pooled});
-    if (!status) return status;
-    status = encoder_convolution<64, 128>(session, references, loma::detector_encoder(1), pooled, h2, w2, 0, in2, 256);
-    if (!status) return status;
-    status = max_pool_int8::run(session, {in2, h2, w2, 128, 256, pooled});
-    if (!status) return status;
-    status = encoder_convolution<128, 256>(session, references, loma::detector_encoder(2), pooled, h4, w4, 0, e2, 256);
-    if (!status) return status;
-    status = encoder_convolution<256, 256>(session, references, loma::detector_encoder(3), e2, h4, w4, 0, in4, 512);
-    if (!status) return status;
-    status = max_pool_int8::run(session, {in4, h4, w4, 256, 512, pooled});
-    if (!status) return status;
-    status = encoder_convolution<256, 512>(session, references, loma::detector_encoder(4), pooled, h8, w8, 0, e4, 512);
-    if (!status) return status;
-    status = encoder_convolution<512, 512>(session, references, loma::detector_encoder(5), e4, h8, w8, 0, e5, 512);
-    if (!status) return status;
-    encoder_timer.lap(stat::kDetectorEncoderMicroseconds);
-
-    struct Scale {
-        int height, width, input_channels, hidden, context_columns;
-        const uint8_t * input;
-    };
-    const Scale scales[loma::kDetectorScales] = {{h8, w8, 512, 512, 256, e5},
-                                                 {h4, w4, 512, 256, 128, in4},
-                                                 {h2, w2, 256, 64, 32, in2},
-                                                 {height, width, 128, 32, 0, w.region.get()}};
-    for (int s = 0; s < loma::kDetectorScales; s++) {
-        const Scale & scale = scales[s];
-        RefinerArguments r;
-        r.references = reference(references, loma::detector_refiner(s));
-        r.input = scale.input;
-        r.height = scale.height;
-        r.width = scale.width;
-        r.input_channels = scale.input_channels;
-        r.hidden = scale.hidden;
-        r.hidden_blocks = loma::kDetectorHiddenBlocks;
-        r.context_columns = scale.context_columns;
-        r.delta_columns = 32;
-        r.logit = true;
-        r.context_rows = w.context_rows.get();
-        r.delta_rows = w.logit_rows.get();
-        r.buffers = w.refiner.buffers();
-        status = run_refiner(session, r, statistics + stat::kDetectorBlock1Microseconds,
-                             statistics + stat::kDetectorDepthwiseMicroseconds);
-        if (!status) return status;
-
-        runtime::StageTimer context_timer(statistics);
-        float * scale_logits = s + 1 < loma::kDetectorScales ? w.logits[s].get() : logits;
-        const int scale_pixels = scale.height * scale.width;
-        status = s == 0 ? copy_logits(session, w.logit_rows.get(), scale_pixels, 8, scale_logits)
-                        : accumulate_logits(session, w.logits[s - 1].get(), scale.height, scale.width,
-                                            w.logit_rows.get(), 8, scale_logits);
-        if (!status) return status;
-
-        if (s + 1 < loma::kDetectorScales) {
-            const runtime::Result<Quantizer> q =
-                quantizer(session, references, loma::detector_context_quantizer(s + 1));
-            if (!q) return std::unexpected(q.error());
-
-            const Scale & next = scales[s + 1];
-            ContextArguments c;
-            c.rows = w.context_rows.get();
-            c.height = scale.height;
-            c.width = scale.width;
-            c.row_stride = scale.context_columns;
-            c.channels = scale.context_columns;
-            c.R = q->R;
-            c.Zq = q->Zq;
-            c.feature = s + 2 == loma::kDetectorScales ? e0 : nullptr;
-            c.feature_channels = s + 2 == loma::kDetectorScales ? 64 : next.input_channels / 2;
-            c.output_height = next.height;
-            c.output_width = next.width;
-            c.output = const_cast<uint8_t *>(next.input);
-            c.output_channels = next.input_channels;
-            status = upsample_context(session, c);
-            if (!status) return status;
-        }
-        context_timer.lap(stat::kDetectorContextMicroseconds);
-    }
-    return {};
-}
-
-constexpr float kLog2e = 1.4426950408889634f;
-constexpr int kBuckets = 65536;
-constexpr int kItemKeypoints = 32;
-
-struct KeypointWorkspace {
-    size_t pixels;
-    runtime::HeapArray<float> e;
-    runtime::HeapArray<uint32_t> candidates;
-    runtime::HeapArray<float> row_maxima;
-    runtime::HeapArray<float> row_totals;
-    runtime::HeapArray<uint32_t> histograms;
-    uint32_t largest[runtime::kHvxThreads * 32];
-    runtime::HeapArray<uint64_t> selection;
-    runtime::HeapArray<uint64_t> row_lists;
-    runtime::HeapArray<int> row_counts;
-    runtime::HeapArray<int> chosen;
-    runtime::HeapArray<float> values;
 };
 
-runtime::Status allocate_keypoint_workspace(KeypointWorkspace & workspace, size_t pixels, int height) {
-    if (workspace.pixels >= pixels && workspace.row_totals) return {};
-
-    workspace = KeypointWorkspace{};
-    workspace.e = runtime::allocate_array<float>(pixels + 256);
-    workspace.candidates = runtime::allocate_array<uint32_t>(pixels + 256);
-    workspace.row_maxima = runtime::allocate_array<float>(kMaximumSide);
-    workspace.row_totals = runtime::allocate_array<float>(kMaximumSide);
-    workspace.histograms = runtime::allocate_array<uint32_t>(static_cast<size_t>(runtime::kHvxThreads) * kBuckets);
-    workspace.selection = runtime::allocate_array<uint64_t>(pixels + 128);
-    workspace.row_lists = runtime::allocate_array<uint64_t>(pixels + 128);
-    workspace.row_counts = runtime::allocate_array<int>(kMaximumSide);
-    workspace.chosen = runtime::allocate_array<int>(kMaximumKeypoints);
-    workspace.values = runtime::allocate_array<float>(kMaximumKeypoints);
-    if (!workspace.e || !workspace.candidates || !workspace.row_maxima || !workspace.row_totals ||
-        !workspace.histograms || !workspace.selection || !workspace.row_lists || !workspace.row_counts ||
-        !workspace.chosen || !workspace.values) {
-        workspace = KeypointWorkspace{};
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-    workspace.pixels = pixels;
-    return {};
-}
-
-struct PassJob {
-    const float * logits;
-    int height;
-    int width;
-    float maximum;
-    KeypointWorkspace * workspace;
-};
+using ConcatenationSchedule =
+    Rowwise<ConcatenationJob, ConcatenationItems<ConcatenationJob, ConcatenationLayout>, ConcatenationUnits>;
 
 inline Vector<float> load_lanes(const float * values, int count, Vector<float> fill) {
     const Vector<float> v = vector::load_unaligned(values);
     return count < 32 ? select(Mask::first_bytes(4 * count), v, fill) : v;
 }
 
-void row_maximum(void * context, int y, int) {
-    const auto * job = static_cast<const PassJob *>(context);
-    KeypointWorkspace & workspace = *job->workspace;
-    const float * row = job->logits + static_cast<size_t>(y) * job->width;
+struct MaximumJob {
+    const float * logits;
+    int height;
+    int width;
+    float * row_maxima;
+};
+
+struct MaximumLayout {
+    static const float * logits(const MaximumJob & a) { return a.logits; }
+    static int width(const MaximumJob & a) { return a.width; }
+    static float * row_maxima(const MaximumJob & a) { return a.row_maxima; }
+};
+
+template <class L, class A>
+concept RowMaximaLayout = requires(const A & a) {
+    { L::logits(a) } -> std::convertible_to<const float *>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::row_maxima(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+    requires RowMaximaLayout<L, A>
+void row_maximum(const A & a, int y) {
+    const float * row = L::logits(a) + static_cast<size_t>(y) * L::width(a);
     const Vector<float> first = Vector<float>::splat(row[0]);
 
     Vector<float> m = first;
-    for (int x = 0; x < job->width; x += 32) {
-        m = max(m, load_lanes(row + x, job->width - x < 32 ? job->width - x : 32, first));
+    for (int x = 0; x < L::width(a); x += 32) {
+        m = max(m, load_lanes(row + x, L::width(a) - x < 32 ? L::width(a) - x : 32, first));
     }
     for (int shift = 16; shift >= 1; shift /= 2) m = max(m, rotate_right_bytes(m, 4 * shift));
 
     alignas(128) float lanes[32];
     store(lanes, m);
-    workspace.row_maxima[y] = lanes[0];
+    L::row_maxima(a)[y] = lanes[0];
 }
 
-void exponential_row(void * context, int y, int) {
-    const auto * job = static_cast<const PassJob *>(context);
-    KeypointWorkspace & workspace = *job->workspace;
-    const float * row = job->logits + static_cast<size_t>(y) * job->width;
-    float * e = workspace.e.get() + static_cast<size_t>(y) * job->width;
-    const Vector<float> maximum = Vector<float>::splat(job->maximum);
+template <class A, RowMaximaLayout<A> L>
+struct MaximumRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { row_maximum<L>(a, unit.index); }
+};
+
+struct MaximumUnits {
+    static int units(const MaximumJob & a) { return a.height; }
+};
+
+using MaximumSchedule = Rowwise<MaximumJob, MaximumRows<MaximumJob, MaximumLayout>, MaximumUnits>;
+
+struct ExponentialJob {
+    const float * logits;
+    int height;
+    int width;
+    float maximum;
+    float * exponentials;
+    float * row_totals;
+};
+
+struct ExponentialLayout {
+    static const float * logits(const ExponentialJob & a) { return a.logits; }
+    static int width(const ExponentialJob & a) { return a.width; }
+    static float maximum(const ExponentialJob & a) { return a.maximum; }
+    static float * exponentials(const ExponentialJob & a) { return a.exponentials; }
+    static float * row_totals(const ExponentialJob & a) { return a.row_totals; }
+};
+
+template <class L, class A>
+concept RowExponentialsLayout = requires(const A & a) {
+    { L::logits(a) } -> std::convertible_to<const float *>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::maximum(a) } -> std::convertible_to<float>;
+    { L::exponentials(a) } -> std::convertible_to<float *>;
+    { L::row_totals(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+    requires RowExponentialsLayout<L, A>
+void exponential_row(const A & a, int y) {
+    const float * row = L::logits(a) + static_cast<size_t>(y) * L::width(a);
+    float * e = L::exponentials(a) + static_cast<size_t>(y) * L::width(a);
+    const Vector<float> maximum = Vector<float>::splat(L::maximum(a));
     const Vector<float> log2e = Vector<float>::splat(kLog2e);
 
     Vector<float> lanes = Vector<float>::zero();
-    for (int x = 0; x < job->width; x += 32) {
-        const int count = job->width - x < 32 ? job->width - x : 32;
+    for (int x = 0; x < L::width(a); x += 32) {
+        const int count = L::width(a) - x < 32 ? L::width(a) - x : 32;
         const Vector<float> d = load_lanes(row + x, count, Vector<float>::zero()) - maximum;
         Vector<float> v = vector::exp2(d * log2e);
 
@@ -920,21 +953,67 @@ void exponential_row(void * context, int y, int) {
 
     alignas(128) float total[32];
     store(total, lanes);
-    workspace.row_totals[y] = total[0];
+    L::row_totals(a)[y] = total[0];
 }
 
-void nms_row(void * context, int y, int thread) {
-    const auto * job = static_cast<const PassJob *>(context);
-    KeypointWorkspace & workspace = *job->workspace;
-    const int width = job->width;
+template <class A, RowExponentialsLayout<A> L>
+struct ExponentialRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { exponential_row<L>(a, unit.index); }
+};
+
+struct ExponentialUnits {
+    static int units(const ExponentialJob & a) { return a.height; }
+};
+
+using ExponentialSchedule =
+    Rowwise<ExponentialJob, ExponentialRows<ExponentialJob, ExponentialLayout>, ExponentialUnits>;
+
+struct NmsJob {
+    const float * exponentials;
+    int height;
+    int width;
+    uint32_t * candidates;
+    uint64_t * row_lists;
+    int * row_counts;
+    uint32_t * histograms;
+    uint32_t * largest;
+};
+
+struct NmsLayout {
+    static const float * exponentials(const NmsJob & a) { return a.exponentials; }
+    static int height(const NmsJob & a) { return a.height; }
+    static int width(const NmsJob & a) { return a.width; }
+    static uint32_t * candidates(const NmsJob & a) { return a.candidates; }
+    static uint64_t * row_lists(const NmsJob & a) { return a.row_lists; }
+    static int * row_counts(const NmsJob & a) { return a.row_counts; }
+    static uint32_t * histograms(const NmsJob & a) { return a.histograms; }
+    static uint32_t * largest(const NmsJob & a) { return a.largest; }
+};
+
+template <class L, class A>
+concept NmsCandidatesLayout = requires(const A & a) {
+    { L::exponentials(a) } -> std::convertible_to<const float *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::candidates(a) } -> std::convertible_to<uint32_t *>;
+    { L::row_lists(a) } -> std::convertible_to<uint64_t *>;
+    { L::row_counts(a) } -> std::convertible_to<int *>;
+    { L::histograms(a) } -> std::convertible_to<uint32_t *>;
+    { L::largest(a) } -> std::convertible_to<uint32_t *>;
+};
+
+template <class L, class A>
+    requires NmsCandidatesLayout<L, A>
+void nms_row(const A & a, int y, uint32_t * histogram, uint32_t & largest) {
+    const int width = L::width(a);
     const float * rows[3];
     for (int k = 0; k < 3; k++) {
         const int r = y - 1 + k;
-        rows[k] = r >= 0 && r < job->height ? workspace.e.get() + static_cast<size_t>(r) * width : nullptr;
+        rows[k] = r >= 0 && r < L::height(a) ? L::exponentials(a) + static_cast<size_t>(r) * width : nullptr;
     }
-    uint32_t * histogram = workspace.histograms.get() + static_cast<size_t>(thread) * kBuckets;
-    uint32_t * candidates = workspace.candidates.get() + static_cast<size_t>(y) * width;
-    uint64_t * list = workspace.row_lists.get() + static_cast<size_t>(y) * width;
+    uint32_t * candidates = L::candidates(a) + static_cast<size_t>(y) * width;
+    uint64_t * list = L::row_lists(a) + static_cast<size_t>(y) * width;
     int listed = 0;
 
     const Vector<float> zero = Vector<float>::zero();
@@ -979,7 +1058,7 @@ void nms_row(void * context, int y, int thread) {
             for (int i = 0; i < count; i++) {
                 if (values[i] != 0) {
                     histogram[values[i] >> 16]++;
-                    if (values[i] > workspace.largest[32 * thread]) workspace.largest[32 * thread] = values[i];
+                    if (values[i] > largest) largest = values[i];
                     const auto index = static_cast<uint32_t>(static_cast<size_t>(y) * width + x + i);
                     list[listed++] = (static_cast<uint64_t>(values[i]) << 32) | (0xFFFFFFFFu - index);
                 }
@@ -992,13 +1071,33 @@ void nms_row(void * context, int y, int thread) {
         }
     }
 
-    workspace.row_counts[y] = listed;
+    L::row_counts(a)[y] = listed;
     alignas(128) uint32_t lane_counts[32];
     store(lane_counts, zero_maxima);
     uint32_t zeros = 0;
     for (int i = 0; i < 32; i++) zeros += lane_counts[i];
     histogram[0] += zeros;
 }
+
+template <class A, NmsCandidatesLayout<A> L>
+struct NmsBands {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) {
+        const int band = unit.index;
+        uint32_t * histogram = L::histograms(a) + static_cast<size_t>(band) * kBuckets;
+        memset(histogram, 0, kBuckets * sizeof(uint32_t));
+        uint32_t & largest = L::largest(a)[32 * band];
+        largest = 0;
+        const int end = L::height(a) * (band + 1) / kLanes;
+        for (int y = L::height(a) * band / kLanes; y < end; y++) nms_row<L>(a, y, histogram, largest);
+    }
+};
+
+struct NmsLanes {
+    static int units(const NmsJob &) { return kLanes; }
+};
+
+using NmsSchedule = Rowwise<NmsJob, NmsBands<NmsJob, NmsLayout>, NmsLanes>;
 
 struct PositionJob {
     const float * logits;
@@ -1012,17 +1111,43 @@ struct PositionJob {
     float * scores;
 };
 
-void position_block(void * context, int item, int) {
-    const auto * job = static_cast<const PositionJob *>(context);
-    const float * logits = job->logits;
-    const int height = job->height;
-    const int width = job->width;
-    const int count = job->count;
-    const int * chosen = job->chosen;
-    const float * values = job->values;
-    const float total = job->total;
-    float * positions = job->positions;
-    float * scores = job->scores;
+struct PositionLayout {
+    static const float * logits(const PositionJob & a) { return a.logits; }
+    static int height(const PositionJob & a) { return a.height; }
+    static int width(const PositionJob & a) { return a.width; }
+    static int count(const PositionJob & a) { return a.count; }
+    static const int * chosen(const PositionJob & a) { return a.chosen; }
+    static const float * values(const PositionJob & a) { return a.values; }
+    static float total(const PositionJob & a) { return a.total; }
+    static float * positions(const PositionJob & a) { return a.positions; }
+    static float * scores(const PositionJob & a) { return a.scores; }
+};
+
+template <class L, class A>
+concept KeypointPositionsLayout = requires(const A & a) {
+    { L::logits(a) } -> std::convertible_to<const float *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::count(a) } -> std::convertible_to<int>;
+    { L::chosen(a) } -> std::convertible_to<const int *>;
+    { L::values(a) } -> std::convertible_to<const float *>;
+    { L::total(a) } -> std::convertible_to<float>;
+    { L::positions(a) } -> std::convertible_to<float *>;
+    { L::scores(a) } -> std::convertible_to<float *>;
+};
+
+template <class L, class A>
+    requires KeypointPositionsLayout<L, A>
+void position_block(const A & a, int item) {
+    const float * logits = L::logits(a);
+    const int height = L::height(a);
+    const int width = L::width(a);
+    const int count = L::count(a);
+    const int * chosen = L::chosen(a);
+    const float * values = L::values(a);
+    const float total = L::total(a);
+    float * positions = L::positions(a);
+    float * scores = L::scores(a);
     const float ux = 2.0f / static_cast<float>(width);
     const float uy = 2.0f / static_cast<float>(height);
     const int first = kItemKeypoints * item;
@@ -1085,234 +1210,17 @@ void position_block(void * context, int item, int) {
     }
 }
 
-runtime::Status select_keypoints(runtime::Session & session, const float * logits, int height, int width, int count,
-                                 float * positions, float * scores, int32_t * statistics) {
-    if (width > kMaximumSide || height > kMaximumSide || count > kMaximumKeypoints || count < 1) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
-    const size_t P = static_cast<size_t>(height) * width;
-    if (static_cast<size_t>(count) > P) return std::unexpected(runtime::Error::kBadParameter);
-    KeypointWorkspace * kept = session.state<KeypointWorkspace>();
-    if (kept == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    KeypointWorkspace & workspace = *kept;
-    runtime::Status status = allocate_keypoint_workspace(workspace, P, height);
-    if (!status) return status;
-
-    runtime::StageTimer timer(statistics);
-    PassJob job{logits, height, width, 0.0f, &workspace};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, height, row_maximum, &job);
-    if (!status) return status;
-    float maximum = workspace.row_maxima[0];
-    for (int y = 1; y < height; y++) maximum = workspace.row_maxima[y] > maximum ? workspace.row_maxima[y] : maximum;
-    job.maximum = maximum;
-
-    status = runtime::parallel_for(session, runtime::kHvxThreads, height, exponential_row, &job);
-    if (!status) return status;
-    double total_double = 0.0;
-    for (int y = 0; y < height; y++) total_double += static_cast<double>(workspace.row_totals[y]);
-    const auto total = static_cast<float>(total_double);
-
-    memset(workspace.histograms.get(), 0, static_cast<size_t>(runtime::kHvxThreads) * kBuckets * 4);
-    memset(workspace.largest, 0, sizeof workspace.largest);
-    status = runtime::parallel_for(session, runtime::kHvxThreads, height, nms_row, &job);
-    if (!status) return status;
-    timer.lap(stat::kSoftmaxMicroseconds);
-
-    int64_t above = 0;
-    uint32_t largest = 0;
-    for (int t = 0; t < runtime::kHvxThreads; t++) {
-        largest = workspace.largest[32 * t] > largest ? workspace.largest[32 * t] : largest;
-    }
-    int bucket = static_cast<int>(largest >> 16);
-    for (; bucket >= 0; bucket--) {
-        int64_t n = 0;
-        for (int t = 0; t < runtime::kHvxThreads; t++) {
-            n += workspace.histograms[static_cast<size_t>(t) * kBuckets + bucket];
-        }
-        if (above + n >= count) break;
-        above += n;
-    }
-
-    size_t selected = 0;
-    const uint32_t floor_bits = bucket >= 0 ? static_cast<uint32_t>(bucket) << 16 : 1u;
-    if (floor_bits > 0) {
-        for (int y = 0; y < height; y++) {
-            const uint64_t * list = workspace.row_lists.get() + static_cast<size_t>(y) * width;
-            for (int k = 0; k < workspace.row_counts[y]; k++) {
-                if (static_cast<uint32_t>(list[k] >> 32) >= floor_bits) workspace.selection[selected++] = list[k];
-            }
-        }
-    } else {
-        for (size_t p = 0; p < P; p++) {
-            workspace.selection[selected++] =
-                (static_cast<uint64_t>(workspace.candidates[p]) << 32) | (0xFFFFFFFFu - p);
-        }
-    }
-    std::sort(workspace.selection.get(), workspace.selection.get() + selected,
-              [](uint64_t a, uint64_t b) { return a > b; });
-
-    int * chosen = workspace.chosen.get();
-    float * values = workspace.values.get();
-    int n = 0;
-    for (; n < count && static_cast<size_t>(n) < selected; n++) {
-        const uint64_t key = workspace.selection[n];
-        const auto bits = static_cast<uint32_t>(key >> 32);
-        chosen[n] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key));
-        values[n] = std::bit_cast<float>(bits);
-    }
-    for (size_t p = 0; n < count && p < P; p++) {
-        if (workspace.candidates[p] == 0) {
-            chosen[n] = static_cast<int32_t>(p);
-            values[n++] = 0.0f;
-        }
-    }
-    timer.lap(stat::kSelectionMicroseconds);
-
-    PositionJob position_job{logits, height, width, count, chosen, values, total, positions, scores};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, (count + kItemKeypoints - 1) / kItemKeypoints,
-                                   position_block, &position_job);
-    if (!status) return status;
-    timer.lap(stat::kPositionMicroseconds);
-    return {};
-}
-
-struct Dinov2Workspace {
-    vision_transformer::Workspace blocks;
+template <class A, KeypointPositionsLayout<A> L>
+struct PositionBlocks {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { position_block<L>(a, unit.index); }
 };
 
-struct CodesJob {
-    const vision_transformer::Workspace * workspace;
-    const float * R;
-    const float * Zq;
-    uint8_t * codes;
+struct PositionUnits {
+    static int units(const PositionJob & a) { return (a.count + kItemKeypoints - 1) / kItemKeypoints; }
 };
 
-void quantize_token(void * context, int item, int) {
-    const auto * job = static_cast<const CodesJob *>(context);
-    const auto * x = vector::vectors(job->workspace->x.get() + static_cast<size_t>(item + 1) * kHidden);
-    const auto * R = vector::vectors(job->R);
-    const auto * Zq = vector::vectors(job->Zq);
-    const Vector<float> zero = Vector<float>::zero();
-    const Vector<float> top = Vector<float>::splat(255.5f);
-    auto * out = vector::vectors(job->codes + static_cast<size_t>(item) * kHidden);
-
-    for (int v = 0; v < kHidden / 128; v++) {
-        Vector<int32_t> words[4];
-        for (int k = 0; k < 4; k++) {
-            const int i = 4 * v + k;
-            Vector<float> q = x[i] * R[i] + Zq[i];
-            q = min(max(q, zero), top);
-            words[k] = truncate_to_int32(q);
-        }
-        out[v] = pack_to_uint8_saturating(pack_to_int16_saturating(words[3], words[2]),
-                                          pack_to_int16_saturating(words[1], words[0]));
-    }
-}
-
-runtime::Status run_dinov2(runtime::Session & session, const int32_t * references, const _Float16 * patches,
-                           const float * positions, int rows, int columns, uint8_t * codes, int32_t * statistics) {
-    runtime::StageTimer timer(statistics);
-    const runtime::Result<LayerWeights> tail = tensor(session, references, loma::kDinov2Tail);
-    const runtime::Result<LayerWeights> quantizer = tensor(session, references, loma::kDinov2OutputQuantizer);
-    if (!tail || !quantizer) return std::unexpected(runtime::Error::kBadParameter);
-
-    Dinov2Workspace * kept = session.state<Dinov2Workspace>();
-    if (kept == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    vision_transformer::Workspace & workspace = kept->blocks;
-    const int tokens = 1 + rows * columns;
-    const int layout_rows = (tokens + 31) / 32 * 32;
-    runtime::Status status = vision_transformer::allocate_workspace(&workspace, tokens, layout_rows);
-    if (!status) return status;
-    status = vision_transformer::set_geometry(&workspace, 1, tokens, rows, columns, 1);
-    if (!status) return status;
-
-    status = vision_transformer::embed(session, &workspace, tail->part<uint8_t>(tail_part::kPatchEmbedding), patches,
-                                       loma::kDinov2PatchInputs, positions, tail->part<float>(tail_part::kClassToken));
-    if (!status) return status;
-
-    for (int block = 0; block < loma::kDinov2Blocks; block++) {
-        const runtime::Result<LayerWeights> layer = tensor(session, references, loma::dinov2_block(block));
-        if (!layer) return std::unexpected(layer.error());
-        status = vision_transformer::run_block(session, *layer, protocol::vision_transformer::BlockKind::kDinov2,
-                                               &workspace, statistics + stat::kDinov2BlockMicroseconds);
-        if (!status) return status;
-    }
-
-    status = vision_transformer::normalize_patch_tokens(session, &workspace, tail->part<float>(tail_part::kNormGamma),
-                                                        tail->part<float>(tail_part::kNormBeta));
-    if (!status) return status;
-
-    CodesJob job{&workspace, quantizer->part<float>(quantizer_part::kReciprocalScales),
-                 quantizer->part<float>(quantizer_part::kOffsets), codes};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, rows * columns, quantize_token, &job);
-    if (!status) return status;
-
-    timer.lap(stat::kDinov2Microseconds);
-    return {};
-}
-
-constexpr int kCorners = 4;
-constexpr int kSources = 4;
-constexpr int kGatherWidth = 64;
-
-struct DescriptorWorkspace {
-    size_t pixels;
-    size_t patches;
-    int keypoints;
-    runtime::HeapArray<uint8_t> f1;
-    runtime::HeapArray<uint8_t> fine;
-    runtime::HeapArray<uint8_t> coarse;
-    RefinerMemory refiner;
-    runtime::HeapArray<float> context_rows;
-    runtime::HeapArray<float> delta_rows;
-    runtime::HeapArray<float> f14;
-    runtime::HeapArray<float> f8;
-    runtime::HeapArray<float> f4;
-    runtime::HeapArray<uint8_t> dino_codes;
-    runtime::HeapArray<uint8_t> gathered;
-    runtime::HeapArray<float> sparse_rows;
-    runtime::HeapArray<float> corner_rows;
-};
-
-size_t round_rows(size_t rows) {
-    return (rows + kGatherWidth - 1) / kGatherWidth * kGatherWidth;
-}
-
-runtime::Status allocate_descriptor_workspace(DescriptorWorkspace & workspace, size_t pixels, size_t patches,
-                                              int keypoints) {
-    if (workspace.pixels >= pixels && workspace.patches >= patches && workspace.keypoints >= keypoints) return {};
-
-    workspace = DescriptorWorkspace{};
-    const size_t sparse = round_rows(static_cast<size_t>(keypoints) * kCorners * kSources);
-    const size_t corners = round_rows(static_cast<size_t>(keypoints) * kCorners);
-    const size_t hidden_map_bytes = pixels * 32 > patches * 768 ? pixels * 32 : patches * 768;
-    bool ok = allocate_with_slack(workspace.f1, pixels * 64);
-    ok = ok && allocate_with_slack(workspace.fine, pixels * 128 + 4 * kSlack);
-    ok = ok && allocate_with_slack(workspace.coarse, pixels * 64 + 4 * kSlack);
-    ok = ok && allocate_with_slack(workspace.refiner.middle, hidden_map_bytes);
-    ok = ok && allocate_with_slack(workspace.refiner.hidden_a, hidden_map_bytes);
-    ok = ok && allocate_with_slack(workspace.refiner.hidden_b, hidden_map_bytes);
-    ok = ok && allocate_with_slack(workspace.refiner.x0, pixels * 32);
-    ok = ok &&
-         allocate_with_slack(workspace.refiner.x_and_x0, pixels * 64 > patches * 1536 ? pixels * 64 : patches * 1536);
-    ok = ok && allocate_with_slack(workspace.context_rows, pixels * 32 > patches * 2048 ? pixels * 32 : patches * 2048);
-    ok = ok && allocate_with_slack(workspace.delta_rows, pixels * 64 > patches * 1024 ? pixels * 64 : patches * 1024);
-    ok = ok && allocate_with_slack(workspace.f14, patches * kDimensions * 4);
-    ok = ok && allocate_with_slack(workspace.f8, pixels / 64 * kDimensions * 4 + kSlack);
-    ok = ok && allocate_with_slack(workspace.f4, pixels / 16 * kDimensions * 4 + kSlack);
-    ok = ok && allocate_with_slack(workspace.dino_codes, patches * 1024);
-    ok = ok && allocate_with_slack(workspace.gathered, sparse * 128);
-    ok = ok && allocate_with_slack(workspace.sparse_rows, sparse * kDimensions * 4);
-    ok = ok && allocate_with_slack(workspace.corner_rows, corners * kDimensions * 4);
-    if (!ok) {
-        workspace = DescriptorWorkspace{};
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-    workspace.pixels = pixels;
-    workspace.patches = patches;
-    workspace.keypoints = keypoints;
-    return {};
-}
+using PositionSchedule = Rowwise<PositionJob, PositionBlocks<PositionJob, PositionLayout>, PositionUnits>;
 
 struct Sample {
     int corners[kCorners];
@@ -1321,6 +1229,7 @@ struct Sample {
 
 struct SampleJob {
     const float * keypoints;
+    int count;
     int height;
     int width;
     int width2;
@@ -1331,14 +1240,40 @@ struct SampleJob {
     int * pixels1;
 };
 
-void sample_keypoint(void * context, int k, int) {
-    const auto * job = static_cast<const SampleJob *>(context);
-    const int width = job->width;
-    const int height = job->height;
-    const int width2 = job->width2;
+struct SampleLayout {
+    static const float * keypoints(const SampleJob & a) { return a.keypoints; }
+    static int height(const SampleJob & a) { return a.height; }
+    static int width(const SampleJob & a) { return a.width; }
+    static int width2(const SampleJob & a) { return a.width2; }
+    static const BilinearTap * rows21(const SampleJob & a) { return a.rows21; }
+    static const BilinearTap * columns21(const SampleJob & a) { return a.columns21; }
+    static Sample * samples(const SampleJob & a) { return a.samples; }
+    static int * pixels2(const SampleJob & a) { return a.pixels2; }
+    static int * pixels1(const SampleJob & a) { return a.pixels1; }
+};
 
-    const float xn = job->keypoints[2 * k];
-    const float yn = job->keypoints[2 * k + 1];
+template <class L, class A>
+concept KeypointSamplesLayout = requires(const A & a) {
+    { L::keypoints(a) } -> std::convertible_to<const float *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::width2(a) } -> std::convertible_to<int>;
+    { L::rows21(a) } -> std::convertible_to<const BilinearTap *>;
+    { L::columns21(a) } -> std::convertible_to<const BilinearTap *>;
+    { L::samples(a) } -> std::convertible_to<Sample *>;
+    { L::pixels2(a) } -> std::convertible_to<int *>;
+    { L::pixels1(a) } -> std::convertible_to<int *>;
+};
+
+template <class L, class A>
+    requires KeypointSamplesLayout<L, A>
+void sample_keypoint(const A & a, int k) {
+    const int width = L::width(a);
+    const int height = L::height(a);
+    const int width2 = L::width2(a);
+
+    const float xn = L::keypoints(a)[2 * k];
+    const float yn = L::keypoints(a)[2 * k + 1];
     float u = xn + 1.0f;
     u = u * static_cast<float>(width);
     u = u - 1.0f;
@@ -1357,7 +1292,7 @@ void sample_keypoint(void * context, int k, int) {
     const int xi = static_cast<int>(x0);
     const int yi = static_cast<int>(y0);
 
-    Sample & s = job->samples[k];
+    Sample & s = L::samples(a)[k];
     const int dys[kCorners] = {0, 0, 1, 1};
     const int dxs[kCorners] = {0, 1, 0, 1};
     const float wys[kCorners] = {wy0, wy0, wy1, wy1};
@@ -1368,17 +1303,29 @@ void sample_keypoint(void * context, int k, int) {
         const bool inside = y >= 0 && y < height && x >= 0 && x < width;
         s.corners[c] = inside ? y * width + x : -1;
         s.weights[c] = wys[c] * wxs[c];
-        job->pixels1[k * kCorners + c] = inside ? y * width + x : 0;
+        L::pixels1(a)[k * kCorners + c] = inside ? y * width + x : 0;
 
-        const BilinearTap row = job->rows21[inside ? y : 0];
-        const BilinearTap column = job->columns21[inside ? x : 0];
-        int * sources = job->pixels2 + (k * kCorners + c) * kSources;
+        const BilinearTap row = L::rows21(a)[inside ? y : 0];
+        const BilinearTap column = L::columns21(a)[inside ? x : 0];
+        int * sources = L::pixels2(a) + (k * kCorners + c) * kSources;
         sources[0] = row.i0 * width2 + column.i0;
         sources[1] = row.i0 * width2 + column.i1;
         sources[2] = row.i1 * width2 + column.i0;
         sources[3] = row.i1 * width2 + column.i1;
     }
 }
+
+template <class A, KeypointSamplesLayout<A> L>
+struct SampleKeypoints {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { sample_keypoint<L>(a, unit.index); }
+};
+
+struct SampleUnits {
+    static int units(const SampleJob & a) { return a.count; }
+};
+
+using SampleSchedule = Rowwise<SampleJob, SampleKeypoints<SampleJob, SampleLayout>, SampleUnits>;
 
 struct GatherJob {
     const uint8_t * map;
@@ -1388,44 +1335,49 @@ struct GatherJob {
     uint8_t * rows;
 };
 
-void gather_rows(void * context, int item, int) {
-    const auto * job = static_cast<const GatherJob *>(context);
+struct GatherLayout {
+    static const uint8_t * map(const GatherJob & a) { return a.map; }
+    static int channels(const GatherJob & a) { return a.channels; }
+    static const int * pixels(const GatherJob & a) { return a.pixels; }
+    static int count(const GatherJob & a) { return a.count; }
+    static uint8_t * rows(const GatherJob & a) { return a.rows; }
+};
+
+template <class L, class A>
+concept GatheredRowsLayout = requires(const A & a) {
+    { L::map(a) } -> std::convertible_to<const uint8_t *>;
+    { L::channels(a) } -> std::convertible_to<int>;
+    { L::pixels(a) } -> std::convertible_to<const int *>;
+    { L::count(a) } -> std::convertible_to<int>;
+    { L::rows(a) } -> std::convertible_to<uint8_t *>;
+};
+
+template <class L, class A>
+    requires GatheredRowsLayout<L, A>
+void gather_rows(const A & a, int item) {
     const int first = item * kGatherWidth;
 
     for (int r = first; r < first + kGatherWidth; r++) {
-        uint8_t * out = job->rows + static_cast<size_t>(r) * job->channels;
-        if (r < job->count) {
-            memcpy(out, job->map + static_cast<size_t>(job->pixels[r]) * job->channels, job->channels);
+        uint8_t * out = L::rows(a) + static_cast<size_t>(r) * L::channels(a);
+        if (r < L::count(a)) {
+            memcpy(out, L::map(a) + static_cast<size_t>(L::pixels(a)[r]) * L::channels(a), L::channels(a));
         } else {
-            memset(out, 0, job->channels);
+            memset(out, 0, L::channels(a));
         }
     }
 }
 
-runtime::Status sparse_deltas(runtime::Session & session, const DescriptorWorkspace & workspace,
-                              const int32_t * references, int refiner, bool with_context, const uint8_t * map,
-                              int channels, const int * pixels, int count, float * rows) {
-    const runtime::Result<LayerWeights> weights =
-        tensor(session, references,
-               loma::descriptor_refiner(refiner) + refiner_part::deltas(loma::kDescriptorHiddenBlocks, with_context));
-    if (!weights) return std::unexpected(weights.error());
+template <class A, GatheredRowsLayout<A> L>
+struct GatherItems {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { gather_rows<L>(a, unit.index); }
+};
 
-    GatherJob gather{map, channels, pixels, count, workspace.gathered.get()};
-    const int items = (count + kGatherWidth - 1) / kGatherWidth;
-    const runtime::Status gathered = runtime::parallel_for(session, runtime::kHvxThreads, items, gather_rows, &gather);
-    if (!gathered) return gathered;
+struct GatherUnits {
+    static int units(const GatherJob & a) { return (a.count + kGatherWidth - 1) / kGatherWidth; }
+};
 
-    const uint8_t * stream = weights->part<uint8_t>(convolution_part::kWeights);
-    if (channels == 128) {
-        return float_rows<Layer<128, 1, kDimensions>>(session, stream, workspace.gathered.get(), items, kGatherWidth,
-                                                      rows, kDimensions, kDimensions);
-    }
-    if (channels == 64) {
-        return float_rows<Layer<64, 1, kDimensions>>(session, stream, workspace.gathered.get(), items, kGatherWidth,
-                                                     rows, kDimensions, kDimensions);
-    }
-    return std::unexpected(runtime::Error::kBadParameter);
-}
+using GatherSchedule = Rowwise<GatherJob, GatherItems<GatherJob, GatherLayout>, GatherUnits>;
 
 struct CombineJob {
     const Sample * samples;
@@ -1442,67 +1394,101 @@ struct CombineJob {
     float * descriptors;
 };
 
+struct CombineLayout {
+    static const Sample * samples(const CombineJob & a) { return a.samples; }
+    static int count(const CombineJob & a) { return a.count; }
+    static int width(const CombineJob & a) { return a.width; }
+    static int width4(const CombineJob & a) { return a.width4; }
+    static const BilinearTap * rows21(const CombineJob & a) { return a.rows21; }
+    static const BilinearTap * columns21(const CombineJob & a) { return a.columns21; }
+    static const BilinearTap * rows42(const CombineJob & a) { return a.rows42; }
+    static const BilinearTap * columns42(const CombineJob & a) { return a.columns42; }
+    static const float * f4(const CombineJob & a) { return a.f4; }
+    static const float * d2(const CombineJob & a) { return a.d2; }
+    static const float * d1(const CombineJob & a) { return a.d1; }
+    static float * descriptors(const CombineJob & a) { return a.descriptors; }
+};
+
+template <class L, class A>
+concept CombinedDescriptorsLayout = requires(const A & a) {
+    { L::samples(a) } -> std::convertible_to<const Sample *>;
+    { L::count(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+    { L::width4(a) } -> std::convertible_to<int>;
+    { L::rows21(a) } -> std::convertible_to<const BilinearTap *>;
+    { L::columns21(a) } -> std::convertible_to<const BilinearTap *>;
+    { L::rows42(a) } -> std::convertible_to<const BilinearTap *>;
+    { L::columns42(a) } -> std::convertible_to<const BilinearTap *>;
+    { L::f4(a) } -> std::convertible_to<const float *>;
+    { L::d2(a) } -> std::convertible_to<const float *>;
+    { L::d1(a) } -> std::convertible_to<const float *>;
+    { L::descriptors(a) } -> std::convertible_to<float *>;
+};
+
 enum class Region { kHalfDeltas, kQuarterPixels, kCornerDeltas };
 
-void prefetch_keypoint(const CombineJob * job, int k, Region region) {
-    if (k >= job->count) return;
+template <class L, class A>
+    requires CombinedDescriptorsLayout<L, A>
+void prefetch_keypoint(const A & a, int k, Region region) {
+    if (k >= L::count(a)) return;
 
     if (region == Region::kHalfDeltas) {
-        vector::prefetch_to_l2(job->d2 + static_cast<size_t>(k) * kCorners * kSources * kDimensions, 4096, 4096,
+        vector::prefetch_to_l2(L::d2(a) + static_cast<size_t>(k) * kCorners * kSources * kDimensions, 4096, 4096,
                                kCorners * kSources * kDimensions * 4 / 4096);
     } else if (region == Region::kCornerDeltas) {
-        vector::prefetch_to_l2(job->d1 + static_cast<size_t>(k) * kCorners * kDimensions, 4096, 4096,
+        vector::prefetch_to_l2(L::d1(a) + static_cast<size_t>(k) * kCorners * kDimensions, 4096, 4096,
                                kCorners * kDimensions * 4 / 4096);
     } else {
-        const Sample & s = job->samples[k];
+        const Sample & s = L::samples(a)[k];
         for (int c = 0; c < kCorners; c++) {
             if (s.corners[c] < 0) continue;
 
-            const BilinearTap row = job->rows21[s.corners[c] / job->width];
-            const BilinearTap column = job->columns21[s.corners[c] % job->width];
-            const int first_row = job->rows42[row.i0].i0;
-            const int last_row = job->rows42[row.i1].i1;
-            const int first_column = job->columns42[column.i0].i0;
-            const int last_column = job->columns42[column.i1].i1;
+            const BilinearTap row = L::rows21(a)[s.corners[c] / L::width(a)];
+            const BilinearTap column = L::columns21(a)[s.corners[c] % L::width(a)];
+            const int first_row = L::rows42(a)[row.i0].i0;
+            const int last_row = L::rows42(a)[row.i1].i1;
+            const int first_column = L::columns42(a)[column.i0].i0;
+            const int last_column = L::columns42(a)[column.i1].i1;
             vector::prefetch_to_l2(
-                job->f4 + (static_cast<size_t>(first_row) * job->width4 + first_column) * kDimensions,
+                L::f4(a) + (static_cast<size_t>(first_row) * L::width4(a) + first_column) * kDimensions,
                 static_cast<uint32_t>(last_column - first_column + 1) * kDimensions * 4,
-                static_cast<uint32_t>(job->width4) * kDimensions * 4, static_cast<uint32_t>(last_row - first_row + 1));
+                static_cast<uint32_t>(L::width4(a)) * kDimensions * 4, static_cast<uint32_t>(last_row - first_row + 1));
             break;
         }
     }
 }
 
-void combine_keypoint(void * context, int k, int) {
-    const auto * job = static_cast<const CombineJob *>(context);
-    const int ahead = k + 2 * runtime::kHvxThreads;
-    prefetch_keypoint(job, ahead, Region::kHalfDeltas);
+template <class L, class A>
+    requires CombinedDescriptorsLayout<L, A>
+void combine_keypoint(const A & a, int k) {
+    const int ahead = k + 2 * kLanes;
+    prefetch_keypoint<L>(a, ahead, Region::kHalfDeltas);
 
-    const Sample & s = job->samples[k];
+    const Sample & s = L::samples(a)[k];
     Vector<float> total[8];
     bool started = false;
     for (int c = 0; c < kCorners; c++) {
         if (s.corners[c] < 0) continue;
 
-        const int y = s.corners[c] / job->width;
-        const int x = s.corners[c] % job->width;
-        const BilinearTap row = job->rows21[y];
-        const BilinearTap column = job->columns21[x];
+        const int y = s.corners[c] / L::width(a);
+        const int x = s.corners[c] % L::width(a);
+        const BilinearTap row = L::rows21(a)[y];
+        const BilinearTap column = L::columns21(a)[x];
 
         Vector<float> f2[kSources][8];
         const int rs[kSources] = {row.i0, row.i0, row.i1, row.i1};
         const int cs[kSources] = {column.i0, column.i1, column.i0, column.i1};
         for (int q = 0; q < kSources; q++) {
-            const BilinearTap row4 = job->rows42[rs[q]];
-            const BilinearTap column4 = job->columns42[cs[q]];
+            const BilinearTap row4 = L::rows42(a)[rs[q]];
+            const BilinearTap column4 = L::columns42(a)[cs[q]];
             const Vector<float> a0 = Vector<float>::splat(column4.l0);
             const Vector<float> a1 = Vector<float>::splat(column4.l1);
             const Vector<float> b0 = Vector<float>::splat(row4.l0);
             const Vector<float> b1 = Vector<float>::splat(row4.l1);
             const auto * d2 =
-                vector::vectors(job->d2 + ((static_cast<size_t>(k) * kCorners + c) * kSources + q) * kDimensions);
+                vector::vectors(L::d2(a) + ((static_cast<size_t>(k) * kCorners + c) * kSources + q) * kDimensions);
             const auto at = [&](int r, int cc, int g) {
-                return vector::load(job->f4 + (static_cast<size_t>(r) * job->width4 + cc) * kDimensions + 32 * g);
+                return vector::load(L::f4(a) + (static_cast<size_t>(r) * L::width4(a) + cc) * kDimensions + 32 * g);
             };
 
             for (int g = 0; g < 8; g++) {
@@ -1518,7 +1504,7 @@ void combine_keypoint(void * context, int k, int) {
         const Vector<float> b0 = Vector<float>::splat(row.l0);
         const Vector<float> b1 = Vector<float>::splat(row.l1);
         const Vector<float> weight = Vector<float>::splat(s.weights[c]);
-        const auto * d1 = vector::vectors(job->d1 + (static_cast<size_t>(k) * kCorners + c) * kDimensions);
+        const auto * d1 = vector::vectors(L::d1(a) + (static_cast<size_t>(k) * kCorners + c) * kDimensions);
         for (int g = 0; g < 8; g++) {
             const Vector<float> t0 = a0 * f2[0][g] + a1 * f2[1][g];
             const Vector<float> t1 = a0 * f2[2][g] + a1 * f2[3][g];
@@ -1527,197 +1513,26 @@ void combine_keypoint(void * context, int k, int) {
             const Vector<float> term = weight * f1;
             total[g] = started ? total[g] + term : term;
         }
-        if (c == 1) prefetch_keypoint(job, ahead, Region::kQuarterPixels);
+        if (c == 1) prefetch_keypoint<L>(a, ahead, Region::kQuarterPixels);
         started = true;
     }
 
-    prefetch_keypoint(job, ahead, Region::kCornerDeltas);
-    float * out = job->descriptors + static_cast<size_t>(k) * kDimensions;
+    prefetch_keypoint<L>(a, ahead, Region::kCornerDeltas);
+    float * out = L::descriptors(a) + static_cast<size_t>(k) * kDimensions;
     for (int g = 0; g < 8; g++) store_unaligned(out + 32 * g, started ? total[g] : Vector<float>::zero());
 }
 
-runtime::Status run_descriptor(runtime::Session & session, const int32_t * references, const uint8_t * gray, int height,
-                               int width, const _Float16 * patches, const float * positions, const float * keypoints,
-                               int count, float * descriptors, int32_t * statistics) {
-    if (height % 14 != 0 || width % 14 != 0 || height < 28 || width < 28 || count < 1) {
-        return std::unexpected(runtime::Error::kBadParameter);
-    }
-    const int rows14 = height / 14, columns14 = width / 14;
-    const int h2 = height / 2, w2 = width / 2, h4 = h2 / 2, w4 = w2 / 2, h8 = h4 / 2, w8 = w4 / 2;
-    const size_t P = static_cast<size_t>(height) * width;
-    DescriptorWorkspace * workspace = session.state<DescriptorWorkspace>();
-    if (workspace == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    runtime::Status status =
-        allocate_descriptor_workspace(*workspace, P, static_cast<size_t>(rows14) * columns14, count);
-    if (!status) return status;
-    DescriptorWorkspace & w = *workspace;
-
-    runtime::StageTimer encoder_timer(statistics);
-    const size_t P2 = static_cast<size_t>(h2) * w2, P4 = static_cast<size_t>(h4) * w4,
-                 P8 = static_cast<size_t>(h8) * w8;
-    uint8_t * in2 = w.fine.get();
-    uint8_t * t2 = in2 + P2 * 256 + kSlack;
-    uint8_t * t4a = t2 + P2 * 128 + kSlack;
-    uint8_t * t4b = t4a + P4 * 256 + kSlack;
-    uint8_t * in4 = w.coarse.get();
-    uint8_t * in8 = in4 + P4 * 512 + kSlack;
-    uint8_t * t8a = in8 + P8 * 1024 + kSlack;
-    uint8_t * t8b = t8a + P8 * 512 + kSlack;
-    uint8_t * e0 = w.refiner.x_and_x0.get();
-    uint8_t * pooled = w.refiner.middle.get();
-    uint8_t * f1 = w.f1.get();
-
-    status =
-        encoder_convolution<1, 64>(session, references, loma::descriptor_encoder(0), gray, height, width, 0, e0, 64);
-    if (!status) return status;
-    status =
-        encoder_convolution<64, 64>(session, references, loma::descriptor_encoder(1), e0, height, width, 0, f1, 64);
-    if (!status) return status;
-    status = max_pool_int8::run(session, {f1, height, width, 64, 64, pooled});
-    if (!status) return status;
-    status = encoder_convolution<64, 128>(session, references, loma::descriptor_encoder(2), pooled, h2, w2, 0, t2, 128);
-    if (!status) return status;
-    status = encoder_convolution<128, 128>(session, references, loma::descriptor_encoder(3), t2, h2, w2, 0, in2, 256);
-    if (!status) return status;
-    status = max_pool_int8::run(session, {in2, h2, w2, 128, 256, pooled});
-    if (!status) return status;
-    status =
-        encoder_convolution<128, 256>(session, references, loma::descriptor_encoder(4), pooled, h4, w4, 0, t4a, 256);
-    if (!status) return status;
-    status = encoder_convolution<256, 256>(session, references, loma::descriptor_encoder(5), t4a, h4, w4, 0, t4b, 256);
-    if (!status) return status;
-    status = encoder_convolution<256, 256>(session, references, loma::descriptor_encoder(6), t4b, h4, w4, 0, t4a, 256);
-    if (!status) return status;
-    status = encoder_convolution<256, 256>(session, references, loma::descriptor_encoder(7), t4a, h4, w4, 0, in4, 512);
-    if (!status) return status;
-    status = max_pool_int8::run(session, {in4, h4, w4, 256, 512, pooled});
-    if (!status) return status;
-    status =
-        encoder_convolution<256, 512>(session, references, loma::descriptor_encoder(8), pooled, h8, w8, 0, t8a, 512);
-    if (!status) return status;
-    status = encoder_convolution<512, 512>(session, references, loma::descriptor_encoder(9), t8a, h8, w8, 0, t8b, 512);
-    if (!status) return status;
-    status = encoder_convolution<512, 512>(session, references, loma::descriptor_encoder(10), t8b, h8, w8, 0, t8a, 512);
-    if (!status) return status;
-    status =
-        encoder_convolution<512, 512>(session, references, loma::descriptor_encoder(11), t8a, h8, w8, 0, in8, 1024);
-    if (!status) return status;
-    encoder_timer.lap(stat::kDescriptorEncoderMicroseconds);
-
-    status = run_dinov2(session, references, patches, positions, rows14, columns14, w.dino_codes.get(), statistics);
-    if (!status) return status;
-
-    const runtime::HeapArray<BilinearTap> taps = runtime::allocate_array<BilinearTap>(height + width + h2 + w2);
-    const runtime::HeapArray<Sample> samples = runtime::allocate_array<Sample>(count);
-    const runtime::HeapArray<int> pixels2 =
-        runtime::allocate_array<int>(static_cast<size_t>(count) * kCorners * kSources);
-    const runtime::HeapArray<int> pixels1 = runtime::allocate_array<int>(static_cast<size_t>(count) * kCorners);
-    if (!taps || !samples || !pixels2 || !pixels1) return std::unexpected(runtime::Error::kNoMemory);
-    BilinearTap * rows21 = taps.get();
-    BilinearTap * columns21 = rows21 + height;
-    BilinearTap * rows42 = columns21 + width;
-    BilinearTap * columns42 = rows42 + h2;
-    bilinear_taps(h2, height, rows21);
-    bilinear_taps(w2, width, columns21);
-    bilinear_taps(h4, h2, rows42);
-    bilinear_taps(w4, w2, columns42);
-    SampleJob sample_job{keypoints, height, width, w2, rows21, columns21, samples.get(), pixels2.get(), pixels1.get()};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, count, sample_keypoint, &sample_job);
-    if (!status) return status;
-
-    struct Scale {
-        int height, width, input_channels, hidden, context_columns, delta_columns;
-        const uint8_t * input;
-    };
-    const Scale scales[loma::kDescriptorScales] = {{rows14, columns14, 1024, 768, 512, 256, w.dino_codes.get()},
-                                                   {h8, w8, 1024, 512, 256, 256, in8},
-                                                   {h4, w4, 512, 256, 128, 256, in4},
-                                                   {h2, w2, 256, 64, 32, 0, in2},
-                                                   {height, width, 128, 32, 0, 0, w.fine.get()}};
-    float * maps[3] = {w.f14.get(), w.f8.get(), w.f4.get()};
-    for (int s = 0; s < loma::kDescriptorScales; s++) {
-        const Scale & scale = scales[s];
-        RefinerArguments r;
-        r.references = reference(references, loma::descriptor_refiner(s));
-        r.input = scale.input;
-        r.height = scale.height;
-        r.width = scale.width;
-        r.input_channels = scale.input_channels;
-        r.hidden = scale.hidden;
-        r.hidden_blocks = loma::kDescriptorHiddenBlocks;
-        r.context_columns = scale.context_columns;
-        r.delta_columns = scale.delta_columns;
-        r.context_rows = w.context_rows.get();
-        r.delta_rows = w.delta_rows.get();
-        r.buffers = w.refiner.buffers();
-        status = run_refiner(session, r, statistics + stat::kDescriptorBlock1Microseconds,
-                             statistics + stat::kDescriptorDepthwiseMicroseconds);
-        if (!status) return status;
-
-        runtime::StageTimer scale_timer(statistics);
-        const int scale_pixels = scale.height * scale.width;
-        if (s == 0) {
-            memcpy(w.f14.get(), w.delta_rows.get(), static_cast<size_t>(scale_pixels) * kDimensions * 4);
-        } else if (s < 3) {
-            const Scale & previous = scales[s - 1];
-            status = upsample_descriptions(session, maps[s - 1], previous.height, previous.width, w.delta_rows.get(),
-                                           scale.height, scale.width, maps[s]);
-            if (!status) return status;
-        }
-
-        if (s + 1 < loma::kDescriptorScales) {
-            const runtime::Result<Quantizer> q =
-                quantizer(session, references, loma::descriptor_context_quantizer(s + 1));
-            if (!q) return std::unexpected(q.error());
-
-            const Scale & next = scales[s + 1];
-            ContextArguments c;
-            c.rows = w.context_rows.get();
-            c.height = scale.height;
-            c.width = scale.width;
-            c.row_stride = scale.context_columns;
-            c.channels = scale.context_columns;
-            c.R = q->R;
-            c.Zq = q->Zq;
-            c.feature = s + 2 == loma::kDescriptorScales ? f1 : nullptr;
-            c.feature_channels = s + 2 == loma::kDescriptorScales ? 64 : next.input_channels / 2;
-            c.output_height = next.height;
-            c.output_width = next.width;
-            c.output = const_cast<uint8_t *>(next.input);
-            c.output_channels = next.input_channels;
-            status = upsample_context(session, c);
-            if (!status) return status;
-        }
-        scale_timer.lap(stat::kDescriptorContextMicroseconds);
-
-        if (s == 3) {
-            status = sparse_deltas(session, w, references, 3, true, w.refiner.x_and_x0.get(), 128, pixels2.get(),
-                                   count * kCorners * kSources, w.sparse_rows.get());
-            if (!status) return status;
-        }
-        if (s == 4) {
-            status = sparse_deltas(session, w, references, 4, false, w.refiner.x_and_x0.get(), 64, pixels1.get(),
-                                   count * kCorners, w.corner_rows.get());
-            if (!status) return status;
-        }
-        if (s >= 3) scale_timer.lap(stat::kSparseMicroseconds);
-    }
-
-    runtime::StageTimer combine_timer(statistics);
-    CombineJob combine_job{samples.get(),       count,      width,     w4,         rows21,
-                           columns21,           rows42,     columns42, w.f4.get(), w.sparse_rows.get(),
-                           w.corner_rows.get(), descriptors};
-    prefetch_keypoint(&combine_job, 0, Region::kHalfDeltas);
-    status = runtime::parallel_for(session, runtime::kHvxThreads, count, combine_keypoint, &combine_job);
-    combine_timer.lap(stat::kSparseMicroseconds);
-    return status;
-}
-
-constexpr int kItemDescriptions = 32;
-
-struct Workspace {
-    runtime::GrowingArray<float> logits;
+template <class A, CombinedDescriptorsLayout<A> L>
+struct CombineKeypoints {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { combine_keypoint<L>(a, unit.index); }
 };
+
+struct CombineUnits {
+    static int units(const CombineJob & a) { return a.count; }
+};
+
+using CombineSchedule = Rowwise<CombineJob, CombineKeypoints<CombineJob, CombineLayout>, CombineUnits>;
 
 struct HalfJob {
     const float * descriptions;
@@ -1725,13 +1540,27 @@ struct HalfJob {
     int count;
 };
 
-void convert_descriptions(void * context, int item, int) {
-    const auto * job = static_cast<const HalfJob *>(context);
+struct HalfLayout {
+    static const float * descriptions(const HalfJob & a) { return a.descriptions; }
+    static _Float16 * halves(const HalfJob & a) { return a.halves; }
+    static int count(const HalfJob & a) { return a.count; }
+};
+
+template <class L, class A>
+concept HalfDescriptionsLayout = requires(const A & a) {
+    { L::descriptions(a) } -> std::convertible_to<const float *>;
+    { L::halves(a) } -> std::convertible_to<_Float16 *>;
+    { L::count(a) } -> std::convertible_to<int>;
+};
+
+template <class L, class A>
+    requires HalfDescriptionsLayout<L, A>
+void convert_descriptions(const A & a, int item) {
     const int first = item * kItemDescriptions;
 
-    for (int k = first; k < first + kItemDescriptions && k < job->count; k++) {
-        const float * in = job->descriptions + static_cast<size_t>(k) * kDimensions;
-        _Float16 * out = job->halves + static_cast<size_t>(k) * kDimensions;
+    for (int k = first; k < first + kItemDescriptions && k < L::count(a); k++) {
+        const float * in = L::descriptions(a) + static_cast<size_t>(k) * kDimensions;
+        _Float16 * out = L::halves(a) + static_cast<size_t>(k) * kDimensions;
         for (int v = 0; v < kDimensions / 64; v++) {
             store_unaligned(out + 64 * v,
                             to_float16(vector::load_unaligned(in + 64 * v), vector::load_unaligned(in + 64 * v + 32)));
@@ -1739,38 +1568,1138 @@ void convert_descriptions(void * context, int item, int) {
     }
 }
 
-struct CallGuard {
-    std::atomic<int> in_use;
+template <class A, HalfDescriptionsLayout<A> L>
+struct HalfItems {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const A & a, schedule::Unit unit) { convert_descriptions<L>(a, unit.index); }
 };
+
+struct HalfUnits {
+    static int units(const HalfJob & a) { return (a.count + kItemDescriptions - 1) / kItemDescriptions; }
+};
+
+using HalfSchedule = Rowwise<HalfJob, HalfItems<HalfJob, HalfLayout>, HalfUnits>;
+
+struct CodeArguments {
+    const float * x;
+    const float * R;
+    const float * Zq;
+    uint8_t * codes;
+    int count;
+};
+
+struct CodeLayout {
+    static const float * x(const CodeArguments & a) { return a.x; }
+    static const float * R(const CodeArguments & a) { return a.R; }
+    static const float * Zq(const CodeArguments & a) { return a.Zq; }
+    static uint8_t * codes(const CodeArguments & a) { return a.codes; }
+};
+
+template <class L, class A>
+concept TokenCodesLayout = requires(const A & a) {
+    { L::x(a) } -> std::convertible_to<const float *>;
+    { L::R(a) } -> std::convertible_to<const float *>;
+    { L::Zq(a) } -> std::convertible_to<const float *>;
+    { L::codes(a) } -> std::convertible_to<uint8_t *>;
+};
+
+template <class A, TokenCodesLayout<A> L>
+struct TokenCodes {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const A & a, schedule::Unit unit) {
+        const int item = unit.index;
+        const auto * x = vector::vectors(L::x(a) + static_cast<size_t>(item + 1) * kHidden);
+        const auto * R = vector::vectors(L::R(a));
+        const auto * Zq = vector::vectors(L::Zq(a));
+        const Vector<float> zero = Vector<float>::zero();
+        const Vector<float> top = Vector<float>::splat(255.5f);
+        auto * out = vector::vectors(L::codes(a) + static_cast<size_t>(item) * kHidden);
+
+        for (int v = 0; v < kHidden / 128; v++) {
+            Vector<int32_t> words[4];
+            for (int k = 0; k < 4; k++) {
+                const int i = 4 * v + k;
+                Vector<float> q = x[i] * R[i] + Zq[i];
+                q = min(max(q, zero), top);
+                words[k] = truncate_to_int32(q);
+            }
+            out[v] = pack_to_uint8_saturating(pack_to_int16_saturating(words[3], words[2]),
+                                              pack_to_int16_saturating(words[1], words[0]));
+        }
+    }
+};
+
+struct CodeUnits {
+    static int units(const CodeArguments & a) { return a.count; }
+};
+
+using TokenCodeSchedule = Rowwise<CodeArguments, TokenCodes<CodeArguments, CodeLayout>, CodeUnits>;
+
+struct DetectorArguments : Timing {
+    const LayerWeights * weights;
+    const uint8_t * image;
+    int height;
+    int width;
+    int zero_point;
+    int count;
+    float * keypoints;
+    float * scores;
+};
+
+struct DescriptorArguments : vision_transformer::Geometry, Timing {
+    const LayerWeights * weights;
+    const uint8_t * image;
+    int height;
+    int width;
+    const _Float16 * patches;
+    const float * positions;
+    const float * keypoints;
+    int count;
+    float * descriptors;
+    _Float16 * features;
+    runtime::StageTimer * block_timer;
+};
+
+template <class... Edges>
+using Detector = schedule::Placed<DetectorArguments, Edges...>;
+
+template <class... Edges>
+using Descriptor = schedule::Placed<DescriptorArguments, Edges...>;
+
+constexpr int kDetectorDivisors[loma::kDetectorEncoderLayers] = {1, 2, 4, 4, 8, 8};
+constexpr int kDetectorStrides[loma::kDetectorEncoderLayers] = {64, 256, 256, 512, 512, 512};
+constexpr int kDescriptorDivisors[loma::kDescriptorEncoderLayers] = {1, 1, 2, 2, 4, 4, 4, 4, 8, 8, 8, 8};
+constexpr int kDescriptorStrides[loma::kDescriptorEncoderLayers] = {64,  64,  128, 256, 256, 256,
+                                                                    256, 512, 512, 512, 512, 1024};
+
+struct DetectorImage {
+    using Element = uint8_t;
+    static const uint8_t * address(const DetectorArguments & a) { return a.image; }
+};
+
+struct DescriptorImage {
+    using Element = uint8_t;
+    static const uint8_t * address(const DescriptorArguments & a) { return a.image; }
+};
+
+struct Keypoints {
+    using Element = float;
+    static float * address(const DetectorArguments & a) { return a.keypoints; }
+    static const float * address(const DescriptorArguments & a) { return a.keypoints; }
+};
+
+struct Scores {
+    using Element = float;
+    static float * address(const DetectorArguments & a) { return a.scores; }
+};
+
+struct Descriptors {
+    using Element = float;
+    static float * address(const DescriptorArguments & a) { return a.descriptors; }
+};
+
+struct FeatureDescriptors {
+    using Element = _Float16;
+    static _Float16 * address(const DescriptorArguments & a) { return a.features; }
+};
+
+template <int kLayer>
+struct DetectorLayer : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DetectorArguments & a) {
+        return pixels(a.height, a.width, kDetectorDivisors[kLayer]) * kDetectorStrides[kLayer] + kSlack;
+    }
+};
+
+template <int kLayer>
+struct DescriptorLayer : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return pixels(a.height, a.width, kDescriptorDivisors[kLayer]) * kDescriptorStrides[kLayer] + kSlack;
+    }
+};
+
+template <int kPool>
+struct DetectorPool : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DetectorArguments & a) {
+        return pixels(a.height, a.width, 2 << kPool) * (64 << kPool) + kSlack;
+    }
+};
+
+template <int kPool>
+struct DescriptorPool : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return pixels(a.height, a.width, 2 << kPool) * (64 << kPool) + kSlack;
+    }
+};
+
+constexpr size_t patch_count(const DescriptorArguments & a) {
+    return static_cast<size_t>(a.patch_rows) * a.patch_columns;
+}
+
+struct FullInput : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 128 + kSlack; }
+    static constexpr size_t bytes(const DescriptorArguments & a) { return pixels(a.height, a.width, 1) * 128 + kSlack; }
+};
+
+struct PatchCodes : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DescriptorArguments & a) { return patch_count(a) * 1024 + kSlack; }
+};
+
+struct HiddenMap : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        const size_t full = pixels(a.height, a.width, 1) * 32;
+        const size_t patches = patch_count(a) * 768;
+        return (full > patches ? full : patches) + kSlack;
+    }
+};
+
+struct RefinerMiddle : HiddenMap {};
+struct HiddenA : HiddenMap {};
+struct HiddenB : HiddenMap {};
+
+struct RefinerX0 : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+    static constexpr size_t bytes(const DescriptorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+};
+
+struct RefinerBoth : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 64 + kSlack; }
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        const size_t full = pixels(a.height, a.width, 1) * 64;
+        const size_t patches = patch_count(a) * 1536;
+        return (full > patches ? full : patches) + kSlack;
+    }
+};
+
+struct ContextRows : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        const size_t full = pixels(a.height, a.width, 1) * 32;
+        const size_t patches = patch_count(a) * 2048;
+        return (full > patches ? full : patches) + kSlack;
+    }
+};
+
+struct ScaleTaps : schedule::Tensor<BilinearTap, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments & a) {
+        return static_cast<size_t>(a.height + a.width) * sizeof(BilinearTap);
+    }
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return static_cast<size_t>(a.height + a.width) * sizeof(BilinearTap);
+    }
+};
+
+struct FilterPacking : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments &) { return sizeof(depthwise_int8::PackedFilter<512>); }
+    static constexpr size_t bytes(const DescriptorArguments &) { return sizeof(depthwise_int8::PackedFilter<768>); }
+};
+
+struct LogitRows : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+};
+
+template <int kScale>
+    struct ScaleLogits : schedule::Tensor < float,
+    kScale<3 ? schedule::Memory::kDdr : schedule::Memory::kChosen> {
+    static constexpr size_t bytes(const DetectorArguments & a) {
+        if constexpr (kScale < 3) {
+            return pixels(a.height, a.width, 8 >> kScale) * sizeof(float) + kSlack;
+        } else {
+            return (pixels(a.height, a.width, 1) + 1024) * sizeof(float);
+        }
+    }
+};
+
+template <int kScale>
+struct HorizontalLogits : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DetectorArguments & a) {
+        const int height = a.height / (8 >> kScale);
+        const int width = a.width / (8 >> kScale);
+        return (static_cast<size_t>(height / 2) * width + 32) * sizeof(float);
+    }
+};
+
+struct Exponentials : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DetectorArguments & a) {
+        return (pixels(a.height, a.width, 1) + 256) * sizeof(float);
+    }
+};
+
+struct Candidates : schedule::Tensor<uint32_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments & a) {
+        return (pixels(a.height, a.width, 1) + 256) * sizeof(uint32_t);
+    }
+};
+
+struct RowMaxima : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.height) * sizeof(float); }
+};
+
+struct RowTotals : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.height) * sizeof(float); }
+};
+
+struct RowCounts : schedule::Tensor<int, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.height) * sizeof(int); }
+};
+
+struct Histograms : schedule::Tensor<uint32_t, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = static_cast<size_t>(kLanes) * kBuckets;
+};
+
+struct Largest : schedule::Tensor<uint32_t, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = static_cast<size_t>(kLanes) * 32;
+};
+
+struct RowLists : schedule::Tensor<uint64_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments & a) {
+        return (pixels(a.height, a.width, 1) + 128) * sizeof(uint64_t);
+    }
+};
+
+struct SelectedKeys : schedule::Tensor<uint64_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments & a) {
+        return (pixels(a.height, a.width, 1) + 128) * sizeof(uint64_t);
+    }
+};
+
+struct Chosen : schedule::Tensor<int, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.count) * sizeof(int); }
+};
+
+struct ChosenValues : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.count) * sizeof(float); }
+};
+
+struct SoftmaxTotals {
+    float maximum;
+    float total;
+};
+
+struct Softmax : schedule::Tensor<SoftmaxTotals, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = 1;
+};
+
+template <int kScale>
+struct DescriptionMap : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        if constexpr (kScale == 0) {
+            return patch_count(a) * kDimensions * sizeof(float) + kSlack;
+        } else {
+            return pixels(a.height, a.width, 16 >> kScale) * kDimensions * sizeof(float) + kSlack;
+        }
+    }
+};
+
+struct DeltaRows : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return pixels(a.height, a.width, 4) * kDimensions * sizeof(float) + kSlack;
+    }
+};
+
+struct SampleTaps : schedule::Tensor<BilinearTap, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return static_cast<size_t>(a.height + a.width + a.height / 2 + a.width / 2) * sizeof(BilinearTap);
+    }
+};
+
+struct Samples : schedule::Tensor<Sample, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return static_cast<size_t>(a.count) * sizeof(Sample);
+    }
+};
+
+struct HalfPixels : schedule::Tensor<int, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return static_cast<size_t>(a.count) * kCorners * kSources * sizeof(int);
+    }
+};
+
+struct FullPixels : schedule::Tensor<int, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return static_cast<size_t>(a.count) * kCorners * sizeof(int);
+    }
+};
+
+struct Gathered : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return round_rows(static_cast<size_t>(a.count) * kCorners * kSources) * 128 + kSlack;
+    }
+};
+
+struct SparseRows : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return round_rows(static_cast<size_t>(a.count) * kCorners * kSources) * kDimensions * sizeof(float) + kSlack;
+    }
+};
+
+struct CornerRows : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DescriptorArguments & a) {
+        return round_rows(static_cast<size_t>(a.count) * kCorners) * kDimensions * sizeof(float) + kSlack;
+    }
+};
+
+struct DetectorLayout {
+    static constexpr DetectorArguments planned() {
+        return {{nullptr, nullptr, nullptr}, nullptr, nullptr, 768, 1024, 0, 2048, nullptr, nullptr};
+    }
+};
+
+struct DescriptorLayout {
+    static constexpr DescriptorArguments planned() {
+        return {vision_transformer::frame_geometry(1, 1 + 34 * 46, 34, 46, 1),
+                {nullptr, nullptr, nullptr},
+                nullptr,
+                nullptr,
+                476,
+                644,
+                nullptr,
+                nullptr,
+                nullptr,
+                2048,
+                nullptr,
+                nullptr,
+                nullptr};
+    }
+};
+
+template <int kTensor, int kDivisor, int kStride>
+struct DetectorConvolution {
+    static ConvolutionValues of(const DetectorArguments & a) {
+        return {a.height / kDivisor, a.width / kDivisor, convolution_weights(a.weights[kTensor]), 0, 0, kStride, 0};
+    }
+};
+
+struct DetectorImageConvolution {
+    static ConvolutionValues of(const DetectorArguments & a) {
+        return {a.height, a.width, convolution_weights(a.weights[loma::detector_encoder(0)]), a.zero_point, 0, 64, 0};
+    }
+};
+
+template <int kTensor, int kDivisor, int kStride>
+struct DescriptorConvolution {
+    static ConvolutionValues of(const DescriptorArguments & a) {
+        return {a.height / kDivisor, a.width / kDivisor, convolution_weights(a.weights[kTensor]), 0, 0, kStride, 0};
+    }
+};
+
+template <class G, int kDivisor, int kChannels, int kStride>
+struct PoolOf {
+    static PoolValues of(const G & a) { return {a.height / kDivisor, a.width / kDivisor, kChannels, kStride}; }
+};
+
+template <int kLayer, int kChannels, int kColumns, class Source>
+using DetectorEncoding = schedule::Bound<
+    Codes<kChannels, 9, kColumns>,
+    DetectorConvolution<loma::detector_encoder(kLayer), kDetectorDivisors[kLayer], kDetectorStrides[kLayer]>, Source,
+    DetectorLayer<kLayer>>;
+
+template <int kLayer, int kChannels, int kColumns, class Source>
+using DescriptorEncoding = schedule::Bound<
+    Codes<kChannels, 9, kColumns>,
+    DescriptorConvolution<loma::descriptor_encoder(kLayer), kDescriptorDivisors[kLayer], kDescriptorStrides[kLayer]>,
+    Source, DescriptorLayer<kLayer>>;
+
+using DetectorEncoder = schedule::Sequence<
+    schedule::Bound<Codes<1, 9, 64>, DetectorImageConvolution, DetectorImage, DetectorLayer<0>>,
+    schedule::Bound<PoolSchedule, PoolOf<DetectorArguments, 1, 64, 64>, DetectorLayer<0>, DetectorPool<0>>,
+    DetectorEncoding<1, 64, 128, DetectorPool<0>>,
+    schedule::Bound<PoolSchedule, PoolOf<DetectorArguments, 2, 128, 256>, DetectorLayer<1>, DetectorPool<1>>,
+    DetectorEncoding<2, 128, 256, DetectorPool<1>>, DetectorEncoding<3, 256, 256, DetectorLayer<2>>,
+    schedule::Bound<PoolSchedule, PoolOf<DetectorArguments, 4, 256, 512>, DetectorLayer<3>, DetectorPool<2>>,
+    DetectorEncoding<4, 256, 512, DetectorPool<2>>, DetectorEncoding<5, 512, 512, DetectorLayer<4>>,
+    schedule::Serial<Lap<stat::kDetectorEncoderMicroseconds>>>;
+
+using DescriptorEncoder = schedule::Sequence<
+    DescriptorEncoding<0, 1, 64, DescriptorImage>, DescriptorEncoding<1, 64, 64, DescriptorLayer<0>>,
+    schedule::Bound<PoolSchedule, PoolOf<DescriptorArguments, 1, 64, 64>, DescriptorLayer<1>, DescriptorPool<0>>,
+    DescriptorEncoding<2, 64, 128, DescriptorPool<0>>, DescriptorEncoding<3, 128, 128, DescriptorLayer<2>>,
+    schedule::Bound<PoolSchedule, PoolOf<DescriptorArguments, 2, 128, 256>, DescriptorLayer<3>, DescriptorPool<1>>,
+    DescriptorEncoding<4, 128, 256, DescriptorPool<1>>, DescriptorEncoding<5, 256, 256, DescriptorLayer<4>>,
+    DescriptorEncoding<6, 256, 256, DescriptorLayer<5>>, DescriptorEncoding<7, 256, 256, DescriptorLayer<6>>,
+    schedule::Bound<PoolSchedule, PoolOf<DescriptorArguments, 4, 256, 512>, DescriptorLayer<7>, DescriptorPool<2>>,
+    DescriptorEncoding<8, 256, 512, DescriptorPool<2>>, DescriptorEncoding<9, 512, 512, DescriptorLayer<8>>,
+    DescriptorEncoding<10, 512, 512, DescriptorLayer<9>>, DescriptorEncoding<11, 512, 512, DescriptorLayer<10>>,
+    schedule::Serial<Lap<stat::kDescriptorEncoderMicroseconds>>>;
+
+struct RefinerValues : Timing {
+    int height;
+    int width;
+    const LayerWeights * weights;
+};
+
+template <int kPart, int kOffset, int kStride>
+struct PointwiseOf {
+    static ConvolutionValues of(const RefinerValues & r) {
+        return {r.height, r.width, convolution_weights(r.weights[kPart]), 0, kOffset, kStride, 0};
+    }
+};
+
+template <int kPart, int kColumns>
+struct RowsOf {
+    static ConvolutionValues of(const RefinerValues & r) {
+        return {r.height, r.width, convolution_weights(r.weights[kPart]), 0, 0, kColumns, kColumns};
+    }
+};
+
+template <int kBlock, int kOffset, int kStride>
+struct DepthwiseOf {
+    static DepthwiseValues of(const RefinerValues & r) {
+        return {r.height, r.width, kOffset, kStride, depthwise_filter(r.weights[refiner_part::depthwise(kBlock)])};
+    }
+};
+
+template <int kChannels, int kBlock>
+struct PackFilter {
+    using Packed = depthwise_int8::PackedFilter<kChannels>;
+    using Region = depthwise_int8::PackedFilterRegion<kChannels>;
+
+    static runtime::Status run(const schedule::Placed<RefinerValues, Writes<FilterPacking>, Writes<Region>> & r) {
+        constexpr size_t kPackedBytes = (sizeof(Packed) + 127) / 128 * 128;
+        auto * packed = reinterpret_cast<Packed *>(r.template write<FilterPacking>());
+        depthwise_int8::pack<kChannels>(depthwise_filter(r.weights[refiner_part::depthwise(kBlock)]), packed);
+        const auto * from = reinterpret_cast<const Vector<uint8_t> *>(packed);
+        auto * to = reinterpret_cast<Vector<uint8_t> *>(r.template write<Region>());
+        for (size_t v = 0; v < kPackedBytes / 128; v++) to[v] = from[v];
+        return {};
+    }
+};
+
+template <int kInputValue, int kWidthValue, int kContextValue, int kDeltasValue>
+struct RefinerShape {
+    static constexpr int kInput = kInputValue;
+    static constexpr int kWidth = kWidthValue;
+    static constexpr int kContext = kContextValue;
+    static constexpr int kDeltas = kDeltasValue;
+    static constexpr bool kWide = kWidth >= 128;
+    static constexpr int kBoth = 2 * kWidth;
+};
+
+template <class S, int kBlock>
+struct HiddenBlock {
+    static constexpr bool kIntoBoth = kBlock + 1 == S::kHiddenBlocks && S::kWide;
+    static constexpr bool kFromBoth = kBlock == 0 && S::kWide;
+    using Source = std::conditional_t<kBlock == 0, std::conditional_t<S::kWide, RefinerBoth, RefinerX0>,
+                                      std::conditional_t<kBlock % 2 == 1, HiddenA, HiddenB>>;
+    using Target = std::conditional_t<kIntoBoth, RefinerBoth, std::conditional_t<kBlock % 2 == 0, HiddenA, HiddenB>>;
+    using Pointwise = std::conditional_t<kIntoBoth, UpdatedCodes<S::kWidth, S::kWidth>, Codes<S::kWidth, 1, S::kWidth>>;
+    using Entries = schedule::Sequence<
+        schedule::Serial<PartStart>, schedule::Serial<PackFilter<S::kWidth, kBlock>>,
+        schedule::Bound<DepthwiseSchedule<S::kWidth>,
+                        DepthwiseOf<kBlock, kFromBoth ? S::kWidth : 0, kFromBoth ? S::kBoth : S::kWidth>, Source,
+                        RefinerMiddle>,
+        schedule::Serial<PartLap<S::kDepthwiseStatistic>>,
+        schedule::Bound<Pointwise, PointwiseOf<refiner_part::pointwise(kBlock), 0, kIntoBoth ? S::kBoth : S::kWidth>,
+                        RefinerMiddle, Target>>;
+};
+
+template <class S, class Blocks>
+struct HiddenBlocksOf;
+template <class S, int... kBlocks>
+struct HiddenBlocksOf<S, std::integer_sequence<int, kBlocks...>> {
+    using Type = schedule::Sequence<typename HiddenBlock<S, kBlocks>::Entries...>;
+};
+
+template <class S>
+struct ConcatenationOf {
+    using Last = typename HiddenBlock<S, S::kHiddenBlocks - 1>::Target;
+    static ConcatenationJob of(
+        const schedule::Placed<RefinerValues, Reads<Last>, Reads<RefinerX0>, Writes<RefinerBoth>> & r) {
+        return {r.template read<Last>(),         S::kWidth, r.template read<RefinerX0>(), S::kWidth, r.height * r.width,
+                r.template write<RefinerBoth>(), S::kBoth};
+    }
+};
+
+template <class S, bool kNarrow = !S::kWide>
+struct ConcatenationEntry {
+    using Type = schedule::Sequence<>;
+};
+template <class S>
+struct ConcatenationEntry<S, true> {
+    using Type = schedule::Bound<ConcatenationSchedule, ConcatenationOf<S>>;
+};
+
+template <class S, bool kPresent = (S::kContext > 0)>
+struct ContextRowsEntry {
+    using Type = schedule::Sequence<>;
+};
+template <class S>
+struct ContextRowsEntry<S, true> {
+    using Type =
+        schedule::Bound<Rows<S::kBoth, S::kContext>, RowsOf<refiner_part::context(S::kHiddenBlocks), S::kContext>,
+                        RefinerBoth, ContextRows>;
+};
+
+template <class S, bool kPresent = (S::kDeltas > 0)>
+struct DeltaRowsEntry {
+    using Type = schedule::Sequence<>;
+};
+template <class S>
+struct DeltaRowsEntry<S, true> {
+    using Type = schedule::Bound<Rows<S::kBoth, S::kDeltas>,
+                                 RowsOf<refiner_part::deltas(S::kHiddenBlocks, S::kContext > 0), S::kDeltaColumns>,
+                                 RefinerBoth, typename S::Deltas>;
+};
+
+template <class S>
+struct RefinerOf {
+    static RefinerValues of(const typename S::Arguments & a) {
+        const Size size = S::size(a);
+        return {a, size.height, size.width, a.weights + S::kReferences};
+    }
+};
+
+template <class S>
+using Refiner = schedule::With<
+    RefinerOf<S>,
+    schedule::Bound<Codes<S::kInput, 1, S::kWidth>, PointwiseOf<refiner_part::kBlock1Conv1, 0, S::kWidth>,
+                    typename S::Source, RefinerMiddle>,
+    schedule::Bound<Codes<S::kWidth, 1, S::kWidth>,
+                    PointwiseOf<refiner_part::kBlock1Conv2, S::kWide ? S::kWidth : 0, S::kWide ? S::kBoth : S::kWidth>,
+                    RefinerMiddle, std::conditional_t<S::kWide, RefinerBoth, RefinerX0>>,
+    schedule::Serial<Lap<S::kBlock1Statistic>>,
+    typename HiddenBlocksOf<S, std::make_integer_sequence<int, S::kHiddenBlocks>>::Type,
+    typename ConcatenationEntry<S>::Type, schedule::Serial<Lap<S::kHiddenStatistic>>,
+    typename ContextRowsEntry<S>::Type, typename DeltaRowsEntry<S>::Type, schedule::Serial<Lap<S::kOutStatistic>>>;
+
+struct DetectorRefiner {
+    using Arguments = DetectorArguments;
+    using Deltas = LogitRows;
+    static constexpr int kDeltaColumns = 8;
+    static constexpr int kHiddenBlocks = loma::kDetectorHiddenBlocks;
+    static constexpr int kBlock1Statistic = stat::kDetectorBlock1Microseconds;
+    static constexpr int kHiddenStatistic = stat::kDetectorHiddenMicroseconds;
+    static constexpr int kOutStatistic = stat::kDetectorOutMicroseconds;
+    static constexpr int kDepthwiseStatistic = stat::kDetectorDepthwiseMicroseconds;
+};
+
+template <int kScale, int kInput, int kWidth, int kContext, class SourceTensor>
+struct DetectorScaleOf : RefinerShape<kInput, kWidth, kContext, 32>, DetectorRefiner {
+    using Source = SourceTensor;
+    static constexpr int kReferences = loma::detector_refiner(kScale);
+    static constexpr int kContextQuantizer = loma::detector_context_quantizer(kScale + 1);
+    static Size size(const DetectorArguments & a) { return {a.height / (8 >> kScale), a.width / (8 >> kScale)}; }
+};
+
+template <int kScale>
+struct DetectorScale;
+template <>
+struct DetectorScale<0> : DetectorScaleOf<0, 512, 512, 256, DetectorLayer<5>> {};
+template <>
+struct DetectorScale<1> : DetectorScaleOf<1, 512, 256, 128, DetectorLayer<3>> {};
+template <>
+struct DetectorScale<2> : DetectorScaleOf<2, 256, 64, 32, DetectorLayer<1>> {};
+template <>
+struct DetectorScale<3> : DetectorScaleOf<3, 128, 32, 0, FullInput> {};
+
+struct DescriptorRefiner {
+    using Arguments = DescriptorArguments;
+    static constexpr int kDeltaColumns = kDimensions;
+    static constexpr int kHiddenBlocks = loma::kDescriptorHiddenBlocks;
+    static constexpr int kBlock1Statistic = stat::kDescriptorBlock1Microseconds;
+    static constexpr int kHiddenStatistic = stat::kDescriptorHiddenMicroseconds;
+    static constexpr int kOutStatistic = stat::kDescriptorOutMicroseconds;
+    static constexpr int kDepthwiseStatistic = stat::kDescriptorDepthwiseMicroseconds;
+};
+
+template <int kScale, int kInput, int kWidth, int kContext, int kDeltas, class SourceTensor, class DeltasTensor>
+struct DescriptorScaleOf : RefinerShape<kInput, kWidth, kContext, kDeltas>, DescriptorRefiner {
+    using Source = SourceTensor;
+    using Deltas = DeltasTensor;
+    static constexpr int kReferences = loma::descriptor_refiner(kScale);
+    static constexpr int kContextQuantizer = loma::descriptor_context_quantizer(kScale + 1);
+    static Size size(const DescriptorArguments & a) {
+        if constexpr (kScale == 0) {
+            return {a.patch_rows, a.patch_columns};
+        } else {
+            return {a.height / (16 >> kScale), a.width / (16 >> kScale)};
+        }
+    }
+};
+
+template <int kScale>
+struct DescriptorScale;
+template <>
+struct DescriptorScale<0> : DescriptorScaleOf<0, 1024, 768, 512, 256, PatchCodes, DescriptionMap<0>> {};
+template <>
+struct DescriptorScale<1> : DescriptorScaleOf<1, 1024, 512, 256, 256, DescriptorLayer<11>, DeltaRows> {};
+template <>
+struct DescriptorScale<2> : DescriptorScaleOf<2, 512, 256, 128, 256, DescriptorLayer<7>, DeltaRows> {};
+template <>
+struct DescriptorScale<3> : DescriptorScaleOf<3, 256, 64, 32, 0, DescriptorLayer<3>, void> {};
+template <>
+struct DescriptorScale<4> : DescriptorScaleOf<4, 128, 32, 0, 0, FullInput, void> {};
+
+template <class S, class Next>
+ContextArguments context_arguments(const typename S::Arguments & a, const float * rows, const BilinearTap * taps,
+                                   const uint8_t * feature, uint8_t * output) {
+    const Size size = S::size(a);
+    const Size next = Next::size(a);
+    const Quantizer q = quantizer_of(a.weights[S::kContextQuantizer]);
+    return {rows,         size.height, size.width,
+            S::kContext,  S::kContext, q.R,
+            q.Zq,         feature,     feature != nullptr ? 64 : Next::kInput / 2,
+            next.height,  next.width,  output,
+            Next::kInput, taps};
+}
+
+template <class S, class Next>
+struct ContextTaps {
+    static runtime::Status run(const schedule::Placed<typename S::Arguments, Writes<ScaleTaps>> & a) {
+        const Size size = S::size(a);
+        const Size next = Next::size(a);
+        BilinearTap * taps = a.template write<ScaleTaps>();
+        bilinear_taps(size.width, next.width, taps);
+        bilinear_taps(size.height, next.height, taps + next.width);
+        return {};
+    }
+};
+
+template <class S, class Next>
+struct ContextInPlace {
+    static ContextArguments of(const schedule::Placed<typename S::Arguments, Reads<ContextRows>, Reads<ScaleTaps>,
+                                                      Updates<typename Next::Source>> & a) {
+        return context_arguments<S, Next>(a, a.template read<ContextRows>(), a.template read<ScaleTaps>(), nullptr,
+                                          a.template write<typename Next::Source>());
+    }
+};
+
+template <class S, class Next, class Feature>
+struct ContextWithFeature {
+    static ContextArguments of(const schedule::Placed<typename S::Arguments, Reads<ContextRows>, Reads<ScaleTaps>,
+                                                      Reads<Feature>, Writes<typename Next::Source>> & a) {
+        return context_arguments<S, Next>(a, a.template read<ContextRows>(), a.template read<ScaleTaps>(),
+                                          a.template read<Feature>(), a.template write<typename Next::Source>());
+    }
+};
+
+template <class S, class Next>
+using InPlaceContext = schedule::Sequence<schedule::Serial<ContextTaps<S, Next>>,
+                                          schedule::Bound<ContextSchedule, ContextInPlace<S, Next>>>;
+
+template <class S, class Next, class Feature>
+using FeatureContext = schedule::Sequence<schedule::Serial<ContextTaps<S, Next>>,
+                                          schedule::Bound<ContextSchedule, ContextWithFeature<S, Next, Feature>>>;
+
+struct CopyLogitsOf {
+    static CopyLogitsJob of(const Detector<Reads<LogitRows>, Writes<ScaleLogits<0>>> & a) {
+        return {a.read<LogitRows>(), static_cast<int>(pixels(a.height, a.width, 8)), 8, a.write<ScaleLogits<0>>()};
+    }
+};
+
+template <int kScale>
+struct HorizontalLogitsOf {
+    static HorizontalJob of(const Detector<Reads<ScaleLogits<kScale - 1>>, Writes<HorizontalLogits<kScale>>> & a) {
+        const Size size = DetectorScale<kScale>::size(a);
+        return {a.template read<ScaleLogits<kScale - 1>>(), size.width, size.height,
+                a.template write<HorizontalLogits<kScale>>()};
+    }
+};
+
+template <int kScale>
+struct VerticalLogitsOf {
+    static VerticalJob of(
+        const Detector<Reads<HorizontalLogits<kScale>>, Reads<LogitRows>, Writes<ScaleLogits<kScale>>> & a) {
+        const Size size = DetectorScale<kScale>::size(a);
+        return {a.template read<HorizontalLogits<kScale>>(), size.width, size.height, a.template read<LogitRows>(), 8,
+                a.template write<ScaleLogits<kScale>>()};
+    }
+};
+
+template <int kScale>
+using LogitUpsampling = schedule::Sequence<schedule::Bound<HorizontalSchedule, HorizontalLogitsOf<kScale>>,
+                                           schedule::Bound<VerticalSchedule, VerticalLogitsOf<kScale>>>;
+
+using DetectorScales =
+    schedule::Sequence<Refiner<DetectorScale<0>>, schedule::Bound<CopyLogitsSchedule, CopyLogitsOf>,
+                       InPlaceContext<DetectorScale<0>, DetectorScale<1>>,
+                       schedule::Serial<Lap<stat::kDetectorContextMicroseconds>>, Refiner<DetectorScale<1>>,
+                       LogitUpsampling<1>, InPlaceContext<DetectorScale<1>, DetectorScale<2>>,
+                       schedule::Serial<Lap<stat::kDetectorContextMicroseconds>>, Refiner<DetectorScale<2>>,
+                       LogitUpsampling<2>, FeatureContext<DetectorScale<2>, DetectorScale<3>, DetectorLayer<0>>,
+                       schedule::Serial<Lap<stat::kDetectorContextMicroseconds>>, Refiner<DetectorScale<3>>,
+                       LogitUpsampling<3>, schedule::Serial<Lap<stat::kDetectorContextMicroseconds>>>;
+
+struct MaximumOf {
+    static MaximumJob of(const Detector<Reads<ScaleLogits<3>>, Writes<RowMaxima>> & a) {
+        return {a.read<ScaleLogits<3>>(), a.height, a.width, a.write<RowMaxima>()};
+    }
+};
+
+struct SoftmaxMaximum {
+    static runtime::Status run(const Detector<Reads<RowMaxima>, Writes<Softmax>> & a) {
+        const float * row_maxima = a.read<RowMaxima>();
+        float maximum = row_maxima[0];
+        for (int y = 1; y < a.height; y++) maximum = row_maxima[y] > maximum ? row_maxima[y] : maximum;
+        a.write<Softmax>()->maximum = maximum;
+        return {};
+    }
+};
+
+struct ExponentialOf {
+    static ExponentialJob of(
+        const Detector<Reads<ScaleLogits<3>>, Reads<Softmax>, Writes<Exponentials>, Writes<RowTotals>> & a) {
+        return {a.read<ScaleLogits<3>>(), a.height, a.width, a.read<Softmax>()->maximum, a.write<Exponentials>(),
+                a.write<RowTotals>()};
+    }
+};
+
+struct SoftmaxTotal {
+    static runtime::Status run(const Detector<Reads<RowTotals>, Updates<Softmax>> & a) {
+        const float * row_totals = a.read<RowTotals>();
+        double total = 0.0;
+        for (int y = 0; y < a.height; y++) total += static_cast<double>(row_totals[y]);
+        a.write<Softmax>()->total = static_cast<float>(total);
+        return {};
+    }
+};
+
+struct NmsOf {
+    static NmsJob of(const Detector<Reads<Exponentials>, Writes<Candidates>, Writes<RowLists>, Writes<RowCounts>,
+                                    Writes<Histograms>, Writes<Largest>> & a) {
+        return {a.read<Exponentials>(),
+                a.height,
+                a.width,
+                a.write<Candidates>(),
+                a.write<RowLists>(),
+                a.write<RowCounts>(),
+                a.write<Histograms>(),
+                a.write<Largest>()};
+    }
+};
+
+struct KeypointSelection {
+    static runtime::Status run(
+        const Detector<Reads<Histograms>, Reads<Largest>, Reads<RowLists>, Reads<RowCounts>, Reads<Candidates>,
+                       Writes<SelectedKeys>, Writes<Chosen>, Writes<ChosenValues>> & a) {
+        const size_t P = pixels(a.height, a.width, 1);
+        const uint32_t * histograms = a.read<Histograms>();
+        const uint32_t * lane_largest = a.read<Largest>();
+        const uint64_t * row_lists = a.read<RowLists>();
+        const int * row_counts = a.read<RowCounts>();
+        const uint32_t * candidates = a.read<Candidates>();
+        uint64_t * selection = a.write<SelectedKeys>();
+
+        int64_t above = 0;
+        uint32_t largest = 0;
+        for (int t = 0; t < kLanes; t++) largest = lane_largest[32 * t] > largest ? lane_largest[32 * t] : largest;
+        int bucket = static_cast<int>(largest >> 16);
+        for (; bucket >= 0; bucket--) {
+            int64_t n = 0;
+            for (int t = 0; t < kLanes; t++) n += histograms[static_cast<size_t>(t) * kBuckets + bucket];
+            if (above + n >= a.count) break;
+            above += n;
+        }
+
+        size_t selected = 0;
+        const uint32_t floor_bits = bucket >= 0 ? static_cast<uint32_t>(bucket) << 16 : 1u;
+        if (floor_bits > 0) {
+            for (int y = 0; y < a.height; y++) {
+                const uint64_t * list = row_lists + static_cast<size_t>(y) * a.width;
+                for (int k = 0; k < row_counts[y]; k++) {
+                    if (static_cast<uint32_t>(list[k] >> 32) >= floor_bits) selection[selected++] = list[k];
+                }
+            }
+        } else {
+            for (size_t p = 0; p < P; p++) {
+                selection[selected++] = (static_cast<uint64_t>(candidates[p]) << 32) | (0xFFFFFFFFu - p);
+            }
+        }
+        std::sort(selection, selection + selected, [](uint64_t x, uint64_t y) { return x > y; });
+
+        int * chosen = a.write<Chosen>();
+        float * values = a.write<ChosenValues>();
+        int n = 0;
+        for (; n < a.count && static_cast<size_t>(n) < selected; n++) {
+            const uint64_t key = selection[n];
+            const auto bits = static_cast<uint32_t>(key >> 32);
+            chosen[n] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key));
+            values[n] = std::bit_cast<float>(bits);
+        }
+        for (size_t p = 0; n < a.count && p < P; p++) {
+            if (candidates[p] == 0) {
+                chosen[n] = static_cast<int32_t>(p);
+                values[n++] = 0.0f;
+            }
+        }
+        return {};
+    }
+};
+
+struct PositionOf {
+    static PositionJob of(const Detector<Reads<ScaleLogits<3>>, Reads<Chosen>, Reads<ChosenValues>, Reads<Softmax>,
+                                         Writes<Keypoints>, Writes<Scores>> & a) {
+        return {a.read<ScaleLogits<3>>(),
+                a.height,
+                a.width,
+                a.count,
+                a.read<Chosen>(),
+                a.read<ChosenValues>(),
+                a.read<Softmax>()->total,
+                a.write<Keypoints>(),
+                a.write<Scores>()};
+    }
+};
+
+using KeypointEntries =
+    schedule::Sequence<schedule::Bound<MaximumSchedule, MaximumOf>, schedule::Serial<SoftmaxMaximum>,
+                       schedule::Bound<ExponentialSchedule, ExponentialOf>, schedule::Serial<SoftmaxTotal>,
+                       schedule::Bound<NmsSchedule, NmsOf>, schedule::Serial<Lap<stat::kSoftmaxMicroseconds>>,
+                       schedule::Serial<KeypointSelection>, schedule::Serial<Lap<stat::kSelectionMicroseconds>>,
+                       schedule::Bound<PositionSchedule, PositionOf>,
+                       schedule::Serial<Lap<stat::kPositionMicroseconds>>>;
+
+using DetectorGraph =
+    schedule::Graph<DetectorArguments, DetectorLayout,
+                    schedule::Sequence<schedule::Serial<Restart>, DetectorEncoder, DetectorScales, KeypointEntries>>;
+
+struct Dinov2Embedding {
+    static vision_transformer::EmbeddingValues of(const DescriptorArguments & a) {
+        const LayerWeights & tail = a.weights[loma::kDinov2Tail];
+        return {a, a.patches, a.positions, tail.part<float>(tail_part::kClassToken),
+                tail.part<uint8_t>(tail_part::kPatchEmbedding)};
+    }
+};
+
+struct Dinov2Blocks {
+    static constexpr int count(const DescriptorArguments &) { return loma::kDinov2Blocks; }
+};
+
+struct Dinov2Block {
+    static vision_transformer::BlockValues of(const DescriptorArguments & a, int block) {
+        return {a, a.weights[loma::dinov2_block(block)], a.block_timer, a.statistics + stat::kDinov2BlockMicroseconds};
+    }
+};
+
+struct Dinov2PatchNorm {
+    static vision_transformer::PatchNormValues of(const DescriptorArguments & a) {
+        const LayerWeights & tail = a.weights[loma::kDinov2Tail];
+        return {a, tail.part<float>(tail_part::kNormGamma), tail.part<float>(tail_part::kNormBeta)};
+    }
+};
+
+struct Dinov2Codes {
+    static CodeArguments of(const Descriptor<Reads<vision_transformer::Tokens<kHidden>>, Writes<PatchCodes>> & a) {
+        const Quantizer q = quantizer_of(a.weights[loma::kDinov2OutputQuantizer]);
+        return {a.read<vision_transformer::Tokens<kHidden>>(), q.R, q.Zq, a.write<PatchCodes>(),
+                a.patch_rows * a.patch_columns};
+    }
+};
+
+using Dinov2Entries = schedule::Sequence<
+    schedule::Serial<vision_transformer::FrameRowTables>,
+    schedule::With<Dinov2Embedding, vision_transformer::EmbeddingEntries<loma::kDinov2PatchInputs>>,
+    schedule::Repeat<Dinov2Blocks, schedule::With<Dinov2Block, vision_transformer::Dinov2BlockEntries>>,
+    schedule::With<Dinov2PatchNorm, vision_transformer::PatchNormEntries>,
+    schedule::Bound<TokenCodeSchedule, Dinov2Codes>, schedule::Serial<Lap<stat::kDinov2Microseconds>>>;
+
+struct SampleTapRows {
+    BilinearTap * rows21;
+    BilinearTap * columns21;
+    BilinearTap * rows42;
+    BilinearTap * columns42;
+};
+
+SampleTapRows sample_tap_rows(const DescriptorArguments & a, const BilinearTap * taps) {
+    BilinearTap * rows21 = const_cast<BilinearTap *>(taps);
+    BilinearTap * columns21 = rows21 + a.height;
+    BilinearTap * rows42 = columns21 + a.width;
+    BilinearTap * columns42 = rows42 + a.height / 2;
+    return {rows21, columns21, rows42, columns42};
+}
+
+struct SampleTapsSetup {
+    static runtime::Status run(const Descriptor<Writes<SampleTaps>> & a) {
+        const SampleTapRows taps = sample_tap_rows(a, a.write<SampleTaps>());
+        const int h2 = a.height / 2, w2 = a.width / 2, h4 = h2 / 2, w4 = w2 / 2;
+        bilinear_taps(h2, a.height, taps.rows21);
+        bilinear_taps(w2, a.width, taps.columns21);
+        bilinear_taps(h4, h2, taps.rows42);
+        bilinear_taps(w4, w2, taps.columns42);
+        return {};
+    }
+};
+
+struct SampleOf {
+    static SampleJob of(const Descriptor<Reads<Keypoints>, Reads<SampleTaps>, Writes<Samples>, Writes<HalfPixels>,
+                                         Writes<FullPixels>> & a) {
+        const SampleTapRows taps = sample_tap_rows(a, a.read<SampleTaps>());
+        return {a.read<Keypoints>(),
+                a.count,
+                a.height,
+                a.width,
+                a.width / 2,
+                taps.rows21,
+                taps.columns21,
+                a.write<Samples>(),
+                a.write<HalfPixels>(),
+                a.write<FullPixels>()};
+    }
+};
+
+template <int kScale>
+struct DescriptionTaps {
+    static runtime::Status run(const Descriptor<Writes<ScaleTaps>> & a) {
+        const Size previous = DescriptorScale<kScale - 1>::size(a);
+        const Size size = DescriptorScale<kScale>::size(a);
+        BilinearTap * taps = a.write<ScaleTaps>();
+        bilinear_taps(previous.width, size.width, taps);
+        bilinear_taps(previous.height, size.height, taps + size.width);
+        return {};
+    }
+};
+
+template <int kScale>
+struct DescriptionsOf {
+    static DescriptionJob of(const Descriptor<Reads<DescriptionMap<kScale - 1>>, Reads<DeltaRows>, Reads<ScaleTaps>,
+                                              Writes<DescriptionMap<kScale>>> & a) {
+        const Size previous = DescriptorScale<kScale - 1>::size(a);
+        const Size size = DescriptorScale<kScale>::size(a);
+        const BilinearTap * taps = a.template read<ScaleTaps>();
+        return {a.template read<DescriptionMap<kScale - 1>>(),
+                previous.width,
+                a.template read<DeltaRows>(),
+                size.width,
+                size.height,
+                a.template write<DescriptionMap<kScale>>(),
+                taps,
+                taps + size.width};
+    }
+};
+
+template <int kScale>
+using DescriptionUpsampling = schedule::Sequence<schedule::Serial<DescriptionTaps<kScale>>,
+                                                 schedule::Bound<DescriptionSchedule, DescriptionsOf<kScale>>>;
+
+template <int kChannels, class PixelList, int kPoints>
+struct GatherOf {
+    static GatherJob of(const Descriptor<Reads<RefinerBoth>, Reads<PixelList>, Writes<Gathered>> & a) {
+        return {a.template read<RefinerBoth>(), kChannels, a.template read<PixelList>(), a.count * kPoints,
+                a.template write<Gathered>()};
+    }
+};
+
+template <int kScale, int kPoints>
+struct SparseRowsOf {
+    static ConvolutionValues of(const DescriptorArguments & a) {
+        const int items = (a.count * kPoints + kGatherWidth - 1) / kGatherWidth;
+        const int tensor =
+            loma::descriptor_refiner(kScale) + refiner_part::deltas(loma::kDescriptorHiddenBlocks, kScale < 4);
+        return {items, kGatherWidth, convolution_weights(a.weights[tensor]), 0, 0, kDimensions, kDimensions};
+    }
+};
+
+template <int kScale, class PixelList, int kPoints, class Target>
+using SparseDeltas = schedule::Sequence<
+    schedule::Bound<GatherSchedule, GatherOf<DescriptorScale<kScale>::kBoth, PixelList, kPoints>>,
+    schedule::Bound<Rows<DescriptorScale<kScale>::kBoth, kDimensions>, SparseRowsOf<kScale, kPoints>, Gathered, Target>,
+    schedule::Serial<Lap<stat::kSparseMicroseconds>>>;
+
+using DescriptorScales = schedule::Sequence<
+    Refiner<DescriptorScale<0>>, InPlaceContext<DescriptorScale<0>, DescriptorScale<1>>,
+    schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>, Refiner<DescriptorScale<1>>, DescriptionUpsampling<1>,
+    InPlaceContext<DescriptorScale<1>, DescriptorScale<2>>, schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>,
+    Refiner<DescriptorScale<2>>, DescriptionUpsampling<2>, InPlaceContext<DescriptorScale<2>, DescriptorScale<3>>,
+    schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>, Refiner<DescriptorScale<3>>,
+    FeatureContext<DescriptorScale<3>, DescriptorScale<4>, DescriptorLayer<1>>,
+    schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>,
+    SparseDeltas<3, HalfPixels, kCorners * kSources, SparseRows>, Refiner<DescriptorScale<4>>,
+    schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>, SparseDeltas<4, FullPixels, kCorners, CornerRows>>;
+
+struct CombinePrefetch {
+    static runtime::Status run(const Descriptor<Reads<SparseRows>> & a) {
+        vector::prefetch_to_l2(a.read<SparseRows>(), 4096, 4096, kCorners * kSources * kDimensions * 4 / 4096);
+        return {};
+    }
+};
+
+struct CombineOf {
+    static CombineJob of(const Descriptor<Reads<Samples>, Reads<SampleTaps>, Reads<DescriptionMap<2>>,
+                                          Reads<SparseRows>, Reads<CornerRows>, Writes<Descriptors>> & a) {
+        const SampleTapRows taps = sample_tap_rows(a, a.read<SampleTaps>());
+        return {a.read<Samples>(),
+                a.count,
+                a.width,
+                a.width / 4,
+                taps.rows21,
+                taps.columns21,
+                taps.rows42,
+                taps.columns42,
+                a.read<DescriptionMap<2>>(),
+                a.read<SparseRows>(),
+                a.read<CornerRows>(),
+                a.write<Descriptors>()};
+    }
+};
+
+struct HalfOf {
+    static HalfJob of(const Descriptor<Reads<Descriptors>, Writes<FeatureDescriptors>> & a) {
+        return {a.read<Descriptors>(), a.write<FeatureDescriptors>(), a.count};
+    }
+};
+
+using DescriptorGraph = schedule::Graph<
+    DescriptorArguments, DescriptorLayout,
+    schedule::Sequence<schedule::Serial<Restart>, DescriptorEncoder, Dinov2Entries, schedule::Serial<SampleTapsSetup>,
+                       schedule::Bound<SampleSchedule, SampleOf>, schedule::Serial<Restart>, DescriptorScales,
+                       schedule::Serial<CombinePrefetch>, schedule::Bound<CombineSchedule, CombineOf>,
+                       schedule::Serial<Lap<stat::kSparseMicroseconds>>, schedule::Bound<HalfSchedule, HalfOf>>>;
+
+bool detector_fits(const Arguments & a) {
+    const int height = a.detector_height;
+    const int width = a.detector_width;
+    return height % 8 == 0 && width % 8 == 0 && height >= 16 && width >= 16 && height <= kMaximumSide &&
+           width <= kMaximumSide && static_cast<size_t>(a.count) <= pixels(height, width, 1);
+}
+
+bool descriptor_fits(const Arguments & a) {
+    const int height = a.descriptor_height;
+    const int width = a.descriptor_width;
+    return height % 14 == 0 && width % 14 == 0 && height >= 28 && width >= 28 && height <= kMaximumSide &&
+           width <= kMaximumSide;
+}
 
 }
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     runtime::StageTimer timer(arguments.statistics);
+    const schedule::GraphUse use(session);
+    if (const runtime::Status taken = use.status(); !taken) return taken;
     if (arguments.count < 1 || arguments.count > kMaximumKeypoints || arguments.detector_zero_point < 0 ||
-        arguments.detector_zero_point > 255) {
+        arguments.detector_zero_point > 255 || !detector_fits(arguments) || !descriptor_fits(arguments)) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     Features * features = feature_slot(session, arguments.slot);
     if (features == nullptr) return std::unexpected(runtime::Error::kBadParameter);
-    CallGuard * guard = session.state<CallGuard>();
-    if (guard == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const runtime::ExclusiveUse use(guard->in_use);
-    if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
-    Workspace * workspace = session.state<Workspace>();
-    if (workspace == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const size_t pixels = static_cast<size_t>(arguments.detector_height) * arguments.detector_width;
-    float * logits = workspace->logits.reserve(pixels + 1024);
-    if (logits == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    const int rows = arguments.descriptor_height / loma::kPatchSize;
+    const int columns = arguments.descriptor_width / loma::kPatchSize;
+    const vision_transformer::Geometry geometry =
+        vision_transformer::frame_geometry(1, 1 + rows * columns, rows, columns, 1);
+    if (!vision_transformer::geometry_fits(geometry)) return std::unexpected(runtime::Error::kBadParameter);
+    LayerWeights weights[loma::kTensors];
+    for (int t = 0; t < loma::kTensors; t++) {
+        const runtime::Result<LayerWeights> layer =
+            layer_in_model(session, arguments.references + t * loma::kReferenceStride);
+        if (!layer) return std::unexpected(layer.error());
+        weights[t] = *layer;
+    }
 
-    runtime::invalidate_host_input(arguments.detector_image, pixels);
-    runtime::Status status =
-        run_detector(session, arguments.references, arguments.detector_image, arguments.detector_height,
-                     arguments.detector_width, arguments.detector_zero_point, logits, arguments.statistics);
-    if (!status) return status;
-
-    status = select_keypoints(session, logits, arguments.detector_height, arguments.detector_width, arguments.count,
-                              arguments.keypoints, arguments.scores, arguments.statistics);
+    const size_t detector_pixels = static_cast<size_t>(arguments.detector_height) * arguments.detector_width;
+    runtime::invalidate_host_input(arguments.detector_image, detector_pixels);
+    runtime::StageTimer stage_timer(arguments.statistics);
+    runtime::StageTimer part_timer(arguments.statistics);
+    const Timing timing{&stage_timer, &part_timer, arguments.statistics};
+    const DetectorArguments detector{timing,
+                                     weights,
+                                     arguments.detector_image,
+                                     arguments.detector_height,
+                                     arguments.detector_width,
+                                     arguments.detector_zero_point,
+                                     arguments.count,
+                                     arguments.keypoints,
+                                     arguments.scores};
+    runtime::Status status = DetectorGraph::run(use, detector);
     if (!status) return status;
 
     status = reserve_features(features, arguments.count, kDimensions);
@@ -1779,15 +2708,21 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
 
     const size_t descriptor_pixels = static_cast<size_t>(arguments.descriptor_height) * arguments.descriptor_width;
     runtime::invalidate_host_input(arguments.descriptor_image, descriptor_pixels);
-    status = run_descriptor(session, arguments.references, arguments.descriptor_image, arguments.descriptor_height,
-                            arguments.descriptor_width, arguments.patches, arguments.positions, arguments.keypoints,
-                            arguments.count, arguments.descriptors, arguments.statistics);
-    if (!status) return status;
-
-    HalfJob half_job{arguments.descriptors, features->descriptors.get(), arguments.count};
-    status = runtime::parallel_for(session, runtime::kHvxThreads,
-                                   (arguments.count + kItemDescriptions - 1) / kItemDescriptions, convert_descriptions,
-                                   &half_job);
+    runtime::StageTimer block_timer(arguments.statistics);
+    const DescriptorArguments descriptor{geometry,
+                                         timing,
+                                         weights,
+                                         arguments.descriptor_image,
+                                         arguments.descriptor_height,
+                                         arguments.descriptor_width,
+                                         arguments.patches,
+                                         arguments.positions,
+                                         arguments.keypoints,
+                                         arguments.count,
+                                         arguments.descriptors,
+                                         features->descriptors.get(),
+                                         &block_timer};
+    status = DescriptorGraph::run(use, descriptor);
     if (!status) return status;
 
     features->count = arguments.count;

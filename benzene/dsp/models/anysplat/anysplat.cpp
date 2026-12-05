@@ -1,20 +1,19 @@
 #include "dsp/models/anysplat/anysplat.h"
 
-#include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #include "dsp/kernels/convolution_fp16.h"
-#include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/dpt_head.h"
+#include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/vggt/vggt.h"
 #include "dsp/runtime/cache.h"
-#include "dsp/runtime/heap.h"
 #include "dsp/runtime/stage_timer.h"
-#include "dsp/runtime/synchronization.h"
-#include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/graph.h"
+#include "dsp/schedule/pipeline.h"
+#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::anysplat {
@@ -25,42 +24,72 @@ namespace convolution = protocol::dpt_head::convolution;
 namespace dpt_stat = protocol::dpt_head::stat;
 namespace gaussian_stat = protocol::anysplat::gaussian_stat;
 namespace head_part = protocol::anysplat::gaussian_head_part;
+using dpt_head::ImageFeatures;
+using dpt_head::ImageGrid;
+using dpt_head::kHeadFeatures;
 using protocol::anysplat::kGaussianOutputChannels;
 using protocol::anysplat::kMergerInputs;
 using protocol::anysplat::kMergerKernel;
 using protocol::anysplat::kMergerStrip;
+using protocol::vggt::kKeptOutputWidth;
 using protocol::vggt::kPatchSize;
 using protocol::vggt::kSpecialTokens;
+using schedule::Reads;
+using schedule::Writes;
 
 constexpr int kHalf = kMergerKernel / 2;
+static_assert(kMergerInputs == kMergerKernel * kMergerStrip && 3 * kMergerKernel <= kMergerStrip);
+static_assert(protocol::vggt::kKeptOutputs == dpt_head::kKeptOutputs);
 
-struct GaussianWorkspace {
-    int height;
-    int width;
-    runtime::HeapArray<_Float16> hidden;
-    runtime::HeapArray<_Float16> strips;
-    _Float16 pixel_values[256];
+struct GaussianValues : dpt_head::TrunkValues {
+    const uint8_t * image;
+    const uint8_t * merger_weights;
+    const uint8_t * output_weights;
+    _Float16 * out;
 };
 
-runtime::Status allocate_gaussian_workspace(GaussianWorkspace * g, int height, int width) {
-    if (g->hidden && g->height == height && g->width == width) return {};
+template <class... Edges>
+using Gaussian = schedule::Placed<GaussianValues, Edges...>;
 
-    *g = GaussianWorkspace{};
-    const size_t pixels = static_cast<size_t>(height) * width;
-    bool allocated = runtime::allocate(g->hidden, pixels * dpt_head::kHeadFeatures);
-    allocated &= runtime::allocate(g->strips, pixels * kMergerStrip);
-    if (!allocated) {
-        *g = GaussianWorkspace{};
-        return std::unexpected(runtime::Error::kNoMemory);
+struct GaussianLayout {
+    static constexpr GaussianValues planned() {
+        GaussianValues a{};
+        static_cast<dpt_head::Geometry &>(a) = dpt_head::image_geometry(32, 32, kPatchSize);
+        return a;
     }
-    g->height = height;
-    g->width = width;
-    memset(g->strips.get(), 0, pixels * kMergerStrip * sizeof(_Float16));
-    for (int u = 0; u < 256; u++) g->pixel_values[u] = static_cast<_Float16>(static_cast<float>(u) / 255.0f);
-    return {};
-}
+};
 
-struct StripJob {
+struct PixelValues : schedule::Tensor<_Float16, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const dpt_head::Geometry &) { return 256 * sizeof(_Float16); }
+};
+
+struct Strips : dpt_head::Map<ImageGrid, kMergerStrip, _Float16, schedule::Memory::kDdr> {};
+
+struct GaussianHidden : dpt_head::Map<ImageGrid, kHeadFeatures> {};
+
+struct GaussianStart {
+    static runtime::Status run(const GaussianValues & a) {
+        a.timer->lap(dpt_stat::kWorkspaceMicroseconds);
+        return {};
+    }
+};
+
+struct HostImage {
+    static runtime::Status run(const GaussianValues & a) {
+        runtime::invalidate_host_input(a.image, static_cast<size_t>(3) * a.height * a.width);
+        return {};
+    }
+};
+
+struct PixelValueTable {
+    static runtime::Status run(const Gaussian<Writes<PixelValues>> & a) {
+        _Float16 * values = a.write<PixelValues>();
+        for (int u = 0; u < 256; u++) values[u] = static_cast<_Float16>(static_cast<float>(u) / 255.0f);
+        return {};
+    }
+};
+
+struct StripArguments {
     const uint8_t * image;
     const _Float16 * pixel_values;
     _Float16 * strips;
@@ -68,40 +97,124 @@ struct StripJob {
     int width;
 };
 
-void make_strips(void * context, int y, int) {
-    const auto * job = static_cast<const StripJob *>(context);
-    const int W = job->width;
-    const _Float16 zero = static_cast<_Float16>(0.0f);
-    _Float16 * strip = job->strips + static_cast<size_t>(y) * W * kMergerStrip;
-    for (int x = 0; x < W; x++, strip += kMergerStrip) {
-        for (int c = 0; c < 3; c++) {
-            const uint8_t * row = job->image + (static_cast<size_t>(c) * job->height + y) * W;
-            _Float16 * values = strip + c * kMergerKernel;
-            if (x >= kHalf && x + kHalf < W) {
-                for (int kx = 0; kx < kMergerKernel; kx++) values[kx] = job->pixel_values[row[x + kx - kHalf]];
-            } else {
-                for (int kx = 0; kx < kMergerKernel; kx++) {
-                    const int source = x + kx - kHalf;
-                    values[kx] = source >= 0 && source < W ? job->pixel_values[row[source]] : zero;
+struct StripLayout {
+    static const uint8_t * image(const StripArguments & a) { return a.image; }
+    static const _Float16 * pixel_values(const StripArguments & a) { return a.pixel_values; }
+    static _Float16 * strips(const StripArguments & a) { return a.strips; }
+    static int height(const StripArguments & a) { return a.height; }
+    static int width(const StripArguments & a) { return a.width; }
+};
+
+template <class L, class A>
+concept ImageStripsLayout = requires(const A & a) {
+    { L::image(a) } -> std::convertible_to<const uint8_t *>;
+    { L::pixel_values(a) } -> std::convertible_to<const _Float16 *>;
+    { L::strips(a) } -> std::convertible_to<_Float16 *>;
+    { L::height(a) } -> std::convertible_to<int>;
+    { L::width(a) } -> std::convertible_to<int>;
+};
+
+template <class A, ImageStripsLayout<A> L>
+struct StripRows {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const A & a, schedule::Unit unit) {
+        const int y = unit.index;
+        const int height = L::height(a);
+        const int width = L::width(a);
+        const uint8_t * image = L::image(a);
+        const _Float16 * pixel_values = L::pixel_values(a);
+        const _Float16 zero = static_cast<_Float16>(0.0f);
+        _Float16 * strip = L::strips(a) + static_cast<size_t>(y) * width * kMergerStrip;
+        for (int x = 0; x < width; x++, strip += kMergerStrip) {
+            vector::store(strip, vector::Vector<_Float16>::zero());
+            for (int c = 0; c < 3; c++) {
+                const uint8_t * row = image + (static_cast<size_t>(c) * height + y) * width;
+                _Float16 * values = strip + c * kMergerKernel;
+                if (x >= kHalf && x + kHalf < width) {
+                    for (int kx = 0; kx < kMergerKernel; kx++) values[kx] = pixel_values[row[x + kx - kHalf]];
+                } else {
+                    for (int kx = 0; kx < kMergerKernel; kx++) {
+                        const int source = x + kx - kHalf;
+                        values[kx] = source >= 0 && source < width ? pixel_values[row[source]] : zero;
+                    }
                 }
             }
         }
     }
-}
+};
+
+struct ImageRowUnits {
+    static int units(const StripArguments & a) { return a.height; }
+};
+
+using StripSchedule =
+    schedule::Pipeline<StripArguments, dpt_head::WorkerChain<StripRows<StripArguments, StripLayout>>, ImageRowUnits>;
+
+struct StripsOf {
+    static StripArguments of(const Gaussian<Reads<PixelValues>, Writes<Strips>> & a) {
+        return {a.image, a.read<PixelValues>(), a.write<Strips>(), a.height, a.width};
+    }
+};
+
+using FeatureRows = conv::ToRows<kHeadFeatures, false, true>;
+using GaussianRows = conv::ToRows<kGaussianOutputChannels>;
+
+struct MergerOf {
+    static fp16_maps::ConvolutionArguments<FeatureRows> of(const Gaussian<Reads<Strips>, Writes<ImageFeatures>> & a) {
+        return {a.read<Strips>(),
+                a.height,
+                a.width,
+                a.height,
+                a.width,
+                a.merger_weights,
+                {a.write<ImageFeatures>(), nullptr, nullptr}};
+    }
+};
+
+struct GaussianHiddenOf {
+    static fp16_maps::ConvolutionArguments<FeatureRows> of(
+        const Gaussian<Reads<ImageFeatures>, Writes<GaussianHidden>> & a) {
+        return dpt_head::convolution_arguments<FeatureRows, ImageGrid, ImageGrid>(
+            a, convolution::kOutputConv2, a.read<ImageFeatures>(), {a.write<GaussianHidden>(), nullptr, nullptr});
+    }
+};
+
+struct GaussianOutputOf {
+    static fp16_maps::ConvolutionArguments<GaussianRows> of(const Gaussian<Reads<GaussianHidden>> & a) {
+        return {a.read<GaussianHidden>(), a.height, a.width, a.height, a.width, a.output_weights,
+                {a.out, nullptr, nullptr}};
+    }
+};
+
+using GaussianEntries = schedule::Sequence<
+    schedule::Serial<GaussianStart>, dpt_head::TrunkEntries<kKeptOutputWidth>, schedule::Serial<HostImage>,
+    schedule::Serial<PixelValueTable>, schedule::Bound<StripSchedule, StripsOf>,
+    fp16_maps::ConvolutionEntries<conv::Shape<kMergerStrip, kMergerKernel, 1, 1, kHeadFeatures, 8>, FeatureRows,
+                                  MergerOf>,
+    schedule::Serial<dpt_head::Lap<gaussian_stat::kMergerMicroseconds>>,
+    dpt_head::ResampleEntries<kHeadFeatures, dpt_head::ImageSumOf>,
+    schedule::Serial<dpt_head::Lap<dpt_stat::kElementwiseMicroseconds>>,
+    fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 3, 3, 1, kHeadFeatures, 8>, FeatureRows, GaussianHiddenOf>,
+    fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 1, 1, 1, kGaussianOutputChannels, 4, false, true>,
+                                  GaussianRows, GaussianOutputOf>,
+    schedule::Serial<dpt_head::Lap<dpt_stat::kOutputConvolutionsMicroseconds>>>;
+
+using GaussianGraph = schedule::Graph<GaussianValues, GaussianLayout, GaussianEntries>;
 
 }
 
 runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHeadArguments & arguments) {
-    std::atomic<int> * guard = vggt::call_guard(session);
-    if (guard == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    const runtime::ExclusiveUse use(*guard);
-    if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
+    const schedule::GraphUse use(session);
+    if (const runtime::Status taken = use.status(); !taken) return taken;
     runtime::StageTimer call_timer(arguments.statistics);
     const vggt::KeptOutputs kept = vggt::kept_outputs(session);
     const int pixels = kept.patch_rows * kPatchSize * kept.patch_columns * kPatchSize;
     if (kept.outputs[0] == nullptr || arguments.frame < 0 || arguments.frame >= kept.frames ||
+        arguments.position_tables == nullptr ||
         arguments.position_values != dpt_head::position_table_values(kept.patch_rows, kept.patch_columns, kPatchSize) ||
-        arguments.image_values != 3 * pixels || arguments.out_values != pixels * kGaussianOutputChannels ||
+        arguments.image == nullptr || arguments.image_values != 3 * pixels ||
+        arguments.out_values != pixels * kGaussianOutputChannels ||
         reinterpret_cast<uintptr_t>(arguments.out) % 128 != 0) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
@@ -111,50 +224,24 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     }
     const LayerWeights & own = head.parts[convolution::kCount];
 
-    GaussianWorkspace * g = session.state<GaussianWorkspace>();
-    if (g == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    runtime::StageTimer workspace_timer(arguments.statistics);
-    const runtime::Result<dpt_head::Workspace *> workspace = dpt_head::session_workspace(
-        session, kept.patch_rows, kept.patch_columns, kPatchSize, arguments.position_tables);
-    if (!workspace) return std::unexpected(workspace.error());
-    dpt_head::Workspace * w = *workspace;
-    runtime::Status status = allocate_gaussian_workspace(g, w->height, w->width);
-    workspace_timer.lap(dpt_stat::kWorkspaceMicroseconds);
-    if (!status) return status;
-
-    status = dpt_head::run_trunk(
-        session, head, w, kept.outputs, arguments.frame * kept.tokens_per_frame + kSpecialTokens,
-        own.part<float>(head_part::kNormGamma), own.part<float>(head_part::kNormBeta), arguments.statistics);
-    if (!status) return status;
-
     runtime::StageTimer timer(arguments.statistics);
-    const int H = w->height;
-    const int W = w->width;
-    runtime::invalidate_host_input(arguments.image, static_cast<size_t>(3) * H * W);
-    StripJob strip_job{arguments.image, g->pixel_values, g->strips.get(), H, W};
-    status = runtime::parallel_for(session, runtime::kHvxThreads, H, make_strips, &strip_job);
+    GaussianValues values{};
+    static_cast<dpt_head::Geometry &>(values) =
+        dpt_head::image_geometry(kept.patch_rows, kept.patch_columns, kPatchSize);
+    values.head = &head;
+    for (int k = 0; k < dpt_head::kKeptOutputs; k++) values.kept[k] = kept.outputs[k];
+    values.first_token = arguments.frame * kept.tokens_per_frame + kSpecialTokens;
+    values.norm_gamma = own.part<float>(head_part::kNormGamma);
+    values.norm_beta = own.part<float>(head_part::kNormBeta);
+    values.positions = arguments.position_tables;
+    values.timer = &timer;
+    values.statistics = arguments.statistics;
+    values.image = arguments.image;
+    values.merger_weights = own.part<uint8_t>(head_part::kMergerWeights);
+    values.output_weights = own.part<uint8_t>(head_part::kOutputWeights);
+    values.out = arguments.out;
+    const runtime::Status status = GaussianGraph::run(use, values);
     if (!status) return status;
-    static_assert(kMergerInputs == kMergerKernel * kMergerStrip);
-    status = fp16_maps::convolve<conv::Shape<kMergerStrip, kMergerKernel, 1, 1, dpt_head::kHeadFeatures, 8>,
-                                 conv::ToRows<dpt_head::kHeadFeatures, false, true>>(
-        session, own.part<uint8_t>(head_part::kMergerWeights), g->strips.get(), H, W, H, W,
-        {w->image_features.get(), nullptr, nullptr});
-    if (!status) return status;
-    timer.lap(gaussian_stat::kMergerMicroseconds);
-    status = dpt_head::upsample_to_image(session, w, true);
-    if (!status) return status;
-    timer.lap(dpt_stat::kElementwiseMicroseconds);
-    status = fp16_maps::convolve<conv::Shape<dpt_head::kHeadFeatures, 3, 3, 1, dpt_head::kHeadFeatures, 8>,
-                                 conv::ToRows<dpt_head::kHeadFeatures, false, true>>(
-        session, dpt_head::convolution_weights(head, convolution::kOutputConv2), w->image_features.get(), H, W, H, W,
-        {g->hidden.get(), nullptr, nullptr});
-    if (!status) return status;
-    status = fp16_maps::convolve<conv::Shape<dpt_head::kHeadFeatures, 1, 1, 1, kGaussianOutputChannels, 4, false, true>,
-                                 conv::ToRows<kGaussianOutputChannels>>(
-        session, own.part<uint8_t>(head_part::kOutputWeights), g->hidden.get(), H, W, H, W,
-        {arguments.out, nullptr, nullptr});
-    if (!status) return status;
-    timer.lap(dpt_stat::kOutputConvolutionsMicroseconds);
     call_timer.lap(dpt_stat::kTotalMicroseconds);
     return {};
 }

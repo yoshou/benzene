@@ -7,8 +7,8 @@ Tensors (layer blobs: 4096-aligned parts, benzene.model_file.pack_parts):
                     zero points' -sum(w z) in its store biases): uint8 outputs (m, b) or fp32 rows (S, B; N padded to
                     32); the full-resolution refiners' block1 reads 128 channels (64 + 32, zero weights for the last
                     32), an out convolution has N = split + context padded to 32
-  <conv>.dw         a 5x5 depthwise layer (kernels::depthwise_int8): parts weights int8 [25][C], initial int32 [C],
-                    multipliers fp32 [C], biases fp32 [C], zero points uint8 [C]
+  <conv>.dw         a 5x5 depthwise layer (primitives::depthwise_int8): parts weights int8 [25][C], initial int32
+                    [C], multipliers fp32 [C], biases fp32 [C], zero points uint8 [C]
   <point>.quantizer the codes of an fp32 activation (a refiner's upsampled context, DINOv2's output): R = f32(1 / s),
                     Zq = f32(z + 0.5) fp32 [C] each
   desc.dinov2.<i>   the 24 DINOv2 blocks (protocol vision_transformer::block_part, the VGGT export's layout)

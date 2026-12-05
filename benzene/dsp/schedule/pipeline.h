@@ -923,6 +923,8 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return ordinal;
     }();
     static constexpr int kWorkerStages = kWorkerOrdinal<kStages>;
+    static constexpr bool kChained = kStages > 1;
+    static constexpr bool kDriverless = kWorkerStages == kStages && size(Streams{}) == 0 && size(StreamedList{}) == 0;
 
     template <class B>
     static constexpr int kProducer = first_user<Out<B>>(Uses{});
@@ -1040,7 +1042,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         }
         const int stride = finished_stride(units);
         int * finished = nullptr;
-        if constexpr (kWorkerStages > 0) {
+        if constexpr (kWorkerStages > 0 && kChained) {
             finished = resources->finished.reserve(static_cast<size_t>(kWorkerStages) * stride);
             if (finished == nullptr) return std::unexpected(runtime::Error::kNoMemory);
         }
@@ -1073,7 +1075,12 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         }
         clear_padding(state, Buffers{});
 
-        return runtime::run_parallel_with_driver(session, runtime::kHvxThreads, worker_main, driver_main<F>, &state);
+        if constexpr (kDriverless && size(typename F::StreamList{}) == 0) {
+            return runtime::run_parallel(session, runtime::kHvxThreads, worker_main, &state);
+        } else {
+            return runtime::run_parallel_with_driver(session, runtime::kHvxThreads, worker_main, driver_main<F>,
+                                                     &state);
+        }
     }
 
     template <class F, class... Rs>
@@ -1171,7 +1178,9 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
 
     static void reset(Progress & progress, int * finished, int stride) {
         memset(&progress, 0, sizeof(progress));
-        if constexpr (kWorkerStages > 0) memset(finished, 0, static_cast<size_t>(kWorkerStages) * stride * sizeof(int));
+        if constexpr (kWorkerStages > 0 && kChained) {
+            memset(finished, 0, static_cast<size_t>(kWorkerStages) * stride * sizeof(int));
+        }
     }
 
     template <class... Bs>
@@ -1512,23 +1521,31 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     [[gnu::always_inline]] static bool try_worker(const Run & run, int thread, bool & waiting) {
         constexpr int kParts = StageAt<kStage>::kParts;
         const std::atomic_ref<int> next = counter<kStage>(*run.progress);
-        int part = next.load();
-        if (part >= units_of<kStage>(run) * kParts) return false;
-
-        waiting = true;
-        const int unit = part / kParts;
-        if (!ready<kStage>(run, unit)) return false;
-
-        if (next.compare_exchange_strong(part, part + 1)) {
+        if constexpr (!kChained) {
+            const int part = next.fetch_add(1);
+            if (part >= units_of<kStage>(run) * kParts) return false;
+            const int unit = part / kParts;
             work<kStage>(run, unit, part - unit * kParts, thread, typename StageAt<kStage>::Primitives{});
-            const std::atomic_ref<int> parts = finished_parts<kStage>(run, unit);
-            if constexpr (kParts == 1) {
-                parts.store(1);
-            } else {
-                parts.fetch_add(1);
+            return true;
+        } else {
+            int part = next.load();
+            if (part >= units_of<kStage>(run) * kParts) return false;
+
+            waiting = true;
+            const int unit = part / kParts;
+            if (!ready<kStage>(run, unit)) return false;
+
+            if (next.compare_exchange_strong(part, part + 1)) {
+                work<kStage>(run, unit, part - unit * kParts, thread, typename StageAt<kStage>::Primitives{});
+                const std::atomic_ref<int> parts = finished_parts<kStage>(run, unit);
+                if constexpr (kParts == 1) {
+                    parts.store(1);
+                } else {
+                    parts.fetch_add(1);
+                }
             }
+            return true;
         }
-        return true;
     }
 
     static void worker_main(void * pointer, int thread) {
@@ -1548,6 +1565,15 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     using StreamedRegions = StreamedList;
     static constexpr int kOptionalStages = kStages - kAlwaysStages;
     static constexpr size_t kFixedVtcmBytes = size(SizedStagings{}) > 0 ? kSizedStagingOffset : Layout::kTotal;
+    static constexpr bool kVtcmBytesFixed = [] {
+        if constexpr (size(SizedStagings{}) > 0) {
+            return false;
+        } else if constexpr (size(Streams{}) == 0) {
+            return true;
+        } else {
+            return !kBounded<typename At<size(Streams{}) - 1, Streams>::Type>;
+        }
+    }();
 };
 
 template <class P, class U>

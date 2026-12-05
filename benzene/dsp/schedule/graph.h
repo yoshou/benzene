@@ -2,16 +2,15 @@
 
 #include <array>
 #include <atomic>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
-#include "dsp/runtime/synchronization.h"
 #include "dsp/schedule/arena.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/schedule/vtcm_layout.h"
@@ -30,10 +29,16 @@ struct Updates {};
 template <class R>
 struct Sized {};
 
-template <class T, bool kVtcm = false>
+enum class Memory : uint8_t {
+    kChosen,
+    kVtcm,
+    kDdr,
+};
+
+template <class T, Memory kMemoryValue = Memory::kChosen>
 struct Tensor {
     using Element = T;
-    static constexpr bool kVtcmOnly = kVtcm;
+    static constexpr Memory kMemory = kMemoryValue;
 };
 
 namespace detail {
@@ -131,14 +136,20 @@ struct Break {};
 template <class F>
 struct Serial {};
 
-template <class F>
-struct SerialInVtcm {};
-
 template <class V, class... Entries>
 struct With {};
 
 template <class P, class V, class... Ts>
 struct Bound {};
+
+template <class W>
+struct StreamFeed {
+    typename W::Source source;
+    int segments;
+};
+
+template <class W, class V>
+struct Start {};
 
 namespace detail {
 
@@ -259,11 +270,16 @@ template <class P>
     }
 }
 
-template <class... Rs>
-struct FrameView {
+struct NoStreams {};
+
+template <class Rs, class Ws>
+struct FrameView;
+template <class... Rs, class... Ws>
+struct FrameView<List<Rs...>, List<Ws...>> {
+    static_assert(sizeof...(Ws) <= kMaximumFrameStreams);
     static constexpr bool kIsFrame = true;
-    using RegionList = List<Rs...>;
-    using StreamList = List<>;
+    using RegionList = List<Rs..., Ws...>;
+    using StreamList = List<Ws...>;
     template <class R>
     static constexpr bool kHolds = contains<R>(RegionList{});
 
@@ -271,26 +287,32 @@ struct FrameView {
     runtime::Session & session() { return *below; }
     template <class R>
     typename R::Element * get() const {
-        return reinterpret_cast<typename R::Element *>(regions[index_of<R>(RegionList{})]);
+        return reinterpret_cast<typename R::Element *>(regions[index_of<R>(List<Rs...>{})]);
     }
-    StreamState * const * streams() const { return nullptr; }
+    StreamState * const * streams() const { return states.data(); }
 
     runtime::Session * below;
-    uint8_t * regions[sizeof...(Rs)];
+    uint8_t * regions[sizeof...(Rs) > 0 ? sizeof...(Rs) : 1];
+    [[no_unique_address]] std::conditional_t<(sizeof...(Ws) > 0), std::array<StreamState *, sizeof...(Ws)>, NoStreams>
+        states;
 };
 
-template <class P, class C, class... Rs>
+template <class Streamed, class C>
+using FrameStreams = typename Deduplicate<List<>, typename Concat<Streamed, typename C::Refilled>::Type>::Type;
+
+template <class P, class C, class... Rs, class... Ws>
 [[gnu::always_inline]] inline runtime::Status run_pipeline(runtime::Session & session,
                                                            const typename P::ArgumentsType & arguments,
-                                                           const C & context, List<Rs...>) {
-    if constexpr (sizeof...(Rs) == 0) {
+                                                           const C & context, List<Rs...>, List<Ws...>) {
+    if constexpr (sizeof...(Rs) + sizeof...(Ws) == 0) {
         if constexpr (P::kOptionalStages > 0) {
             return P::run(session, arguments, P::units(arguments), P::stages(arguments));
         } else {
             return P::run(session, arguments, P::units(arguments));
         }
     } else {
-        FrameView<Rs...> view{&session, {context.template address<Rs>()...}};
+        FrameView<List<Rs...>, List<Ws...>> view{
+            &session, {context.template address<Rs>()...}, {&context.template stream<Ws>()...}};
         if constexpr (P::kOptionalStages > 0) {
             return P::run(view, arguments, P::units(arguments), P::stages(arguments));
         } else {
@@ -301,16 +323,17 @@ template <class P, class C, class... Rs>
 
 template <class E>
 struct Entry {
-    static_assert(size(typename E::StreamedRegions{}) == 0, "streamed regions: not placed by a graph yet");
     using Arguments = typename E::ArgumentsType;
     using Computed = ValueEdges<typename PlacedEdges<Arguments>::Values>;
-    using Held = typename E::HeldList;
+    using Streamed = typename E::StreamedRegions;
+    using Held = typename Concat<typename E::HeldList, Streamed>::Type;
     using Named = typename Concat<typename PlacedEdges<Arguments>::Type, typename Computed::Type>::Type;
     static_assert(!directs_any(Named{}, Held{}), "the direction of a held region comes from the stages that take it");
     using Edges = typename Concat<Named, typename HeldEdges<E, Held>::Type>::Type;
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors, Held>::Type;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr bool kFixedNeeds = E::kVtcmBytesFixed;
 
     template <class V>
     static constexpr void visit(V & visitor, int leaf) {
@@ -330,12 +353,17 @@ struct Entry {
     }
     template <class C, class... I>
     [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
-        runtime::Session session = context.session_at(leaf);
-        return step_of(run_pipeline<E>(session, arguments(context, indices...), context, Held{}));
+        runtime::Session & session = context.session_at(leaf);
+        return step_of(run_pipeline<E>(session, arguments(context, indices...), context, typename E::HeldList{},
+                                       FrameStreams<Streamed, C>{}));
     }
-    template <class C, class... I>
-    static void need(const C & context, int leaf, size_t * bytes, I... indices) {
-        context.need(bytes, leaf, pipeline_bytes<E>(arguments(context, indices...)));
+    template <int kLeaf, class C, class... I>
+    static void need(const C & context, size_t * bytes, I... indices) {
+        if constexpr (kFixedNeeds) {
+            context.template need<kLeaf>(bytes, E::kFixedVtcmBytes);
+        } else {
+            context.template need<kLeaf>(bytes, pipeline_bytes<E>(arguments(context, indices...)));
+        }
     }
 };
 
@@ -371,15 +399,16 @@ struct BoundEdges<Placed<N, Edges...>, Ts...> {
 
 template <class P, class V, class... Ts>
 struct Entry<Bound<P, V, Ts...>> {
-    static_assert(size(typename P::StreamedRegions{}) == 0, "streamed regions: not placed by a graph yet");
     using Arguments = typename P::ArgumentsType;
-    using Held = typename P::HeldList;
+    using Streamed = typename P::StreamedRegions;
+    using Held = typename Concat<typename P::HeldList, Streamed>::Type;
     using Named = typename Concat<typename BoundEdges<Arguments, Ts...>::Type, typename EdgesOf<V>::Type>::Type;
     static_assert(!directs_any(Named{}, Held{}), "the direction of a held region comes from the stages that take it");
     using Edges = typename Concat<Named, typename HeldEdges<P, Held>::Type>::Type;
     using Uses = typename Concat<List<Ts...>, typename EdgesOf<V>::Tensors, Held>::Type;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr bool kFixedNeeds = P::kVtcmBytesFixed;
 
     template <class Visitor>
     static constexpr void visit(Visitor & visitor, int leaf) {
@@ -406,12 +435,17 @@ struct Entry<Bound<P, V, Ts...>> {
     }
     template <class C, class... I>
     [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
-        runtime::Session session = context.session_at(leaf);
-        return step_of(run_pipeline<P>(session, arguments(context, indices...), context, Held{}));
+        runtime::Session & session = context.session_at(leaf);
+        return step_of(run_pipeline<P>(session, arguments(context, indices...), context, typename P::HeldList{},
+                                       FrameStreams<Streamed, C>{}));
     }
-    template <class C, class... I>
-    static void need(const C & context, int leaf, size_t * bytes, I... indices) {
-        context.need(bytes, leaf, pipeline_bytes<P>(arguments(context, indices...)));
+    template <int kLeaf, class C, class... I>
+    static void need(const C & context, size_t * bytes, I... indices) {
+        if constexpr (kFixedNeeds) {
+            context.template need<kLeaf>(bytes, P::kFixedVtcmBytes);
+        } else {
+            context.template need<kLeaf>(bytes, pipeline_bytes<P>(arguments(context, indices...)));
+        }
     }
 };
 
@@ -424,6 +458,7 @@ struct Entry<Serial<F>> {
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr bool kFixedNeeds = true;
 
     template <class V>
     static constexpr void visit(V & visitor, int leaf) {
@@ -441,47 +476,48 @@ struct Entry<Serial<F>> {
     [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
         const Arguments arguments = placed(context, static_cast<const Arguments *>(nullptr), indices...);
         if constexpr (requires(runtime::Session & session) { F::run(session, arguments); }) {
-            runtime::Session session = context.session_at(leaf);
+            runtime::Session & session = context.session_at(leaf);
             return step_of(F::run(session, arguments));
         } else {
             return step_of(F::run(arguments));
         }
     }
-    template <class C, class... I>
-    static void need(const C &, int, size_t *, I...) {}
+    template <int kLeaf, class C, class... I>
+    static void need(const C &, size_t *, I...) {}
 };
 
-template <class F>
-struct Entry<SerialInVtcm<F>> {
-    using Arguments = decltype(parameter(&F::run));
-    using Computed = ValueEdges<typename PlacedEdges<Arguments>::Values>;
-    using Edges = typename Concat<typename PlacedEdges<Arguments>::Type, typename Computed::Type>::Type;
-    using Held = List<>;
-    using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
+template <class W, class V>
+struct Entry<Start<W, V>> {
+    static_assert(IsStream<W>::value, "a stream starts");
+    using Edges = typename Concat<typename EdgesOf<V>::Type, List<Writes<W>>>::Type;
+    using Held = List<W>;
+    using Uses = typename Concat<typename EdgesOf<V>::Tensors, Held>::Type;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr bool kFixedNeeds = true;
 
-    template <class V>
-    static constexpr void visit(V & visitor, int leaf) {
-        visitor.leaf(leaf, Edges{}, F::kFixedVtcmBytes);
+    template <class Visitor>
+    static constexpr void visit(Visitor & visitor, int leaf) {
+        visitor.leaf(leaf, Edges{}, 0);
     }
-    template <class Flowing>
-    static constexpr uint64_t live(Flowing & flow, int leaf, uint64_t after, uint64_t) {
+    template <class F>
+    static constexpr uint64_t live(F & flow, int leaf, uint64_t after, uint64_t) {
         return flow.leaf(leaf, after);
     }
-    template <class Flowing>
-    static constexpr typename Flowing::Uses uses(const Flowing & flow, int leaf) {
+    template <class F>
+    static constexpr typename F::Uses uses(const F & flow, int leaf) {
         return flow.uses(leaf);
     }
     template <class C, class... I>
     [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
-        runtime::Session session = context.session_at(leaf);
-        return step_of(F::run(session, placed(context, static_cast<const Arguments *>(nullptr), indices...)));
+        static_assert(std::is_same_v<decltype(call(context, &V::of, indices...)), StreamFeed<W>>,
+                      "the feed of the stream");
+        runtime::Session & session = context.session_at(leaf);
+        context.template start<W>(session, call(context, &V::of, indices...));
+        return Flow::kNext;
     }
-    template <class C, class... I>
-    static void need(const C & context, int leaf, size_t * bytes, I... indices) {
-        context.need(bytes, leaf, F::vtcm_bytes(placed(context, static_cast<const Arguments *>(nullptr), indices...)));
-    }
+    template <int kLeaf, class C, class... I>
+    static void need(const C &, size_t *, I...) {}
 };
 
 template <class C>
@@ -493,6 +529,7 @@ struct Entry<Break<C>> {
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr bool kFixedNeeds = true;
 
     template <class V>
     static constexpr void visit(V & visitor, int leaf) {
@@ -511,8 +548,41 @@ struct Entry<Break<C>> {
         const bool taken = C::taken(placed(context, static_cast<const Arguments *>(nullptr), indices...));
         return taken ? Flow::kBreak : Flow::kNext;
     }
-    template <class Context, class... I>
-    static void need(const Context &, int, size_t *, I...) {}
+    template <int kLeaf, class Context, class... I>
+    static void need(const Context &, size_t *, I...) {}
+};
+
+template <class C, class N, class Ws = typename C::Refilled>
+struct Scoped {
+    using Refilled = Ws;
+    const N & a;
+    const C & outer;
+
+    template <class T>
+    [[gnu::always_inline]] uint8_t * address() const {
+        return outer.template address<T>();
+    }
+    template <class Edge>
+    [[gnu::always_inline]] uint8_t * slot(const Edge * edge) const {
+        return outer.slot(edge);
+    }
+    template <class W>
+    [[gnu::always_inline]] StreamState & stream() const {
+        return outer.template stream<W>();
+    }
+    template <class W>
+    void start(runtime::Session & session, const StreamFeed<W> & feed) const {
+        outer.template start<W>(session, feed);
+    }
+    [[gnu::always_inline]] runtime::Session & session_at(int leaf) const { return outer.session_at(leaf); }
+    template <int kLeaf>
+    void need(size_t * bytes, size_t leaf_bytes) const {
+        outer.template need<kLeaf>(bytes, leaf_bytes);
+    }
+    template <int kFirst, int kCount>
+    bool covered(const size_t * bytes) const {
+        return outer.template covered<kFirst, kCount>(bytes);
+    }
 };
 
 template <class... Es>
@@ -521,6 +591,7 @@ struct Entry<Sequence<Es...>> {
     using Uses = typename Concat<typename Entry<Es>::Uses...>::Type;
     static constexpr int kLeaves = (Entry<Es>::kLeaves + ... + 0);
     static constexpr int kLoops = (Entry<Es>::kLoops + ... + 0);
+    static constexpr bool kFixedNeeds = (Entry<Es>::kFixedNeeds && ...);
     static constexpr std::array<int, sizeof...(Es) + 1> kFirst = [] {
         std::array<int, sizeof...(Es) + 1> first{};
         size_t entry = 0;
@@ -548,9 +619,9 @@ struct Entry<Sequence<Es...>> {
     [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
         return run_each(context, leaf, std::index_sequence_for<Es...>{}, indices...);
     }
-    template <class C, class... I>
-    static void need(const C & context, int leaf, size_t * bytes, I... indices) {
-        need_each(context, leaf, bytes, std::index_sequence_for<Es...>{}, indices...);
+    template <int kLeaf, class C, class... I>
+    static void need(const C & context, size_t * bytes, I... indices) {
+        need_each<kLeaf>(context, bytes, std::index_sequence_for<Es...>{}, indices...);
     }
 
   private:
@@ -563,18 +634,47 @@ struct Entry<Sequence<Es...>> {
          ...);
         return after;
     }
+    template <class W, size_t... kEntry>
+    static constexpr bool used_from(size_t first, std::index_sequence<kEntry...>) {
+        return ((kEntry >= first && contains<W>(typename Entry<Es>::Uses{})) || ... || false);
+    }
+    template <size_t kEntry, class E, size_t kAt>
+    struct StartedBefore {
+        using Type = List<>;
+    };
+    template <size_t kEntry, class W, class V, size_t kAt>
+    struct StartedBefore<kEntry, Start<W, V>, kAt> {
+        using Type = std::conditional_t<(kAt < kEntry && used_from<W>(kEntry, std::index_sequence_for<Es...>{})),
+                                        List<W>, List<>>;
+    };
+    template <size_t kEntry, size_t... kAt>
+    static auto refilled_at(std::index_sequence<kAt...>) ->
+        typename Concat<typename StartedBefore<kEntry, Es, kAt>::Type...>::Type;
+    template <size_t kEntry>
+    using RefilledAt = decltype(refilled_at<kEntry>(std::index_sequence_for<Es...>{}));
+
+    template <class E, class Ws, class C, class... I>
+    [[gnu::always_inline]] static Step run_entry(const C & context, int leaf, I... indices) {
+        if constexpr (size(Ws{}) == 0) {
+            return Entry<E>::run(context, leaf, indices...);
+        } else {
+            using Refilled = typename Deduplicate<List<>, typename Concat<typename C::Refilled, Ws>::Type>::Type;
+            return Entry<E>::run(Scoped<C, std::remove_cvref_t<decltype(context.a)>, Refilled>{context.a, context},
+                                 leaf, indices...);
+        }
+    }
     template <class C, size_t... kEntry, class... I>
     [[gnu::always_inline]] static Step run_each(const C & context, int leaf, std::index_sequence<kEntry...>,
                                                 I... indices) {
         Step step = Flow::kNext;
-        static_cast<void>(((step = Entry<Es>::run(context, leaf + kFirst[kEntry], indices...),
+        static_cast<void>(((step = run_entry<Es, RefilledAt<kEntry>>(context, leaf + kFirst[kEntry], indices...),
                             step.has_value() && *step == Flow::kNext) &&
                            ...));
         return step;
     }
-    template <class C, size_t... kEntry, class... I>
-    static void need_each(const C & context, int leaf, size_t * bytes, std::index_sequence<kEntry...>, I... indices) {
-        (Entry<Es>::need(context, leaf + kFirst[kEntry], bytes, indices...), ...);
+    template <int kLeaf, class C, size_t... kEntry, class... I>
+    static void need_each(const C & context, size_t * bytes, std::index_sequence<kEntry...>, I... indices) {
+        (Entry<Es>::template need<kLeaf + kFirst[kEntry]>(context, bytes, indices...), ...);
     }
 };
 
@@ -584,6 +684,7 @@ struct Entry<Sequence<>> {
     using Uses = List<>;
     static constexpr int kLeaves = 0;
     static constexpr int kLoops = 0;
+    static constexpr bool kFixedNeeds = true;
 
     template <class V>
     static constexpr void visit(V &, int) {}
@@ -599,25 +700,8 @@ struct Entry<Sequence<>> {
     [[gnu::always_inline]] static Step run(const C &, int, I...) {
         return Flow::kNext;
     }
-    template <class C, class... I>
-    static void need(const C &, int, size_t *, I...) {}
-};
-
-template <class C, class N>
-struct Scoped {
-    const N & a;
-    const C & outer;
-
-    template <class T>
-    [[gnu::always_inline]] uint8_t * address() const {
-        return outer.template address<T>();
-    }
-    template <class Edge>
-    [[gnu::always_inline]] uint8_t * slot(const Edge * edge) const {
-        return outer.slot(edge);
-    }
-    runtime::Session session_at(int leaf) const { return outer.session_at(leaf); }
-    void need(size_t * bytes, int leaf, size_t leaf_bytes) const { outer.need(bytes, leaf, leaf_bytes); }
+    template <int kLeaf, class C, class... I>
+    static void need(const C &, size_t *, I...) {}
 };
 
 template <class V, class... Es>
@@ -628,6 +712,7 @@ struct Entry<With<V, Es...>> {
     using Uses = typename Concat<typename EdgesOf<V>::Tensors, typename Body::Uses>::Type;
     static constexpr int kLeaves = 1 + Body::kLeaves;
     static constexpr int kLoops = Body::kLoops;
+    static constexpr bool kFixedNeeds = Body::kFixedNeeds;
 
     template <class Visitor>
     static constexpr void visit(Visitor & visitor, int leaf) {
@@ -650,10 +735,13 @@ struct Entry<With<V, Es...>> {
         const auto value = call(context, &V::of, indices...);
         return Body::run(Scoped<C, decltype(value)>{value, context}, leaf + 1);
     }
-    template <class C, class... I>
-    static void need(const C & context, int leaf, size_t * bytes, I... indices) {
+    template <int kLeaf, class C, class... I>
+    static void need(const C & context, size_t * bytes, I... indices) {
+        if constexpr (kFixedNeeds) {
+            if (context.template covered<kLeaf + 1, Body::kLeaves>(bytes)) return;
+        }
         const auto value = call(context, &V::of, indices...);
-        Body::need(Scoped<C, decltype(value)>{value, context}, leaf + 1, bytes);
+        Body::template need<kLeaf + 1>(Scoped<C, decltype(value)>{value, context}, bytes);
     }
 };
 
@@ -664,6 +752,7 @@ struct Entry<Repeat<R, Es...>> {
     using Uses = typename Body::Uses;
     static constexpr int kLeaves = Body::kLeaves;
     static constexpr int kLoops = 1 + Body::kLoops;
+    static constexpr bool kFixedNeeds = Body::kFixedNeeds;
     static_assert(kLeaves > 0, "a repeated sequence has entries");
     static_assert(GraphEdges<decltype(first_parameter(&R::count))>::kSizes, "a count reads no tensor, only sizes");
 
@@ -695,10 +784,10 @@ struct Entry<Repeat<R, Es...>> {
         }
         return Flow::kNext;
     }
-    template <class C, class... I>
-    static void need(const C & context, int leaf, size_t * bytes, I... indices) {
+    template <int kLeaf, class C, class... I>
+    static void need(const C & context, size_t * bytes, I... indices) {
         const int count = call(context, &R::count, indices...);
-        for (int i = 0; i < count; i++) Body::need(context, leaf, bytes, indices..., i);
+        for (int i = 0; i < count; i++) Body::template need<kLeaf>(context, bytes, indices..., i);
     }
 };
 
@@ -708,6 +797,7 @@ struct EitherOf {
     using Uses = typename Concat<typename Condition::Uses, typename First::Uses, typename Second::Uses>::Type;
     static constexpr int kLeaves = 1 + First::kLeaves + Second::kLeaves;
     static constexpr int kLoops = First::kLoops + Second::kLoops;
+    static constexpr bool kFixedNeeds = First::kFixedNeeds && Second::kFixedNeeds;
 
     template <class V>
     static constexpr void visit(V & visitor, int leaf) {
@@ -732,10 +822,10 @@ struct EitherOf {
         if (*usable) return First::run(context, leaf + 1, indices...);
         return Second::run(context, leaf + 1 + First::kLeaves, indices...);
     }
-    template <class C, class... I>
-    static void need(const C & context, int leaf, size_t * bytes, I... indices) {
-        First::need(context, leaf + 1, bytes, indices...);
-        Second::need(context, leaf + 1 + First::kLeaves, bytes, indices...);
+    template <int kLeaf, class C, class... I>
+    static void need(const C & context, size_t * bytes, I... indices) {
+        First::template need<kLeaf + 1>(context, bytes, indices...);
+        Second::template need<kLeaf + 1 + First::kLeaves>(context, bytes, indices...);
     }
 };
 
@@ -750,7 +840,7 @@ struct ConditionAlone {
     [[gnu::always_inline]] static runtime::Result<bool> usable(const Context & context, int leaf, I... indices) {
         const Arguments arguments = placed(context, static_cast<const Arguments *>(nullptr), indices...);
         if constexpr (requires(runtime::Session & session) { C::usable(session, arguments); }) {
-            runtime::Session session = context.session_at(leaf);
+            runtime::Session & session = context.session_at(leaf);
             return C::usable(session, arguments);
         } else {
             return C::usable(arguments);
@@ -779,37 +869,81 @@ struct Entry<Bound<Either<C, First, Second>, V, Ts...>>
 
 struct GraphMemory {
     std::atomic<int> in_use{0};
-    runtime::GrowingArray<uint8_t> bytes;
+    std::array<runtime::GrowingArray<uint8_t>, arena::kMaximumTensors> arenas;
+    int reach = 0;
 };
 
-template <class A, class L, class S, class TensorList>
+class GraphUse {
+  public:
+    explicit GraphUse(runtime::Session & session)
+        : session_(session), memory_(session.state<GraphMemory>()), taken_(take(memory_)) {}
+    ~GraphUse() {
+        if (taken_) memory_->in_use.store(0);
+    }
+    GraphUse(const GraphUse &) = delete;
+    GraphUse & operator=(const GraphUse &) = delete;
+
+    runtime::Status status() const {
+        if (memory_ == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+        if (!taken_) return std::unexpected(runtime::Error::kBadParameter);
+        return {};
+    }
+    runtime::Session & session() const { return session_; }
+    GraphMemory & memory() const { return *memory_; }
+
+  private:
+    static bool take(GraphMemory * memory) {
+        int idle = 0;
+        return memory != nullptr && memory->in_use.compare_exchange_strong(idle, 1);
+    }
+
+    runtime::Session & session_;
+    GraphMemory * memory_;
+    bool taken_;
+};
+
+template <class T, class A>
+concept GivenIn = requires(const A & a) { T::address(a); };
+
+template <class A, bool kGivenValue>
+struct GivenAs {
+    template <class T>
+    struct Test : std::bool_constant<GivenIn<T, A> == kGivenValue> {};
+};
+
+template <class A, class L, class S, class PlacedList, class GivenList>
 class Graph;
 
-template <class A, class L, class... Es, class... Ts>
-class Graph<A, L, Sequence<Es...>, List<Ts...>> {
+template <class A, class L, class... Es, class... Ts, class... Gs>
+class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
     using Root = Entry<Sequence<Es...>>;
 
   public:
     static constexpr int kTensors = static_cast<int>(sizeof...(Ts));
+    static constexpr int kGivenTensors = static_cast<int>(sizeof...(Gs));
     static constexpr int kLeaves = Root::kLeaves;
     static constexpr int kLoops = Root::kLoops;
     static constexpr size_t kAlignment = 128;
     static_assert(kTensors >= 1 && kTensors <= arena::kMaximumTensors && kLeaves >= 1);
 
     template <class T>
-    static constexpr int kIndex = index_of<T>(List<Ts...>{});
-    template <class T>
-    static constexpr bool kGiven = requires(const A & a) { T::address(a); };
+    static constexpr int kIndex = index_of<T>(List<Ts..., Gs...>{});
     template <class T>
     static constexpr bool kHeld = contains<T>(typename Root::Held{});
     template <class T>
     static constexpr bool kPinned = [] {
         if constexpr (kHeld<T>) {
             return true;
-        } else if constexpr (kGiven<T>) {
+        } else {
+            return T::kMemory == Memory::kVtcm;
+        }
+    }();
+    template <class T>
+    static constexpr bool kInDdr = [] {
+        if constexpr (kHeld<T>) {
             return false;
         } else {
-            return T::kVtcmOnly;
+            return T::kMemory == Memory::kDdr;
         }
     }();
     template <class T>
@@ -825,12 +959,28 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
         }
     }
 
+    using StreamTensors = typename Filter<IsStream, List<Ts...>>::Type;
+    static constexpr int kStreams = size(StreamTensors{});
+    static constexpr uint64_t kStreamSet = ((IsStream<Ts>::value ? uint64_t{1} << kIndex<Ts> : 0) | ...);
+
+    template <class W>
+    [[gnu::always_inline]] static constexpr Slots<W> slots_of(const A & a) {
+        if constexpr (kSizedInType<W>) {
+            return {W::kSlots, W::kSlotBytes};
+        } else if constexpr (requires { W::slots(a); }) {
+            return W::slots(a);
+        } else {
+            return L::slots(a, static_cast<const W *>(nullptr));
+        }
+    }
+
     template <class T>
     [[gnu::always_inline]] static constexpr size_t bytes(const A & a, size_t room) {
-        if constexpr (kGiven<T>) {
-            return 0;
-        } else if constexpr (kElastic<T>) {
+        if constexpr (kElastic<T>) {
             return round_up(L::bytes(a, static_cast<const T *>(nullptr), room), kAlignment);
+        } else if constexpr (IsStream<T>::value) {
+            const Slots<T> slots = slots_of<T>(a);
+            return static_cast<size_t>(slots.count) * round_up(slots.bytes, kAlignment);
         } else if constexpr (requires { T::bytes(a); }) {
             static_assert(!counted<T>(), "a size in the type or from the arguments");
             return round_up(T::bytes(a), kAlignment);
@@ -858,10 +1008,12 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
         constexpr void edge(int leaf) {
             using T = typename EdgeTensor<Edge>::Type;
             static_assert(kIndex<T> >= 0);
-            const uint64_t bit = uint64_t{1} << kIndex<T>;
-            if (EdgeTensor<Edge>::kReads) collected.reads[leaf] |= bit;
-            if (EdgeTensor<Edge>::kWrites) collected.writes[leaf] |= bit;
-            if (EdgeTensor<Edge>::kWrites && !EdgeTensor<Edge>::kReads) collected.defines[leaf] |= bit;
+            if constexpr (!GivenIn<T, A>) {
+                const uint64_t bit = uint64_t{1} << kIndex<T>;
+                if (EdgeTensor<Edge>::kReads) collected.reads[leaf] |= bit;
+                if (EdgeTensor<Edge>::kWrites) collected.writes[leaf] |= bit;
+                if (EdgeTensor<Edge>::kWrites && !EdgeTensor<Edge>::kReads) collected.defines[leaf] |= bit;
+            }
         }
         template <class... Edges>
         constexpr void leaf(int leaf, List<Edges...>, size_t step_bytes) {
@@ -878,15 +1030,27 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
     static constexpr Collected kCollected = [] {
         Collector collector{};
         Root::visit(collector, 0);
-        return collector.collected;
+        Collected collected = collector.collected;
+        for (uint64_t streams = kStreamSet; streams != 0; streams &= streams - 1) {
+            const uint64_t stream = streams & ~(streams - 1);
+            uint64_t sources = 0;
+            for (int leaf = 0; leaf < kLeaves; leaf++) {
+                if ((collected.writes[leaf] & stream) != 0) {
+                    sources = collected.reads[leaf];
+                } else if ((collected.reads[leaf] & stream) != 0) {
+                    collected.reads[leaf] |= sources;
+                }
+            }
+        }
+        return collected;
     }();
 
     static constexpr uint64_t kAll = kTensors == 64 ? ~uint64_t{0} : (uint64_t{1} << kTensors) - 1;
-    static constexpr uint64_t kGivenSet = ((kGiven<Ts> ? uint64_t{1} << kIndex<Ts> : 0) | ...);
     static constexpr uint64_t kHeldSet = ((kHeld<Ts> ? uint64_t{1} << kIndex<Ts> : 0) | ...);
     static constexpr uint64_t kPinnedSet = ((kPinned<Ts> ? uint64_t{1} << kIndex<Ts> : 0) | ...);
+    static constexpr uint64_t kInDdrSet = ((kInDdr<Ts> ? uint64_t{1} << kIndex<Ts> : 0) | ...);
     static constexpr uint64_t kElasticSet = ((kElastic<Ts> ? uint64_t{1} << kIndex<Ts> : 0) | ...);
-    static_assert((kGivenSet & kHeldSet) == 0, "a held region is placed by the graph");
+    static_assert((!kHeld<Gs> && ...), "a held region is placed by the graph");
     static_assert((kElasticSet & ~kHeldSet) == 0, "only a held region takes the room that is left");
 
     struct Flow {
@@ -924,8 +1088,10 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
 
         template <class... Edges>
         static constexpr uint64_t tensors(List<Edges...>) {
-            return ((EdgeTensor<Edges>::kSized ? 0 : uint64_t{1} << kIndex<typename EdgeTensor<Edges>::Type>) | ... |
-                    uint64_t{0});
+            return ((EdgeTensor<Edges>::kSized || GivenIn<typename EdgeTensor<Edges>::Type, A>
+                         ? 0
+                         : uint64_t{1} << kIndex<typename EdgeTensor<Edges>::Type>) |
+                    ... | uint64_t{0});
         }
         constexpr uint64_t leaf(int leaf, uint64_t after) {
             const uint64_t written_anew = kCollected.defines[leaf] & ~kCollected.reads[leaf];
@@ -978,7 +1144,7 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
     static constexpr Classes kClasses = [] {
         Classes classes{};
         for (int leaf = 0; leaf < kLeaves; leaf++) {
-            const uint64_t set = kLives.in_use[leaf] & ~kGivenSet;
+            const uint64_t set = kLives.in_use[leaf] & ~kInDdrSet;
             int k = 0;
             while (k < classes.count && classes.sets[k] != set) k++;
             if (k == classes.count) classes.sets[classes.count++] = set;
@@ -989,13 +1155,16 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
     static constexpr int kClassCount = kClasses.count;
 
     static constexpr arena::Overlaps<kTensors> kOverlaps = arena::overlaps(kLives);
-    static constexpr uint64_t kOptionalSet = kAll & ~kGivenSet & ~kPinnedSet;
+    static constexpr uint64_t kOptionalSet = kAll & ~kPinnedSet & ~kInDdrSet;
     static constexpr uint64_t kVtcmSet = arena::chosen(kLives, kPinnedSet, kOptionalSet, kElasticSet, kVtcmBytes);
     static constexpr arena::Tiers kTiers{kPinnedSet & ~kElasticSet, kOptionalSet & ~kVtcmSet, kElasticSet};
-    static constexpr arena::Plan<kTensors> kVtcmPlan = arena::plan(kLives, kOverlaps, kAll & ~kGivenSet, kTiers);
-    static constexpr arena::Plan<kTensors> kDdrPlan = arena::plan(kLives, kOverlaps, kOptionalSet, arena::Tiers{});
+    static constexpr arena::Plan<kTensors> kVtcmPlan = arena::plan(kLives, kOverlaps, kAll & ~kInDdrSet, kTiers);
     static constexpr arena::Firm kFirm{arena::steps(kVtcmPlan), kOverlaps.with.data(), kPinnedSet, kElasticSet};
-    static constexpr arena::Steps kDdrSteps = arena::steps(kDdrPlan);
+    static constexpr uint64_t kOutsideSet = (kOptionalSet | kInDdrSet) & ~kVtcmSet;
+    static constexpr std::array<uint64_t, kTensors> kPlannedBelow =
+        arena::top_members<kTensors>(kVtcmPlan.below.data(), kVtcmSet, kVtcmPlan.below.data());
+    static constexpr std::array<uint64_t, kClassCount> kPlannedExtentTops =
+        arena::top_members<kClassCount>(kClasses.sets.data(), kVtcmSet, kVtcmPlan.below.data());
     static constexpr std::array<size_t, kClassCount> kNoNeeds{};
 
     template <int kTensor>
@@ -1008,50 +1177,114 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
     }();
 
     static runtime::Status run(runtime::Session & session, const A & a) {
-        static_assert((kFlow.before & ~(kGivenSet | kHeldSet)) == 0,
-                      "an entry reads the tensors that earlier entries wrote");
+        const GraphUse use(session);
+        return run(use, a);
+    }
+
+    static runtime::Status run(const GraphUse & use, const A & a) {
+        static_assert((kFlow.before & ~kHeldSet) == 0, "an entry reads the tensors that earlier entries wrote");
         static_assert(elastic_together(), "the regions that share the room left are in use over the same entries");
         static_assert(elastic_above(), "the regions that take the room left lie above the tensors they overlap");
         static_assert(arena::fits(kLives, arena::plan(kLives, kOverlaps, kPinnedSet, kTiers), kPinnedSet, kVtcmBytes),
                       "the tensors that must be in VTCM fit it at the planned sizes");
 
-        GraphMemory * kept = session.state<GraphMemory>();
-        if (kept == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-        const runtime::ExclusiveUse use(kept->in_use);
-        if (!use.taken()) return std::unexpected(runtime::Error::kBadParameter);
+        if (const runtime::Status taken = use.status(); !taken) return taken;
+        runtime::Session & session = use.session();
+        GraphMemory * kept = &use.memory();
 
         const uintptr_t top =
             (reinterpret_cast<uintptr_t>(session.vtcm()) + session.vtcm_bytes()) / kRegionAlignment * kRegionAlignment;
         const size_t total = top - reinterpret_cast<uintptr_t>(session.vtcm());
-        uint8_t * bases[kTensors] = {};
-        size_t sizes[kTensors] = {};
-        uint32_t room[kClassCount] = {};
-        const Context context{a, &session, bases, sizes, room};
-        (given<Ts>(a, bases), ...);
+        uint8_t * bases[kTensors + kGivenTensors] = {};
+        size_t sizes[kTensors + kGivenTensors] = {};
+        StreamStore<StreamTensors> streams{};
+        StreamStore<StreamTensors> * const opened = kStreams > 0 ? &streams : nullptr;
+        (given<Gs>(a, bases), ...);
+        if (!size_streams(a, streams.states, StreamTensors{})) return std::unexpected(runtime::Error::kBadParameter);
+        const std::array<size_t, kTensors> tensor_bytes = {least_bytes<Ts>(a, streams.states)...};
 
         size_t needs[kClassCount] = {};
         size_t extents[kClassCount] = {};
         Placement before{};
-        bool planned = place_as_planned(a, kNoNeeds.data(), nullptr, total, before, extents);
-        if (!(planned ? settle_as_planned(a, *kept, top, before, bases, sizes)
-                      : place_by_fit(a, *kept, top, total, needs, nullptr, before, extents, bases, sizes))) {
+        arena::Stacks stacks;
+        bool planned = place_as_planned(a, tensor_bytes.data(), kNoNeeds.data(), nullptr, total, before, extents);
+        if (!(planned ? settle_as_planned(*kept, top, tensor_bytes.data(), before, stacks, bases, sizes)
+                      : place_by_fit(a, *kept, top, total, tensor_bytes.data(), needs, nullptr, before, stacks, extents,
+                                     bases, sizes))) {
             return std::unexpected(runtime::Error::kNoMemory);
         }
-        Root::need(context, 0, needs);
+        need_all(a, bases, sizes, opened, needs);
         Placement placement{};
-        planned = planned && place_again_as_planned(a, needs, before, total, placement, extents);
-        if (!(planned ? kElasticSet == 0 || settle_as_planned(a, *kept, top, placement, bases, sizes)
-                      : place_by_fit(a, *kept, top, total, needs, &before, placement, extents, bases, sizes))) {
+        planned = planned && place_again_as_planned(a, tensor_bytes.data(), needs, before, total, placement, extents);
+        if (!(planned ? settle_elastic(top, placement, bases, sizes)
+                      : place_again_by_fit(a, *kept, top, total, tensor_bytes.data(), needs, before, placement, stacks,
+                                           extents, bases, sizes, opened))) {
             return std::unexpected(runtime::Error::kNoMemory);
         }
-        for (int k = 0; k < kClassCount; k++) room[k] = static_cast<uint32_t>(total - extents[k]);
+        std::array<runtime::Session, kClassCount> below =
+            sessions_below(session, total, extents, std::make_index_sequence<kClassCount>{});
+        open_streams(bases, streams.states, StreamTensors{});
 
-        const Step step = Root::run(context, 0);
+        const Step step = Root::run(Context{a, below.data(), bases, sizes, opened}, 0);
+        if constexpr (kStreams > 0) close_streams(session, streams.states);
         if (!step) return std::unexpected(step.error());
         return {};
     }
 
   private:
+    template <size_t... kClass>
+    static std::array<runtime::Session, kClassCount> sessions_below(const runtime::Session & session, size_t total,
+                                                                    const size_t * extents,
+                                                                    std::index_sequence<kClass...>) {
+        return {session.with_vtcm_bytes(static_cast<uint32_t>(total - extents[kClass]))...};
+    }
+
+    template <class Ws>
+    struct StreamStore;
+    template <class... Ws>
+    struct StreamStore<List<Ws...>> {
+        StreamState states[sizeof...(Ws) > 0 ? sizeof...(Ws) : 1];
+        std::tuple<typename Ws::Source...> sources;
+    };
+
+    template <class... Ws>
+    [[gnu::always_inline]] static bool size_streams(const A & a, StreamState * states, List<Ws...>) {
+        bool fit = true;
+        ((fit = fit && size_stream<Ws>(a, states[index_of<Ws>(StreamTensors{})])), ...);
+        return fit;
+    }
+
+    template <class W>
+    [[gnu::always_inline]] static bool size_stream(const A & a, StreamState & state) {
+        const Slots<W> slots = slots_of<W>(a);
+        if (slots.count < 1 || slots.count > kMaximumSlots) return false;
+        state = StreamState{nullptr, 0, 0, 0, slots.count, round_up(slots.bytes, kAlignment), nullptr, {}, {}};
+        return true;
+    }
+
+    template <class T>
+    [[gnu::always_inline]] static size_t least_bytes(const A & a, const StreamState * states) {
+        if constexpr (IsStream<T>::value) {
+            const StreamState & state = states[index_of<T>(StreamTensors{})];
+            return static_cast<size_t>(state.slots) * state.slot_bytes;
+        } else {
+            return bytes<T>(a, 0);
+        }
+    }
+
+    template <class... Ws>
+    [[gnu::always_inline]] static void open_streams(uint8_t * const * bases, StreamState * states, List<Ws...>) {
+        ((states[index_of<Ws>(StreamTensors{})].base = bases[kIndex<Ws>]), ...);
+    }
+
+    [[gnu::noinline]] static void close_streams(runtime::Session & session, const StreamState * states) {
+        bool pushed = false;
+        for (int s = 0; s < kStreams; s++) pushed = pushed || states[s].pushed > 0;
+        if (!pushed) return;
+        Resources * resources = session_resources(session);
+        if (resources != nullptr) drain_on_driver(session, *resources->driver_ring);
+    }
+
     struct Placement {
         std::array<size_t, kTensors> begin;
         std::array<size_t, kTensors> end;
@@ -1059,23 +1292,36 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
         uint64_t in_vtcm;
     };
 
-    struct Arena {
-        std::array<size_t, kTensors> begin;
-        std::array<size_t, kTensors> end;
-        size_t bytes;
-    };
-
     struct Context {
+        using Refilled = List<>;
         const A & a;
-        runtime::Session * session;
+        runtime::Session * below;
         uint8_t * const * bases;
         const size_t * sizes;
-        const uint32_t * room;
+        StreamStore<StreamTensors> * streams;
 
         template <class T>
         [[gnu::always_inline]] uint8_t * address() const {
             static_assert(kIndex<T> >= 0);
             return bases[kIndex<T>];
+        }
+        template <class W>
+        [[gnu::always_inline]] StreamState & stream() const {
+            return streams->states[index_of<W>(StreamTensors{})];
+        }
+        template <class W>
+        void start(runtime::Session & below, const StreamFeed<W> & feed) const {
+            StreamState & s = stream<W>();
+            if (s.pushed > 0) {
+                Resources * resources = session_resources(below);
+                if (resources != nullptr) drain_on_driver(below, *resources->driver_ring);
+            }
+            auto & source = std::get<index_of<W>(StreamTensors{})>(streams->sources);
+            source = feed.source;
+            s.source = &source;
+            s.segments = feed.segments;
+            s.pushed = 0;
+            s.released = 0;
         }
         template <class T>
         [[gnu::always_inline]] uint8_t * slot(const Reads<T> *) const {
@@ -1094,11 +1340,33 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
             static_assert(kIndex<R> >= 0);
             return reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(sizes[kIndex<R>]));
         }
-        runtime::Session session_at(int leaf) const { return session->with_vtcm_bytes(room[kClasses.of[leaf]]); }
-        void need(size_t * bytes, int leaf, size_t leaf_bytes) const {
-            if (leaf_bytes > bytes[kClasses.of[leaf]]) bytes[kClasses.of[leaf]] = leaf_bytes;
+        [[gnu::always_inline]] runtime::Session & session_at(int leaf) const { return below[kClasses.of[leaf]]; }
+        template <int kLeaf>
+        void need(size_t * bytes, size_t leaf_bytes) const {
+            constexpr int kClass = kClasses.of[kLeaf];
+            if (leaf_bytes > bytes[kClass]) bytes[kClass] = leaf_bytes;
+        }
+        template <int kFirst, int kCount>
+        bool covered(const size_t * bytes) const {
+            return covered_each<kFirst, kCount>(bytes, std::make_index_sequence<kClassCount>{});
         }
     };
+
+    template <int kFirst, int kCount>
+    static constexpr std::array<size_t, kClassCount> kMostNeeds = [] {
+        std::array<size_t, kClassCount> most{};
+        for (int leaf = kFirst; leaf < kFirst + kCount; leaf++) {
+            const int k = kClasses.of[leaf];
+            if (kCollected.step_bytes[leaf] > most[k]) most[k] = kCollected.step_bytes[leaf];
+        }
+        return most;
+    }();
+
+    template <int kFirst, int kCount, size_t... kClass>
+    [[gnu::always_inline]] static bool covered_each(const size_t * bytes, std::index_sequence<kClass...>) {
+        return ((kMostNeeds<kFirst, kCount>[kClass] == 0 || kMostNeeds<kFirst, kCount>[kClass] <= bytes[kClass]) &&
+                ...);
+    }
 
     static consteval bool elastic_together() {
         for (int a = 0; a < kTensors; a++) {
@@ -1115,9 +1383,7 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
 
     template <class T>
     [[gnu::always_inline]] static void given(const A & a, uint8_t ** bases) {
-        if constexpr (kGiven<T>) {
-            bases[kIndex<T>] = const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(T::address(a)));
-        }
+        bases[kIndex<T>] = const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(T::address(a)));
     }
 
     static consteval bool elastic_above() {
@@ -1135,18 +1401,22 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
     }
 
     template <int kElasticTensor>
-    [[gnu::always_inline]] static void keep_free(const A & a, const size_t * needs, size_t & most, size_t & least) {
+    [[gnu::always_inline]] static void keep_free(const size_t * tensor_bytes, const size_t * needs, size_t & most,
+                                                 size_t & least) {
         const size_t need = most_need<kElasticTensor>(needs, std::make_index_sequence<kClassCount>{});
         if (need > most) most = need;
-        least += bytes<typename At<kElasticTensor, List<Ts...>>::Type>(a, 0);
+        least += tensor_bytes[kElasticTensor];
     }
 
     template <int kTensor, size_t... kOther>
-    [[gnu::always_inline]] static size_t kept_free(const A & a, const size_t * needs, std::index_sequence<kOther...>) {
+    [[gnu::always_inline]] static size_t kept_free(const size_t * tensor_bytes, const size_t * needs,
+                                                   std::index_sequence<kOther...>) {
         constexpr uint64_t kAbove = kElasticSet & kOverlaps.with[kTensor];
         size_t most = most_need<kTensor>(needs, std::make_index_sequence<kClassCount>{});
         size_t least = 0;
-        ((arena::member(kAbove, kOther) ? keep_free<static_cast<int>(kOther)>(a, needs, most, least) : void()), ...);
+        ((arena::member(kAbove, kOther) ? keep_free<static_cast<int>(kOther)>(tensor_bytes, needs, most, least)
+                                        : void()),
+         ...);
         return most + least;
     }
 
@@ -1177,7 +1447,8 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
     }
 
     template <int kTensor>
-    [[gnu::always_inline]] static bool place_planned_tensor(const A & a, const size_t * needs, const Placement * before,
+    [[gnu::always_inline]] static bool place_planned_tensor(const A & a, const size_t * tensor_bytes,
+                                                            const size_t * needs, const Placement * before,
                                                             size_t total, Placement & at) {
         using T = typename At<kTensor, List<Ts...>>::Type;
         if constexpr (kElastic<T>) {
@@ -1185,9 +1456,9 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
             return true;
         } else {
             constexpr auto kOthers = std::make_index_sequence<kTensors>{};
-            const size_t begin = end_below<kVtcmPlan.below[kTensor]>(at.end, kOthers);
-            const size_t end = begin + bytes<T>(a, 0);
-            const bool kept = kPinned<T> || end + kept_free<kTensor>(a, needs, kOthers) <= total;
+            const size_t begin = end_below<kPlannedBelow[kTensor]>(at.end, kOthers);
+            const size_t end = begin + tensor_bytes[kTensor];
+            const bool kept = kPinned<T> || end + kept_free<kTensor>(tensor_bytes, needs, kOthers) <= total;
             if constexpr (arena::member(kVtcmSet, kTensor)) {
                 at.begin[kTensor] = begin;
                 at.end[kTensor] = end;
@@ -1199,85 +1470,102 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
     }
 
     template <size_t... kStep>
-    [[gnu::always_inline]] static bool place_planned_each(const A & a, const size_t * needs, const Placement * before,
-                                                          size_t total, Placement & at, std::index_sequence<kStep...>) {
+    [[gnu::always_inline]] static bool place_planned_each(const A & a, const size_t * tensor_bytes,
+                                                          const size_t * needs, const Placement * before, size_t total,
+                                                          Placement & at, std::index_sequence<kStep...>) {
         bool planned = true;
-        ((planned = place_planned_tensor<kVtcmPlan.order[kStep]>(a, needs, before, total, at) && planned), ...);
+        ((planned = place_planned_tensor<kVtcmPlan.order[kStep]>(a, tensor_bytes, needs, before, total, at) && planned),
+         ...);
         return planned;
     }
 
     template <size_t... kClass>
     [[gnu::always_inline]] static bool extents_fit(const size_t * needs, size_t total, const Placement & at,
                                                    size_t * extents, std::index_sequence<kClass...>) {
-        ((extents[kClass] = end_below<kClasses.sets[kClass]>(at.end, std::make_index_sequence<kTensors>{})), ...);
+        ((extents[kClass] = end_below<kPlannedExtentTops[kClass]>(at.end, std::make_index_sequence<kTensors>{})), ...);
         bool fit = true;
         ((fit = fit && extents[kClass] + needs[kClass] <= total), ...);
         return fit;
     }
 
-    [[gnu::always_inline]] static bool place_as_planned(const A & a, const size_t * needs, const Placement * before,
-                                                        size_t total, Placement & at, size_t * extents) {
+    [[gnu::always_inline]] static bool place_as_planned(const A & a, const size_t * tensor_bytes, const size_t * needs,
+                                                        const Placement * before, size_t total, Placement & at,
+                                                        size_t * extents) {
         at.in_vtcm = kVtcmSet;
         const bool planned =
-            place_planned_each(a, needs, before, total, at, std::make_index_sequence<kVtcmPlan.count>{});
+            place_planned_each(a, tensor_bytes, needs, before, total, at, std::make_index_sequence<kVtcmPlan.count>{});
         return extents_fit(needs, total, at, extents, std::make_index_sequence<kClassCount>{}) && planned;
     }
 
-    [[gnu::always_inline]] static bool place_again_as_planned(const A & a, const size_t * needs,
-                                                              const Placement & before, size_t total, Placement & at,
-                                                              size_t * extents) {
+    [[gnu::always_inline]] static bool place_again_as_planned(const A & a, const size_t * tensor_bytes,
+                                                              const size_t * needs, const Placement & before,
+                                                              size_t total, Placement & at, size_t * extents) {
         if constexpr (kElasticSet == 0) {
             bool fit = true;
             for (int k = 0; k < kClassCount; k++) fit = fit && extents[k] + needs[k] <= total;
             return fit;
         } else {
-            return place_as_planned(a, needs, &before, total, at, extents);
+            return place_as_planned(a, tensor_bytes, needs, &before, total, at, extents);
         }
-    }
-
-    template <int kTensor>
-    [[gnu::always_inline]] static void place_planned_outside(const A & a, Arena & at) {
-        using T = typename At<kTensor, List<Ts...>>::Type;
-        if constexpr (!arena::member(kVtcmSet, kTensor)) {
-            at.begin[kTensor] =
-                end_below<kDdrPlan.below[kTensor] & ~kVtcmSet>(at.end, std::make_index_sequence<kTensors>{});
-            at.end[kTensor] = at.begin[kTensor] + bytes<T>(a, 0);
-            if (at.end[kTensor] > at.bytes) at.bytes = at.end[kTensor];
-        }
-    }
-
-    template <size_t... kStep>
-    [[gnu::always_inline]] static void place_planned_outside_each(const A & a, Arena & at,
-                                                                  std::index_sequence<kStep...>) {
-        (place_planned_outside<kDdrPlan.order[kStep]>(a, at), ...);
     }
 
     template <class T>
-    [[gnu::always_inline]] static void locate_planned(const Placement & placement, const Arena & outside, uintptr_t top,
-                                                      uint8_t * memory, uint8_t ** bases, size_t * sizes) {
+    [[gnu::always_inline]] static void locate_planned(const Placement & placement, const size_t * tensor_bytes,
+                                                      const arena::Stacks & stacks, uintptr_t top,
+                                                      uint8_t * const * memory, uint8_t ** bases, size_t * sizes) {
         constexpr int kTensor = kIndex<T>;
-        if constexpr (kGiven<T>) {
-            return;
-        } else if constexpr (arena::member(kVtcmSet, kTensor)) {
+        if constexpr (arena::member(kVtcmSet, kTensor)) {
             bases[kTensor] = reinterpret_cast<uint8_t *>(top - placement.end[kTensor]);
             sizes[kTensor] = placement.end[kTensor] - placement.begin[kTensor];
         } else {
-            bases[kTensor] = memory + outside.begin[kTensor];
-            sizes[kTensor] = outside.end[kTensor] - outside.begin[kTensor];
+            bases[kTensor] = memory[stacks.of[kTensor]] + stacks.offsets[kTensor];
+            sizes[kTensor] = tensor_bytes[kTensor];
         }
     }
 
-    [[gnu::always_inline]] static bool settle_as_planned(const A & a, GraphMemory & kept, uintptr_t top,
-                                                         const Placement & placement, uint8_t ** bases,
-                                                         size_t * sizes) {
-        Arena outside{};
-        place_planned_outside_each(a, outside, std::make_index_sequence<kDdrPlan.count>{});
-        uint8_t * memory = nullptr;
-        if (outside.bytes > 0) {
-            memory = kept.bytes.reserve(outside.bytes);
-            if (memory == nullptr) return false;
+    [[gnu::always_inline]] static bool reserve_stacks(GraphMemory & kept, arena::Stacks & stacks, uint8_t ** memory) {
+        std::array<size_t, arena::kMaximumTensors> capacities;
+        for (int s = 0; s < kept.reach; s++) capacities[s] = kept.arenas[s].capacity();
+        arena::choose_slots(capacities.data(), kept.reach, stacks);
+        for (int k = 0; k < stacks.count; k++) {
+            const int slot = stacks.slots[k];
+            if (stacks.extents[k] == 0) {
+                memory[k] = nullptr;
+                continue;
+            }
+            if (slot < 0) return false;
+            memory[k] = kept.arenas[slot].reserve(stacks.extents[k]);
+            if (memory[k] == nullptr) return false;
+            if (slot >= kept.reach) kept.reach = slot + 1;
         }
-        (locate_planned<Ts>(placement, outside, top, memory, bases, sizes), ...);
+        return true;
+    }
+
+    [[gnu::always_inline]] static bool settle_as_planned(GraphMemory & kept, uintptr_t top, const size_t * tensor_bytes,
+                                                         const Placement & placement, arena::Stacks & stacks,
+                                                         uint8_t ** bases, size_t * sizes) {
+        std::array<uint8_t *, arena::kMaximumTensors> memory;
+        if constexpr (kOutsideSet != 0) {
+            arena::stack(kOutsideSet, tensor_bytes, kOverlaps.with.data(), stacks);
+            if (!reserve_stacks(kept, stacks, memory.data())) return false;
+        }
+        (locate_planned<Ts>(placement, tensor_bytes, stacks, top, memory.data(), bases, sizes), ...);
+        return true;
+    }
+
+    template <class T>
+    [[gnu::always_inline]] static void locate_elastic(const Placement & placement, uintptr_t top, uint8_t ** bases,
+                                                      size_t * sizes) {
+        if constexpr (kElastic<T>) {
+            constexpr int kTensor = kIndex<T>;
+            bases[kTensor] = reinterpret_cast<uint8_t *>(top - placement.end[kTensor]);
+            sizes[kTensor] = placement.end[kTensor] - placement.begin[kTensor];
+        }
+    }
+
+    [[gnu::always_inline]] static bool settle_elastic(uintptr_t top, const Placement & placement, uint8_t ** bases,
+                                                      size_t * sizes) {
+        (locate_elastic<Ts>(placement, top, bases, sizes), ...);
         return true;
     }
 
@@ -1288,27 +1576,46 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>> {
     }
 
     [[gnu::noinline, gnu::cold]] static bool place_by_fit(const A & a, GraphMemory & kept, uintptr_t top, size_t total,
-                                                          const size_t * needs, const Placement * before,
-                                                          Placement & at, size_t * extents, uint8_t ** bases,
+                                                          const size_t * tensor_bytes, const size_t * needs,
+                                                          const Placement * before, Placement & at,
+                                                          arena::Stacks & stacks, size_t * extents, uint8_t ** bases,
                                                           size_t * sizes) {
-        const size_t tensor_bytes[kTensors] = {bytes<Ts>(a, 0)...};
         size_t tensor_needs[kTensors] = {};
         arena::spread_needs(kClasses.sets.data(), needs, kClassCount, tensor_needs);
         at = {};
         at.in_vtcm = arena::place_firm(kFirm, tensor_bytes, tensor_needs, total, at.begin.data(), at.end.data());
         place_elastic_each(a, needs, before, total, at, std::make_index_sequence<kVtcmPlan.count>{});
         if (!arena::extents_fit(kClasses.sets.data(), needs, kClassCount, at.end.data(), total, extents)) return false;
-        Arena outside{};
-        outside.bytes =
-            arena::place_outside(kDdrSteps, at.in_vtcm, tensor_bytes, outside.begin.data(), outside.end.data());
-        uint8_t * memory = nullptr;
-        if (outside.bytes > 0) {
-            memory = kept.bytes.reserve(outside.bytes);
-            if (memory == nullptr) return false;
-        }
-        arena::locate(kAll & ~kGivenSet, at.in_vtcm, {at.begin.data(), at.end.data()},
-                      {outside.begin.data(), outside.end.data()}, top, memory, bases, sizes);
+        arena::stack(kAll & ~at.in_vtcm, tensor_bytes, kOverlaps.with.data(), stacks);
+        std::array<uint8_t *, arena::kMaximumTensors> memory;
+        if (!reserve_stacks(kept, stacks, memory.data())) return false;
+        arena::locate(kAll, at.in_vtcm, {at.begin.data(), at.end.data()}, tensor_bytes, top, memory.data(), stacks,
+                      bases, sizes);
         return true;
+    }
+
+    [[gnu::noinline]] static void need_all(const A & a, uint8_t * const * bases, const size_t * sizes,
+                                           StreamStore<StreamTensors> * opened, size_t * needs) {
+        Root::template need<0>(Context{a, nullptr, bases, sizes, opened}, needs);
+    }
+
+    [[gnu::noinline, gnu::cold]] static bool place_again_by_fit(const A & a, GraphMemory & kept, uintptr_t top,
+                                                                size_t total, const size_t * tensor_bytes,
+                                                                const size_t * needs, const Placement & before,
+                                                                Placement & at, arena::Stacks & stacks,
+                                                                size_t * extents, uint8_t ** bases, size_t * sizes,
+                                                                StreamStore<StreamTensors> * opened) {
+        if (place_by_fit(a, kept, top, total, tensor_bytes, needs, nullptr, at, stacks, extents, bases, sizes)) {
+            if (((at.in_vtcm ^ before.in_vtcm) & ~kElasticSet) == 0) return true;
+            const Placement grown = at;
+            size_t grown_needs[kClassCount] = {};
+            need_all(a, bases, sizes, opened, grown_needs);
+            if (place_by_fit(a, kept, top, total, tensor_bytes, grown_needs, &grown, at, stacks, extents, bases,
+                             sizes)) {
+                return true;
+            }
+        }
+        return place_by_fit(a, kept, top, total, tensor_bytes, needs, &before, at, stacks, extents, bases, sizes);
     }
 };
 
@@ -1316,13 +1623,16 @@ template <class A, class L, class S>
 struct GraphOf;
 template <class A, class L, class... Es>
 struct GraphOf<A, L, Sequence<Es...>> {
-    using Type =
-        Graph<A, L, Sequence<Es...>, typename Deduplicate<List<>, typename Entry<Sequence<Es...>>::Uses>::Type>;
+    using Tensors = typename Deduplicate<List<>, typename Entry<Sequence<Es...>>::Uses>::Type;
+    using Type = Graph<A, L, Sequence<Es...>, typename Filter<GivenAs<A, false>::template Test, Tensors>::Type,
+                       typename Filter<GivenAs<A, true>::template Test, Tensors>::Type>;
 };
 
 }
 
 template <class A, class L, class S>
 using Graph = typename detail::GraphOf<A, L, S>::Type;
+
+using GraphUse = detail::GraphUse;
 
 }

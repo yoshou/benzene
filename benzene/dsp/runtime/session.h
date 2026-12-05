@@ -29,11 +29,17 @@ class Session {
 
     Status map_model(int slot, int file_descriptor, uint32_t bytes);
     Status unmap_model(int slot);
-    bool model_mapped(int slot) const { return slot >= 0 && slot < kModelSlots && model_base_[slot] != nullptr; }
-    uint8_t * model_base(int slot) const { return model_base_[slot]; }
-    uint32_t model_bytes(int slot) const { return model_bytes_[slot]; }
+    bool model_mapped(int slot) const {
+        return slot >= 0 && slot < kModelSlots && shared_->model_base[slot] != nullptr;
+    }
+    uint8_t * model_base(int slot) const { return shared_->model_base[slot]; }
+    uint32_t model_bytes(int slot) const { return shared_->model_bytes[slot]; }
 
-    Session with_vtcm_bytes(uint32_t bytes) const;
+    Session with_vtcm_bytes(uint32_t bytes) const {
+        Session limited(*this);
+        limited.vtcm_bytes_ = bytes < vtcm_bytes_ ? bytes : vtcm_bytes_;
+        return limited;
+    }
 
     template <class T>
     T * state() const {
@@ -42,6 +48,12 @@ class Session {
 
   private:
     struct States;
+    struct Shared {
+        uint32_t compute_resource = 0;
+        uint8_t * model_base[kModelSlots] = {};
+        uint32_t model_bytes[kModelSlots] = {};
+        States * states = nullptr;
+    };
 
     template <class T>
     static constexpr char kStateKey = 0;
@@ -58,12 +70,9 @@ class Session {
     Session() = default;
     Session(const Session & other) = default;
 
-    uint32_t compute_resource_ = 0;
+    Shared * shared_ = nullptr;
     uint8_t * vtcm_ = nullptr;
     uint32_t vtcm_bytes_ = 0;
-    uint8_t * model_base_[kModelSlots] = {};
-    uint32_t model_bytes_[kModelSlots] = {};
-    States * states_ = nullptr;
 };
 
 }

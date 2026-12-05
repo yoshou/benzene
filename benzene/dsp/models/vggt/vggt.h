@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 
 #include "dsp/runtime/session.h"
@@ -46,8 +45,6 @@ struct DptHeadArguments {
 };
 
 runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments & arguments);
-
-std::atomic<int> * call_guard(runtime::Session & session);
 
 struct KeptOutputs {
     const _Float16 * outputs[protocol::vggt::kKeptOutputs];
