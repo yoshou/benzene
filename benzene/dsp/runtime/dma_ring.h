@@ -7,8 +7,10 @@
 namespace benzene::runtime {
 
 struct DmaDescriptor {
+    static constexpr int kStrideBits = 24;
+    static constexpr uint32_t kMaximumStride = (uint32_t{1} << kStrideBits) - 1;
     void * next;
-    uint32_t destination_stride : 24;
+    uint32_t destination_stride : kStrideBits;
     uint32_t descriptor_size : 2;
     uint32_t destination_compressed : 1;
     uint32_t source_compressed : 1;
@@ -23,7 +25,7 @@ struct DmaDescriptor {
     uint32_t row_bytes : 24;
     uint32_t rows_low : 8;
     uint32_t rows_high : 8;
-    uint32_t source_stride : 24;
+    uint32_t source_stride : kStrideBits;
     uint32_t offset : 24;
     uint32_t reserved1 : 8;
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <concepts>
 #include <cstdint>
 
@@ -65,6 +66,119 @@ using Words = fp16::Words;
 constexpr int kHeadTiles = kHeadDimensions / 32;
 constexpr int kKeyPass = 2048;
 constexpr int kPassBlocks = kKeyPass / 32;
+
+struct HeadStripes {
+    int heads;
+    int blocks;
+    int stripe;
+    int count;
+    template <bool kStriped = true>
+    constexpr int first_block(int block) const {
+        int first = 0;
+        if constexpr (kStriped) {
+            for (int step = count >> 1; step > 0; step >>= 1) {
+                if (first + step * stripe <= block) first += step * stripe;
+            }
+        }
+        return first;
+    }
+    template <bool kStriped = true>
+    constexpr size_t head_block(int head, int block) const {
+        return static_cast<size_t>(head) * stripe + block +
+               static_cast<size_t>(first_block<kStriped>(block)) * (heads - 1);
+    }
+    template <bool kStriped = true>
+    constexpr size_t value_tile(int head, int tile, int block) const {
+        return static_cast<size_t>(kHeadTiles * head + tile) * stripe + block +
+               static_cast<size_t>(first_block<kStriped>(block)) * (kHeadTiles * heads - 1);
+    }
+};
+
+constexpr size_t kL2SetSpan = 128 * 1024;
+constexpr int kL2Ways = 8;
+constexpr int kQkvTensors = 3;
+
+constexpr int heads_per_set(int heads, int stride) {
+    const int span = static_cast<int>(kL2SetSpan / (kHeadTiles * fp16::kBytes));
+    int common = 1;
+    while (common < span && stride % (2 * common) == 0) common *= 2;
+    const int offsets = span / common;
+    return (heads + offsets - 1) / offsets;
+}
+
+constexpr int stripe_factor(int heads) {
+    const int span = static_cast<int>(kL2SetSpan / (kHeadTiles * fp16::kBytes));
+    for (int factor = 1; factor <= span; factor *= 2) {
+        if (kQkvTensors * heads_per_set(heads, factor) > kL2Ways) return factor;
+    }
+    return 0;
+}
+
+constexpr int query_factor(int heads) {
+    const int span = static_cast<int>(kL2SetSpan / (kHeadTiles * fp16::kBytes));
+    for (int factor = 1; factor <= span; factor *= 2) {
+        if (heads_per_set(heads, factor) + kQkvTensors - 1 > kL2Ways) return factor;
+    }
+    return 0;
+}
+
+constexpr int stripe_bits(int heads) {
+    const int span = static_cast<int>(kL2SetSpan / (kHeadTiles * fp16::kBytes));
+    int bits = 0;
+    while ((2 << bits) <= span && heads_per_set(heads, 2 << bits) <= 1) bits++;
+    return bits;
+}
+
+template <int kHeads>
+constexpr HeadStripes head_stripes(int blocks) {
+    constexpr int kFactor = stripe_factor(kHeads);
+    constexpr int kQueryFactor = query_factor(kHeads);
+    constexpr int kStripeBits = stripe_bits(kHeads);
+    if (kFactor == 0 || blocks <= 0 || blocks % kFactor != 0 || (kQueryFactor != 0 && blocks % kQueryFactor == 0)) {
+        return {kHeads, blocks, blocks, 1};
+    }
+    const int halvings = std::countr_zero(static_cast<unsigned>(blocks)) - kStripeBits;
+    const int stripe = blocks >> halvings;
+    if (static_cast<size_t>(kHeads) * stripe * kHeadTiles * fp16::kBytes > runtime::DmaDescriptor::kMaximumStride) {
+        return {kHeads, blocks, blocks, 1};
+    }
+    return {kHeads, blocks, stripe, 1 << halvings};
+}
+
+inline schedule::Transfer head_transfer(const _Float16 * keys, const _Float16 * values, const HeadStripes & s, int head,
+                                        int part, size_t key_offset, size_t value_offset) {
+    if (s.count == 1) {
+        const uint32_t bytes = static_cast<uint32_t>(s.blocks) * kHeadTiles * fp16::kBytes;
+        return {part == 0 ? key_offset : value_offset,
+                (part == 0 ? keys : values) + static_cast<size_t>(head) * s.blocks * kHeadTiles * fp16::kHalfwords,
+                bytes,
+                1,
+                bytes,
+                bytes};
+    }
+    const uint32_t tile_row = static_cast<uint32_t>(s.stripe) * fp16::kBytes;
+    const uint32_t stride = static_cast<uint32_t>(s.heads) * kHeadTiles * tile_row;
+    const uint32_t rows = static_cast<uint32_t>(s.count);
+    if (part == 0) {
+        return {key_offset,
+                keys + s.head_block(head, 0) * kHeadTiles * fp16::kHalfwords,
+                kHeadTiles * tile_row,
+                rows,
+                kHeadTiles * tile_row,
+                stride};
+    }
+    const int tile = part - 1;
+    return {value_offset + static_cast<size_t>(tile) * s.blocks * fp16::kBytes,
+            values + s.value_tile(head, tile, 0) * fp16::kHalfwords,
+            tile_row,
+            rows,
+            tile_row,
+            stride};
+}
+
+constexpr int head_transfers(const HeadStripes & s) {
+    return s.count == 1 ? 2 : 1 + kHeadTiles;
+}
 
 using QuadScratch = schedule::Scratch<Vector<_Float16>, 4 * kMlpHidden / 64>;
 
@@ -202,7 +316,7 @@ struct QkvArguments {
     int blocks;
 };
 
-template <int kGroupsValue, int kWidth>
+template <int kGroupsValue, int kWidth, bool kHeadStripes>
 struct QkvLayout {
     static constexpr int kGroups = kGroupsValue;
     static constexpr int kHidden = kWidth;
@@ -227,6 +341,13 @@ struct QkvLayout {
     static _Float16 * values(const QkvArguments & a) { return a.values; }
     static float * gates(const QkvArguments & a) { return a.gates; }
     static int blocks(const QkvArguments & a) { return a.blocks; }
+    static HeadStripes stripes(const QkvArguments & a) {
+        if constexpr (kHeadStripes) {
+            return head_stripes<kWidth / kHeadDimensions>(a.blocks);
+        } else {
+            return {kWidth / kHeadDimensions, a.blocks, a.blocks, 1};
+        }
+    }
 };
 
 [[gnu::always_inline]] inline Vector<float> quad_sums(const Vector<float> (&s)[4]) {
@@ -291,6 +412,7 @@ concept QkvOutputLayout = gemm_w8a8::DeepLayout<L, A> && requires(const A & a) {
     { L::kGroups } -> std::convertible_to<int>;
     { L::kHidden } -> std::convertible_to<int>;
     { L::blocks(a) } -> std::convertible_to<int>;
+    { L::stripes(a) } -> std::convertible_to<HeadStripes>;
     { L::layout_rows(a) } -> std::convertible_to<int>;
     { L::row_scales(a) } -> std::convertible_to<const float *>;
     { L::column_scales(a) } -> std::convertible_to<const float *>;
@@ -316,12 +438,35 @@ struct QkvTiles {
     template <int kParts>
     static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<typename L::Sums> sums) {
+        if (L::stripes(a).count == 1) {
+            unit_tiles<false>(a, unit, part, sums);
+        } else {
+            striped_unit_tiles(a, unit, part, sums);
+        }
+    }
+
+    template <int kParts>
+    [[gnu::noinline]] static void striped_unit_tiles(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
+                                                     schedule::In<typename L::Sums> sums) {
+        unit_tiles<true>(a, unit, part, sums);
+    }
+
+    template <bool kStriped, int kParts>
+    [[gnu::always_inline]] static void unit_tiles(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
+                                                  schedule::In<typename L::Sums> sums) {
+        const HeadStripes stripes = L::stripes(a);
         const int unit_index = unit.index;
         for (int half = 0; half < 2; half++) {
             const int block = 2 * unit_index + half;
             if (block >= L::blocks(a)) break;
             for (int head = part.index * kWidthHeads / kParts; head < (part.index + 1) * kWidthHeads / kParts; head++) {
-                for (int group = 0; group < 3; group++) head_tiles(a, sums.data, block, half, head, group);
+                for (int group = 0; group < 3; group++) {
+                    if constexpr (kStriped) {
+                        striped_tiles(a, sums.data, block, half, head, group, stripes);
+                    } else {
+                        head_tiles(a, sums.data, block, half, head, group);
+                    }
+                }
                 if constexpr (L::kGroups == 4) head_gates(a, sums.data, block, half, head);
             }
         }
@@ -348,6 +493,20 @@ struct QkvTiles {
     }
 
     static void head_tiles(const A & a, const Vector<uint8_t> * sums, int block, int half, int head, int group) {
+        Words words[32];
+        group_words(a, sums, block, half, head, group, words);
+        group_tiles<false>(a, {kWidthHeads, L::blocks(a), L::blocks(a), 1}, block, head, group, words);
+    }
+
+    static void striped_tiles(const A & a, const Vector<uint8_t> * sums, int block, int half, int head, int group,
+                              const HeadStripes & stripes) {
+        Words words[32];
+        group_words(a, sums, block, half, head, group, words);
+        group_tiles<true>(a, stripes, block, head, group, words);
+    }
+
+    [[gnu::always_inline]] static void group_words(const A & a, const Vector<uint8_t> * sums, int block, int half,
+                                                   int head, int group, Words (&words)[32]) {
         const float * row_scales = L::row_scales(a) + 32 * block;
         const int first_block = group * (L::kHidden / 32) + head * kHeadTiles;
         const Vector<float> scales[2] = {vector::load(L::column_scales(a) + 32 * first_block),
@@ -364,7 +523,6 @@ struct QkvTiles {
                 beta[t] = vector::load_unaligned(L::qk_norm(a) + 128 * group + 64 + 32 * t);
             }
         }
-        Words words[32];
         for (int quad = 0; quad < 8; quad++) {
             Vector<float> v[2][4];
 #pragma clang loop unroll(full)
@@ -388,9 +546,15 @@ struct QkvTiles {
                 words[4 * quad + r] = vector::reinterpret<uint32_t>(to_float16(v[0][r], v[1][r]));
             }
         }
+    }
+
+    template <bool kStriped>
+    [[gnu::always_inline]] static void group_tiles(const A & a, const HeadStripes & stripes, int block, int head,
+                                                   int group, Words (&words)[32]) {
         const size_t head_block = static_cast<size_t>(head) * L::blocks(a) + block;
         if (group == 1) {
-            Vector<_Float16> * tiles = vector::vectors(L::keys(a) + head_block * kHeadTiles * fp16::kHalfwords);
+            const size_t key_block = kStriped ? stripes.head_block(head, block) : head_block;
+            Vector<_Float16> * tiles = vector::vectors(L::keys(a) + key_block * kHeadTiles * fp16::kHalfwords);
             for (int line = 0; line < 16; line++) {
                 const VectorPair<_Float16> lines = fp16::lines_of_rows(
                     vector::reinterpret<_Float16>(words[2 * line]), vector::reinterpret<_Float16>(words[2 * line + 1]));
@@ -401,9 +565,9 @@ struct QkvTiles {
             Vector<_Float16> * tiles = vector::vectors(L::queries(a) + head_block * kHeadTiles * fp16::kHalfwords);
             fp16::transpose_rows(words, tiles, tiles + fp16::kVectors);
         } else {
-            Vector<_Float16> * first = vector::vectors(
-                L::values(a) + (static_cast<size_t>(head) * kHeadTiles * L::blocks(a) + block) * fp16::kHalfwords);
-            fp16::transpose_rows(words, first, first + static_cast<size_t>(L::blocks(a)) * fp16::kVectors);
+            Vector<_Float16> * first =
+                vector::vectors(L::values(a) + stripes.value_tile<kStriped>(head, 0, block) * fp16::kHalfwords);
+            fp16::transpose_rows(words, first, first + static_cast<size_t>(stripes.stripe) * fp16::kVectors);
         }
     }
 };
@@ -412,15 +576,15 @@ struct QkvRowUnits {
     static int units(const QkvArguments & a) { return row_units(a.layout_rows); }
 };
 
-template <int kGroups, int kWidth>
+template <int kGroups, int kWidth, bool kHeadStripes>
 using QkvSchedule = schedule::Pipeline<
     QkvArguments,
-    schedule::Chain<schedule::Stage<NormTiles<QkvArguments, QkvLayout<kGroups, kWidth>>, schedule::OnWorkers<1>,
-                                    schedule::Split<4>, schedule::Ring<12>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<QkvArguments, QkvLayout<kGroups, kWidth>>,
+    schedule::Chain<schedule::Stage<NormTiles<QkvArguments, QkvLayout<kGroups, kWidth, kHeadStripes>>,
+                                    schedule::OnWorkers<1>, schedule::Split<4>, schedule::Ring<12>>,
+                    schedule::Stage<gemm_w8a8::DeepMultiply<QkvArguments, QkvLayout<kGroups, kWidth, kHeadStripes>>,
                                     schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<QkvTiles<QkvArguments, QkvLayout<kGroups, kWidth>>, schedule::OnWorkers<0>,
-                                    schedule::Split<4>>>,
+                    schedule::Stage<QkvTiles<QkvArguments, QkvLayout<kGroups, kWidth, kHeadStripes>>,
+                                    schedule::OnWorkers<0>, schedule::Split<4>>>,
     QkvRowUnits>;
 
 struct AttentionArguments {
@@ -439,20 +603,15 @@ struct AttentionArguments {
 struct HeadTiles {
     const _Float16 * keys;
     const _Float16 * values;
-    size_t halfwords;
+    HeadStripes stripes;
 };
 
 struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
     using Source = HeadTiles;
-    static int transfers(const Source &, int) { return 2; }
-    static schedule::Transfer transfer(const Source & s, int head, int part) {
-        const uint32_t bytes = static_cast<uint32_t>(s.halfwords * sizeof(_Float16));
-        return {static_cast<size_t>(part) * bytes,
-                (part == 0 ? s.keys : s.values) + head * s.halfwords,
-                bytes,
-                1,
-                bytes,
-                bytes};
+    static int transfers(const Source & s, int) { return head_transfers(s.stripes); }
+    [[gnu::always_inline]] static schedule::Transfer transfer(const Source & s, int head, int part) {
+        return head_transfer(s.keys, s.values, s.stripes, head, part, 0,
+                             static_cast<size_t>(s.stripes.blocks) * kHeadTiles * fp16::kBytes);
     }
     static int segment(const AttentionArguments & a, int) { return a.head; }
 };
@@ -1412,7 +1571,7 @@ struct KeyValuesFeed {
                                                              schedule::Reads<ValueTiles<kWidth>>> & a) {
         const AttentionArguments & values = a;
         return {HeadTiles{a.template read<KeyTiles<kWidth>>(), a.template read<ValueTiles<kWidth>>(),
-                          static_cast<size_t>(values.blocks) * kHeadTiles * fp16::kHalfwords},
+                          head_stripes<kWidth / kHeadDimensions>(values.blocks)},
                 kWidth / kHeadDimensions};
     }
 };
@@ -1634,7 +1793,8 @@ using MlpEntries = schedule::Sequence<
 
 template <class Form>
 using BlockEntries =
-    schedule::Sequence<schedule::Serial<BlockStart>, schedule::Bound<QkvSchedule<3, Form::kWidth>, typename Form::Qkv>,
+    schedule::Sequence<schedule::Serial<BlockStart>,
+                       schedule::Bound<QkvSchedule<3, Form::kWidth, true>, typename Form::Qkv>,
                        schedule::Serial<BlockLap<block_stat::kQkvMicroseconds>>, typename Form::Attention,
                        schedule::Serial<BlockLap<block_stat::kAttentionMicroseconds>>,
                        schedule::Bound<ProjectionSchedule<Form::kWidth, Form::kWidth, true>, typename Form::Projection>,

@@ -1080,7 +1080,7 @@ using SegmentEntries = schedule::Sequence<
 template <int kHalf>
 using LayerEntries =
     schedule::With<LayerOf<kHalf>, schedule::Serial<vt::BlockStart>,
-                   schedule::Bound<vt::QkvSchedule<3, kHidden>, LayerQkv>,
+                   schedule::Bound<vt::QkvSchedule<3, kHidden, false>, LayerQkv>,
                    schedule::Serial<vt::BlockLap<block_stat::kQkvMicroseconds>>, SegmentEntries<kHalf == 1>,
                    schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, LayerProjection>,
                    schedule::Serial<vt::BlockLap<block_stat::kOutputMicroseconds>>,

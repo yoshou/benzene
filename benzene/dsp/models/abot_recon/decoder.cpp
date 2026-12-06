@@ -393,7 +393,7 @@ struct Kept {
 };
 
 using FrameLayerEntries = schedule::Sequence<
-    schedule::Serial<vt::BlockStart>, schedule::Bound<vt::QkvSchedule<4, kHidden>, FrameQkv>,
+    schedule::Serial<vt::BlockStart>, schedule::Bound<vt::QkvSchedule<4, kHidden, false>, FrameQkv>,
     schedule::Serial<vt::BlockLap<block_stat::kQkvMicroseconds>>,
     schedule::With<segment_attention::PlanOf<GatedFrameSegments>, segment_attention::Entries<GatedFrameSegments>>,
     schedule::Serial<vt::BlockLap<block_stat::kAttentionMicroseconds>>,
@@ -402,7 +402,7 @@ using FrameLayerEntries = schedule::Sequence<
     schedule::Either<Kept, schedule::Bound<KeepSchedule, KeepOf<0>>, schedule::Sequence<>>>;
 
 using GlobalLayerEntries = schedule::Sequence<
-    schedule::Serial<vt::BlockStart>, schedule::Bound<vt::QkvSchedule<4, kHidden>, GlobalQkv>,
+    schedule::Serial<vt::BlockStart>, schedule::Bound<vt::QkvSchedule<4, kHidden, false>, GlobalQkv>,
     schedule::Serial<vt::BlockLap<block_stat::kQkvMicroseconds>>,
     schedule::With<segment_attention::PlanOf<GlobalSegments>, segment_attention::Entries<GlobalSegments>>,
     schedule::Serial<vt::BlockLap<block_stat::kAttentionMicroseconds>>,

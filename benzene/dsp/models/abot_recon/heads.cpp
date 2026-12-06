@@ -128,7 +128,7 @@ struct HeadQkv {
 };
 
 using HeadBlockEntries =
-    schedule::Sequence<schedule::Serial<vt::BlockStart>, schedule::Bound<vt::QkvSchedule<3, kHidden>, HeadQkv>,
+    schedule::Sequence<schedule::Serial<vt::BlockStart>, schedule::Bound<vt::QkvSchedule<3, kHidden, false>, HeadQkv>,
                        schedule::Serial<vt::BlockLap<block_stat::kQkvMicroseconds>>,
                        FrameAttentionEntries<segment_attention::Unweighted>,
                        schedule::Serial<vt::BlockLap<block_stat::kAttentionMicroseconds>>,
