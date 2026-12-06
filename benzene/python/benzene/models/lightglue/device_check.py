@@ -58,12 +58,6 @@ class DeviceCheck:
         """(run one pair with the exported model on device, its LightGlue)."""
         raise NotImplementedError
 
-    def read_pair(self, out: Path, index: int) -> None:
-        """Reads the device's further outputs of pair `index`."""
-
-    def check_images(self, rec: dict, index: int) -> None:
-        """Compares the device's further outputs of the pair with PyTorch's (with or without the PyTorch model)."""
-
     def compare(self, device: dict, pytorch: dict) -> None:
         """Compares one pair's outputs beyond the deviation."""
 
@@ -71,7 +65,7 @@ class DeviceCheck:
         return f"{int((device['matches0'] >= 0).sum())} vs {int((pytorch['matches0'] >= 0).sum())}"
 
     def report(self, files: list[str], with_pytorch: bool) -> None:
-        """Prints the totals of check_images and compare."""
+        """Prints the totals of compare."""
 
     def push_model(self, recipe: str) -> str:
         source = self.model_file(recipe)
@@ -95,7 +89,6 @@ class DeviceCheck:
         board.download(f"{work}/out/", f"{out}/")
         outs = []
         for i in range(len(files)):
-            self.read_pair(out, i)
             a, b = (bundle.read_features(out / f"{i}.{self.features}{s}", self.descriptor_dimensions) for s in (0, 1))
             m0, ms = bundle.read_matches(out / f"{i}.lg")
             t = lambda x: torch.from_numpy(np.array(x))  # noqa: E731
@@ -124,9 +117,8 @@ class DeviceCheck:
             lg.conf.mp = True  # (the device recipe's LightGlue: fp16)
             set_adaptive(lg, self.adaptive if args.adaptive else None)
         rows, keep = [], {}
-        for k, (f, o) in enumerate(zip(files, outs)):
+        for f, o in zip(files, outs):
             rec = self.evaluation.load_pair(f)
-            self.check_images(rec, k)
             if not args.device_only:
                 pytorch = run_pytorch(rec, args.device)
                 self.compare(o, pytorch)

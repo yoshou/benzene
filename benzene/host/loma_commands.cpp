@@ -20,7 +20,6 @@ namespace benzene::host {
 namespace {
 
 namespace loma = protocol::loma;
-namespace loma_stat = protocol::loma::stat;
 using protocol::loma::kDinov2Hidden;
 using protocol::loma::kPatchSize;
 
@@ -246,7 +245,6 @@ int describe(const std::vector<int32_t> & references, const Detection & detectio
     memcpy(buffers.positions, resized_positions, static_cast<size_t>(patch_count) * kDinov2Hidden * 4);
     dinov2_patches(buffers.descriptor_image, sizes[2], sizes[3], buffers.patches);
 
-    int32_t statistics[loma_stat::kCount] = {};
     const double start = now_microseconds();
     const int error = benzene_loma(
         session(), references.data(), static_cast<int>(references.size()), buffers.detector_image,
@@ -256,17 +254,16 @@ int describe(const std::vector<int32_t> & references, const Detection & detectio
         reinterpret_cast<const uint16_t *>(buffers.patches), patch_count * loma::kDinov2PatchInputs, buffers.positions,
         patch_count * kDinov2Hidden, static_cast<uint32_t>(detection.keypoints), static_cast<uint32_t>(slot),
         buffers.keypoints, 2 * detection.keypoints, buffers.scores, detection.keypoints, buffers.descriptors,
-        detection.keypoints * loma::kDescriptorDimensions, statistics, loma_stat::kCount);
+        detection.keypoints * loma::kDescriptorDimensions);
     const double end = now_microseconds();
     if (!rpc_succeeded(error, "loma (pair %d image %d)", pair, slot)) return -1;
 
-    const int keypoints = statistics[loma_stat::kKeypoints];
-    print_loma(pair, slot, sizes, keypoints, (end - start) / 1e3);
-    if (!write_features(directory, "lm", pair, slot, keypoints, buffers.keypoints, buffers.scores, buffers.descriptors,
-                        loma::kDescriptorDimensions * 4)) {
+    print_loma(pair, slot, sizes, detection.keypoints, (end - start) / 1e3);
+    if (!write_features(directory, "lm", pair, slot, detection.keypoints, buffers.keypoints, buffers.scores,
+                        buffers.descriptors, loma::kDescriptorDimensions * 4)) {
         return -1;
     }
-    return keypoints;
+    return detection.keypoints;
 }
 
 }

@@ -32,7 +32,6 @@ namespace benzene::models::loma {
 namespace {
 
 namespace loma = protocol::loma;
-namespace stat = protocol::loma::stat;
 namespace refiner_part = protocol::loma::refiner_part;
 namespace convolution_part = protocol::loma::convolution_part;
 namespace depthwise_part = protocol::loma::depthwise_part;
@@ -2656,7 +2655,6 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     features->height = arguments.detector_height;
     features->width = arguments.detector_width;
     memcpy(features->keypoints.get(), arguments.keypoints, static_cast<size_t>(arguments.count) * 2 * 4);
-    arguments.statistics[stat::kKeypoints] = arguments.count;
     return {};
 }
 

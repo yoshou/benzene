@@ -18,7 +18,6 @@ struct Arguments {
     float width_confidence = 0.0f;
     int32_t * matches = nullptr;
     float * match_scores = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments);

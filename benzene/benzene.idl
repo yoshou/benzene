@@ -4,8 +4,7 @@
 #include "AEEStdDef.idl"
 #include "remote.idl"
 
-// The references, statistics and sizes of the calls are benzene/include/benzene/protocol.h's, in its namespace of the
-// call's model. Every statistics sequence has at least the model's *_stat::kCount values.
+// The references and sizes of the calls are benzene/include/benzene/protocol.h's, in its namespace of the call's model.
 interface benzene : remote_handle64 {
     // Hardware facts: architecture, VTCM bytes, HVX contexts (128 bytes), HMX units, the pcycle clock in kHz as timed
     // during the call.
@@ -123,20 +122,20 @@ interface benzene : remote_handle64 {
     // the frame's pose relative to the frame before it. Once per abot_recon_frame call, in stream order.
     AEEResult abot_recon_camera_head(in sequence<int32> decoder, in sequence<int32> head, rout sequence<float> pose);
 
-    // An extractor on a gray image [height][width]: references kReferences; the k <= max_keypoints keypoints (x, y),
-    // their scores and fp16 descriptors [k][kDescriptorDimensions]; the features also stay in feature slot
+    // An extractor on a gray image [height][width]: references kReferences; the count <= max_keypoints keypoints
+    // (x, y), their scores and fp16 descriptors [count][kDescriptorDimensions]; the features also stay in feature slot
     // feature_slot (< kFeatureSlots) for the lightglue call. dsp/models/<model>/<model>.h says which keypoints.
     AEEResult superpoint(in sequence<int32> references, in sequence<uint8> image, in uint32 height, in uint32 width,
                          in uint32 max_keypoints, in float threshold, in uint32 feature_slot,
                          rout sequence<float> keypoints, rout sequence<float> scores,
-                         rout sequence<uint16> descriptors, rout sequence<int32> statistics);
+                         rout sequence<uint16> descriptors, rout uint32 count);
     AEEResult xfeat(in sequence<int32> references, in sequence<uint8> image, in uint32 height, in uint32 width,
                     in uint32 max_keypoints, in float threshold, in uint32 feature_slot, rout sequence<float> keypoints,
-                    rout sequence<float> scores, rout sequence<uint16> descriptors, rout sequence<int32> statistics);
+                    rout sequence<float> scores, rout sequence<uint16> descriptors, rout uint32 count);
     AEEResult aliked(in sequence<int32> references, in sequence<uint8> image, in uint32 height, in uint32 width,
                      in uint32 max_keypoints, in float threshold, in uint32 feature_slot,
                      rout sequence<float> keypoints, rout sequence<float> scores, rout sequence<uint16> descriptors,
-                     rout sequence<int32> statistics);
+                     rout uint32 count);
     // LoMa: references kReferences; the detector image at the detector's size (its first convolution's padding code:
     // detector_zero_point), the descriptor image at the descriptor's size with DINOv2's patches (fp16 [patches]
     // [kDinov2PatchInputs]) and positions (fp32 [patches][kDinov2Hidden]); `count` keypoints into feature slot
@@ -146,15 +145,13 @@ interface benzene : remote_handle64 {
                    in uint32 detector_width, in uint32 detector_zero_point, in sequence<uint8> descriptor_image,
                    in uint32 descriptor_height, in uint32 descriptor_width, in sequence<uint16> patches,
                    in sequence<float> positions, in uint32 count, in uint32 feature_slot,
-                   rout sequence<float> keypoints, rout sequence<float> scores, rout sequence<float> descriptors,
-                   rout sequence<int32> statistics);
+                   rout sequence<float> keypoints, rout sequence<float> scores, rout sequence<float> descriptors);
     // LightGlue of model `model` (lightglue::Model) between the features of the slots first_slot and second_slot, both
     // from the model's extractor: references lightglue::references(model); depth_confidence, width_confidence > 0:
     // the adaptive inference (<= 0: off); per keypoint of the first, matches (-1: none) and match_scores.
     AEEResult lightglue(in int32 model, in sequence<int32> references, in uint32 first_slot, in uint32 second_slot,
                         in float threshold, in float depth_confidence, in float width_confidence,
-                        rout sequence<int32> matches, rout sequence<float> match_scores,
-                        rout sequence<int32> statistics);
+                        rout sequence<int32> matches, rout sequence<float> match_scores);
 
     // SAM 2.1's image encoder on a frame (image [kImageSize][kImageSize][3] RGB, the predictor's resize): references
     // kImageEncoderReferences; the frame's features stay on the DSP for the other sam2 calls; embedding [kTokens]
@@ -173,7 +170,7 @@ interface benzene : remote_handle64 {
     AEEResult sam2_memory_attention(in sequence<int32> references, in sequence<int32> memory_slots,
                                     in sequence<int32> memory_times, in sequence<float> pointers,
                                     in sequence<int32> pointer_distances, in uint32 distance_scale,
-                                    rout sequence<float> conditioned, rout sequence<int32> statistics);
+                                    rout sequence<float> conditioned);
     // The prompt encoder and the mask decoder: references kMaskDecoderReferences; prompt a DecoderPrompt: points
     // [count][2] (model coordinates) with labels, or the mask [kImageSize][kImageSize] (0 / 1; else empty); multimask
     // (0 / 1); low_res [kLowRes][kLowRes] the chosen mask's logits, ious [kMaskTokens], the chosen mask token, the

@@ -1,6 +1,5 @@
 #include "dsp/models/xfeat/xfeat.h"
 
-#include <bit>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -34,7 +33,6 @@ namespace benzene::models::xfeat {
 namespace {
 
 namespace tensor = protocol::xfeat::tensor;
-namespace stat = protocol::xfeat::stat;
 using vector::Mask;
 using vector::Vector;
 using vector::VectorPair;
@@ -913,7 +911,7 @@ struct GraphArguments {
     float * keypoints;
     float * scores;
     _Float16 * descriptors;
-    int32_t * statistics;
+    uint32_t * count;
 };
 
 struct GraphLayout {
@@ -1312,8 +1310,6 @@ void eight_channel_constants(const LayerTensor & layer, EightChannelConstants & 
 struct ScalingSetup {
     static runtime::Status run(const With<Reads<BandSums>, Writes<Scaling>> & a) {
         const ImageNormalization normalization = image_normalization(*a.read<BandSums>(), a.height, a.width);
-        a.statistics[stat::kImageMeanBits] = std::bit_cast<int32_t>(normalization.mean);
-        a.statistics[stat::kImageInverseStdBits] = std::bit_cast<int32_t>(normalization.inverse_std);
         ImageScaling & scaling = *a.write<Scaling>();
 
         {
@@ -1858,16 +1854,12 @@ struct KeypointMerge {
         const int32_t * band_positions[kBands];
         int band_left[kBands];
         float heads[kBands];
-        int candidates = 0;
         for (int band = 0; band < kBands; band++) {
-            candidates += counts[band];
             band_scores[band] = sorted[band].scores;
             band_positions[band] = sorted[band].positions;
             band_left[band] = counts[band];
             heads[band] = band_left[band] > 0 ? band_scores[band][0] : 0.0f;
         }
-        a.statistics[stat::kCandidates] = candidates;
-
         float * keypoints = a.write<Keypoints>();
         int count = 0;
         while (count < a.max_keypoints) {
@@ -1886,7 +1878,7 @@ struct KeypointMerge {
             a.scores[count++] = best_score;
         }
         memcpy(a.keypoints, keypoints, static_cast<size_t>(count) * 8);
-        a.statistics[stat::kKeypoints] = count;
+        *a.count = static_cast<uint32_t>(count);
         *a.write<SelectedCount>() = count;
         return {};
     }
@@ -2040,7 +2032,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.keypoints,
                                          arguments.scores,
                                          arguments.descriptors,
-                                         arguments.statistics};
+                                         arguments.count};
     return XfeatGraph::run(use, graph_arguments);
 }
 

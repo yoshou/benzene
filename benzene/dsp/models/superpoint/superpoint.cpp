@@ -25,7 +25,6 @@ namespace benzene::models::superpoint {
 namespace {
 
 namespace convolution = protocol::superpoint::convolution;
-namespace stat = protocol::superpoint::stat;
 using vector::Mask;
 using vector::Vector;
 using vector::VectorPair;
@@ -49,7 +48,7 @@ struct GraphArguments {
     float * keypoints;
     float * scores;
     _Float16 * descriptors;
-    int32_t * statistics;
+    uint32_t * count;
 };
 
 struct GraphLayout {
@@ -796,7 +795,6 @@ struct KeypointSelection {
         const int max_keypoints = a.max_keypoints;
         int candidates = 0;
         for (int band = 0; band < kBands; band++) candidates += candidate_counts[band];
-        a.statistics[stat::kCandidates] = candidates;
 
         float kth_score = 0.0f;
         int ties_to_take = 0;
@@ -834,7 +832,7 @@ struct KeypointSelection {
             }
         }
         memcpy(a.keypoints, keypoints, static_cast<size_t>(count) * 8);
-        a.statistics[stat::kKeypoints] = count;
+        *a.count = static_cast<uint32_t>(count);
         *a.write<SelectedCounts>() = Counts{count, 0};
         return {};
     }
@@ -1167,7 +1165,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.keypoints,
                                          arguments.scores,
                                          arguments.descriptors,
-                                         arguments.statistics};
+                                         arguments.count};
     return SuperpointGraph::run(use, graph_arguments);
 }
 

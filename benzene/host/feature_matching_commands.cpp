@@ -1,6 +1,5 @@
 #include <cstdio>
 #include <cstring>
-#include <string>
 #include <vector>
 
 #include "host/command_line.h"
@@ -14,10 +13,6 @@
 
 namespace benzene::host {
 namespace {
-
-namespace superpoint_stat = protocol::superpoint::stat;
-namespace xfeat_stat = protocol::xfeat::stat;
-namespace aliked_stat = protocol::aliked::stat;
 
 const char * const kSuperPointTensors[protocol::superpoint::convolution::kCount] = {
     "sp.conv1a", "sp.conv1b", "sp.conv2a",   "sp.conv2b", "sp.conv3a", "sp.conv3b",
@@ -80,7 +75,7 @@ const char * const kAlikedTensors[protocol::aliked::tensor::kCount] = {
 };
 
 using ExtractCall = int (*)(remote_handle64, const int32_t *, int, const uint8_t *, int, uint32_t, uint32_t, uint32_t,
-                            float, uint32_t, float *, int, float *, int, uint16_t *, int, int32_t *, int);
+                            float, uint32_t, float *, int, float *, int, uint16_t *, int, uint32_t *);
 
 struct Extractor {
     const char * name;
@@ -88,21 +83,17 @@ struct Extractor {
     protocol::lightglue::Model model;
     const char * const * tensors;
     int tensor_count;
-    int statistics;
-    int keypoints_statistic;
-    int candidates_statistic;
     int descriptor_dimensions;
     float default_threshold;
     float adaptive_depth_confidence;
     float adaptive_width_confidence;
     ExtractCall extract;
-    bool writes_normalization;
 };
 
-void print_extraction(const Extractor & extractor, int pair, int image, int height, int width, const int32_t * s,
+void print_extraction(const Extractor & extractor, int pair, int image, int height, int width, int keypoints,
                       double call_milliseconds) {
-    printf("pair %d image %d %dx%d: %s %.2f ms | %d keypoints of %d\n", pair, image, height, width, extractor.name,
-           call_milliseconds, s[extractor.keypoints_statistic], s[extractor.candidates_statistic]);
+    printf("pair %d image %d %dx%d: %s %.2f ms | %d keypoints\n", pair, image, height, width, extractor.name,
+           call_milliseconds, keypoints);
 }
 
 const Extractor kSuperPoint{
@@ -111,15 +102,11 @@ const Extractor kSuperPoint{
     .model = protocol::lightglue::Model::kSuperPoint,
     .tensors = kSuperPointTensors,
     .tensor_count = protocol::superpoint::convolution::kCount,
-    .statistics = superpoint_stat::kCount,
-    .keypoints_statistic = superpoint_stat::kKeypoints,
-    .candidates_statistic = superpoint_stat::kCandidates,
     .descriptor_dimensions = protocol::superpoint::kDescriptorDimensions,
     .default_threshold = 0.0005f,
     .adaptive_depth_confidence = 0.95f,
     .adaptive_width_confidence = 0.99f,
     .extract = benzene_superpoint,
-    .writes_normalization = false,
 };
 
 const Extractor kXFeat{
@@ -128,15 +115,11 @@ const Extractor kXFeat{
     .model = protocol::lightglue::Model::kXFeat,
     .tensors = kXFeatTensors,
     .tensor_count = protocol::xfeat::tensor::kCount,
-    .statistics = xfeat_stat::kCount,
-    .keypoints_statistic = xfeat_stat::kKeypoints,
-    .candidates_statistic = xfeat_stat::kCandidates,
     .descriptor_dimensions = protocol::xfeat::kDescriptorDimensions,
     .default_threshold = 0.05f,
     .adaptive_depth_confidence = -1.0f,
     .adaptive_width_confidence = 0.95f,
     .extract = benzene_xfeat,
-    .writes_normalization = true,
 };
 
 const Extractor kAliked{
@@ -145,15 +128,11 @@ const Extractor kAliked{
     .model = protocol::lightglue::Model::kAliked,
     .tensors = kAlikedTensors,
     .tensor_count = protocol::aliked::tensor::kCount,
-    .statistics = aliked_stat::kCount,
-    .keypoints_statistic = aliked_stat::kKeypoints,
-    .candidates_statistic = aliked_stat::kCandidates,
     .descriptor_dimensions = protocol::aliked::kDescriptorDimensions,
     .default_threshold = 0.2f,
     .adaptive_depth_confidence = 0.95f,
     .adaptive_width_confidence = 0.99f,
     .extract = benzene_aliked,
-    .writes_normalization = false,
 };
 
 constexpr int kModelSlot = 0;
@@ -173,29 +152,23 @@ int extract(const Extractor & extractor, const std::vector<int32_t> & references
             int maximum_keypoints, float threshold, const uint8_t * image, int height, int width, int slot, int pair,
             const char * directory) {
     memcpy(buffers.image, image, static_cast<size_t>(height) * width);
-    std::vector<int32_t> statistics(static_cast<size_t>(extractor.statistics));
+    uint32_t count = 0;
     const double start = now_microseconds();
     const int error = extractor.extract(
         session(), references.data(), static_cast<int>(references.size()), buffers.image, height * width,
         static_cast<uint32_t>(height), static_cast<uint32_t>(width), static_cast<uint32_t>(maximum_keypoints),
         threshold, static_cast<uint32_t>(slot), buffers.keypoints[slot], 2 * maximum_keypoints, buffers.scores[slot],
         maximum_keypoints, reinterpret_cast<uint16_t *>(buffers.descriptors[slot]),
-        extractor.descriptor_dimensions * maximum_keypoints, statistics.data(), extractor.statistics);
+        extractor.descriptor_dimensions * maximum_keypoints, &count);
     const double end = now_microseconds();
     if (!rpc_succeeded(error, "%s (pair %d image %d)", extractor.name, pair, slot)) return -1;
 
-    print_extraction(extractor, pair, slot, height, width, statistics.data(), (end - start) / 1e3);
-    const int keypoints = statistics[static_cast<size_t>(extractor.keypoints_statistic)];
+    const int keypoints = static_cast<int>(count);
+    print_extraction(extractor, pair, slot, height, width, keypoints, (end - start) / 1e3);
     if (!write_features(directory, extractor.output_extension, pair, slot, keypoints, buffers.keypoints[slot],
                         buffers.scores[slot], buffers.descriptors[slot],
                         static_cast<size_t>(2 * extractor.descriptor_dimensions))) {
         return -1;
-    }
-    if (extractor.writes_normalization) {
-        const int32_t normalization[2] = {statistics[xfeat_stat::kImageMeanBits],
-                                          statistics[xfeat_stat::kImageInverseStdBits]};
-        const std::string name = std::to_string(pair) + "." + extractor.output_extension + "n" + std::to_string(slot);
-        if (!write_file(directory, name.c_str(), normalization, sizeof normalization)) return -1;
     }
     return keypoints;
 }

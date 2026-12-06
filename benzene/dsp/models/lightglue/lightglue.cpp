@@ -34,7 +34,6 @@ namespace benzene::models::lightglue {
 namespace {
 
 namespace part = protocol::lightglue::part;
-namespace stat = protocol::lightglue::stat;
 namespace fp16 = tile::fp16;
 namespace gemm_fp16 = primitives::gemm_fp16;
 using vector::Mask;
@@ -288,7 +287,6 @@ struct MatchFilterJob {
     int first_image_tokens;
     int32_t * matches;
     float * match_scores;
-    int * unit_matches;
 };
 
 inline void sine_and_cosine(Vector<float> x, Vector<float> * sine, Vector<float> * cosine) {
@@ -765,7 +763,6 @@ struct RowTerms : schedule::Tensor<float, schedule::Memory::kDdr> {};
 struct ColumnTerms : schedule::Tensor<float, schedule::Memory::kDdr> {};
 struct RowMatches : schedule::Tensor<int, schedule::Memory::kDdr> {};
 struct ColumnMatches : schedule::Tensor<int, schedule::Memory::kDdr> {};
-struct UnitMatches : schedule::Tensor<int, schedule::Memory::kDdr> {};
 struct BlockMaxima : schedule::Tensor<float, schedule::Memory::kDdr> {};
 struct KeyPairs : schedule::Region<Vector<uint32_t>> {};
 struct ValuePairs : schedule::Region<Vector<_Float16>> {};
@@ -1883,20 +1880,13 @@ void column_argmax(const A & a, int item) {
 }
 
 void filter_matches(const MatchFilterJob * job, int item) {
-    int matches = 0;
-
     for (int i = 32 * item; i < 32 * item + 32 && i < job->first_image_tokens; i++) {
         const int k = job->row_matches[i];
         const int mutual = job->column_matches[k] == i;
         const float score = mutual ? expf(job->row_max_scores[i]) : 0.0f;
         job->match_scores[job->first_keypoints[i]] = score;
-        if (mutual && score > job->threshold) {
-            job->matches[job->first_keypoints[i]] = job->second_keypoints[k];
-            matches++;
-        }
+        if (mutual && score > job->threshold) job->matches[job->first_keypoints[i]] = job->second_keypoints[k];
     }
-
-    job->unit_matches[item] = matches;
 }
 
 alignas(128) constexpr int32_t kLaneIndices[32] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15,
@@ -2040,9 +2030,6 @@ struct MatchLayout {
     static constexpr size_t bytes(const MatchArguments & a, const ColumnLse *) { return second_row_word_bytes(a); }
     static constexpr size_t bytes(const MatchArguments & a, const ColumnTerms *) { return second_row_word_bytes(a); }
     static constexpr size_t bytes(const MatchArguments & a, const ColumnMatches *) { return second_row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const UnitMatches *) {
-        return first_row_word_bytes(a) / 32;
-    }
     static constexpr size_t bytes(const MatchArguments & a, const BlockMaxima *) {
         return static_cast<size_t>(rows(a) / 32) * 2 * kMaximumHeads * 4;
     }
@@ -2279,14 +2266,6 @@ struct FirstProjection {
         projection.projection_rows[1] = MatchLayout<Shape>::keys(a, queries);
         projection.projection_rows[2] = MatchLayout<Shape>::values(a, queries);
         return projection;
-    }
-};
-
-struct CountLayerTokens {
-    static runtime::Status run(const LayerArguments & a) {
-        a.call->statistics[stat::kFirstLayerTokens + a.layer] =
-            a.state->first_image_tokens + a.state->second_image_tokens;
-        return {};
     }
 };
 
@@ -2781,7 +2760,6 @@ struct LayersDone {
 
 struct ClearMatches {
     static runtime::Status run(const MatchArguments & a) {
-        a.call->statistics[stat::kLayersRun] = a.state->last_layer + 1;
         for (int i = 0; i < a.first_image_keypoints; i++) {
             a.call->matches[i] = -1;
             a.call->match_scores[i] = 0.0f;
@@ -3071,9 +3049,8 @@ struct ColumnArgmaxPass {
     }
 };
 
-using FilterUses =
-    Match<schedule::Reads<RowMatches>, schedule::Reads<ColumnMatches>, schedule::Reads<FirstKeypoints>,
-          schedule::Reads<SecondKeypoints>, schedule::Reads<RowMaxScores>, schedule::Writes<UnitMatches>>;
+using FilterUses = Match<schedule::Reads<RowMatches>, schedule::Reads<ColumnMatches>, schedule::Reads<FirstKeypoints>,
+                         schedule::Reads<SecondKeypoints>, schedule::Reads<RowMaxScores>>;
 
 struct FilterLayout {
     static const int * row_matches(const FilterUses & a) { return a.read<RowMatches>(); }
@@ -3085,7 +3062,6 @@ struct FilterLayout {
     static int first_image_tokens(const FilterUses & a) { return a.state->first_image_tokens; }
     static int32_t * matches(const FilterUses & a) { return a.call->matches; }
     static float * match_scores(const FilterUses & a) { return a.call->match_scores; }
-    static int * unit_matches(const FilterUses & a) { return a.write<UnitMatches>(); }
 };
 
 template <class L, class A>
@@ -3099,7 +3075,6 @@ concept FilteredMatchesLayout = requires(const A & a) {
     { L::first_image_tokens(a) } -> std::convertible_to<int>;
     { L::matches(a) } -> std::convertible_to<int32_t *>;
     { L::match_scores(a) } -> std::convertible_to<float *>;
-    { L::unit_matches(a) } -> std::convertible_to<int *>;
 };
 
 template <class A, FilteredMatchesLayout<A> L>
@@ -3108,8 +3083,7 @@ struct FilteredMatches {
     static void run(const A & a, schedule::Unit unit) {
         const MatchFilterJob job{L::row_matches(a),        L::column_matches(a), L::first_keypoints(a),
                                  L::second_keypoints(a),   L::row_max_scores(a), L::threshold(a),
-                                 L::first_image_tokens(a), L::matches(a),        L::match_scores(a),
-                                 L::unit_matches(a)};
+                                 L::first_image_tokens(a), L::matches(a),        L::match_scores(a)};
         filter_matches(&job, unit.index);
     }
 };
@@ -3118,25 +3092,14 @@ using FilterSchedule = schedule::Pipeline<
     FilterUses, schedule::Chain<schedule::Stage<FilteredMatches<FilterUses, FilterLayout>, schedule::OnWorkers<0>>>,
     FirstRowBlockUnits>;
 
-struct CountMatches {
-    static runtime::Status run(const Match<schedule::Reads<UnitMatches>> & a) {
-        const int * unit_matches = a.read<UnitMatches>();
-        int matches = 0;
-        for (int unit = 0; unit < (a.state->first_image_tokens + 31) / 32; unit++) matches += unit_matches[unit];
-        a.call->statistics[stat::kMatches] = matches;
-        return {};
-    }
-};
-
 template <class V, class Shape = typename V::Shape>
 using MatchGraphOf = schedule::Graph<
     MatchArguments, MatchLayout<Shape>,
     schedule::Sequence<
         DescriptorRowsSchedule<Shape>, InputEntries<Shape>, schedule::Serial<RotarySetup<Shape>>, RotarySchedule<V>,
         schedule::Bound<FirstProjectionSchedule<Shape>, FirstProjection<Shape>>,
-        schedule::Repeat<Layers<Shape>,
-                         schedule::With<LayerArguments, schedule::Serial<CountLayerTokens>, BlockEntries<V, 0>,
-                                        BlockEntries<V, 1>, PruneEntries<Shape>, schedule::Break<LayersDone>>>,
+        schedule::Repeat<Layers<Shape>, schedule::With<LayerArguments, BlockEntries<V, 0>, BlockEntries<V, 1>,
+                                                       PruneEntries<Shape>, schedule::Break<LayersDone>>>,
         schedule::Serial<ClearMatches>,
         schedule::Either<
             TokensLeft,
@@ -3147,8 +3110,7 @@ using MatchGraphOf = schedule::Graph<
                 schedule::Bound<SimilaritySchedule<Shape>, Similarity<Shape>>,
                 schedule::Bound<RowLseSchedule, RowLsePass>, schedule::Bound<ColumnLseSchedule, ColumnLsePass>,
                 schedule::Serial<AssignmentTerms>, schedule::Bound<RowArgmaxSchedule, RowArgmaxPass>,
-                schedule::Bound<ColumnArgmaxSchedule, ColumnArgmaxPass>, FilterSchedule,
-                schedule::Serial<CountMatches>>,
+                schedule::Bound<ColumnArgmaxSchedule, ColumnArgmaxPass>, FilterSchedule>,
             schedule::Sequence<>>>>;
 
 template <protocol::lightglue::Model kModel>

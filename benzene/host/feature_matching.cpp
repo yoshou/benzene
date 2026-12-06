@@ -10,19 +10,8 @@ namespace benzene::host {
 namespace {
 
 namespace lightglue = protocol::lightglue;
-namespace lightglue_stat = protocol::lightglue::stat;
 
 const char * const kLightGlueParts[lightglue::part::kCount] = {"qkv", "out", "ffn1", "ln", "ffn2"};
-
-void print_lightglue(int pair, const int32_t * s, bool adaptive, double call_milliseconds) {
-    const int layers_run = s[lightglue_stat::kLayersRun] > 0 ? s[lightglue_stat::kLayersRun] : 1;
-    std::string tokens;
-    for (int layer = 0; adaptive && layer < layers_run; layer++) {
-        tokens += (layer != 0 ? " " : " | tokens ") + std::to_string(s[lightglue_stat::kFirstLayerTokens + layer]);
-    }
-    printf("pair %d: lightglue %.2f ms | %d matches | %d layers run%s\n", pair, call_milliseconds,
-           s[lightglue_stat::kMatches], layers_run, tokens.c_str());
-}
 
 bool write_matches(const char * directory, int pair, int keypoints, const int32_t * matches, const float * scores) {
     const std::string path = join_path(directory, (std::to_string(pair) + ".lg").c_str());
@@ -138,16 +127,14 @@ bool match_pair(const LightGlueSettings & settings, const int keypoints[2], int 
     }
 
     if (keypoints[0] > 0 && keypoints[1] > 0) {
-        int32_t statistics[lightglue_stat::kCount] = {};
         const double start = now_microseconds();
         const int error = benzene_lightglue(session(), static_cast<int32_t>(settings.model), settings.references.data(),
                                             static_cast<int>(settings.references.size()), 0, 1, settings.threshold,
                                             settings.depth_confidence, settings.width_confidence, matches, keypoints[0],
-                                            match_scores, keypoints[0], statistics, lightglue_stat::kCount);
+                                            match_scores, keypoints[0]);
         const double end = now_microseconds();
         if (!rpc_succeeded(error, "lightglue (pair %d)", pair)) return false;
-        print_lightglue(pair, statistics, settings.depth_confidence > 0 || settings.width_confidence > 0,
-                        (end - start) / 1e3);
+        printf("pair %d: lightglue %.2f ms\n", pair, (end - start) / 1e3);
     }
     return write_matches(directory, pair, keypoints[0], matches, match_scores);
 }

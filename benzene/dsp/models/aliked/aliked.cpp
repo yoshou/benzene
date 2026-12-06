@@ -35,7 +35,6 @@ namespace benzene::models::aliked {
 namespace {
 
 namespace tensor = protocol::aliked::tensor;
-namespace stat = protocol::aliked::stat;
 namespace convolution_int8 = kernels::convolution_int8;
 using vector::Mask;
 using vector::Vector;
@@ -2030,7 +2029,7 @@ struct GraphArguments {
     float * keypoints;
     float * scores;
     _Float16 * descriptors;
-    int32_t * statistics;
+    uint32_t * count;
     const uint8_t * vtcm;
     size_t vtcm_bytes;
 };
@@ -2931,7 +2930,6 @@ struct KeypointSort {
                                           Writes<SortScores>, Writes<SortPositions>, Writes<SelectedKeypoints>> & a) {
         const int * counts = a.read<CandidateCounts>();
         const size_t capacity = candidate_capacity(a);
-        a.statistics[stat::kCandidates] = candidate_total(counts);
 
         float * candidate_scores = a.write<CandidateScores>();
         int32_t * candidate_positions = a.write<CandidatePositions>();
@@ -2988,7 +2986,7 @@ using RefinementSchedule = Rowwise<RefinedKeypoints<RefinementJob, RefinementLay
 struct KeypointOutputs {
     static runtime::Status run(const With<Reads<SelectedKeypoints>, Reads<Keypoints>, Reads<KeypointScores>> & a) {
         const int count = a.read<SelectedKeypoints>()->count;
-        a.statistics[stat::kKeypoints] = count;
+        *a.count = static_cast<uint32_t>(count);
         memcpy(a.keypoints, a.read<Keypoints>(), static_cast<size_t>(count) * 8);
         memcpy(a.scores, a.read<KeypointScores>(), static_cast<size_t>(count) * 4);
         return {};
@@ -3309,7 +3307,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.keypoints,
                                          arguments.scores,
                                          arguments.descriptors,
-                                         arguments.statistics,
+                                         arguments.count,
                                          session.vtcm(),
                                          session.vtcm_bytes()};
     return AlikedGraph::run(use, graph_arguments);

@@ -19,7 +19,7 @@ struct Arguments {
     float * keypoints = nullptr;
     float * scores = nullptr;
     _Float16 * descriptors = nullptr;
-    int32_t * statistics = nullptr;
+    uint32_t * count = nullptr;
 };
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments);

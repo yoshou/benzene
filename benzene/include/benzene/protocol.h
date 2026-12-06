@@ -497,10 +497,6 @@ enum : int {
 
 constexpr int kReferences = 1 + convolution::kCount;
 
-namespace stat {
-enum : int { kKeypoints = 0, kCandidates, kCount };
-}
-
 }
 
 namespace xfeat {
@@ -541,10 +537,6 @@ enum : int {
 }
 
 constexpr int kReferences = 1 + tensor::kCount;
-
-namespace stat {
-enum : int { kKeypoints = 0, kCandidates, kImageMeanBits, kImageInverseStdBits, kCount };
-}
 
 }
 
@@ -605,10 +597,6 @@ enum : int {
 
 constexpr int kReferences = 1 + tensor::kCount;
 
-namespace stat {
-enum : int { kKeypoints = 0, kCandidates, kCount };
-}
-
 }
 
 namespace lightglue {
@@ -662,10 +650,6 @@ constexpr int references(int layers, bool input_projection) {
 }
 constexpr int references(Model model) {
     return references(layers(model), input_projection(model));
-}
-
-namespace stat {
-enum : int { kMatches = 0, kLayersRun, kFirstLayerTokens, kCount = kFirstLayerTokens + kMaximumLayers };
 }
 
 }
@@ -745,10 +729,6 @@ enum : int { kReciprocalScales = 0, kOffsets, kCount };
 }
 namespace dinov2_tail_part {
 enum : int { kNormGamma = 0, kNormBeta, kClassToken, kPatchEmbedding, kCount };
-}
-
-namespace stat {
-enum : int { kKeypoints = 0, kCount };
 }
 
 }
@@ -832,10 +812,6 @@ enum : int {
 
 constexpr int kMemoryAttentionReferences =
     kMemoryLayers * blob_references(memory_layer_part::kCount) + blob_references(memory_attention_part::kCount);
-
-namespace memory_attention_stat {
-enum : int { kMemoryTokens = 0, kCount };
-}
 
 namespace decoder_layer_part {
 enum : int {

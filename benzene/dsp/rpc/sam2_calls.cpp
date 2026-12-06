@@ -6,7 +6,6 @@
 #include "dsp/rpc/rpc_helpers.h"
 #include "benzene/protocol.h"
 
-using benzene::rpc::clear_statistics;
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
@@ -47,16 +46,15 @@ AEEResult benzene_sam2_memory_attention(remote_handle64 handle, const int32_t * 
                                         const int32_t * memory_times, int memory_times_length, const float * pointers,
                                         int pointers_length, const int32_t * pointer_distances,
                                         int pointer_distances_length, uint32_t distance_scale, float * conditioned,
-                                        int conditioned_length, int32_t * statistics, int statistics_length) {
+                                        int conditioned_length) {
     Session * session = session_from_handle(handle);
     if (session == nullptr || references_length != protocol::kMemoryAttentionReferences ||
         memory_times_length != memory_slots_length || pointers_length != pointer_distances_length * protocol::kHidden ||
         (conditioned_length != 0 && conditioned_length != protocol::kTokens * protocol::kHidden) ||
-        statistics_length < protocol::memory_attention_stat::kCount || distance_scale > 65536) {
+        distance_scale > 65536) {
         return AEE_EBADPARM;
     }
 
-    clear_statistics(statistics, statistics_length);
     const sam2::MemoryAttentionArguments arguments{
         .references = references,
         .memory_slots = memory_slots,
@@ -67,7 +65,6 @@ AEEResult benzene_sam2_memory_attention(remote_handle64 handle, const int32_t * 
         .pointer_count = pointer_distances_length,
         .distance_scale = static_cast<int>(distance_scale),
         .conditioned = conditioned_length != 0 ? conditioned : nullptr,
-        .statistics = statistics,
     };
     return aee_code(sam2::run_memory_attention(*session, arguments));
 }

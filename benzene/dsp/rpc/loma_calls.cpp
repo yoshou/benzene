@@ -6,7 +6,6 @@
 #include "dsp/rpc/rpc_helpers.h"
 #include "benzene/protocol.h"
 
-using benzene::rpc::clear_statistics;
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
@@ -19,8 +18,7 @@ AEEResult benzene_loma(remote_handle64 handle, const int32_t * references, int r
                        int descriptor_image_length, uint32_t descriptor_height, uint32_t descriptor_width,
                        const uint16_t * patches, int patches_length, const float * positions, int positions_length,
                        uint32_t count, uint32_t feature_slot, float * keypoints, int keypoints_length, float * scores,
-                       int scores_length, float * descriptors, int descriptors_length, int32_t * statistics,
-                       int statistics_length) {
+                       int scores_length, float * descriptors, int descriptors_length) {
     Session * session = session_from_handle(handle);
     const int patch_count =
         static_cast<int>((descriptor_height / protocol::kPatchSize) * (descriptor_width / protocol::kPatchSize));
@@ -30,12 +28,10 @@ AEEResult benzene_loma(remote_handle64 handle, const int32_t * references, int r
         patches_length != patch_count * protocol::kDinov2PatchInputs ||
         positions_length != patch_count * protocol::kDinov2Hidden || keypoints_length != static_cast<int>(2 * count) ||
         scores_length != static_cast<int>(count) ||
-        descriptors_length != static_cast<int>(count) * protocol::kDescriptorDimensions ||
-        statistics_length < protocol::stat::kCount) {
+        descriptors_length != static_cast<int>(count) * protocol::kDescriptorDimensions) {
         return AEE_EBADPARM;
     }
 
-    clear_statistics(statistics, statistics_length);
     const loma::Arguments arguments{.references = references,
                                     .detector_image = detector_image,
                                     .detector_height = static_cast<int>(detector_height),
@@ -50,7 +46,6 @@ AEEResult benzene_loma(remote_handle64 handle, const int32_t * references, int r
                                     .slot = static_cast<int>(feature_slot),
                                     .keypoints = keypoints,
                                     .scores = scores,
-                                    .descriptors = descriptors,
-                                    .statistics = statistics};
+                                    .descriptors = descriptors};
     return aee_code(loma::run(*session, arguments));
 }

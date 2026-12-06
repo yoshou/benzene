@@ -30,7 +30,6 @@ struct MemoryAttentionArguments {
     int pointer_count = 0;
     int distance_scale = 1;
     float * conditioned = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_memory_attention(runtime::Session & session, const MemoryAttentionArguments & arguments);

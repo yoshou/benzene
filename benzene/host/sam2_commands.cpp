@@ -17,7 +17,6 @@
 namespace benzene::host {
 namespace {
 
-namespace attention_stat = protocol::sam2::memory_attention_stat;
 using protocol::sam2::DecoderPrompt;
 using protocol::sam2::kFeatS0Channels;
 using protocol::sam2::kFeatS1Channels;
@@ -356,14 +355,13 @@ class Tracker {
             }
         }
         const bool steps = frame < steps_->frames && !initial;
-        int32_t statistics[attention_stat::kCount] = {};
         const double start = now_microseconds();
         const int error = benzene_sam2_memory_attention(
             session(), weights_.memory_attention, protocol::sam2::kMemoryAttentionReferences, slots.data(),
             static_cast<int>(slots.size()), times.data(), static_cast<int>(times.size()), pointers.data(),
             static_cast<int>(pointers.size()), distances.data(), static_cast<int>(distances.size()),
             static_cast<uint32_t>(std::max(pointer_frames - 1, 1)), steps ? steps_->conditioned : nullptr,
-            steps ? static_cast<int>(kEmbeddingValues) : 0, statistics, attention_stat::kCount);
+            steps ? static_cast<int>(kEmbeddingValues) : 0);
         times_.attention += now_microseconds() - start;
         if (!rpc_succeeded(error, "sam2_memory_attention (frame %d, object %d)", frame, o)) return false;
         if (steps) {

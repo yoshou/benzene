@@ -33,7 +33,6 @@ namespace fp16 = tile::fp16;
 namespace gemm_fp16 = primitives::gemm_fp16;
 namespace layer_part = protocol::sam2::memory_layer_part;
 namespace rows = tile::rows;
-namespace stat = protocol::sam2::memory_attention_stat;
 using fp16::kVectors;
 using protocol::sam2::kHidden;
 using protocol::sam2::kMaximumMemories;
@@ -1034,7 +1033,6 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
                                           a.pointers,      a.pointer_distances,
                                           a.pointer_count, a.distance_scale,
                                           a.conditioned};
-    if (a.memories > 0) a.statistics[stat::kMemoryTokens] = memory_tokens(arguments);
     const runtime::Status status = ConditioningGraph::run(use, arguments);
     if (!status) return status;
     conditioned->valid = true;
