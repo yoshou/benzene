@@ -27,7 +27,6 @@ struct FramesArguments {
     int chunk_frame = 0;
     int rope_start = 0;
     _Float16 * kept_outputs = nullptr;
-    int32_t * statistics = nullptr;
 };
 runtime::Status run_frames(runtime::Session & session, const FramesArguments & arguments);
 
@@ -35,7 +34,6 @@ struct CameraHeadArguments {
     const int32_t * references = nullptr;
     float * pose = nullptr;
     int pose_values = 0;
-    int32_t * statistics = nullptr;
 };
 runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArguments & arguments);
 
@@ -45,11 +43,9 @@ struct DptHeadArguments {
     int position_values = 0;
     float * out = nullptr;
     int out_values = 0;
-    int32_t * statistics = nullptr;
 };
 runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments & arguments);
 
-runtime::Status metric_scale(runtime::Session & session, const int32_t * references, float * scale,
-                             int32_t * statistics);
+runtime::Status metric_scale(runtime::Session & session, const int32_t * references, float * scale);
 
 }

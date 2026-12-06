@@ -11,7 +11,6 @@
 #include "dsp/models/romav2/rope_blocks.h"
 #include "dsp/models/romav2/state.h"
 #include "dsp/primitives/attention.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/attention.h"
@@ -28,7 +27,6 @@ namespace {
 
 namespace rv = protocol::romav2;
 namespace matcher_part = protocol::romav2::matcher_part;
-namespace match_stat = protocol::romav2::match_stat;
 namespace prediction_part = protocol::dpt_head::prediction_part;
 namespace convolution = protocol::dpt_head::convolution;
 namespace attention = primitives::attention;
@@ -70,9 +68,6 @@ struct MatchValues : vision_transformer::Geometry, dpt_head::Geometry {
     float * coarse;
     float * host_coarse;
     _Float16 * host_matched;
-    runtime::StageTimer * timer;
-    runtime::StageTimer * head_timer;
-    int32_t * statistics;
 };
 
 template <class... Edges>
@@ -153,14 +148,6 @@ struct DptTokens : schedule::Tensor<_Float16> {
     }
 };
 
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const MatchValues & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
 struct ProjectorOf {
     static vision_transformer::ProjectionArguments of(
         const Match<Reads<PairFeatures>, Writes<RowScales>, Writes<Tokens<kNarrowWidth>>> & a) {
@@ -183,7 +170,7 @@ struct MatcherPairs {
 template <int kHalf>
 struct PairBlock {
     static RopeBlockValues of(const MatchValues & a, int pair) {
-        return {{a, a.blocks[2 * pair + kHalf], a.timer, a.statistics}, a.rope_table};
+        return {{a, a.blocks[2 * pair + kHalf]}, a.rope_table};
     }
 };
 
@@ -667,8 +654,6 @@ struct TrunkOf {
         values.norm_gamma = misc.part<float>(prediction_part::kNormGamma);
         values.norm_beta = misc.part<float>(prediction_part::kNormBeta);
         values.positions = nullptr;
-        values.timer = a.head_timer;
-        values.statistics = a.statistics + match_stat::kDptStatistics;
         return values;
     }
 };
@@ -808,25 +793,23 @@ struct HostMatchedOf {
 
 using MatchEntries = schedule::Sequence<
     schedule::Serial<vision_transformer::FrameRowTables>, schedule::Serial<vision_transformer::GlobalRowTable>,
-    schedule::Serial<FramePositionTable>, schedule::Serial<Lap<match_stat::kWorkspaceMicroseconds>>,
+    schedule::Serial<FramePositionTable>,
     schedule::Bound<vision_transformer::ProjectionSchedule<rv::kFeatureWidth, kNarrowWidth, false>, ProjectorOf>,
-    schedule::Serial<Lap<match_stat::kProjectorMicroseconds>>,
     schedule::Repeat<MatcherPairs, schedule::With<PairBlock<0>, vision_transformer::BlockEntries<GlobalForm>>,
                      schedule::With<PairBlock<1>, vision_transformer::BlockEntries<WithinForm>>>,
     schedule::Bound<FinalNormSchedule, FinalNormOf>,
     schedule::Bound<vision_transformer::ProjectionSchedule<kNarrowWidth, rv::kMatchWidth, false>, MatchedOf>,
-    schedule::Serial<Lap<match_stat::kOutputMicroseconds>>,
     schedule::Bound<TileSchedule<TileKind::kQueries, true>, QueryTilesOf>,
     schedule::Bound<TileSchedule<TileKind::kKeys, true>, KeyTilesOf>,
     schedule::Bound<TileSchedule<TileKind::kValues, false>, ValueTilesOf>, MatchAttentionEntries,
-    schedule::Bound<DptTokenSchedule, DptTokensOf>, schedule::Serial<Lap<match_stat::kMatchEmbeddingMicroseconds>>,
+    schedule::Bound<DptTokenSchedule, DptTokensOf>,
     schedule::With<
         TrunkOf, dpt_head::TrunkEntries<rv::kDinov3Hidden>,
         dpt_head::ResampleEntries<dpt_head::kHeadFeatures, CoarseImageOf>,
         fp16_maps::ConvolutionEntries<conv::Shape<dpt_head::kHeadFeatures, 3, 3, 1, dpt_head::kHiddenFeatures, 8>,
                                       conv::ToF32Relu, dpt_head::HiddenOf>,
         schedule::Bound<CoarseSchedule, CoarseOf>>,
-    schedule::Serial<Lap<match_stat::kDptMicroseconds>>, schedule::Serial<HostCoarse>,
+    schedule::Serial<HostCoarse>,
     schedule::Either<HostMatching, schedule::Bound<HalfRowSchedule, HostMatchedOf>, schedule::Sequence<>>>;
 
 using MatchGraph = schedule::Graph<MatchValues, MatchLayout, MatchEntries>;
@@ -836,7 +819,6 @@ using MatchGraph = schedule::Graph<MatchValues, MatchLayout, MatchEntries>;
 runtime::Status run_match(runtime::Session & session, const MatchArguments & a) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    runtime::StageTimer call_timer(a.statistics);
     if (a.rope_table == nullptr || a.fourier == nullptr) return std::unexpected(runtime::Error::kBadParameter);
     State * state = session.state<State>();
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
@@ -869,8 +851,6 @@ runtime::Status run_match(runtime::Session & session, const MatchArguments & a) 
         return loaded;
     }
 
-    runtime::StageTimer timer(a.statistics);
-    runtime::StageTimer head_timer(a.statistics + match_stat::kDptStatistics);
     MatchValues values = match_geometry(patch_rows, patch_columns);
     values.matcher = *matcher;
     values.blocks = blocks;
@@ -881,12 +861,8 @@ runtime::Status run_match(runtime::Session & session, const MatchArguments & a) 
     values.coarse = state->coarse.get();
     values.host_coarse = a.coarse;
     values.host_matched = a.matched;
-    values.timer = &timer;
-    values.head_timer = &head_timer;
-    values.statistics = a.statistics;
     if (const runtime::Status status = MatchGraph::run(use, values); !status) return status;
     state->coarse_ready = true;
-    call_timer.lap(match_stat::kTotalMicroseconds);
     return {};
 }
 

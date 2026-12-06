@@ -13,7 +13,6 @@
 #include "dsp/primitives/attention.h"
 #include "dsp/primitives/gemm_fp16.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/attention.h"
@@ -588,19 +587,7 @@ using MlpSchedule = schedule::Pipeline<
         schedule::Stage<AccumulateMlp<LayerArguments, LayerLayout, kLast>, schedule::OnWorkers<2>>>,
     BlockUnits>;
 
-struct Timing {
-    runtime::StageTimer * timer;
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const Timing & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
-struct ConditioningArguments : Timing {
+struct ConditioningArguments {
     const LayerWeights * layers;
     LayerWeights own;
     const FrameFeatures * features;
@@ -883,7 +870,7 @@ struct CrossQueryOf {
     }
 };
 
-struct PassValues : LayerArguments, Timing {
+struct PassValues : LayerArguments {
     int memory_tokens;
 };
 
@@ -903,7 +890,7 @@ struct CrossPassesOf {
         b.spatial = a.memories * kTokens;
         b.state = a.write<StateRows>();
         b.statistics = a.write<PassStatistics>();
-        return {b, {a.timer}, memory_tokens(a)};
+        return {b, memory_tokens(a)};
     }
 };
 
@@ -924,9 +911,7 @@ struct PassOf {
 template <int kLayer>
 using CrossPassEntries =
     schedule::With<CrossPassesOf<kLayer>, schedule::Repeat<Passes, schedule::Bound<MemoryKvSchedule, PassOf>,
-                                                           schedule::Serial<Lap<stat::kCrossProjectionsMicroseconds>>,
-                                                           schedule::Bound<PassSchedule, PassOf>,
-                                                           schedule::Serial<Lap<stat::kCrossAttentionMicroseconds>>>>;
+                                                           schedule::Bound<PassSchedule, PassOf>>>;
 
 template <int kLayer>
 struct CrossProjectionOf {
@@ -966,20 +951,16 @@ using SelfQkvEntry = std::conditional_t<kLayer == 0, schedule::Bound<FirstSelfQk
                                         schedule::Bound<SelfQkvSchedule, SelfQkvOf<kLayer>>>;
 
 template <int kLayer>
-using LayerEntries = schedule::Sequence<
-    SelfQkvEntry<kLayer>, schedule::Serial<Lap<stat::kSelfProjectionsMicroseconds>>,
-    schedule::Bound<SelfAttentionSchedule, SelfAttentionOf<kLayer>>,
-    schedule::Serial<Lap<stat::kSelfAttentionMicroseconds>>, schedule::Bound<CrossQuerySchedule, CrossQueryOf<kLayer>>,
-    schedule::Serial<Lap<stat::kCrossProjectionsMicroseconds>>, CrossPassEntries<kLayer>,
-    schedule::Bound<CrossProjectionSchedule, CrossProjectionOf<kLayer>>,
-    schedule::Serial<Lap<stat::kOutputsMicroseconds>>, schedule::Bound<MlpSchedule<last_layer(kLayer)>, MlpOf<kLayer>>,
-    schedule::Serial<Lap<stat::kMlpMicroseconds>>>;
+using LayerEntries =
+    schedule::Sequence<SelfQkvEntry<kLayer>, schedule::Bound<SelfAttentionSchedule, SelfAttentionOf<kLayer>>,
+                       schedule::Bound<CrossQuerySchedule, CrossQueryOf<kLayer>>, CrossPassEntries<kLayer>,
+                       schedule::Bound<CrossProjectionSchedule, CrossProjectionOf<kLayer>>,
+                       schedule::Bound<MlpSchedule<last_layer(kLayer)>, MlpOf<kLayer>>>;
 
 template <int... kLayer>
 schedule::Sequence<LayerEntries<kLayer>...> layer_entries(std::integer_sequence<int, kLayer...>);
 
 using MemoryEntries = schedule::Sequence<schedule::Serial<PointerSetup>, MemoryInputSchedule,
-                                         schedule::Serial<Lap<stat::kMemoryInputsMicroseconds>>,
                                          decltype(layer_entries(std::make_integer_sequence<int, kMemoryLayers>{}))>;
 
 struct HostCopy {
@@ -1015,7 +996,6 @@ runtime::Status allocate_memory_bank(runtime::Session & session, int slots) {
 }
 
 runtime::Status run_memory_attention(runtime::Session & session, const MemoryAttentionArguments & a) {
-    runtime::StageTimer call_timer(a.statistics);
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
     FrameFeatures * features = frame_features(session);
@@ -1047,26 +1027,17 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
     if (!conditioned->embedding && !runtime::allocate(conditioned->embedding, static_cast<size_t>(kTokens) * kHidden)) {
         return std::unexpected(runtime::Error::kNoMemory);
     }
-    runtime::StageTimer timer(a.statistics);
-    const ConditioningArguments arguments{{&timer},
-                                          layers,
-                                          *own,
-                                          features,
-                                          bank,
-                                          conditioned,
-                                          a.memory_slots,
-                                          a.memory_times,
-                                          a.memories,
-                                          a.pointers,
-                                          a.pointer_distances,
-                                          a.pointer_count,
-                                          a.distance_scale,
+    const ConditioningArguments arguments{layers,          *own,
+                                          features,        bank,
+                                          conditioned,     a.memory_slots,
+                                          a.memory_times,  a.memories,
+                                          a.pointers,      a.pointer_distances,
+                                          a.pointer_count, a.distance_scale,
                                           a.conditioned};
     if (a.memories > 0) a.statistics[stat::kMemoryTokens] = memory_tokens(arguments);
     const runtime::Status status = ConditioningGraph::run(use, arguments);
     if (!status) return status;
     conditioned->valid = true;
-    call_timer.lap(stat::kTotalMicroseconds);
     return {};
 }
 

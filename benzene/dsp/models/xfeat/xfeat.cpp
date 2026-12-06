@@ -17,7 +17,6 @@
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/score_sort.h"
 #include "dsp/runtime/cache.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/scalar/round.h"
@@ -915,14 +914,11 @@ struct GraphArguments {
     float * scores;
     _Float16 * descriptors;
     int32_t * statistics;
-    runtime::StageTimer * timer;
-    runtime::StageTimer * part_timer;
 };
 
 struct GraphLayout {
     static constexpr GraphArguments planned() {
-        return GraphArguments{{},      480,     640,     1024,    0.0f,    nullptr, nullptr,
-                              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        return GraphArguments{{}, 480, 640, 1024, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     }
 };
 
@@ -1197,29 +1193,6 @@ using KeypointLayout = To<From<PointwiseShape>>;
 using KeypointLayer0 =
     schedule::Bound<int8_maps::CodesEntry<CodesUses, KeypointLayout, convolution_int8::OverriddenCodes<KeypointLayout>>,
                     KeypointConvolution, KeypointInput, KeypointFirst>;
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const GraphArguments & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
-struct PartStart {
-    static runtime::Status run(const GraphArguments & a) {
-        *a.part_timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct PartLap {
-    static runtime::Status run(const GraphArguments & a) {
-        a.part_timer->lap(kStatistic);
-        return {};
-    }
-};
 
 void zero_row(uint8_t * row, size_t bytes) {
     for (size_t v = 0; v < bytes / kVectorBytes; v++) vector::vectors(row)[v] = Vector<uint8_t>::zero();
@@ -2011,7 +1984,7 @@ using XfeatGraph = schedule::Graph<
     GraphArguments, GraphLayout,
     schedule::Sequence<
         schedule::Serial<ImageArrival>, ImageSchedule, SumSchedule, schedule::Serial<ScalingSetup>, Layer0Schedule,
-        Layer1Schedule, Layer2Schedule, Layer3Schedule, schedule::Serial<Lap<stat::kBlock1Microseconds>>,
+        Layer1Schedule, Layer2Schedule, Layer3Schedule,
         Codes<Block2Shape, tensor::kBlock2Layer0, 4, Block2Input, Block2First, 128>,
         Codes<Block2Shape, tensor::kBlock2Layer1, 4, Block2First, Block2Second>,
         Codes<Shape<32, 9, 2, 64, 1>, tensor::kBlock3Layer0, 4, Block2Second, Block3First>,
@@ -2023,25 +1996,18 @@ using XfeatGraph = schedule::Graph<
         Codes<Shape<64, 9, 2, 128, 1>, tensor::kBlock5Layer0, 16, X4, Block5First>,
         Codes<Block5Shape, tensor::kBlock5Layer1, 32, Block5First, Block5Second>,
         Codes<Block5Shape, tensor::kBlock5Layer2, 32, Block5Second, Block5Third>,
-        Codes<Shape<128, 1, 1, 64, 1>, tensor::kBlock5Layer3, 32, Block5Third, X5>,
-        schedule::Serial<Lap<stat::kBackboneMicroseconds>>, FusionSchedule,
+        Codes<Shape<128, 1, 1, 64, 1>, tensor::kBlock5Layer3, 32, Block5Third, X5>, FusionSchedule,
         Codes<Block3Shape, tensor::kFusionLayer0, 8, FusionInput, FusionFirst>,
         Codes<Block3Shape, tensor::kFusionLayer1, 8, FusionFirst, FusionSecond>,
-        Rows<PointwiseShape, tensor::kFusionLayer2, FusionSecond, DescriptorMap>,
-        schedule::Serial<Lap<stat::kFusionMicroseconds>>, HeatmapInputSchedule, SpaceToDepthSchedule,
-        Codes<PointwiseShape, tensor::kHeatmapLayer0, 8, HeatmapInput, HeatmapFirst, 128>,
+        Rows<PointwiseShape, tensor::kFusionLayer2, FusionSecond, DescriptorMap>, HeatmapInputSchedule,
+        SpaceToDepthSchedule, Codes<PointwiseShape, tensor::kHeatmapLayer0, 8, HeatmapInput, HeatmapFirst, 128>,
         Codes<PointwiseShape, tensor::kHeatmapLayer1, 8, HeatmapFirst, HeatmapSecond>,
         Rows<Shape<64, 1, 1, kReliabilityColumns, 1>, tensor::kHeatmapLayer2, HeatmapSecond, ReliabilityRows>,
         KeypointLayer0, Codes<PointwiseShape, tensor::kKeypointLayer1, 8, KeypointFirst, KeypointSecond>,
         Codes<PointwiseShape, tensor::kKeypointLayer2, 8, KeypointSecond, KeypointThird>,
-        Rows<Shape<64, 1, 1, kLogitColumns, 1>, tensor::kKeypointLayer3, KeypointThird, Logits>,
-        schedule::Serial<Lap<stat::kHeadsMicroseconds>>, HeatmapSchedule, schedule::Serial<PartStart>,
-        ReliabilitySchedule, schedule::Serial<PartLap<stat::kReliabilityMicroseconds>>,
-        schedule::Serial<Lap<stat::kHeatmapMicroseconds>>, TapSchedule, CandidateSchedule,
-        schedule::Serial<Lap<stat::kNmsMicroseconds>>, SortSchedule, schedule::Serial<KeypointMerge>,
-        schedule::Serial<Lap<stat::kKeypointSelectionMicroseconds>>, schedule::Serial<PartStart>, NormalizeSchedule,
-        schedule::Serial<PartLap<stat::kCellNormalizationMicroseconds>>, SampleSchedule,
-        schedule::Serial<DescriptorCopy>, schedule::Serial<Lap<stat::kDescriptorsMicroseconds>>>>;
+        Rows<Shape<64, 1, 1, kLogitColumns, 1>, tensor::kKeypointLayer3, KeypointThird, Logits>, HeatmapSchedule,
+        ReliabilitySchedule, TapSchedule, CandidateSchedule, SortSchedule, schedule::Serial<KeypointMerge>,
+        NormalizeSchedule, SampleSchedule, schedule::Serial<DescriptorCopy>>>;
 
 }
 
@@ -2064,8 +2030,6 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     features->height = height;
     features->width = width;
     const LayerWeights model{session.model_base(model_slot), arguments.references + 1};
-    runtime::StageTimer timer(arguments.statistics);
-    runtime::StageTimer part_timer(arguments.statistics);
     const GraphArguments graph_arguments{model,
                                          height,
                                          width,
@@ -2076,9 +2040,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.keypoints,
                                          arguments.scores,
                                          arguments.descriptors,
-                                         arguments.statistics,
-                                         &timer,
-                                         &part_timer};
+                                         arguments.statistics};
     return XfeatGraph::run(use, graph_arguments);
 }
 

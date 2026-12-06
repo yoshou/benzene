@@ -3,8 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/runtime/stage_timer.h"
-
 namespace benzene::models::dpt_head {
 
 runtime::Status load_head(const runtime::Session & session, const int32_t * references, HeadWeights * head) {
@@ -37,8 +35,6 @@ struct FrameValues : Geometry {
     int channels;
     const float * positions;
     float * out;
-    runtime::StageTimer * timer;
-    int32_t * statistics;
 };
 
 struct FrameLayout {
@@ -47,13 +43,6 @@ struct FrameLayout {
         static_cast<Geometry &>(a) = image_geometry(28, 37, 14);
         a.frames = 8;
         return a;
-    }
-};
-
-struct PredictionStart {
-    static runtime::Status run(const FrameValues & a) {
-        a.timer->lap(dpt_stat::kWorkspaceMicroseconds);
-        return {};
     }
 };
 
@@ -72,8 +61,6 @@ struct Frame {
         values.norm_gamma = misc.part<float>(prediction_part::kNormGamma);
         values.norm_beta = misc.part<float>(prediction_part::kNormBeta);
         values.positions = a.positions;
-        values.timer = a.timer;
-        values.statistics = a.statistics;
         values.channels = a.channels;
         values.out = a.out + static_cast<size_t>(frame) * a.height * a.width * a.channels;
         return values;
@@ -82,8 +69,7 @@ struct Frame {
 
 using PredictionGraph = schedule::Graph<
     FrameValues, FrameLayout,
-    schedule::Sequence<schedule::Serial<PredictionStart>,
-                       schedule::Repeat<Frames, schedule::With<Frame, PredictionEntries<kPredictionTokenWidth>>>>>;
+    schedule::Sequence<schedule::Repeat<Frames, schedule::With<Frame, PredictionEntries<kPredictionTokenWidth>>>>>;
 
 }
 
@@ -96,7 +82,6 @@ runtime::Status run_prediction(const schedule::GraphUse & use, const PredictionA
     HeadWeights head{};
     if (const runtime::Status loaded = load_head(use.session(), a.references, &head); !loaded) return loaded;
 
-    runtime::StageTimer timer(a.statistics);
     FrameValues values{};
     static_cast<Geometry &>(values) = image_geometry(a.patch_rows, a.patch_columns, a.patch_size);
     values.head = &head;
@@ -107,8 +92,6 @@ runtime::Status run_prediction(const schedule::GraphUse & use, const PredictionA
     values.channels = a.channels;
     values.positions = a.position_tables;
     values.out = a.out;
-    values.timer = &timer;
-    values.statistics = a.statistics;
     return PredictionGraph::run(use, values);
 }
 

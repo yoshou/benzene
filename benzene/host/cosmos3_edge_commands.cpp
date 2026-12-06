@@ -21,10 +21,7 @@
 namespace benzene::host {
 namespace {
 
-namespace decode_stat = protocol::cosmos3_edge::llm_decode_stat;
 namespace head_reference = protocol::cosmos3_edge::llm_head_reference;
-namespace prefill_stat = protocol::cosmos3_edge::llm_prefill_stat;
-namespace vision_stat = protocol::cosmos3_edge::vision_stat;
 using protocol::cosmos3_edge::kLlmHidden;
 using protocol::cosmos3_edge::kLlmLayer4BitReferences;
 using protocol::cosmos3_edge::kLlmLayerReferences;
@@ -298,7 +295,7 @@ bool plan_generation_weights(const ModelTable & table, const char * model, bool 
 }
 
 int run_vision_images(const GenerationWeights & weights, const PromptBundle & bundle, int first_image,
-                      float * vision_tokens, int32_t * statistics) {
+                      float * vision_tokens) {
     const int images = std::min(bundle.images - first_image, kMaximumVisionImages);
     const int first_patch = bundle.image_boundaries[first_image];
     const int patches = bundle.image_boundaries[first_image + images] - first_patch;
@@ -310,7 +307,7 @@ int run_vision_images(const GenerationWeights & weights, const PromptBundle & bu
         weights.vision_tail_references, kVisionTailReferences,
         bundle.vision_input + static_cast<size_t>(first_patch) * kVisionHidden, patches * kVisionHidden, boundaries,
         images + 1, vision_tokens + static_cast<size_t>(first_patch / kPatchesPerVisionToken) * kLlmHidden,
-        patches / kPatchesPerVisionToken * kLlmHidden, statistics, vision_stat::kCount);
+        patches / kPatchesPerVisionToken * kLlmHidden);
 }
 
 class WeightLoader {
@@ -491,18 +488,14 @@ int run_cosmos3_edge_llm_prefill(int argc, char ** argv) {
         fprintf(stderr, "out of memory\n");
         return 1;
     }
-    int32_t statistics[prefill_stat::kCount] = {};
     const double start = now_microseconds();
     const int error = benzene_cosmos3_edge_llm_prefill(
         session(), references.data(), layers * kLlmLayerReferences, x.get(), static_cast<int>(x_values), rope.get(),
-        static_cast<int>(rope_values), static_cast<uint32_t>(tokens), y.get(), static_cast<int>(x_values), statistics,
-        prefill_stat::kCount);
+        static_cast<int>(rope_values), static_cast<uint32_t>(tokens), y.get(), static_cast<int>(x_values));
+    const double prefill_time = now_microseconds() - start;
     if (!rpc_succeeded(error, "cosmos3_edge_llm_prefill")) return 1;
 
-    printf("llm prefill %d layers, %d tokens: %.1f ms (call %.1f) | ", layers, tokens,
-           statistics[prefill_stat::kLayersMicroseconds] / 1e3, (now_microseconds() - start) / 1e3);
-    print_block_stages(statistics);
-    printf("\n");
+    printf("llm prefill %d layers, %d tokens: %.1f ms\n", layers, tokens, prefill_time / 1e3);
     return write_file(output, "y.f32", y.get(), x_values * 4) ? 0 : 1;
 }
 
@@ -587,25 +580,22 @@ int run_cosmos3_edge_llm_decode(int argc, char ** argv) {
     memcpy(rope.data(), cosines, static_cast<size_t>(tokens) * kRopeAngles * 4);
     memcpy(rope.data() + static_cast<size_t>(tokens) * kRopeAngles, sines,
            static_cast<size_t>(tokens) * kRopeAngles * 4);
-    int32_t statistics[prefill_stat::kCount] = {};
     double start = now_microseconds();
-    if (!rpc_succeeded(benzene_cosmos3_edge_llm_prefill(
-                           session(), references.data(), layers * kLlmLayerReferences, x.get(), tokens * kLlmHidden,
-                           rope.data(), tokens * kRopeValuesPerToken, static_cast<uint32_t>(tokens), y.data(),
-                           tokens * kLlmHidden, statistics, prefill_stat::kCount),
-                       "cosmos3_edge_llm_prefill")) {
+    if (!rpc_succeeded(
+            benzene_cosmos3_edge_llm_prefill(session(), references.data(), layers * kLlmLayerReferences, x.get(),
+                                             tokens * kLlmHidden, rope.data(), tokens * kRopeValuesPerToken,
+                                             static_cast<uint32_t>(tokens), y.data(), tokens * kLlmHidden),
+            "cosmos3_edge_llm_prefill")) {
         return 1;
     }
     const double prefill_time = now_microseconds() - start;
 
     float token_rope[kRopeValuesPerToken] = {};
-    int32_t decode_statistics[decode_stat::kCount] = {};
-    if (!rpc_succeeded(
-            benzene_cosmos3_edge_llm_decode_step(
-                session(), references.data(), 0, head, head_reference::kCount, references_4bit, references_4bit_count,
-                y.data() + static_cast<size_t>(tokens - 1) * kLlmHidden, kLlmHidden, token_rope, kRopeValuesPerToken,
-                logits.data(), columns, decode_statistics, decode_stat::kCount),
-            "cosmos3_edge_llm_decode_step (head)")) {
+    if (!rpc_succeeded(benzene_cosmos3_edge_llm_decode_step(
+                           session(), references.data(), 0, head, head_reference::kCount, references_4bit,
+                           references_4bit_count, y.data() + static_cast<size_t>(tokens - 1) * kLlmHidden, kLlmHidden,
+                           token_rope, kRopeValuesPerToken, logits.data(), columns),
+                       "cosmos3_edge_llm_decode_step (head)")) {
         return 1;
     }
 
@@ -619,27 +609,16 @@ int run_cosmos3_edge_llm_decode(int argc, char ** argv) {
                 benzene_cosmos3_edge_llm_decode_step(
                     session(), references.data(), layers * kLlmLayerReferences, head, head_reference::kCount,
                     references_4bit, references_4bit_count, x.get() + static_cast<size_t>(row) * kLlmHidden, kLlmHidden,
-                    token_rope, kRopeValuesPerToken, logits.data() + static_cast<size_t>(i) * columns, columns,
-                    decode_statistics, decode_stat::kCount),
+                    token_rope, kRopeValuesPerToken, logits.data() + static_cast<size_t>(i) * columns, columns),
                 "cosmos3_edge_llm_decode_step (token %d)", i)) {
             return 1;
         }
     }
     const double decode_time = now_microseconds() - start;
 
-    printf("llm prefill %d tokens: %.1f ms (call %.1f) | ", tokens, statistics[prefill_stat::kLayersMicroseconds] / 1e3,
-           prefill_time / 1e3);
-    print_block_stages(statistics);
-    printf("\n");
+    printf("llm prefill %d tokens: %.1f ms\n", tokens, prefill_time / 1e3);
     if (generated > 1) {
-        const int32_t * s = decode_statistics;
-        printf(
-            "llm decode %d tokens: %.2f ms per token (calls) | last token: norm1+qkv %.2f rope+append %.2f attention "
-            "%.2f output %.2f norm2+fc1 %.2f fc2 %.2f head %.2f\n",
-            generated - 1, decode_time / 1e3 / (generated - 1), s[decode_stat::kNormAndQkvMicroseconds] / 1e3,
-            s[decode_stat::kRopeAndAppendMicroseconds] / 1e3, s[decode_stat::kAttentionMicroseconds] / 1e3,
-            s[decode_stat::kOutputMicroseconds] / 1e3, s[decode_stat::kNorm2AndFc1Microseconds] / 1e3,
-            s[decode_stat::kFc2Microseconds] / 1e3, s[decode_stat::kHeadMicroseconds] / 1e3);
+        printf("llm decode %d tokens: %.2f ms per token\n", generated - 1, decode_time / 1e3 / (generated - 1));
     }
     return write_file(output, "logits.f32", logits.data(), logits.size() * 4) ? 0 : 1;
 }
@@ -691,21 +670,14 @@ int run_cosmos3_edge_vision(int argc, char ** argv) {
         fprintf(stderr, "out of memory\n");
         return 1;
     }
-    int32_t statistics[vision_stat::kCount] = {};
     const double start = now_microseconds();
     const int error = benzene_cosmos3_edge_vision_encoder(
         session(), references.data(), layers * kVisionLayerReferences, tail_references, kVisionTailReferences, x.get(),
-        static_cast<int>(x_values), image_offsets.get(), images + 1, y.get(), static_cast<int>(y_values), statistics,
-        vision_stat::kCount);
+        static_cast<int>(x_values), image_offsets.get(), images + 1, y.get(), static_cast<int>(y_values));
+    const double vision_time = now_microseconds() - start;
     if (!rpc_succeeded(error, "cosmos3_edge_vision_encoder")) return 1;
 
-    printf("vision %d layers + tail, %d images / %d patches: %.0f ms (call %.0f) | ", layers, images, patches,
-           (statistics[vision_stat::kLayersMicroseconds] + statistics[vision_stat::kTailMicroseconds]) / 1e3,
-           (now_microseconds() - start) / 1e3);
-    print_block_stages(statistics);
-    printf(" tail %.1f | workspace %.1f setup %.1f\n", statistics[vision_stat::kTailMicroseconds] / 1e3,
-           statistics[vision_stat::kWorkspaceMicroseconds] / 1e3,
-           statistics[vision_stat::kGroupSetupMicroseconds] / 1e3);
+    printf("vision %d layers + tail, %d images / %d patches: %.1f ms\n", layers, images, patches, vision_time / 1e3);
     return write_file(output, "y.f32", y.get(), y_values * 4) ? 0 : 1;
 }
 
@@ -755,11 +727,10 @@ int run_cosmos3_edge_generate(int argc, char ** argv) {
         kv_error = benzene_cosmos3_edge_prepare_workspaces(session(), static_cast<uint32_t>(bundle.prompt_tokens));
     });
 
-    int32_t vision_statistics[vision_stat::kCount] = {};
     double start = now_microseconds();
     int error = 0;
     for (int first_image = 0; first_image < bundle.images; first_image += kMaximumVisionImages) {
-        error = run_vision_images(weights, bundle, first_image, vision_tokens, vision_statistics);
+        error = run_vision_images(weights, bundle, first_image, vision_tokens);
         if (error != 0) break;
     }
     const double vision_time = now_microseconds() - start;
@@ -784,13 +755,11 @@ int run_cosmos3_edge_generate(int argc, char ** argv) {
     float last_hidden[kLlmHidden];
     std::vector<float> logits(static_cast<size_t>(weights.columns));
     float token_rope[kRopeValuesPerToken] = {};
-    int32_t prefill_statistics[prefill_stat::kCount] = {};
-    int32_t decode_statistics[decode_stat::kCount] = {};
     start = now_microseconds();
     error = benzene_cosmos3_edge_llm_prefill(
         session(), weights.llm_references.data(), weights.llm_layers * kLlmLayerReferences, x,
         bundle.prompt_tokens * kLlmHidden, bundle.prompt_rope.get(), bundle.prompt_tokens * kRopeValuesPerToken,
-        static_cast<uint32_t>(bundle.prompt_tokens), last_hidden, kLlmHidden, prefill_statistics, prefill_stat::kCount);
+        static_cast<uint32_t>(bundle.prompt_tokens), last_hidden, kLlmHidden);
     double read_wait_4bit = 0;
     if (weights.groups_4bit > 0) {
         const double wait_start = now_microseconds();
@@ -798,10 +767,10 @@ int run_cosmos3_edge_generate(int argc, char ** argv) {
         read_wait_4bit = now_microseconds() - wait_start;
     }
     if (!rpc_succeeded(error, "cosmos3_edge_llm_prefill")) return 1;
-    error = benzene_cosmos3_edge_llm_decode_step(
-        session(), weights.llm_references.data(), 0, weights.head, head_reference::kCount, weights.references_4bit,
-        weights.references_4bit_count, last_hidden, kLlmHidden, token_rope, kRopeValuesPerToken, logits.data(),
-        weights.columns, decode_statistics, decode_stat::kCount);
+    error = benzene_cosmos3_edge_llm_decode_step(session(), weights.llm_references.data(), 0, weights.head,
+                                                 head_reference::kCount, weights.references_4bit,
+                                                 weights.references_4bit_count, last_hidden, kLlmHidden, token_rope,
+                                                 kRopeValuesPerToken, logits.data(), weights.columns);
     if (!rpc_succeeded(error, "cosmos3_edge_llm_decode_step (head)")) return 1;
     const double prefill_time = now_microseconds() - start;
     if (!write_file(output, "first_logits.f32", logits.data(), logits.size() * 4)) return 1;
@@ -824,7 +793,7 @@ int run_cosmos3_edge_generate(int argc, char ** argv) {
         error = benzene_cosmos3_edge_llm_decode_step(
             session(), weights.llm_references.data(), weights.llm_layers * kLlmLayerReferences, weights.head,
             head_reference::kCount, weights.references_4bit, weights.references_4bit_count, token_embedding, kLlmHidden,
-            token_rope, kRopeValuesPerToken, logits.data(), weights.columns, decode_statistics, decode_stat::kCount);
+            token_rope, kRopeValuesPerToken, logits.data(), weights.columns);
         if (!rpc_succeeded(error, "cosmos3_edge_llm_decode_step (token %d)", static_cast<int>(generated.size()))) {
             return 1;
         }

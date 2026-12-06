@@ -10,7 +10,6 @@
 #include "dsp/models/modules/dpt_head.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph.h"
@@ -22,8 +21,6 @@ namespace benzene::models::vggt {
 namespace {
 
 namespace tail_part = protocol::vggt::tail_part;
-namespace dpt_stat = protocol::dpt_head::stat;
-namespace transformer_stat = protocol::vggt::transformer_stat;
 using protocol::vggt::kKeptOutputs;
 using protocol::vggt::kKeptOutputWidth;
 using protocol::vggt::kPatchInputs;
@@ -72,9 +69,6 @@ struct AggregatorArguments : vision_transformer::Geometry {
     const float * special_tokens;
     _Float16 * const * kept_rows;
     _Float16 * host_kept;
-    runtime::StageTimer * timer;
-    runtime::StageTimer * block_timer;
-    int32_t * statistics;
 };
 
 template <class... Edges>
@@ -89,21 +83,6 @@ struct AggregatorLayout {
     }
 };
 
-struct Restart {
-    static runtime::Status run(const AggregatorArguments & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const AggregatorArguments & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
 struct PatchEmbedding {
     static vision_transformer::EmbeddingValues of(const AggregatorArguments & a) {
         return {a, a.patches, a.positions, a.special_tokens, a.tail.part<uint8_t>(tail_part::kPatchEmbedding)};
@@ -115,9 +94,7 @@ struct Dinov2Blocks {
 };
 
 struct Dinov2Block {
-    static vision_transformer::BlockValues of(const AggregatorArguments & a, int block) {
-        return {a, a.blocks[block], a.block_timer, a.statistics};
-    }
+    static vision_transformer::BlockValues of(const AggregatorArguments & a, int block) { return {a, a.blocks[block]}; }
 };
 
 struct Dinov2PatchNorm {
@@ -185,9 +162,7 @@ template <int kHalf>
 struct PairBlock {
     static PairBlockValues of(const AggregatorArguments & a, int pair) {
         const int kept = kept_output(pair);
-        return {{a, a.blocks[kDinov2Blocks + 2 * pair + kHalf], a.block_timer, a.statistics},
-                kept,
-                a.kept_rows[kept >= 0 ? kept : 0]};
+        return {{a, a.blocks[kDinov2Blocks + 2 * pair + kHalf]}, kept, a.kept_rows[kept >= 0 ? kept : 0]};
     }
 };
 
@@ -236,32 +211,22 @@ using KeepSchedule =
                        schedule::Chain<schedule::Stage<KeepRows<KeepUses, KeepLayout, kHalf>, schedule::OnWorkers<0>>>,
                        KeepUnits>;
 
-struct KeepLap {
-    static runtime::Status run(const PairBlockValues & a) {
-        a.timer->lap(transformer_stat::kKeptOutputsMicroseconds);
-        return {};
-    }
-};
-
 template <int kHalf>
 using PairEntries =
     schedule::With<PairBlock<kHalf>,
                    vision_transformer::BlockEntries<
                        vision_transformer::BlockForm<kHalf == 0 ? BlockKind::kFrame : BlockKind::kGlobal>>,
-                   schedule::Either<Keeping, schedule::Sequence<KeepSchedule<kHalf>, schedule::Serial<KeepLap>>,
-                                    schedule::Sequence<>>>;
+                   schedule::Either<Keeping, KeepSchedule<kHalf>, schedule::Sequence<>>>;
 
 struct KeptCopy {
     static runtime::Status run(runtime::Session & session, const AggregatorArguments & a) {
         if (a.host_kept == nullptr) return {};
-        runtime::StageTimer copy_timer(a.statistics);
         const size_t values = static_cast<size_t>(a.tokens) * kKeptOutputWidth;
         for (int k = 0; k < kKeptOutputs; k++) {
             const runtime::Status status =
                 runtime::copy_memory(session, a.host_kept + k * values, a.kept_rows[k], values * sizeof(_Float16));
             if (!status) return status;
         }
-        copy_timer.lap(transformer_stat::kKeptOutputsMicroseconds);
         return {};
     }
 };
@@ -271,12 +236,9 @@ using AggregatorGraph = schedule::Graph<
     schedule::Sequence<
         schedule::Serial<vision_transformer::FrameRowTables>, schedule::Serial<vision_transformer::GlobalRowTable>,
         schedule::Serial<vision_transformer::RopePositionTables>,
-        schedule::Serial<Lap<transformer_stat::kWorkspaceMicroseconds>>,
         schedule::With<PatchEmbedding, vision_transformer::EmbeddingEntries<kPatchInputs>>,
-        schedule::Serial<Lap<transformer_stat::kEmbeddingMicroseconds>>,
         schedule::Repeat<Dinov2Blocks, schedule::With<Dinov2Block, vision_transformer::Dinov2BlockEntries>>,
-        schedule::Serial<Restart>, schedule::With<Dinov2PatchNorm, vision_transformer::PatchNormEntries>,
-        SpecialTokenSchedule, schedule::Serial<Lap<transformer_stat::kDinov2OutputMicroseconds>>,
+        schedule::With<Dinov2PatchNorm, vision_transformer::PatchNormEntries>, SpecialTokenSchedule,
         schedule::Repeat<AggregatorPairs, PairEntries<0>, PairEntries<1>>, schedule::Serial<KeptCopy>>>;
 
 KeptTokens * valid_kept(runtime::Session & session) {
@@ -287,7 +249,6 @@ KeptTokens * valid_kept(runtime::Session & session) {
 }
 
 runtime::Status run_transformer(runtime::Session & session, const TransformerArguments & arguments) {
-    runtime::StageTimer call_timer(arguments.statistics);
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
     KeptTokens * kept = session.state<KeptTokens>();
@@ -308,7 +269,6 @@ runtime::Status run_transformer(runtime::Session & session, const TransformerArg
     }
     const LayerWeights tail{session.model_base(arguments.tail[0]) + arguments.tail[1], arguments.tail + 2};
 
-    runtime::StageTimer timer(arguments.statistics);
     kept->valid = false;
     _Float16 * kept_rows[kKeptOutputs];
     for (int k = 0; k < kKeptOutputs; k++) {
@@ -316,7 +276,6 @@ runtime::Status run_transformer(runtime::Session & session, const TransformerArg
         if (kept_rows[k] == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     }
     kept->geometry = geometry;
-    runtime::StageTimer block_timer(arguments.statistics);
     AggregatorArguments a{};
     static_cast<vision_transformer::Geometry &>(a) = geometry;
     a.blocks = blocks;
@@ -326,13 +285,9 @@ runtime::Status run_transformer(runtime::Session & session, const TransformerArg
     a.special_tokens = arguments.special_tokens;
     a.kept_rows = kept_rows;
     a.host_kept = arguments.kept_outputs;
-    a.timer = &timer;
-    a.block_timer = &block_timer;
-    a.statistics = arguments.statistics;
     const runtime::Status status = AggregatorGraph::run(use, a);
     if (!status) return status;
     kept->valid = true;
-    call_timer.lap(transformer_stat::kTotalMicroseconds);
     return {};
 }
 
@@ -354,14 +309,12 @@ runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArgu
                                      .half_token_stride = static_cast<size_t>(kept.tokens_per_frame) * kKeptOutputWidth,
                                      .groups = 1,
                                      .group_tokens = kept.frames,
-                                     .pose = arguments.pose,
-                                     .statistics = arguments.statistics});
+                                     .pose = arguments.pose});
 }
 
 runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments & arguments) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    runtime::StageTimer call_timer(arguments.statistics);
     const KeptOutputs kept = kept_outputs(session);
     if (kept.outputs[0] == nullptr) return std::unexpected(runtime::Error::kBadParameter);
     if ((arguments.channels != 2 && arguments.channels != 4) ||
@@ -384,11 +337,7 @@ runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments 
     a.position_tables = arguments.position_tables;
     a.channels = arguments.channels;
     a.out = arguments.out;
-    a.statistics = arguments.statistics;
-    const runtime::Status status = dpt_head::run_prediction(use, a);
-    if (!status) return status;
-    call_timer.lap(dpt_stat::kTotalMicroseconds);
-    return {};
+    return dpt_head::run_prediction(use, a);
 }
 
 KeptOutputs kept_outputs(runtime::Session & session) {

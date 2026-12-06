@@ -8,7 +8,6 @@ namespace {
 
 namespace convolution = protocol::dpt_head::convolution;
 namespace convolution_part = protocol::dpt_head::convolution_part;
-namespace dpt_stat = protocol::dpt_head::stat;
 
 void uv_embedding(float * embedding, int n, double span, int channels) {
     const int quarter = channels / 4;
@@ -88,14 +87,8 @@ std::vector<float> dpt_uv_tables(int patch_rows, int patch_columns, int height, 
     return tables;
 }
 
-void print_dpt_head(const char * head, const int32_t * s, double call_microseconds) {
-    printf(
-        "%s head %.0f ms (call %.0f) | projects+resize %.1f layer_rn %.1f refinenets %.1f output convs %.1f "
-        "elementwise %.1f workspace %.1f\n",
-        head, s[dpt_stat::kTotalMicroseconds] / 1e3, call_microseconds / 1e3, s[dpt_stat::kProjectsMicroseconds] / 1e3,
-        s[dpt_stat::kLayerRnMicroseconds] / 1e3, s[dpt_stat::kRefineNetsMicroseconds] / 1e3,
-        s[dpt_stat::kOutputConvolutionsMicroseconds] / 1e3, s[dpt_stat::kElementwiseMicroseconds] / 1e3,
-        s[dpt_stat::kWorkspaceMicroseconds] / 1e3);
+void print_dpt_head(const char * head, double call_microseconds) {
+    printf("%s head %.1f ms\n", head, call_microseconds / 1e3);
 }
 
 }

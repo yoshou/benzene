@@ -8,7 +8,6 @@ device in batches and per pair compares:
   fp32     the accuracy evaluation's metrics (deviation against the fp32 reference outputs, gt_metrics against the
            ground truth), so the device row compares directly with the recipe rows of evaluate.py table; --save writes
            them (evaluate rescore <name> --seeds 5 for the 5-seed AUC)
-and prints the device's mean times.
 
   python -m benzene.models.loma.checks.end_to_end --pairs 0 1 2
   python -m benzene.models.loma.checks.end_to_end --all --save device_dev+w8a8+fp16
@@ -17,7 +16,6 @@ and prints the device's mean times.
 from __future__ import annotations
 
 import argparse
-import re
 import tempfile
 from pathlib import Path
 
@@ -55,8 +53,8 @@ def pixel_keypoints(positions: np.ndarray, rec: dict, i: int) -> torch.Tensor:
     return size * (torch.from_numpy(positions.copy()) + 1) / 2 - 0.5
 
 
-def run_device(model: str, files: list[str], td: Path) -> tuple[list[dict], list[str]]:
-    outs, logs = [], []
+def run_device(model: str, files: list[str], td: Path) -> list[dict]:
+    outs = []
     for start in range(0, len(files), BATCH):
         chunk = files[start : start + BATCH]
         write_bundle(chunk, SETTINGS, td / "bundle")
@@ -67,7 +65,6 @@ def run_device(model: str, files: list[str], td: Path) -> tuple[list[dict], list
         log = (r.stdout + r.stderr).strip()
         if r.returncode:
             raise SystemExit(f"board run failed ({r.returncode}): {log}")
-        logs.append(r.stdout)
         out = td / f"out{start}"
         board.download(f"{work}/out/", f"{out}/")
         for p, f in enumerate(chunk):
@@ -82,67 +79,7 @@ def run_device(model: str, files: list[str], td: Path) -> tuple[list[dict], list
                 o[f"desc{i}"] = torch.from_numpy(feats[i]["descriptors"].copy())
             outs.append(o)
         print(f"device: {start + len(chunk)} / {len(files)} pairs", flush=True)
-    return outs, logs
-
-
-IMAGE_LINE = re.compile(
-    r"pair \d+ image \d+ (?P<height>\d+)x(?P<width>\d+): loma (?P<image>[\d.]+) ms .*?"
-    r"detector: encoder (?P<detector_encoder>[\d.]+) block1 (?P<detector_block1>[\d.]+) hidden "
-    r"(?P<detector_hidden>[\d.]+) \(depthwise (?P<detector_depthwise>[\d.]+)\) out (?P<detector_out>[\d.]+) "
-    r"contexts \+ logits (?P<detector_contexts>[\d.]+) \| keypoints: softmax \+ NMS (?P<softmax_nms>[\d.]+) selection "
-    r"(?P<selection>[\d.]+) positions (?P<positions>[\d.]+)\n  descriptor (?P<descriptor_height>\d+)x"
-    r"(?P<descriptor_width>\d+): encoder (?P<descriptor_encoder>[\d.]+) DINOv2 (?P<dinov2>[\d.]+) \(norm1 "
-    r"(?P<dinov2_norm1>[\d.]+) qkv (?P<dinov2_qkv>[\d.]+) attention (?P<dinov2_attention>[\d.]+) output "
-    r"(?P<dinov2_output>[\d.]+) norm2 (?P<dinov2_norm2>[\d.]+) fc1 (?P<dinov2_fc1>[\d.]+) fc2 (?P<dinov2_fc2>[\d.]+)\) "
-    r"block1 "
-    r"(?P<descriptor_block1>[\d.]+) hidden (?P<descriptor_hidden>[\d.]+) \(depthwise "
-    r"(?P<descriptor_depthwise>[\d.]+)\) out (?P<descriptor_out>[\d.]+) contexts \+ sums "
-    r"(?P<descriptor_contexts>[\d.]+) sparse (?P<sparse>[\d.]+)")
-MATCHER_LINE = re.compile(
-    r"pair \d+: lightglue (?P<matcher>[\d.]+) ms .*?setup (?P<setup>[\d.]+) layers (?P<layers>[\d.]+) \(\d+ run, "
-    r"[\d.]+ per layer: qkv (?P<qkv>[\d.]+) attention (?P<attention>[\d.]+) out\+FFN (?P<ffn>[\d.]+) HVX "
-    r"(?P<hvx>[\d.]+)\) final (?P<final>[\d.]+) assignment (?P<assignment>[\d.]+)")
-
-
-def mean_times(logs: list[str]) -> str:
-    """The device's mean milliseconds per stage from the command's lines; each run's first image and first pair are
-    left out (they grow the workspaces)."""
-    images, matchers, sizes = [], [], {}
-    for log in logs:
-        image_rows = [m.groupdict() for m in IMAGE_LINE.finditer(log)]
-        matcher_rows = [m.groupdict() for m in MATCHER_LINE.finditer(log)]
-        for row in image_rows:
-            key = f"{row['width']}x{row['height']} / {row['descriptor_width']}x{row['descriptor_height']}"
-            sizes[key] = sizes.get(key, 0) + 1
-        images += image_rows[1:]
-        matchers += matcher_rows[1:]
-    if not images or not matchers:
-        return "device mean: no timing lines"
-    m = {k: float(np.mean([float(r[k]) for r in images])) for k in images[0] if "width" not in k and "height" not in k}
-    q = {k: float(np.mean([float(r[k]) for r in matchers])) for k in matchers[0]}
-    detector = sum(m[k] for k in ("detector_encoder", "detector_block1", "detector_hidden", "detector_out",
-                                  "detector_contexts"))  # (depthwise: part of hidden)
-    keypoints = m["softmax_nms"] + m["selection"] + m["positions"]
-    descriptor = sum(m[k] for k in ("descriptor_encoder", "dinov2", "descriptor_block1", "descriptor_hidden",
-                                    "descriptor_out", "descriptor_contexts", "sparse"))
-    return (f"device means over {len(images)} images / {len(matchers)} pairs (each run's first left out); sizes "
-            f"(detector / descriptor): {', '.join(f'{k} x{n}' for k, n in sizes.items())}\n"
-            f"  image {m['image']:.1f} ms = detector {detector:.1f} (encoder {m['detector_encoder']:.1f}, block1 "
-            f"{m['detector_block1']:.1f}, hidden {m['detector_hidden']:.1f} (depthwise {m['detector_depthwise']:.1f}), "
-            f"out {m['detector_out']:.1f}, contexts + "
-            f"logits {m['detector_contexts']:.1f}) + keypoints {keypoints:.1f} (softmax + NMS {m['softmax_nms']:.1f}, "
-            f"selection {m['selection']:.1f}, positions {m['positions']:.1f}) + descriptor {descriptor:.1f} (encoder "
-            f"{m['descriptor_encoder']:.1f}, DINOv2 {m['dinov2']:.1f} (norm1 {m['dinov2_norm1']:.1f}, qkv "
-            f"{m['dinov2_qkv']:.1f}, attention {m['dinov2_attention']:.1f}, output {m['dinov2_output']:.1f}, norm2 "
-            f"{m['dinov2_norm2']:.1f}, fc1 {m['dinov2_fc1']:.1f}, fc2 {m['dinov2_fc2']:.1f}), block1 "
-            f"{m['descriptor_block1']:.1f}, hidden "
-            f"{m['descriptor_hidden']:.1f} (depthwise {m['descriptor_depthwise']:.1f}), out {m['descriptor_out']:.1f}, "
-            f"contexts + sums "
-            f"{m['descriptor_contexts']:.1f}, sparse {m['sparse']:.1f})\n"
-            f"  matcher {q['matcher']:.1f} ms = setup {q['setup']:.2f} + layers {q['layers']:.1f} (per layer: qkv "
-            f"{q['qkv']:.2f}, attention {q['attention']:.2f}, out + FFN {q['ffn']:.2f}, HVX {q['hvx']:.2f}) + final "
-            f"{q['final']:.2f} + assignment {q['assignment']:.2f}\n"
-            f"  pair (two images + matcher) {2 * m['image'] + q['matcher']:.1f} ms")
+    return outs
 
 
 def main() -> None:
@@ -156,8 +93,7 @@ def main() -> None:
     model = upload_model()
     files = eval_files() if args.all else [eval_files()[i] for i in args.pairs]
     with tempfile.TemporaryDirectory() as td:
-        outs, logs = run_device(model, files, Path(td))
-    print(mean_times(logs))
+        outs = run_device(model, files, Path(td))
     if not args.device_only:
         net = load_model(device=args.device)
         records = torch.load(RECORDS, map_location="cpu")

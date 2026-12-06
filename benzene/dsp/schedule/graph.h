@@ -4,11 +4,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
 #include "dsp/runtime/heap.h"
+#include "dsp/runtime/measurement.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/arena.h"
@@ -163,6 +165,114 @@ using Step = runtime::Result<Flow>;
     if (!status) return std::unexpected(status.error());
     return Flow::kNext;
 }
+
+void type_name_not_found();
+
+template <class T>
+consteval std::string_view raw_name() {
+    constexpr std::string_view kMarker = "[T = ";
+    const std::string_view whole = __PRETTY_FUNCTION__;
+    const size_t marker = whole.find(kMarker);
+    if (marker == std::string_view::npos || whole.back() != ']') type_name_not_found();
+    const size_t begin = marker + kMarker.size();
+    return whole.substr(begin, whole.size() - 1 - begin);
+}
+
+constexpr bool name_character(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+template <class N>
+constexpr void put_text(N & names, std::string_view text) {
+    for (const char c : text) names.put(c);
+}
+
+template <class N>
+constexpr void put_name(N & names, std::string_view raw, bool arguments) {
+    constexpr std::string_view kAnonymous = "(anonymous namespace)::";
+    size_t at = 0;
+    char last = 0;
+    while (at < raw.size()) {
+        if (raw.substr(at).starts_with(kAnonymous)) {
+            at += kAnonymous.size();
+            continue;
+        }
+        const char c = raw[at];
+        if (c == '<' && !arguments) return;
+        if (name_character(c) && !(c >= '0' && c <= '9')) {
+            size_t end = at;
+            while (end < raw.size() && name_character(raw[end])) end++;
+            if (c >= 'a' && c <= 'z' && raw.substr(end).starts_with("::")) {
+                at = end + 2;
+                continue;
+            }
+            for (; at < end; at++) names.put(raw[at]);
+            last = raw[end - 1];
+            continue;
+        }
+        if (c != ' ' || last != ',') {
+            names.put(c);
+            last = c;
+        }
+        at++;
+    }
+}
+
+template <class T, class N>
+constexpr void put_type(N & names) {
+    put_name(names, raw_name<T>(), true);
+}
+
+template <class N, class... Ts>
+constexpr void put_tensors(N & names, List<Ts...>) {
+    if constexpr (sizeof...(Ts) > 0) {
+        names.put('(');
+        bool first = true;
+        ((first ? void() : names.put(','), first = false, put_type<Ts>(names)), ...);
+        names.put(')');
+    }
+}
+
+template <class P>
+struct FirstStage;
+template <class Arguments, class Primitive, class... Options, class... Stages, class DriverOrder, class WorkerOrder>
+struct FirstStage<Pipeline<Arguments, Chain<Stage<Primitive, Options...>, Stages...>, DriverOrder, WorkerOrder>> {
+    using Type = Primitive;
+};
+template <class P, class U>
+struct FirstStage<Counted<P, U>> : FirstStage<P> {};
+
+template <class P, class N>
+constexpr void put_pipeline(N & names) {
+    put_name(names, raw_name<typename FirstStage<P>::Type>(), false);
+}
+
+struct NameCount {
+    int nodes = 0;
+    int bytes = 0;
+
+    constexpr void open(int, int, bool) { nodes++; }
+    constexpr void put(char) { bytes++; }
+    constexpr void close(int) {}
+};
+
+template <int kNodes, int kBytes>
+struct NameTable {
+    std::array<runtime::NodeName, kNodes> nodes{};
+    std::array<char, kBytes> text{};
+    int bytes = 0;
+
+    constexpr void open(int node, int parent, bool repeat) { nodes[node] = {parent, bytes, 0, 1, repeat}; }
+    constexpr void put(char c) { text[bytes++] = c; }
+    constexpr void close(int node) { nodes[node].label_bytes = bytes - nodes[node].label; }
+    constexpr bool same_label(int a, int b) const {
+        if (nodes[a].label_bytes != nodes[b].label_bytes) return false;
+        for (int k = 0; k < nodes[a].label_bytes; k++) {
+            if (text[nodes[a].label + k] != text[nodes[b].label + k]) return false;
+        }
+        return true;
+    }
+};
 
 template <class... Edges>
 using EdgeTensors = List<typename EdgeTensor<Edges>::Type...>;
@@ -333,11 +443,19 @@ struct Entry {
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors, Held>::Type;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr int kNodes = 1;
     static constexpr bool kFixedNeeds = E::kVtcmBytesFixed;
 
     template <class V>
     static constexpr void visit(V & visitor, int leaf) {
         visitor.leaf(leaf, Edges{}, E::kFixedVtcmBytes);
+    }
+    template <class N>
+    static constexpr void name(N & names, int node, int parent) {
+        names.open(node, parent, false);
+        put_pipeline<E>(names);
+        put_tensors(names, typename PlacedEdges<Arguments>::Tensors{});
+        names.close(node);
     }
     template <class F>
     static constexpr uint64_t live(F & flow, int leaf, uint64_t after, uint64_t) {
@@ -352,10 +470,13 @@ struct Entry {
         return placed(context, static_cast<const Arguments *>(nullptr), indices...);
     }
     template <class C, class... I>
-    [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
+    [[gnu::always_inline]] static Step run(const C & context, int leaf, int node, I... indices) {
+        context.marks().begin(node);
         runtime::Session & session = context.session_at(leaf);
-        return step_of(run_pipeline<E>(session, arguments(context, indices...), context, typename E::HeldList{},
-                                       FrameStreams<Streamed, C>{}));
+        const Step step = step_of(run_pipeline<E>(session, arguments(context, indices...), context,
+                                                  typename E::HeldList{}, FrameStreams<Streamed, C>{}));
+        context.marks().end(node);
+        return step;
     }
     template <int kLeaf, class C, class... I>
     static void need(const C & context, size_t * bytes, I... indices) {
@@ -406,13 +527,26 @@ struct Entry<Bound<P, V, Ts...>> {
     static_assert(!directs_any(Named{}, Held{}), "the direction of a held region comes from the stages that take it");
     using Edges = typename Concat<Named, typename HeldEdges<P, Held>::Type>::Type;
     using Uses = typename Concat<List<Ts...>, typename EdgesOf<V>::Tensors, Held>::Type;
+    using Pipeline = P;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr int kNodes = 1;
     static constexpr bool kFixedNeeds = P::kVtcmBytesFixed;
 
     template <class Visitor>
     static constexpr void visit(Visitor & visitor, int leaf) {
         visitor.leaf(leaf, Edges{}, P::kFixedVtcmBytes);
+    }
+    template <class N>
+    static constexpr void label(N & names) {
+        put_type<V>(names);
+        put_tensors(names, List<Ts...>{});
+    }
+    template <class N>
+    static constexpr void name(N & names, int node, int parent) {
+        names.open(node, parent, false);
+        label(names);
+        names.close(node);
     }
     template <class F>
     static constexpr uint64_t live(F & flow, int leaf, uint64_t after, uint64_t) {
@@ -434,10 +568,13 @@ struct Entry<Bound<P, V, Ts...>> {
         }
     }
     template <class C, class... I>
-    [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
+    [[gnu::always_inline]] static Step run(const C & context, int leaf, int node, I... indices) {
+        context.marks().begin(node);
         runtime::Session & session = context.session_at(leaf);
-        return step_of(run_pipeline<P>(session, arguments(context, indices...), context, typename P::HeldList{},
-                                       FrameStreams<Streamed, C>{}));
+        const Step step = step_of(run_pipeline<P>(session, arguments(context, indices...), context,
+                                                  typename P::HeldList{}, FrameStreams<Streamed, C>{}));
+        context.marks().end(node);
+        return step;
     }
     template <int kLeaf, class C, class... I>
     static void need(const C & context, size_t * bytes, I... indices) {
@@ -458,11 +595,18 @@ struct Entry<Serial<F>> {
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr int kNodes = 1;
     static constexpr bool kFixedNeeds = true;
 
     template <class V>
     static constexpr void visit(V & visitor, int leaf) {
         visitor.leaf(leaf, Edges{}, 0);
+    }
+    template <class N>
+    static constexpr void name(N & names, int node, int parent) {
+        names.open(node, parent, false);
+        put_type<F>(names);
+        names.close(node);
     }
     template <class Flowing>
     static constexpr uint64_t live(Flowing & flow, int leaf, uint64_t after, uint64_t) {
@@ -473,13 +617,18 @@ struct Entry<Serial<F>> {
         return flow.uses(leaf);
     }
     template <class C, class... I>
-    [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
+    [[gnu::always_inline]] static Step run(const C & context, int leaf, int node, I... indices) {
+        context.marks().begin(node);
         const Arguments arguments = placed(context, static_cast<const Arguments *>(nullptr), indices...);
         if constexpr (requires(runtime::Session & session) { F::run(session, arguments); }) {
             runtime::Session & session = context.session_at(leaf);
-            return step_of(F::run(session, arguments));
+            const Step step = step_of(F::run(session, arguments));
+            context.marks().end(node);
+            return step;
         } else {
-            return step_of(F::run(arguments));
+            const Step step = step_of(F::run(arguments));
+            context.marks().end(node);
+            return step;
         }
     }
     template <int kLeaf, class C, class... I>
@@ -494,11 +643,18 @@ struct Entry<Start<W, V>> {
     using Uses = typename Concat<typename EdgesOf<V>::Tensors, Held>::Type;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr int kNodes = 1;
     static constexpr bool kFixedNeeds = true;
 
     template <class Visitor>
     static constexpr void visit(Visitor & visitor, int leaf) {
         visitor.leaf(leaf, Edges{}, 0);
+    }
+    template <class N>
+    static constexpr void name(N & names, int node, int parent) {
+        names.open(node, parent, false);
+        put_type<V>(names);
+        names.close(node);
     }
     template <class F>
     static constexpr uint64_t live(F & flow, int leaf, uint64_t after, uint64_t) {
@@ -509,11 +665,13 @@ struct Entry<Start<W, V>> {
         return flow.uses(leaf);
     }
     template <class C, class... I>
-    [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
+    [[gnu::always_inline]] static Step run(const C & context, int leaf, int node, I... indices) {
         static_assert(std::is_same_v<decltype(call(context, &V::of, indices...)), StreamFeed<W>>,
                       "the feed of the stream");
+        context.marks().begin(node);
         runtime::Session & session = context.session_at(leaf);
         context.template start<W>(session, call(context, &V::of, indices...));
+        context.marks().end(node);
         return Flow::kNext;
     }
     template <int kLeaf, class C, class... I>
@@ -529,11 +687,18 @@ struct Entry<Break<C>> {
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
+    static constexpr int kNodes = 1;
     static constexpr bool kFixedNeeds = true;
 
     template <class V>
     static constexpr void visit(V & visitor, int leaf) {
         visitor.leaf(leaf, Edges{}, 0);
+    }
+    template <class N>
+    static constexpr void name(N & names, int node, int parent) {
+        names.open(node, parent, false);
+        put_type<C>(names);
+        names.close(node);
     }
     template <class F>
     static constexpr uint64_t live(F & flow, int leaf, uint64_t after, uint64_t after_repeat) {
@@ -544,8 +709,10 @@ struct Entry<Break<C>> {
         return flow.uses(leaf);
     }
     template <class Context, class... I>
-    [[gnu::always_inline]] static Step run(const Context & context, int, I... indices) {
+    [[gnu::always_inline]] static Step run(const Context & context, int, int node, I... indices) {
+        context.marks().begin(node);
         const bool taken = C::taken(placed(context, static_cast<const Arguments *>(nullptr), indices...));
+        context.marks().end(node);
         return taken ? Flow::kBreak : Flow::kNext;
     }
     template <int kLeaf, class Context, class... I>
@@ -575,6 +742,7 @@ struct Scoped {
         outer.template start<W>(session, feed);
     }
     [[gnu::always_inline]] runtime::Session & session_at(int leaf) const { return outer.session_at(leaf); }
+    [[gnu::always_inline]] const runtime::Marks & marks() const { return outer.marks(); }
     template <int kLeaf>
     void need(size_t * bytes, size_t leaf_bytes) const {
         outer.template need<kLeaf>(bytes, leaf_bytes);
@@ -591,6 +759,7 @@ struct Entry<Sequence<Es...>> {
     using Uses = typename Concat<typename Entry<Es>::Uses...>::Type;
     static constexpr int kLeaves = (Entry<Es>::kLeaves + ... + 0);
     static constexpr int kLoops = (Entry<Es>::kLoops + ... + 0);
+    static constexpr int kNodes = (Entry<Es>::kNodes + ... + 0);
     static constexpr bool kFixedNeeds = (Entry<Es>::kFixedNeeds && ...);
     static constexpr std::array<int, sizeof...(Es) + 1> kFirst = [] {
         std::array<int, sizeof...(Es) + 1> first{};
@@ -598,11 +767,22 @@ struct Entry<Sequence<Es...>> {
         ((first[entry + 1] = first[entry] + Entry<Es>::kLeaves, entry++), ...);
         return first;
     }();
+    static constexpr std::array<int, sizeof...(Es) + 1> kFirstNode = [] {
+        std::array<int, sizeof...(Es) + 1> first{};
+        size_t entry = 0;
+        ((first[entry + 1] = first[entry] + Entry<Es>::kNodes, entry++), ...);
+        return first;
+    }();
 
     template <class V>
     static constexpr void visit(V & visitor, int leaf) {
         size_t entry = 0;
         ((Entry<Es>::visit(visitor, leaf + kFirst[entry]), entry++), ...);
+    }
+    template <class N>
+    static constexpr void name(N & names, int node, int parent) {
+        size_t entry = 0;
+        ((Entry<Es>::name(names, node + kFirstNode[entry], parent), entry++), ...);
     }
     template <class F>
     static constexpr uint64_t live(F & flow, int leaf, uint64_t after, uint64_t after_repeat) {
@@ -616,8 +796,8 @@ struct Entry<Sequence<Es...>> {
         return sum;
     }
     template <class C, class... I>
-    [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
-        return run_each(context, leaf, std::index_sequence_for<Es...>{}, indices...);
+    [[gnu::always_inline]] static Step run(const C & context, int leaf, int node, I... indices) {
+        return run_each(context, leaf, node, std::index_sequence_for<Es...>{}, indices...);
     }
     template <int kLeaf, class C, class... I>
     static void need(const C & context, size_t * bytes, I... indices) {
@@ -654,20 +834,21 @@ struct Entry<Sequence<Es...>> {
     using RefilledAt = decltype(refilled_at<kEntry>(std::index_sequence_for<Es...>{}));
 
     template <class E, class Ws, class C, class... I>
-    [[gnu::always_inline]] static Step run_entry(const C & context, int leaf, I... indices) {
+    [[gnu::always_inline]] static Step run_entry(const C & context, int leaf, int node, I... indices) {
         if constexpr (size(Ws{}) == 0) {
-            return Entry<E>::run(context, leaf, indices...);
+            return Entry<E>::run(context, leaf, node, indices...);
         } else {
             using Refilled = typename Deduplicate<List<>, typename Concat<typename C::Refilled, Ws>::Type>::Type;
             return Entry<E>::run(Scoped<C, std::remove_cvref_t<decltype(context.a)>, Refilled>{context.a, context},
-                                 leaf, indices...);
+                                 leaf, node, indices...);
         }
     }
     template <class C, size_t... kEntry, class... I>
-    [[gnu::always_inline]] static Step run_each(const C & context, int leaf, std::index_sequence<kEntry...>,
+    [[gnu::always_inline]] static Step run_each(const C & context, int leaf, int node, std::index_sequence<kEntry...>,
                                                 I... indices) {
         Step step = Flow::kNext;
-        static_cast<void>(((step = run_entry<Es, RefilledAt<kEntry>>(context, leaf + kFirst[kEntry], indices...),
+        static_cast<void>(((step = run_entry<Es, RefilledAt<kEntry>>(context, leaf + kFirst[kEntry],
+                                                                     node + kFirstNode[kEntry], indices...),
                             step.has_value() && *step == Flow::kNext) &&
                            ...));
         return step;
@@ -684,10 +865,13 @@ struct Entry<Sequence<>> {
     using Uses = List<>;
     static constexpr int kLeaves = 0;
     static constexpr int kLoops = 0;
+    static constexpr int kNodes = 0;
     static constexpr bool kFixedNeeds = true;
 
     template <class V>
     static constexpr void visit(V &, int) {}
+    template <class N>
+    static constexpr void name(N &, int, int) {}
     template <class F>
     static constexpr uint64_t live(F &, int, uint64_t after, uint64_t) {
         return after;
@@ -697,7 +881,7 @@ struct Entry<Sequence<>> {
         return {};
     }
     template <class C, class... I>
-    [[gnu::always_inline]] static Step run(const C &, int, I...) {
+    [[gnu::always_inline]] static Step run(const C &, int, int, I...) {
         return Flow::kNext;
     }
     template <int kLeaf, class C, class... I>
@@ -712,12 +896,20 @@ struct Entry<With<V, Es...>> {
     using Uses = typename Concat<typename EdgesOf<V>::Tensors, typename Body::Uses>::Type;
     static constexpr int kLeaves = 1 + Body::kLeaves;
     static constexpr int kLoops = Body::kLoops;
+    static constexpr int kNodes = 1 + Body::kNodes;
     static constexpr bool kFixedNeeds = Body::kFixedNeeds;
 
     template <class Visitor>
     static constexpr void visit(Visitor & visitor, int leaf) {
         visitor.leaf(leaf, Edges{}, 0);
         Body::visit(visitor, leaf + 1);
+    }
+    template <class N>
+    static constexpr void name(N & names, int node, int parent) {
+        names.open(node, parent, false);
+        put_type<V>(names);
+        names.close(node);
+        Body::name(names, node + 1, node);
     }
     template <class F>
     static constexpr uint64_t live(F & flow, int leaf, uint64_t after, uint64_t after_repeat) {
@@ -731,9 +923,12 @@ struct Entry<With<V, Es...>> {
         return F::sum(flow.uses(leaf), Body::uses(flow, leaf + 1));
     }
     template <class C, class... I>
-    [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
+    [[gnu::always_inline]] static Step run(const C & context, int leaf, int node, I... indices) {
+        context.marks().begin(node);
         const auto value = call(context, &V::of, indices...);
-        return Body::run(Scoped<C, decltype(value)>{value, context}, leaf + 1);
+        const Step step = Body::run(Scoped<C, decltype(value)>{value, context}, leaf + 1, node + 1);
+        if (step) context.marks().end(node);
+        return step;
     }
     template <int kLeaf, class C, class... I>
     static void need(const C & context, size_t * bytes, I... indices) {
@@ -752,6 +947,7 @@ struct Entry<Repeat<R, Es...>> {
     using Uses = typename Body::Uses;
     static constexpr int kLeaves = Body::kLeaves;
     static constexpr int kLoops = 1 + Body::kLoops;
+    static constexpr int kNodes = 1 + Body::kNodes;
     static constexpr bool kFixedNeeds = Body::kFixedNeeds;
     static_assert(kLeaves > 0, "a repeated sequence has entries");
     static_assert(GraphEdges<decltype(first_parameter(&R::count))>::kSizes, "a count reads no tensor, only sizes");
@@ -760,6 +956,13 @@ struct Entry<Repeat<R, Es...>> {
     static constexpr void visit(V & visitor, int leaf) {
         visitor.loop(leaf, leaf + kLeaves - 1);
         Body::visit(visitor, leaf);
+    }
+    template <class N>
+    static constexpr void name(N & names, int node, int parent) {
+        names.open(node, parent, true);
+        put_type<R>(names);
+        names.close(node);
+        Body::name(names, node + 1, node);
     }
     template <class F>
     static constexpr uint64_t live(F & flow, int leaf, uint64_t after, uint64_t) {
@@ -775,13 +978,17 @@ struct Entry<Repeat<R, Es...>> {
         return F::times(Body::uses(flow, leaf), F::template planned_count<R>());
     }
     template <class C, class... I>
-    [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
+    [[gnu::always_inline]] static Step run(const C & context, int leaf, int node, I... indices) {
+        context.marks().begin(node);
         const int count = call(context, &R::count, indices...);
         for (int i = 0; i < count; i++) {
-            const Step step = Body::run(context, leaf, indices..., i);
+            context.marks().iteration_begin(node, i);
+            const Step step = Body::run(context, leaf, node + 1, indices..., i);
             if (!step) return step;
+            context.marks().iteration_end(node);
             if (*step == Flow::kBreak) break;
         }
+        context.marks().end(node);
         return Flow::kNext;
     }
     template <int kLeaf, class C, class... I>
@@ -797,6 +1004,7 @@ struct EitherOf {
     using Uses = typename Concat<typename Condition::Uses, typename First::Uses, typename Second::Uses>::Type;
     static constexpr int kLeaves = 1 + First::kLeaves + Second::kLeaves;
     static constexpr int kLoops = First::kLoops + Second::kLoops;
+    static constexpr int kNodes = 1 + First::kNodes + Second::kNodes;
     static constexpr bool kFixedNeeds = First::kFixedNeeds && Second::kFixedNeeds;
 
     template <class V>
@@ -804,6 +1012,14 @@ struct EitherOf {
         visitor.leaf(leaf, typename Condition::Edges{}, 0);
         First::visit(visitor, leaf + 1);
         Second::visit(visitor, leaf + 1 + First::kLeaves);
+    }
+    template <class N>
+    static constexpr void name(N & names, int node, int parent) {
+        names.open(node, parent, false);
+        Condition::label(names);
+        names.close(node);
+        Condition::template name_branch<First>(names, node + 1, node);
+        Condition::template name_branch<Second>(names, node + 1 + First::kNodes, node);
     }
     template <class F>
     static constexpr uint64_t live(F & flow, int leaf, uint64_t after, uint64_t after_repeat) {
@@ -816,11 +1032,18 @@ struct EitherOf {
         return F::most(First::uses(flow, leaf + 1), Second::uses(flow, leaf + 1 + First::kLeaves));
     }
     template <class C, class... I>
-    [[gnu::always_inline]] static Step run(const C & context, int leaf, I... indices) {
+    [[gnu::always_inline]] static Step run(const C & context, int leaf, int node, I... indices) {
+        context.marks().begin(node);
         const runtime::Result<bool> usable = Condition::usable(context, leaf, indices...);
         if (!usable) return std::unexpected(usable.error());
-        if (*usable) return First::run(context, leaf + 1, indices...);
-        return Second::run(context, leaf + 1 + First::kLeaves, indices...);
+        if (*usable) {
+            const Step step = First::run(context, leaf + 1, node + 1, indices...);
+            if (step) context.marks().end(node);
+            return step;
+        }
+        const Step step = Second::run(context, leaf + 1 + First::kLeaves, node + 1 + First::kNodes, indices...);
+        if (step) context.marks().end(node);
+        return step;
     }
     template <int kLeaf, class C, class... I>
     static void need(const C & context, size_t * bytes, I... indices) {
@@ -836,6 +1059,14 @@ struct ConditionAlone {
     using Edges = typename Concat<typename PlacedEdges<Arguments>::Type, typename Computed::Type>::Type;
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
 
+    template <class N>
+    static constexpr void label(N & names) {
+        put_type<C>(names);
+    }
+    template <class B, class N>
+    static constexpr void name_branch(N & names, int node, int parent) {
+        B::name(names, node, parent);
+    }
     template <class Context, class... I>
     [[gnu::always_inline]] static runtime::Result<bool> usable(const Context & context, int leaf, I... indices) {
         const Arguments arguments = placed(context, static_cast<const Arguments *>(nullptr), indices...);
@@ -853,6 +1084,17 @@ struct ConditionOn {
     using Edges = typename E::Edges;
     using Uses = typename E::Uses;
 
+    template <class N>
+    static constexpr void label(N & names) {
+        E::label(names);
+    }
+    template <class B, class N>
+    static constexpr void name_branch(N & names, int node, int parent) {
+        static_assert(B::kNodes == 1);
+        names.open(node, parent, false);
+        put_pipeline<typename B::Pipeline>(names);
+        names.close(node);
+    }
     template <class Context, class... I>
     [[gnu::always_inline]] static runtime::Result<bool> usable(const Context & context, int, I... indices) {
         return C::usable(E::arguments(context, indices...));
@@ -876,7 +1118,7 @@ struct GraphMemory {
 class GraphUse {
   public:
     explicit GraphUse(runtime::Session & session)
-        : session_(session), memory_(session.state<GraphMemory>()), taken_(take(memory_)) {}
+        : session_(session), memory_(session.state<GraphMemory>()), taken_(take(memory_)), measured_(session, taken_) {}
     ~GraphUse() {
         if (taken_) memory_->in_use.store(0);
     }
@@ -890,6 +1132,7 @@ class GraphUse {
     }
     runtime::Session & session() const { return session_; }
     GraphMemory & memory() const { return *memory_; }
+    runtime::Marks marks(runtime::GraphNames names) const { return measured_.marks(names); }
 
   private:
     static bool take(GraphMemory * memory) {
@@ -900,6 +1143,47 @@ class GraphUse {
     runtime::Session & session_;
     GraphMemory * memory_;
     bool taken_;
+    [[no_unique_address]] runtime::CallMeasurement measured_;
+};
+
+template <class L, class Root, class N>
+constexpr void name_graph(N & names) {
+    constexpr std::string_view kModels = "benzene::models::";
+    const std::string_view graph = raw_name<L>();
+    names.open(0, -1, false);
+    if (graph.starts_with(kModels)) {
+        const std::string_view model = graph.substr(kModels.size());
+        put_text(names, model.substr(0, model.find("::")));
+        put_text(names, "::");
+    }
+    put_name(names, graph, true);
+    names.close(0);
+    names.open(1, 0, false);
+    put_text(names, "placement");
+    names.close(1);
+    Root::name(names, 2, 0);
+}
+
+template <class L, class Root>
+struct GraphNamesOf {
+    static constexpr NameCount kCount = [] {
+        NameCount count;
+        name_graph<L, Root>(count);
+        return count;
+    }();
+    static_assert(kCount.nodes == 2 + Root::kNodes);
+    static constexpr NameTable<kCount.nodes, kCount.bytes> kTable = [] {
+        NameTable<kCount.nodes, kCount.bytes> table;
+        name_graph<L, Root>(table);
+        for (int node = 1; node < kCount.nodes; node++) {
+            for (int other = 1; other < node; other++) {
+                if (table.nodes[other].parent == table.nodes[node].parent && table.same_label(other, node)) {
+                    table.nodes[node].occurrence++;
+                }
+            }
+        }
+        return table;
+    }();
 };
 
 template <class T, class A>
@@ -1189,6 +1473,9 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
                       "the tensors that must be in VTCM fit it at the planned sizes");
 
         if (const runtime::Status taken = use.status(); !taken) return taken;
+        const runtime::Marks marks = marks_of(use);
+        marks.begin(0);
+        marks.begin(1);
         runtime::Session & session = use.session();
         GraphMemory * kept = &use.memory();
 
@@ -1224,14 +1511,26 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
         std::array<runtime::Session, kClassCount> below =
             sessions_below(session, total, extents, std::make_index_sequence<kClassCount>{});
         open_streams(bases, streams.states, StreamTensors{});
+        marks.end(1);
 
-        const Step step = Root::run(Context{a, below.data(), bases, sizes, opened}, 0);
+        const Step step = Root::run(Context{a, below.data(), bases, sizes, opened, marks}, 0, 2);
         if constexpr (kStreams > 0) close_streams(session, streams.states);
+        marks.finish(step.has_value());
         if (!step) return std::unexpected(step.error());
         return {};
     }
 
   private:
+    [[gnu::always_inline]] static runtime::Marks marks_of(const GraphUse & use) {
+        if constexpr (runtime::kMeasurement) {
+            using Names = GraphNamesOf<L, Root>;
+            return use.marks(
+                runtime::GraphNames{Names::kTable.text.data(), Names::kTable.nodes.data(), Names::kCount.nodes});
+        } else {
+            return {};
+        }
+    }
+
     template <size_t... kClass>
     static std::array<runtime::Session, kClassCount> sessions_below(const runtime::Session & session, size_t total,
                                                                     const size_t * extents,
@@ -1299,12 +1598,14 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
         uint8_t * const * bases;
         const size_t * sizes;
         StreamStore<StreamTensors> * streams;
+        [[no_unique_address]] runtime::Marks measured;
 
         template <class T>
         [[gnu::always_inline]] uint8_t * address() const {
             static_assert(kIndex<T> >= 0);
             return bases[kIndex<T>];
         }
+        [[gnu::always_inline]] const runtime::Marks & marks() const { return measured; }
         template <class W>
         [[gnu::always_inline]] StreamState & stream() const {
             return streams->states[index_of<W>(StreamTensors{})];
@@ -1596,7 +1897,7 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
 
     [[gnu::noinline]] static void need_all(const A & a, uint8_t * const * bases, const size_t * sizes,
                                            StreamStore<StreamTensors> * opened, size_t * needs) {
-        Root::template need<0>(Context{a, nullptr, bases, sizes, opened}, needs);
+        Root::template need<0>(Context{a, nullptr, bases, sizes, opened, {}}, needs);
     }
 
     [[gnu::noinline, gnu::cold]] static bool place_again_by_fit(const A & a, GraphMemory & kept, uintptr_t top,

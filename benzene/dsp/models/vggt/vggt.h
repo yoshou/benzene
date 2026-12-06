@@ -20,7 +20,6 @@ struct TransformerArguments {
     int patch_rows = 0;
     int patch_columns = 0;
     _Float16 * kept_outputs = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_transformer(runtime::Session & session, const TransformerArguments & arguments);
@@ -29,7 +28,6 @@ struct CameraHeadArguments {
     const int32_t * references = nullptr;
     float * pose = nullptr;
     int pose_values = 0;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArguments & arguments);
@@ -41,7 +39,6 @@ struct DptHeadArguments {
     int channels = 0;
     float * out = nullptr;
     int out_values = 0;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments & arguments);

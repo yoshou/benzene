@@ -14,7 +14,6 @@ struct ImageEncoderArguments {
     float * embedding = nullptr;
     _Float16 * feat_s0 = nullptr;
     _Float16 * feat_s1 = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoderArguments & arguments);
@@ -49,7 +48,6 @@ struct MaskDecoderArguments {
     int32_t * chosen = nullptr;
     float * object_score = nullptr;
     float * obj_ptr = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderArguments & arguments);
@@ -58,7 +56,6 @@ struct MemoryEncoderArguments {
     const int32_t * references = nullptr;
     int slot = 0;
     _Float16 * features = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncoderArguments & arguments);

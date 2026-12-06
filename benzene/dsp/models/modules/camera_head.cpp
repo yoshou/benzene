@@ -10,7 +10,6 @@
 #include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention.h"
 #include "dsp/runtime/cache.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/attention.h"
@@ -26,7 +25,6 @@ namespace {
 
 namespace block_part = protocol::vision_transformer::block_part;
 namespace camera_part = protocol::camera_head::camera_part;
-namespace camera_stat = protocol::camera_head::stat;
 namespace attention = primitives::attention;
 namespace fp16 = tile::fp16;
 namespace activations = primitives::activations;
@@ -1147,7 +1145,6 @@ runtime::Status run(const schedule::GraphUse & use, const Arguments & a) {
         layer_in_model(session, a.references + kTrunkBlocks * kTrunkBlockReferences);
     if (!head) return std::unexpected(head.error());
 
-    runtime::StageTimer timer(a.statistics);
     HeadValues values{};
     values.blocks = blocks;
     values.head = *head;
@@ -1160,10 +1157,7 @@ runtime::Status run(const schedule::GraphUse & use, const Arguments & a) {
     values.key_blocks = (a.group_tokens + 31) / 32;
     values.first_window_mask = a.first_window_mask;
     values.pose = a.pose;
-    const runtime::Status ran = HeadGraph::run(use, values);
-    if (!ran) return ran;
-    timer.lap(camera_stat::kMicroseconds);
-    return {};
+    return HeadGraph::run(use, values);
 }
 
 }

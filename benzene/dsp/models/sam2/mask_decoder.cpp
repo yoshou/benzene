@@ -13,7 +13,6 @@
 #include "dsp/primitives/gemm_fp16.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
@@ -38,7 +37,6 @@ namespace gemm_fp16 = primitives::gemm_fp16;
 namespace head_part = protocol::sam2::mask_head_part;
 namespace rows = tile::rows;
 namespace layer_part = protocol::sam2::decoder_layer_part;
-namespace stat = protocol::sam2::mask_decoder_stat;
 using fp16::kVectors;
 using vector::Mask;
 using vector::Vector;
@@ -814,19 +812,7 @@ void token_keys(const _Float16 * keys, const _Float16 * values, int count, Vecto
     }
 }
 
-struct Timing {
-    runtime::StageTimer * timer;
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const Timing & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
-struct DecoderArguments : Timing {
+struct DecoderArguments {
     const LayerWeights * layers;
     LayerWeights decoder;
     LayerWeights heads;
@@ -1679,14 +1665,12 @@ using SelfAttentionEntries = schedule::Sequence<
                                              TokenKeyRows, kHidden, kHidden>>,
     schedule::Bound<MatrixSchedule,
                     LinearOf<LayerPart<kLayer, layer_part::kSelfValue>, TokenRows, TokenValueRows, kHidden, kHidden>>,
-    schedule::Serial<SelfAttentionInputs>, schedule::Serial<Lap<stat::kTokenMicroseconds>>,
-    schedule::Bound<SelfAttentionSchedule, SelfAttentionOf>, schedule::Serial<Lap<stat::kAttentionMicroseconds>>,
+    schedule::Serial<SelfAttentionInputs>, schedule::Bound<SelfAttentionSchedule, SelfAttentionOf>,
     schedule::Serial<WidenOutputs<kHidden>>,
     schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kSelfOutput>, AttendedRows, TokenRows,
                                              kHidden, kHidden, kLayer != 0>>,
     schedule::Serial<
-        NormalizeTokens<LayerPart<kLayer, layer_part::kNorm1Gamma>, LayerPart<kLayer, layer_part::kNorm1Beta>>>,
-    schedule::Serial<Lap<stat::kTokenMicroseconds>>>;
+        NormalizeTokens<LayerPart<kLayer, layer_part::kNorm1Gamma>, LayerPart<kLayer, layer_part::kNorm1Beta>>>>;
 
 template <class Query, class Output>
 using TokenToImageEntries = schedule::Sequence<
@@ -1705,8 +1689,7 @@ using MlpEntries = schedule::Sequence<
     schedule::Bound<MatrixSchedule,
                     LinearOf<LayerPart<kLayer, layer_part::kFc2>, HiddenRows, TokenRows, kMlpHidden, kHidden, true>>,
     schedule::Serial<
-        NormalizeTokens<LayerPart<kLayer, layer_part::kNorm3Gamma>, LayerPart<kLayer, layer_part::kNorm3Beta>>>,
-    schedule::Serial<Lap<stat::kTokenMicroseconds>>>;
+        NormalizeTokens<LayerPart<kLayer, layer_part::kNorm3Gamma>, LayerPart<kLayer, layer_part::kNorm3Beta>>>>;
 
 template <int kLayer>
 using ImageToTokenEntries = schedule::Sequence<
@@ -1715,13 +1698,11 @@ using ImageToTokenEntries = schedule::Sequence<
                     LinearOf<LayerPart<kLayer, layer_part::kTokenKey>, TokenSums, TokenKeyRows, kHidden, kInternal>>,
     schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kTokenValue>, TokenRows, TokenValueRows,
                                              kHidden, kInternal>>,
-    schedule::Serial<ImageToTokenInputs>, schedule::Serial<Lap<stat::kTokenMicroseconds>>,
-    schedule::Bound<ImageToTokenSchedule, ImageToTokenOf<kLayer>>, schedule::Serial<Lap<stat::kAttentionMicroseconds>>>;
+    schedule::Serial<ImageToTokenInputs>, schedule::Bound<ImageToTokenSchedule, ImageToTokenOf<kLayer>>>;
 
 template <int kLayer>
 using LayerEntries = schedule::Sequence<
     SelfAttentionEntries<kLayer>, schedule::Bound<ImageSchedule<true>, ImageOf<kLayer>>,
-    schedule::Serial<Lap<stat::kImageMicroseconds>>,
     TokenToImageEntries<LayerPart<kLayer, layer_part::kTokenQuery>, LayerPart<kLayer, layer_part::kTokenOutput>>,
     MlpEntries<kLayer>, ImageToTokenEntries<kLayer>>;
 
@@ -1729,11 +1710,10 @@ template <int... kLayer>
 schedule::Sequence<LayerEntries<kLayer>...> layer_entries(std::integer_sequence<int, kLayer...>);
 
 using FinalEntries = schedule::Sequence<
-    schedule::Bound<ImageSchedule<false>, FinalImageOf>, schedule::Serial<Lap<stat::kImageMicroseconds>>,
+    schedule::Bound<ImageSchedule<false>, FinalImageOf>,
     TokenToImageEntries<DecoderPart<decoder_part::kFinalQuery>, DecoderPart<decoder_part::kFinalOutput>>,
     schedule::Serial<
-        NormalizeTokens<DecoderPart<decoder_part::kFinalNormGamma>, DecoderPart<decoder_part::kFinalNormBeta>>>,
-    schedule::Serial<Lap<stat::kTokenMicroseconds>>>;
+        NormalizeTokens<DecoderPart<decoder_part::kFinalNormGamma>, DecoderPart<decoder_part::kFinalNormBeta>>>>;
 
 template <int kFirstPart, class X, int kRow, class Y, int kOutputs>
 using HeadEntries = schedule::Sequence<
@@ -1759,20 +1739,17 @@ using MaskSourceEntries =
     schedule::Sequence<schedule::Serial<MaskArrival>, DownsampleSchedule, FirstScalingSchedule, SecondScalingSchedule,
                        schedule::Bound<MatrixSchedule, MaskDenseOf>, MaskSourceSchedule>;
 
-using MaskHeadEntries =
-    schedule::Sequence<schedule::Serial<MaskAppearance>, schedule::Serial<AntialiasSetup>, AntialiasRowsSchedule,
-                       AntialiasColumnsSchedule, schedule::Serial<Lap<stat::kHeadsMicroseconds>>>;
+using MaskHeadEntries = schedule::Sequence<schedule::Serial<MaskAppearance>, schedule::Serial<AntialiasSetup>,
+                                           AntialiasRowsSchedule, AntialiasColumnsSchedule>;
 
-using PointHeadEntries = schedule::Sequence<
-    schedule::Serial<Lap<stat::kHeadsMicroseconds>>, schedule::Bound<FirstUpscalingSchedule, FirstUpscalingOf>,
-    schedule::Bound<SecondUpscalingSchedule, SecondUpscalingOf>, schedule::Serial<Lap<stat::kUpscalingMicroseconds>>,
-    typename HyperChoice<0>::Type, MaskLogitsSchedule, schedule::Serial<Lap<stat::kHeadsMicroseconds>>>;
+using PointHeadEntries = schedule::Sequence<schedule::Bound<FirstUpscalingSchedule, FirstUpscalingOf>,
+                                            schedule::Bound<SecondUpscalingSchedule, SecondUpscalingOf>,
+                                            typename HyperChoice<0>::Type, MaskLogitsSchedule>;
 
 using DecoderGraph = schedule::Graph<
     DecoderArguments, DecoderLayout,
     schedule::Sequence<
         schedule::Serial<TokenSetup>, schedule::Either<MaskPrompted, MaskSourceEntries, PointSourceSchedule>,
-        schedule::Serial<Lap<stat::kPromptMicroseconds>>,
         decltype(layer_entries(std::make_integer_sequence<int, kDecoderLayers>{})), FinalEntries,
         HeadEntries<head_part::kIouHead, TokenRows, 1, IouScores, 32>,
         HeadEntries<head_part::kScoreHead, TokenRows, 0, ObjectScores, 32>, schedule::Serial<Choose>,
@@ -1782,7 +1759,6 @@ using DecoderGraph = schedule::Graph<
 }
 
 runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderArguments & a) {
-    runtime::StageTimer call_timer(a.statistics);
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
     FrameFeatures * features = frame_features(session);
@@ -1816,14 +1792,12 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
     }
     decoded->valid = false;
 
-    runtime::StageTimer timer(a.statistics);
-    const DecoderArguments arguments{{&timer},    layers,    *decoder, *heads,   features,       conditioned,
-                                     decoded,     a.mask,    a.points, a.labels, a.point_count,  mask_prompt,
-                                     a.multimask, a.low_res, a.ious,   a.chosen, a.object_score, a.obj_ptr};
+    const DecoderArguments arguments{layers,    *decoder, *heads,   features,       conditioned, decoded,
+                                     a.mask,    a.points, a.labels, a.point_count,  mask_prompt, a.multimask,
+                                     a.low_res, a.ious,   a.chosen, a.object_score, a.obj_ptr};
     const runtime::Status status = DecoderGraph::run(use, arguments);
     if (!status) return status;
     decoded->valid = true;
-    call_timer.lap(stat::kTotalMicroseconds);
     return {};
 }
 

@@ -10,7 +10,6 @@
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/primitives/convolution_int8.h"
 #include "dsp/runtime/cache.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph.h"
@@ -51,12 +50,11 @@ struct GraphArguments {
     float * scores;
     _Float16 * descriptors;
     int32_t * statistics;
-    runtime::StageTimer * timer;
 };
 
 struct GraphLayout {
     static constexpr GraphArguments planned() {
-        return GraphArguments{{}, 480, 640, 1024, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        return GraphArguments{{}, 480, 640, 1024, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     }
 };
 
@@ -252,14 +250,6 @@ using Codes =
 
 using DescriptorRows = schedule::Bound<int8_maps::RowsSchedule<RowsUses, Between<Shape<256, 1, 256, false, 1>>>,
                                        CompactConvolution, CompactRows, CellDescriptors>;
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const GraphArguments & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
 
 struct ImageCopy {
     static runtime::Status run(runtime::Session & session, const With<Writes<Image>> & a) {
@@ -1132,29 +1122,18 @@ using SuperpointGraph = schedule::Graph<
     GraphArguments, GraphLayout,
     schedule::Sequence<
         schedule::Serial<ImageCopy>, Codes<Shape<1, 9, 64, false, 16>, convolution::kConv1a, 1, Image, Map1a>,
-        schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 0>>,
         Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv1b, 1, Map1a, Map1b>,
-        schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 1>>,
         Codes<Shape<64, 9, 64, false, 8, 16>, convolution::kConv2a, 2, Map1b, Map2a>,
-        schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 2>>,
         Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv2b, 2, Map2a, Map2b>,
-        schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 3>>,
         Codes<Shape<64, 9, 128, false, 4>, convolution::kConv3a, 4, Map2b, Map3a>,
-        schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 4>>,
         Codes<Shape<128, 9, 128, true, 4>, convolution::kConv3b, 4, Map3a, Map3b>,
-        schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 5>>,
         Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4a, 8, Map3b, Map4a>,
-        schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 6>>,
-        Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>,
-        schedule::Serial<Lap<stat::kFirstConvolutionMicroseconds + 7>>, HeadsSchedule,
-        schedule::Serial<Lap<stat::kHeadsMicroseconds>>, HeatmapSchedule,
-        schedule::Serial<Lap<stat::kSoftmaxMicroseconds>>, NmsSchedule<InitialMaximaUses, InitialMaximaLayout>,
-        NmsSchedule<SuppressionUses, SuppressionLayout>, NmsSchedule<NewMaximaUses, NewMaximaLayout>,
-        NmsSchedule<SuppressionUses, SuppressionLayout>, NmsSchedule<NewMaximaUses, NewMaximaLayout>,
-        schedule::Serial<Lap<stat::kNmsMicroseconds>>, CandidateSchedule, schedule::Serial<KeypointSelection>,
-        schedule::Serial<Lap<stat::kKeypointSelectionMicroseconds>>, CornerSchedule, schedule::Serial<CellCompaction>,
-        CompactSchedule, DescriptorRows, NormalizeSchedule, SampleSchedule, schedule::Serial<DescriptorCopy>,
-        schedule::Serial<Lap<stat::kDescriptorsMicroseconds>>>>;
+        Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>, HeadsSchedule, HeatmapSchedule,
+        NmsSchedule<InitialMaximaUses, InitialMaximaLayout>, NmsSchedule<SuppressionUses, SuppressionLayout>,
+        NmsSchedule<NewMaximaUses, NewMaximaLayout>, NmsSchedule<SuppressionUses, SuppressionLayout>,
+        NmsSchedule<NewMaximaUses, NewMaximaLayout>, CandidateSchedule, schedule::Serial<KeypointSelection>,
+        CornerSchedule, schedule::Serial<CellCompaction>, CompactSchedule, DescriptorRows, NormalizeSchedule,
+        SampleSchedule, schedule::Serial<DescriptorCopy>>>;
 
 }
 
@@ -1178,7 +1157,6 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     features->height = height;
     features->width = width;
     const LayerWeights model{session.model_base(model_slot), arguments.references + 1};
-    runtime::StageTimer timer(arguments.statistics);
     const GraphArguments graph_arguments{model,
                                          height,
                                          width,
@@ -1189,8 +1167,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.keypoints,
                                          arguments.scores,
                                          arguments.descriptors,
-                                         arguments.statistics,
-                                         &timer};
+                                         arguments.statistics};
     return SuperpointGraph::run(use, graph_arguments);
 }
 

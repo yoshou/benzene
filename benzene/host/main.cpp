@@ -1,8 +1,10 @@
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "host/commands.h"
 #include "host/fastrpc.h"
+#include "host/measurement.h"
 
 namespace {
 
@@ -52,21 +54,56 @@ bool print_info() {
     return true;
 }
 
+int measurement_options(int argc, char ** argv, MeasurementOptions * options) {
+    int at = 1;
+    while (at < argc && argv[at][0] == '-') {
+        if (strcmp(argv[at], "--names") == 0) {
+            options->names = true;
+            at++;
+        } else if (strcmp(argv[at], "--measure") == 0 && at + 1 < argc) {
+            options->selections = argv[at + 1];
+            at += 2;
+        } else if (strcmp(argv[at], "--events") == 0 && at + 1 < argc) {
+            options->events = argv[at + 1];
+            at += 2;
+        } else {
+            return -1;
+        }
+    }
+    return at;
+}
+
 }
 
 int main(int argc, char ** argv) {
-    const Command * command = argc >= 2 ? find_command(argv[1]) : nullptr;
+    MeasurementOptions options;
+    const int first = measurement_options(argc, argv, &options);
+    const Command * command = first > 0 && first < argc ? find_command(argv[first]) : nullptr;
     if (command == nullptr) {
-        fprintf(stderr, "usage: %s <command> <arguments>, the commands:", argv[0]);
+        fprintf(stderr,
+                "usage: %s [--measure <selections file> [--events <events file>]] [--names] <command> <arguments>, "
+                "the commands:",
+                argv[0]);
         for (const Command & known : kCommands) fprintf(stderr, " %s", known.name);
         fprintf(stderr, "\n");
         return 1;
     }
+    std::vector<char *> arguments{argv[0]};
+    arguments.insert(arguments.end(), argv + first, argv + argc);
+    const int count = static_cast<int>(arguments.size());
+    arguments.push_back(nullptr);
 
     install_signal_guard();
     if (!open_session()) return 1;
-    const int status = print_info() ? command->run(argc, argv) : 1;
+    MeasurementRequest request;
+    int status = print_info() && start_measurement(options, &request) ? command->run(count, arguments.data()) : 1;
+    const bool measured = finish_measurement(request);
     close_session();
+    fflush(stdout);
     if (status != 0) fprintf(stderr, "%s failed\n", command->name);
+    if (!measured) {
+        fprintf(stderr, "measurement failed\n");
+        status = 1;
+    }
     return status;
 }

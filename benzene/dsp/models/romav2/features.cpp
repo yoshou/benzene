@@ -8,7 +8,6 @@
 #include "dsp/models/romav2/rope_blocks.h"
 #include "dsp/models/romav2/state.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/layer_norm.h"
@@ -21,7 +20,6 @@ namespace {
 
 namespace rv = protocol::romav2;
 namespace tail_part = protocol::romav2::dinov3_tail_part;
-namespace feature_stat = protocol::romav2::feature_stat;
 using schedule::Reads;
 using schedule::Updates;
 using vector::Vector;
@@ -46,8 +44,6 @@ struct FeatureValues : vision_transformer::Geometry {
     const float * rope_table;
     _Float16 * features;
     _Float16 * host_features;
-    runtime::StageTimer * timer;
-    int32_t * statistics;
 };
 
 struct FeatureLayout {
@@ -61,14 +57,6 @@ struct FeatureLayout {
 struct SlotFeatures {
     using Element = _Float16;
     static _Float16 * address(const FeatureValues & a) { return a.features; }
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const FeatureValues & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
 };
 
 struct PatchEmbedding {
@@ -97,7 +85,7 @@ constexpr int kept_column(int block) {
 
 struct FeatureBlock {
     static FeatureBlockValues of(const FeatureValues & a, int block) {
-        return {{{a, a.blocks[block], a.timer, a.statistics}, a.rope_table},
+        return {{{a, a.blocks[block]}, a.rope_table},
                 kept_column(block),
                 a.tail.part<float>(tail_part::kNormGamma),
                 a.tail.part<float>(tail_part::kNormBeta)};
@@ -169,13 +157,6 @@ struct KeepOf {
     }
 };
 
-struct KeepLap {
-    static runtime::Status run(const FeatureBlockValues & a) {
-        a.timer->lap(feature_stat::kFeaturesMicroseconds);
-        return {};
-    }
-};
-
 struct HostFeatures {
     static runtime::Status run(runtime::Session & session,
                                const schedule::Placed<FeatureValues, Reads<SlotFeatures>> & a) {
@@ -188,15 +169,11 @@ struct HostFeatures {
 
 using FeatureEntries = schedule::Sequence<
     schedule::Serial<vision_transformer::FrameRowTables>, schedule::Serial<FramePositionTable>,
-    schedule::Serial<Lap<feature_stat::kWorkspaceMicroseconds>>,
     schedule::With<PatchEmbedding, vision_transformer::EmbeddingEntries<rv::kPatchInputs>>,
-    schedule::Serial<Lap<feature_stat::kEmbeddingMicroseconds>>,
-    schedule::Repeat<FeatureBlocks,
-                     schedule::With<FeatureBlock, vision_transformer::BlockEntries<TableRopeForm<kHidden, kEpsilon>>,
-                                    schedule::Either<Keeping,
-                                                     schedule::Sequence<schedule::Bound<KeepSchedule, KeepOf>,
-                                                                        schedule::Serial<KeepLap>>,
-                                                     schedule::Sequence<>>>>,
+    schedule::Repeat<
+        FeatureBlocks,
+        schedule::With<FeatureBlock, vision_transformer::BlockEntries<TableRopeForm<kHidden, kEpsilon>>,
+                       schedule::Either<Keeping, schedule::Bound<KeepSchedule, KeepOf>, schedule::Sequence<>>>>,
     schedule::Serial<HostFeatures>>;
 
 using FeatureGraph = schedule::Graph<FeatureValues, FeatureLayout, FeatureEntries>;
@@ -223,7 +200,6 @@ runtime::Status prepare_slots(State * state, int patch_rows, int patch_columns) 
 runtime::Status run_features(runtime::Session & session, const FeatureArguments & a) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    runtime::StageTimer call_timer(a.statistics);
     if (a.slot < 0 || a.slot >= rv::kImageSlots || a.patch_rows < 1 || a.patch_columns < 1 ||
         a.patch_rows > rv::kMaximumPatchSide || a.patch_columns > rv::kMaximumPatchSide || a.patches == nullptr ||
         a.rope_table == nullptr) {
@@ -243,7 +219,6 @@ runtime::Status run_features(runtime::Session & session, const FeatureArguments 
         layer_in_model(session, a.references + rv::kDinov3Blocks * rv::kBlockReferences);
     if (!tail) return std::unexpected(tail.error());
 
-    runtime::StageTimer timer(a.statistics);
     if (const runtime::Status prepared = prepare_slots(state, a.patch_rows, a.patch_columns); !prepared) {
         return prepared;
     }
@@ -258,11 +233,8 @@ runtime::Status run_features(runtime::Session & session, const FeatureArguments 
     values.rope_table = a.rope_table;
     values.features = state->features.get() + static_cast<size_t>(a.slot) * patches * rv::kFeatureWidth;
     values.host_features = a.features;
-    values.timer = &timer;
-    values.statistics = a.statistics;
     if (const runtime::Status status = FeatureGraph::run(use, values); !status) return status;
     state->filled[a.slot] = true;
-    call_timer.lap(feature_stat::kTotalMicroseconds);
     return {};
 }
 

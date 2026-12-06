@@ -7,7 +7,6 @@
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/camera_head.h"
 #include "dsp/models/modules/dpt_head.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/schedule/graph.h"
 #include "benzene/protocol.h"
 
@@ -45,8 +44,7 @@ runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArgu
                                   .groups = state->frames,
                                   .group_tokens = state->window,
                                   .first_window_mask = state->first_chunk,
-                                  .pose = a.pose,
-                                  .statistics = a.statistics});
+                                  .pose = a.pose});
 }
 
 runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments & a) {
@@ -54,7 +52,6 @@ runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments 
     if (const runtime::Status taken = use.status(); !taken) return taken;
     State * state = session.state<State>();
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    runtime::StageTimer call_timer(a.statistics);
     const int height = state->patch_rows * kPatchSize;
     const int width = state->patch_columns * kPatchSize;
     if (state->frames < 1 || a.out_values != state->frames * height * width * 2 ||
@@ -75,15 +72,10 @@ runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments 
     prediction.position_tables = a.position_tables;
     prediction.channels = 2;
     prediction.out = a.out;
-    prediction.statistics = a.statistics;
-    const runtime::Status status = dpt_head::run_prediction(use, prediction);
-    if (!status) return status;
-    call_timer.lap(protocol::dpt_head::stat::kTotalMicroseconds);
-    return {};
+    return dpt_head::run_prediction(use, prediction);
 }
 
-runtime::Status metric_scale(runtime::Session & session, const int32_t * references, float * scale,
-                             int32_t * statistics) {
+runtime::Status metric_scale(runtime::Session & session, const int32_t * references, float * scale) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
     State * state = session.state<State>();
@@ -91,7 +83,6 @@ runtime::Status metric_scale(runtime::Session & session, const int32_t * referen
     if (state->readout_frames < 1) return std::unexpected(runtime::Error::kBadParameter);
     const runtime::Result<LayerWeights> head = layer_in_model(session, references);
     if (!head) return std::unexpected(head.error());
-    runtime::StageTimer timer(statistics);
 
     float mean[kKeptWidth];
     for (int c = 0; c < kKeptWidth; c++) mean[c] = state->readout_sum[c] / static_cast<float>(state->readout_frames);
@@ -105,7 +96,6 @@ runtime::Status metric_scale(runtime::Session & session, const int32_t * referen
     linear(head->part<float>(metric_part::kWeights3), head->part<float>(metric_part::kBias3), hidden2, kMetricHidden2,
            1, false, &logit);
     *scale = expf(logit);
-    timer.lap(protocol::horizonstream::metric_stat::kMicroseconds);
     return {};
 }
 

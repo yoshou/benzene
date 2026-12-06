@@ -13,7 +13,6 @@
 #include "dsp/models/modules/segment_attention.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/scalar/constexpr_math.h"
@@ -28,8 +27,6 @@ namespace benzene::models::horizonstream {
 namespace {
 
 namespace block_part = protocol::horizonstream::block_part;
-namespace block_stat = protocol::block_stat;
-namespace frames_stat = protocol::horizonstream::frames_stat;
 namespace tail_part = protocol::horizonstream::tail_part;
 namespace vt_part = protocol::vision_transformer::block_part;
 namespace fp16 = tile::fp16;
@@ -176,11 +173,6 @@ struct FramesValues : vt::Geometry, StreamValues {
     float * kda_states;
     float * kda_inputs;
     _Float16 * host_kept;
-    runtime::StageTimer * timer;
-    runtime::StageTimer * block_timer;
-    runtime::StageTimer * dinov2_timer;
-    int32_t * statistics;
-    int32_t * dinov2_statistics;
 };
 
 template <class... Edges>
@@ -256,28 +248,17 @@ struct LayoutTables {
     }
 };
 
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const FramesValues & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
 struct Dinov2Values : vt::Geometry {
     const LayerWeights * blocks;
     LayerWeights tail;
     const _Float16 * patches;
     const float * positions;
     const float * special_tokens;
-    runtime::StageTimer * timer;
-    int32_t * statistics;
 };
 
 struct Dinov2Of {
     static Dinov2Values of(const FramesValues & a) {
-        return {dinov2_geometry(a), a.blocks,         a.tail,         a.patches,
-                a.positions,        a.special_tokens, a.dinov2_timer, a.dinov2_statistics};
+        return {dinov2_geometry(a), a.blocks, a.tail, a.patches, a.positions, a.special_tokens};
     }
 };
 
@@ -292,7 +273,7 @@ struct Dinov2Blocks {
 };
 
 struct Dinov2Block {
-    static vt::BlockValues of(const Dinov2Values & a, int block) { return {a, a.blocks[block], a.timer, a.statistics}; }
+    static vt::BlockValues of(const Dinov2Values & a, int block) { return {a, a.blocks[block]}; }
 };
 
 struct Dinov2PatchNorm {
@@ -441,7 +422,7 @@ template <int kHalf>
 struct LayerOf {
     static LayerValues of(const PairValues & a) {
         const int cache_layer = kHalf * kLayers + a.pair;
-        return {{a, a.blocks[kDinov2Blocks + 2 * a.pair + kHalf], a.block_timer, a.statistics},
+        return {{a, a.blocks[kDinov2Blocks + 2 * a.pair + kHalf]},
                 a,
                 a.cache_keys[cache_layer],
                 a.cache_values[cache_layer],
@@ -1063,31 +1044,24 @@ using KeepEntries = schedule::Sequence<
     schedule::Bound<KeepSchedule, KeepOf<kHalf>>,
     schedule::Either<
         LastKept, schedule::Sequence<schedule::Bound<PoseSchedule, PoseOf<kHalf>>, schedule::Serial<ReadoutSum<kHalf>>>,
-        schedule::Sequence<>>,
-    schedule::Serial<vt::BlockLap<frames_stat::kKeptOutputsMicroseconds>>>;
+        schedule::Sequence<>>>;
 
 template <bool kGlobal>
 using SegmentEntries = schedule::Sequence<
     schedule::Serial<GateTables<kGlobal>>, schedule::Bound<GateSumSchedule, GateSumOf<kGlobal>>,
     schedule::Bound<GateScaleSchedule, GateScaleOf<kGlobal>>,
-    schedule::Serial<vt::BlockLap<frames_stat::kGateMicroseconds>>,
     schedule::With<segment_attention::PlanOf<Segments<kGlobal>>, segment_attention::Entries<Segments<kGlobal>>>,
     std::conditional_t<
         kGlobal, schedule::Either<FirstChunk, schedule::Bound<ValueRowSchedule, ValueRowsOf>, schedule::Sequence<>>,
-        schedule::Sequence<>>,
-    schedule::Serial<vt::BlockLap<block_stat::kAttentionMicroseconds>>>;
+        schedule::Sequence<>>>;
 
 template <int kHalf>
-using LayerEntries =
-    schedule::With<LayerOf<kHalf>, schedule::Serial<vt::BlockStart>,
-                   schedule::Bound<vt::QkvSchedule<3, kHidden, false>, LayerQkv>,
-                   schedule::Serial<vt::BlockLap<block_stat::kQkvMicroseconds>>, SegmentEntries<kHalf == 1>,
-                   schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, LayerProjection>,
-                   schedule::Serial<vt::BlockLap<block_stat::kOutputMicroseconds>>,
-                   schedule::Bound<segment_attention::CacheSchedule, CacheOf>,
-                   schedule::Serial<vt::BlockLap<frames_stat::kKvCacheMicroseconds>>,
-                   vt::MlpEntries<kHidden, 1e-5f, AggregatorTokens, vt::BlockMlpParts>,
-                   schedule::Either<Keeping, KeepEntries<kHalf>, schedule::Sequence<>>>;
+using LayerEntries = schedule::With<LayerOf<kHalf>, schedule::Bound<vt::QkvSchedule<3, kHidden, false>, LayerQkv>,
+                                    SegmentEntries<kHalf == 1>,
+                                    schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, LayerProjection>,
+                                    schedule::Bound<segment_attention::CacheSchedule, CacheOf>,
+                                    vt::MlpEntries<kHidden, 1e-5f, AggregatorTokens, vt::BlockMlpParts>,
+                                    schedule::Either<Keeping, KeepEntries<kHalf>, schedule::Sequence<>>>;
 
 struct KdaKept {
     static bool usable(const PairValues & a) { return a.kept >= 0; }
@@ -1096,7 +1070,7 @@ struct KdaKept {
 struct KdaOf {
     static kda::LayerValues of(const PairValues & a) {
         const int kept = a.kept >= 0 ? a.kept : 0;
-        return {{a, a.kda[kept], a.block_timer, a.statistics},
+        return {{a, a.kda[kept]},
                 a.kda_states + static_cast<size_t>(kept) * kHeads * kHeadDimensions * kHeadDimensions,
                 a.kda_inputs + static_cast<size_t>(kept) * kda::kCarried * kKdaProjections};
     }
@@ -1122,10 +1096,8 @@ struct KeptCopy {
 
 using FramesGraph = schedule::Graph<
     FramesValues, FramesLayout,
-    schedule::Sequence<schedule::Serial<LayoutTables>, schedule::Serial<Lap<frames_stat::kWorkspaceMicroseconds>>,
-                       Dinov2Entries, schedule::Bound<InputSchedule, InputOf>,
-                       schedule::Serial<Lap<frames_stat::kDinov2Microseconds>>, schedule::Repeat<Pairs, PairEntries>,
-                       schedule::Serial<KeptCopy>>>;
+    schedule::Sequence<schedule::Serial<LayoutTables>, Dinov2Entries, schedule::Bound<InputSchedule, InputOf>,
+                       schedule::Repeat<Pairs, PairEntries>, schedule::Serial<KeptCopy>>>;
 
 template <bool kGlobal>
 runtime::Status segments_fit(const SegmentValues & v) {
@@ -1167,7 +1139,6 @@ runtime::Status begin_stream(runtime::Session & session, const StreamArguments &
 }
 
 runtime::Status run_frames(runtime::Session & session, const FramesArguments & a) {
-    runtime::StageTimer call_timer(a.statistics);
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
     State * state = session.state<State>();
@@ -1219,7 +1190,6 @@ runtime::Status run_frames(runtime::Session & session, const FramesArguments & a
     if (const runtime::Status fit = segments_fit<false>(segments); !fit) return fit;
     if (const runtime::Status fit = segments_fit<true>(segments); !fit) return fit;
 
-    runtime::StageTimer timer(a.statistics);
     state->frames = 0;
     _Float16 * kept_rows[kKeptOutputs];
     for (int k = 0; k < kKeptOutputs; k++) {
@@ -1233,9 +1203,6 @@ runtime::Status run_frames(runtime::Session & session, const FramesArguments & a
         state->readout_frames = 0;
     }
 
-    runtime::StageTimer block_timer(a.statistics);
-    int32_t dinov2_statistics[block_stat::kCount] = {};
-    runtime::StageTimer dinov2_timer(dinov2_statistics);
     values.chunk_frame = a.chunk_frame;
     values.rope_start = a.rope_start;
     values.blocks = blocks;
@@ -1252,11 +1219,6 @@ runtime::Status run_frames(runtime::Session & session, const FramesArguments & a
     values.kda_states = state->kda_states.get();
     values.kda_inputs = state->kda_inputs.get();
     values.host_kept = a.kept_outputs;
-    values.timer = &timer;
-    values.block_timer = &block_timer;
-    values.dinov2_timer = &dinov2_timer;
-    values.statistics = a.statistics;
-    values.dinov2_statistics = dinov2_statistics;
     const runtime::Status status = FramesGraph::run(use, values);
     if (!status) return status;
 
@@ -1264,7 +1226,6 @@ runtime::Status run_frames(runtime::Session & session, const FramesArguments & a
     state->first_chunk = a.first_chunk;
     state->readout_frames += a.frames;
     state->frames_seen += a.frames;
-    call_timer.lap(frames_stat::kTotalMicroseconds);
     return {};
 }
 

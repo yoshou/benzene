@@ -5,9 +5,11 @@
 #include <qurt.h>
 
 #include "dsp/rpc/rpc_helpers.h"
+#include "dsp/runtime/measurement.h"
 
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
+using benzene::runtime::kMeasurement;
 using benzene::runtime::Session;
 
 namespace {
@@ -26,6 +28,7 @@ AEEResult benzene_open(const char *, remote_handle64 * handle) {
 AEEResult benzene_close(remote_handle64 handle) {
     const Session::Owner session(session_from_handle(handle));
     if (!session) return AEE_EBADPARM;
+    if constexpr (kMeasurement) benzene::runtime::close_measurement(*session);
     return AEE_SUCCESS;
 }
 

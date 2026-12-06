@@ -11,7 +11,6 @@
 #include "dsp/models/horizonstream/state.h"
 #include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/modules/vision_transformer.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
@@ -25,7 +24,6 @@
 namespace benzene::models::horizonstream::kda {
 
 namespace conv = kernels::convolution_fp16;
-namespace frames_stat = protocol::horizonstream::frames_stat;
 namespace kda_part = protocol::horizonstream::kda_part;
 namespace vt = vision_transformer;
 using schedule::Reads;
@@ -483,10 +481,9 @@ struct OutputProjectionOf {
     }
 };
 
-struct Start {
+struct LoadCarried {
     static runtime::Status run(const schedule::Placed<LayerValues, Writes<ProjectionRows>> & a) {
         const LayerValues & values = a;
-        *values.timer = runtime::StageTimer(values.statistics);
         memcpy(a.template write<ProjectionRows>(), values.carried_projections,
                static_cast<size_t>(kCarried) * kKdaProjections * sizeof(float));
         return {};
@@ -526,7 +523,7 @@ struct LayerMlpParts {
 
 template <class X>
 using Entries = schedule::Sequence<
-    schedule::Serial<Start>,
+    schedule::Serial<LoadCarried>,
     schedule::Repeat<
         Chunks, schedule::With<
                     ChunkOf, schedule::Bound<NormSchedule, NormOf<X>>,
@@ -544,8 +541,7 @@ using Entries = schedule::Sequence<
     schedule::Repeat<
         vt::MlpChunks,
         schedule::Bound<vt::Fc1Schedule<kHidden, kMlpHidden>, vt::MlpFc1<kHidden, 1e-5f, X, LayerMlpParts>>,
-        schedule::Bound<vt::Fc2Schedule<kHidden, kMlpHidden>, vt::MlpFc2<kHidden, X, LayerMlpParts>>>,
-    schedule::Serial<vt::BlockLap<frames_stat::kKdaMicroseconds>>>;
+        schedule::Bound<vt::Fc2Schedule<kHidden, kMlpHidden>, vt::MlpFc2<kHidden, X, LayerMlpParts>>>>;
 
 }
 #pragma GCC visibility pop

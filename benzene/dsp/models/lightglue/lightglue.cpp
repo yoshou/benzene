@@ -14,7 +14,6 @@
 #include "dsp/models/lightglue/layer_norm_gelu.h"
 #include "dsp/primitives/attention.h"
 #include "dsp/runtime/session.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/scalar/round.h"
 #include "dsp/schedule/graph.h"
@@ -1963,8 +1962,6 @@ struct MatchState {
     int rows;
     int last_layer;
     bool moved;
-    runtime::StageTimer timer;
-    runtime::StageTimer stage;
 };
 
 struct MatchArguments {
@@ -2084,29 +2081,6 @@ using Layer = schedule::Placed<LayerArguments, Edges...>;
 template <class Shape>
 struct Layers {
     static constexpr int count(const MatchArguments &) { return Shape::kLayers; }
-};
-
-template <int kStage>
-struct Lap {
-    static runtime::Status run(const MatchArguments & a) {
-        a.state->timer.lap(kStage);
-        return {};
-    }
-};
-
-struct StartStage {
-    static runtime::Status run(const MatchArguments & a) {
-        a.state->stage = runtime::StageTimer(a.call->statistics);
-        return {};
-    }
-};
-
-template <int kStage>
-struct StageLap {
-    static runtime::Status run(const MatchArguments & a) {
-        a.state->stage.lap(kStage);
-        return {};
-    }
 };
 
 struct RowBlockUnits {
@@ -2622,12 +2596,9 @@ struct OutputAndFfn {
 
 template <class V, int kBlock>
 using BlockEntries =
-    schedule::Sequence<schedule::Serial<StartStage>, PrepareEntries<typename V::Shape, kBlock>,
-                       schedule::Serial<StageLap<stat::kHvxPassesMicroseconds>>, AttentionEntry<V, kBlock>,
-                       schedule::Serial<StageLap<stat::kAttentionMicroseconds>>,
-                       schedule::Serial<CopyLayerNorm<typename V::Shape, kBlock>>, schedule::Serial<StartStage>,
-                       schedule::Bound<BlockSchedule<typename V::Shape>, OutputAndFfn<typename V::Shape, kBlock>>,
-                       schedule::Serial<StageLap<stat::kOutputAndFfnMicroseconds>>>;
+    schedule::Sequence<PrepareEntries<typename V::Shape, kBlock>, AttentionEntry<V, kBlock>,
+                       schedule::Serial<CopyLayerNorm<typename V::Shape, kBlock>>,
+                       schedule::Bound<BlockSchedule<typename V::Shape>, OutputAndFfn<typename V::Shape, kBlock>>>;
 
 template <class Shape>
 struct Pruning {
@@ -2801,13 +2772,6 @@ using PruneEntries =
                      schedule::Sequence<schedule::Serial<CopyHeadParameters<Shape>>, HeadSchedule<Shape>,
                                         schedule::Serial<PruneTokens<Shape>>, MoveSchedule<Shape>>,
                      schedule::Sequence<>>;
-
-struct LayerLap {
-    static runtime::Status run(const LayerArguments & a) {
-        a.state->timer.lap(stat::kFirstLayerMicroseconds + a.layer);
-        return {};
-    }
-};
 
 struct LayersDone {
     static bool taken(const LayerArguments & a) {
@@ -3169,12 +3133,10 @@ using MatchGraphOf = schedule::Graph<
     MatchArguments, MatchLayout<Shape>,
     schedule::Sequence<
         DescriptorRowsSchedule<Shape>, InputEntries<Shape>, schedule::Serial<RotarySetup<Shape>>, RotarySchedule<V>,
-        schedule::Serial<Lap<stat::kSetupMicroseconds>>, schedule::Serial<StartStage>,
         schedule::Bound<FirstProjectionSchedule<Shape>, FirstProjection<Shape>>,
-        schedule::Serial<StageLap<stat::kQkvGemmMicroseconds>>,
-        schedule::Repeat<Layers<Shape>, schedule::With<LayerArguments, schedule::Serial<CountLayerTokens>,
-                                                       BlockEntries<V, 0>, BlockEntries<V, 1>, PruneEntries<Shape>,
-                                                       schedule::Serial<LayerLap>, schedule::Break<LayersDone>>>,
+        schedule::Repeat<Layers<Shape>,
+                         schedule::With<LayerArguments, schedule::Serial<CountLayerTokens>, BlockEntries<V, 0>,
+                                        BlockEntries<V, 1>, PruneEntries<Shape>, schedule::Break<LayersDone>>>,
         schedule::Serial<ClearMatches>,
         schedule::Either<
             TokensLeft,
@@ -3183,11 +3145,10 @@ using MatchGraphOf = schedule::Graph<
                 schedule::Bound<ProjectionSchedule<Shape::kTokenRowStride, Shape::kDimensions>, FinalProjection<Shape>>,
                 LogSigmoidEntries<V>, SimilarityWeightSchedule<Shape>,
                 schedule::Bound<SimilaritySchedule<Shape>, Similarity<Shape>>,
-                schedule::Serial<Lap<stat::kFinalProjectionMicroseconds>>, schedule::Bound<RowLseSchedule, RowLsePass>,
-                schedule::Bound<ColumnLseSchedule, ColumnLsePass>, schedule::Serial<AssignmentTerms>,
-                schedule::Bound<RowArgmaxSchedule, RowArgmaxPass>,
-                schedule::Bound<ColumnArgmaxSchedule, ColumnArgmaxPass>, FilterSchedule, schedule::Serial<CountMatches>,
-                schedule::Serial<Lap<stat::kAssignmentMicroseconds>>>,
+                schedule::Bound<RowLseSchedule, RowLsePass>, schedule::Bound<ColumnLseSchedule, ColumnLsePass>,
+                schedule::Serial<AssignmentTerms>, schedule::Bound<RowArgmaxSchedule, RowArgmaxPass>,
+                schedule::Bound<ColumnArgmaxSchedule, ColumnArgmaxPass>, FilterSchedule,
+                schedule::Serial<CountMatches>>,
             schedule::Sequence<>>>>;
 
 template <protocol::lightglue::Model kModel>
@@ -3214,14 +3175,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
 
     const int first_rows = scalar::round_up(first->count, 32);
     const int rows = first_rows + scalar::round_up(second->count, 32);
-    MatchState state{first->count,
-                     second->count,
-                     first_rows,
-                     rows,
-                     Shape::kLayers - 1,
-                     false,
-                     runtime::StageTimer(arguments.statistics),
-                     runtime::StageTimer(arguments.statistics)};
+    MatchState state{first->count, second->count, first_rows, rows, Shape::kLayers - 1, false};
     if (rows > kMaximumTokens) return std::unexpected(runtime::Error::kBadParameter);
 
     const MatchArguments match{

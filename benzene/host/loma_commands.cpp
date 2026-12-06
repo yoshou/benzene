@@ -186,25 +186,9 @@ void dinov2_patches(const uint8_t * gray, int height, int width, _Float16 * patc
     }
 }
 
-void print_loma(int pair, int image, const int * sizes, const int32_t * s, double call_milliseconds) {
-    const auto ms = [&](int index) { return s[index] / 1e3; };
-    printf(
-        "pair %d image %d %dx%d: loma %.2f ms (call %.2f) | %d keypoints | detector: encoder %.2f block1 %.2f hidden "
-        "%.2f (depthwise %.2f) out %.2f contexts + logits %.2f | keypoints: softmax + NMS %.2f selection %.2f "
-        "positions %.2f\n",
-        pair, image, sizes[0], sizes[1], ms(loma_stat::kTotalMicroseconds), call_milliseconds, s[loma_stat::kKeypoints],
-        ms(loma_stat::kDetectorEncoderMicroseconds), ms(loma_stat::kDetectorBlock1Microseconds),
-        ms(loma_stat::kDetectorHiddenMicroseconds), ms(loma_stat::kDetectorDepthwiseMicroseconds),
-        ms(loma_stat::kDetectorOutMicroseconds), ms(loma_stat::kDetectorContextMicroseconds),
-        ms(loma_stat::kSoftmaxMicroseconds), ms(loma_stat::kSelectionMicroseconds),
-        ms(loma_stat::kPositionMicroseconds));
-    printf("  descriptor %dx%d: encoder %.2f DINOv2 %.2f (", sizes[2], sizes[3],
-           ms(loma_stat::kDescriptorEncoderMicroseconds), ms(loma_stat::kDinov2Microseconds));
-    print_block_stages(s + loma_stat::kDinov2BlockMicroseconds);
-    printf(") block1 %.2f hidden %.2f (depthwise %.2f) out %.2f contexts + sums %.2f sparse %.2f\n",
-           ms(loma_stat::kDescriptorBlock1Microseconds), ms(loma_stat::kDescriptorHiddenMicroseconds),
-           ms(loma_stat::kDescriptorDepthwiseMicroseconds), ms(loma_stat::kDescriptorOutMicroseconds),
-           ms(loma_stat::kDescriptorContextMicroseconds), ms(loma_stat::kSparseMicroseconds));
+void print_loma(int pair, int image, const int * sizes, int keypoints, double call_milliseconds) {
+    printf("pair %d image %d %dx%d: loma %.2f ms | %d keypoints | descriptor %dx%d\n", pair, image, sizes[0], sizes[1],
+           call_milliseconds, keypoints, sizes[2], sizes[3]);
 }
 
 struct Buffers {
@@ -276,8 +260,8 @@ int describe(const std::vector<int32_t> & references, const Detection & detectio
     const double end = now_microseconds();
     if (!rpc_succeeded(error, "loma (pair %d image %d)", pair, slot)) return -1;
 
-    print_loma(pair, slot, sizes, statistics, (end - start) / 1e3);
     const int keypoints = statistics[loma_stat::kKeypoints];
+    print_loma(pair, slot, sizes, keypoints, (end - start) / 1e3);
     if (!write_features(directory, "lm", pair, slot, keypoints, buffers.keypoints, buffers.scores, buffers.descriptors,
                         loma::kDescriptorDimensions * 4)) {
         return -1;

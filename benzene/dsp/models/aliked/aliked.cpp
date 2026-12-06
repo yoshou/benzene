@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstring>
 
-#include <HAP_perf.h>
 #include <hexagon_protos.h>
 #include <hexagon_types.h>
 
@@ -17,7 +16,6 @@
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/score_sort.h"
 #include "dsp/runtime/cache.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/scalar/round.h"
@@ -729,7 +727,6 @@ struct ScoreJob {
     ScoreHeadTensor layers[3];
     const ScoreConstants * constants;
     float * score_map;
-    uint64_t * band_microseconds;
 };
 
 struct ScoreLayout {
@@ -742,7 +739,6 @@ struct ScoreLayout {
     static const ScoreHeadTensor * layers(const ScoreJob & a) { return a.layers; }
     static const ScoreConstants * constants(const ScoreJob & a) { return a.constants; }
     static float * score_map(const ScoreJob & a) { return a.score_map; }
-    static uint64_t * band_microseconds(const ScoreJob & a) { return a.band_microseconds; }
 };
 
 template <class L, class A>
@@ -756,7 +752,6 @@ concept ScoreMapLayout = requires(const A & a) {
     { L::layers(a) } -> std::convertible_to<const ScoreHeadTensor *>;
     { L::constants(a) } -> std::convertible_to<const ScoreConstants *>;
     { L::score_map(a) } -> std::convertible_to<float *>;
-    { L::band_microseconds(a) } -> std::convertible_to<uint64_t *>;
 };
 
 inline Vector<float> gather_four_pixels(const float * a, const float * b, const float * c, const float * d) {
@@ -774,7 +769,6 @@ struct ThreadRows {
     float * horizontal[4][2];
     int horizontal_source[4][2];
     float * staging;
-    uint64_t upsampling_microseconds;
 };
 
 struct PlaneRows {
@@ -801,7 +795,6 @@ const Vector<float> * horizontal_row(const A & a, ThreadRows & thread, int k, in
     if (thread.horizontal_source[k][r & 1] == r) return vector::vectors(row);
 
     thread.horizontal_source[k][r & 1] = r;
-    const uint64_t start = HAP_perf_get_time_us();
     const int source_width = L::width(a) / kFactors[k];
     const float * source = L::parts(a)[k] + static_cast<size_t>(r) * source_width * 8;
     auto * staging = vector::vectors(thread.staging);
@@ -819,7 +812,6 @@ const Vector<float> * horizontal_row(const A & a, ThreadRows & thread, int k, in
                                pixels + 8 * taps.second[x + 2], pixels + 8 * taps.second[x + 3]);
         out[x / 4] = weights[x / 2] * first + weights[x / 2 + 1] * second;
     }
-    thread.upsampling_microseconds += HAP_perf_get_time_us() - start;
     return out;
 }
 
@@ -989,7 +981,6 @@ void score_band(const A & a, int band, uint8_t * area) {
         }
     }
     rows_of_thread.staging = reinterpret_cast<float *>(upsampling_rows + static_cast<size_t>(6) * L::width(a) * 32);
-    rows_of_thread.upsampling_microseconds = 0;
 
     const PlaneRows level1{rows_of_thread.rings, row_bytes};
     uint8_t * level2_rows = rows_of_thread.rings + 6 * row_bytes;
@@ -1050,8 +1041,6 @@ void score_band(const A & a, int band, uint8_t * area) {
             score_row<L>(a, rows, L::score_map(a) + static_cast<size_t>(y4) * L::width(a));
         }
     }
-
-    L::band_microseconds(a)[band] = rows_of_thread.upsampling_microseconds;
 }
 
 Vector<uint8_t> pad_words(const float * zero_points) {
@@ -2044,15 +2033,12 @@ struct GraphArguments {
     int32_t * statistics;
     const uint8_t * vtcm;
     size_t vtcm_bytes;
-    runtime::StageTimer * timer;
-    runtime::StageTimer * part_timer;
-    runtime::StageTimer * sampling_timer;
 };
 
 struct GraphLayout {
     static constexpr GraphArguments planned() {
-        return GraphArguments{{},      480,     640,     1024,    0.0f, nullptr, nullptr, nullptr,
-                              nullptr, nullptr, nullptr, nullptr, 0,    nullptr, nullptr, nullptr};
+        return GraphArguments{{},      480,     640,     1024,    0.0f,    nullptr, nullptr,
+                              nullptr, nullptr, nullptr, nullptr, nullptr, 0};
     }
 };
 
@@ -2167,10 +2153,6 @@ struct WeightLanes : schedule::Tensor<Vector<float>> {
 
 struct ScoreMap : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t bytes(const GraphArguments & a) { return pixel_count(a, 1) * sizeof(float); }
-};
-
-struct BandTimes : schedule::Tensor<uint64_t, schedule::Memory::kDdr> {
-    static constexpr size_t kCount = kBands;
 };
 
 struct NmsScores : schedule::Tensor<float> {
@@ -2411,43 +2393,6 @@ struct AggregationOf {
     static ConvolutionValues of(const With<Reads<SelectedKeypoints>> & g) {
         return {keypoint_rows(*g.read<SelectedKeypoints>()) / 32, 32,
                 g.model.part<uint8_t>(tensor::kDescriptorAggregation), nullptr, nullptr};
-    }
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const GraphArguments & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
-struct PartStart {
-    static runtime::Status run(const GraphArguments & a) {
-        *a.part_timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct PartLap {
-    static runtime::Status run(const GraphArguments & a) {
-        a.part_timer->lap(kStatistic);
-        return {};
-    }
-};
-
-struct SamplingStart {
-    static runtime::Status run(const GraphArguments & a) {
-        *a.sampling_timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-struct SamplingLap {
-    static runtime::Status run(const GraphArguments & a) {
-        a.sampling_timer->lap(stat::kDeformableSamplingMicroseconds);
-        return {};
     }
 };
 
@@ -2773,9 +2718,8 @@ template <class Source, class Target, int kDivisor, int kChannels, int kColumnSt
           int kWeights, int kLayer, class Sampling>
 using Deformable = schedule::Sequence<
     Rows<Shape<kChannels, 9, 32, 1>, RowsOf<kOffsetWeights, kDivisor, true>, Source, Offsets, 32, 32>,
-    schedule::Serial<SamplingStart>,
     schedule::Bound<DequantizeSchedule, DequantizeOf<Source, kDivisor, kChannels, kLayer>>,
-    schedule::Bound<PositionSchedule, PositionOf<kDivisor>>, Sampling, schedule::Serial<SamplingLap>,
+    schedule::Bound<PositionSchedule, PositionOf<kDivisor>>, Sampling,
     Codes<Shape<kColumnStride, 1, kN, 1>, SeluOf<Shape<kColumnStride, 1, kN, 1>, kWeights, kDivisor>, Columns, Target>>;
 
 template <class A, UpsamplingTapsLayout<A> L>
@@ -2805,9 +2749,8 @@ struct ScoreBands {
 };
 
 struct ScoreOf {
-    static ScoreJob of(
-        const With<Reads<Part<0>>, Reads<Part<1>>, Reads<Part<2>>, Reads<Part<3>>, Reads<TapIndices>, Reads<TapWeights>,
-                   Reads<WeightLanes>, Reads<Constants>, Writes<ScoreMap>, Writes<BandTimes>> & g) {
+    static ScoreJob of(const With<Reads<Part<0>>, Reads<Part<1>>, Reads<Part<2>>, Reads<Part<3>>, Reads<TapIndices>,
+                                  Reads<TapWeights>, Reads<WeightLanes>, Reads<Constants>, Writes<ScoreMap>> & g) {
         ScoreJob job;
         job.height = g.height;
         job.width = g.width;
@@ -2828,21 +2771,11 @@ struct ScoreOf {
         job.layers[2] = ScoreHeadTensor(g.model.part<uint8_t>(tensor::kScoreHead6), 1, 1);
         job.constants = &g.read<Constants>()->score;
         job.score_map = g.write<ScoreMap>();
-        job.band_microseconds = g.write<BandTimes>();
         return job;
     }
 };
 
 using ScoreSchedule = Rowwise<ScoreBands<ScoreJob, ScoreLayout>, ScoreJob, BandUnits<ScoreJob>>;
-
-struct UpsamplingStatistic {
-    static runtime::Status run(const With<Reads<BandTimes>> & a) {
-        uint64_t upsampling = 0;
-        for (int band = 0; band < kBands; band++) upsampling += a.read<BandTimes>()[band];
-        a.statistics[stat::kScoreUpsamplingMicroseconds] = static_cast<int32_t>(upsampling / kBands);
-        return {};
-    }
-};
 
 struct NmsCopy {
     static runtime::Status run(runtime::Session & session, const With<Reads<ScoreMap>, Writes<NmsScores>> & a) {
@@ -3058,8 +2991,6 @@ struct KeypointOutputs {
         a.statistics[stat::kKeypoints] = count;
         memcpy(a.keypoints, a.read<Keypoints>(), static_cast<size_t>(count) * 8);
         memcpy(a.scores, a.read<KeypointScores>(), static_cast<size_t>(count) * 4);
-        a.timer->lap(stat::kKeypointSelectionMicroseconds);
-        a.statistics[stat::kKeypointSelectionMicroseconds] -= a.statistics[stat::kNmsMicroseconds];
         return {};
     }
 };
@@ -3294,16 +3225,12 @@ struct FeatureCount {
 };
 
 using DescriptorEntries = schedule::Sequence<
-    schedule::Serial<PartStart>, schedule::Bound<SmallMapSchedule, SmallMapOf>, schedule::Serial<PatchTail>,
-    schedule::Bound<PatchSchedule, PatchOf>, schedule::Serial<PartLap<stat::kDescriptorPatchesMicroseconds>>,
+    schedule::Bound<SmallMapSchedule, SmallMapOf>, schedule::Serial<PatchTail>, schedule::Bound<PatchSchedule, PatchOf>,
     Codes<Offset0Shape, Offset0Of, Patches, Hidden>, Rows<Offset2Shape, Offset2Of, Hidden, SampleOffsets, 32, 32>,
-    schedule::Serial<PartLap<stat::kDescriptorConvolutionsMicroseconds>>, schedule::Serial<SampleTail>,
-    schedule::Serial<Aggregation1Copy>, schedule::Bound<PlanSchedule, PlanOf>, schedule::Serial<RowPrefix>,
-    schedule::Bound<ScatterSchedule, ScatterOf>, schedule::Bound<SampleSchedule, SampleOf>,
-    schedule::Serial<PartLap<stat::kDescriptorSamplesMicroseconds>>,
+    schedule::Serial<SampleTail>, schedule::Serial<Aggregation1Copy>, schedule::Bound<PlanSchedule, PlanOf>,
+    schedule::Serial<RowPrefix>, schedule::Bound<ScatterSchedule, ScatterOf>, schedule::Bound<SampleSchedule, SampleOf>,
     Codes<FeaturesShape, FeaturesOf, Samples, FeatureCodes>,
     Rows<AggregationShape, AggregationOf, FeatureCodes, DescriptorRows, 128, 128>,
-    schedule::Serial<PartLap<stat::kDescriptorConvolutionsMicroseconds>>,
     schedule::Bound<NormalizeSchedule, NormalizeOf>, schedule::Serial<DescriptorCopy>>;
 
 template <class S, int kWeights, int kDivisor, class Source, class Target>
@@ -3317,26 +3244,19 @@ using AlikedGraph = schedule::Graph<
     GraphArguments, GraphLayout,
     schedule::Sequence<
         schedule::Serial<ImageArrival>, schedule::Bound<ImageSchedule, ImageOf>, schedule::Serial<Block1ConstantsSetup>,
-        schedule::Bound<Block1Schedule, Block1Of>, schedule::Serial<PartLap<stat::kBlock1Conv1Microseconds>>,
+        schedule::Bound<Block1Schedule, Block1Of>,
         SeluLayer<Shape<32, 9, 32, 8>, tensor::kBlock1Conv2, 1, Block1Mid, X1>,
-        schedule::Serial<PartLap<stat::kBlock1Conv2Microseconds>>,
-        SeluLayer<Shape<32, 1, 32, 8>, tensor::kConv1, 1, X1, Aggregation<0>>,
-        schedule::Serial<PartLap<stat::kConv1Microseconds>>, PartRows<0, 8>,
-        schedule::Serial<PartLap<stat::kPart1Microseconds>>, schedule::Serial<Lap<stat::kBlock1Microseconds>>,
-        schedule::Bound<PoolSchedule, Pool1Of>, schedule::Serial<PartStart>,
+        SeluLayer<Shape<32, 1, 32, 8>, tensor::kConv1, 1, X1, Aggregation<0>>, PartRows<0, 8>,
+        schedule::Bound<PoolSchedule, Pool1Of>,
         Codes<Shape<32, 9, 32, 8>, SeluOf<Shape<32, 9, 32, 8>, tensor::kBlock2Conv1, 2>, X1Pool, Block2Concatenated,
               CodesIntoUses, 64>,
-        schedule::Serial<PartLap<stat::kBlock2Conv1Microseconds>>,
         SeluLayer<Shape<64, 9, 32, 8, 16>, tensor::kBlock2Conv2, 2, Block2Concatenated, X2>,
-        schedule::Serial<PartLap<stat::kBlock2Conv2Microseconds>>,
         SeluLayer<Shape<32, 1, 32, 8>, tensor::kConv2, 2, X2, Aggregation<1>>, PartRows<1, 8>,
-        schedule::Serial<Lap<stat::kBlock2Microseconds>>, schedule::Bound<PoolSchedule, Pool2Of>,
-        schedule::Serial<PartStart>, schedule::Serial<SamplingConstantsSetup>,
+        schedule::Bound<PoolSchedule, Pool2Of>, schedule::Serial<SamplingConstantsSetup>,
         Deformable<X2Pool, Block3Mid, 8, 32, 384, 64, tensor::kBlock3Conv1Offset, tensor::kBlock3Conv1, 0,
                    schedule::Bound<SamplingSchedule<1, 0>, SamplingOf<8, 32, 0, 384>>>,
         Deformable<Block3Mid, X3, 8, 64, 640, 64, tensor::kBlock3Conv2Offset, tensor::kBlock3Conv2, 1,
                    schedule::Bound<SamplingSchedule<2, 1>, ResidualSamplingOf<X2Pool, 8, 64, 32, 1, 640>>>,
-        schedule::Serial<PartLap<stat::kBlock3Microseconds>>,
         SeluLayer<Shape<64, 1, 32, 1>, tensor::kConv3, 8, X3, Aggregation<2>>, PartRows<2, 1>,
         schedule::Bound<PoolSchedule, Pool3Of>,
         Deformable<X3Pool, Block4Mid, 32, 64, 640, 128, tensor::kBlock4Conv1Offset, tensor::kBlock4Conv1, 2,
@@ -3344,20 +3264,18 @@ using AlikedGraph = schedule::Graph<
         Deformable<Block4Mid, X4, 32, 128, 1280, 128, tensor::kBlock4Conv2Offset, tensor::kBlock4Conv2, 3,
                    schedule::Bound<SamplingSchedule<4, 2>, ResidualSamplingOf<X3Pool, 32, 128, 64, 3, 1280>>>,
         SeluLayer<Shape<128, 1, 32, 1>, tensor::kConv4, 32, X4, Aggregation<3>>, PartRows<3, 1>,
-        schedule::Serial<Lap<stat::kDeformableMicroseconds>>, schedule::Bound<TapSchedule, TapOf>,
-        schedule::Serial<ScoreConstantsSetup>, schedule::Bound<ScoreSchedule, ScoreOf>,
-        schedule::Serial<UpsamplingStatistic>, schedule::Serial<Lap<stat::kScoreHeadMicroseconds>>,
-        schedule::Serial<NmsCopy>, schedule::Serial<PartStart>,
+        schedule::Bound<TapSchedule, TapOf>, schedule::Serial<ScoreConstantsSetup>,
+        schedule::Bound<ScoreSchedule, ScoreOf>, schedule::Serial<NmsCopy>,
         schedule::Bound<PassSchedule<kHorizontalMax>, ScoreMaxOf>,
         schedule::Bound<PassSchedule<kInitialMask>, InitialMaskOf>, SuppressionRound, SuppressionRound,
-        schedule::Serial<PartLap<stat::kNmsMicroseconds>>, schedule::Bound<CandidateSchedule, FirstCandidatesOf>,
+        schedule::Bound<CandidateSchedule, FirstCandidatesOf>,
         schedule::Either<
             NoCandidates,
             schedule::Sequence<schedule::Serial<MeanThreshold>, schedule::Bound<CandidateSchedule, MeanCandidatesOf>>,
             schedule::Sequence<>>,
         schedule::Serial<KeypointSort>, schedule::Bound<RefinementSchedule, RefinementOf>,
         schedule::Serial<KeypointOutputs>, schedule::Either<HasKeypoints, DescriptorEntries, schedule::Sequence<>>,
-        schedule::Serial<FeatureCount>, schedule::Serial<Lap<stat::kDescriptorsMicroseconds>>>>;
+        schedule::Serial<FeatureCount>>>;
 
 }
 
@@ -3381,9 +3299,6 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     features->height = height;
     features->width = width;
     const LayerWeights model{session.model_base(model_slot), arguments.references + 1};
-    runtime::StageTimer timer(arguments.statistics);
-    runtime::StageTimer part_timer(arguments.statistics);
-    runtime::StageTimer sampling_timer(arguments.statistics);
     const GraphArguments graph_arguments{model,
                                          height,
                                          width,
@@ -3396,10 +3311,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.descriptors,
                                          arguments.statistics,
                                          session.vtcm(),
-                                         session.vtcm_bytes(),
-                                         &timer,
-                                         &part_timer,
-                                         &sampling_timer};
+                                         session.vtcm_bytes()};
     return AlikedGraph::run(use, graph_arguments);
 }
 

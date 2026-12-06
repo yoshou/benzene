@@ -21,7 +21,6 @@ namespace benzene::host {
 namespace {
 
 namespace hs = protocol::horizonstream;
-namespace frames_stat = protocol::horizonstream::frames_stat;
 namespace kda_part = protocol::horizonstream::kda_part;
 namespace tail_part = protocol::horizonstream::tail_part;
 namespace metric_part = protocol::horizonstream::metric_part;
@@ -183,16 +182,6 @@ std::vector<std::pair<int, int>> chunk_schedule(int frames, int sliding) {
     return chunks;
 }
 
-void print_frames(int first, int frames, const int32_t * s, double call_microseconds) {
-    printf("frames %d..%d: %.1f ms (call %.1f) | dinov2 %.1f ", first, first + frames - 1,
-           s[frames_stat::kTotalMicroseconds] / 1e3, call_microseconds / 1e3,
-           s[frames_stat::kDinov2Microseconds] / 1e3);
-    print_block_stages(s);
-    printf(" gate %.1f kv cache %.1f kda %.1f kept %.1f workspace %.1f\n", s[frames_stat::kGateMicroseconds] / 1e3,
-           s[frames_stat::kKvCacheMicroseconds] / 1e3, s[frames_stat::kKdaMicroseconds] / 1e3,
-           s[frames_stat::kKeptOutputsMicroseconds] / 1e3, s[frames_stat::kWorkspaceMicroseconds] / 1e3);
-}
-
 }
 
 int run_horizonstream(int argc, char ** argv) {
@@ -285,7 +274,6 @@ int run_horizonstream(int argc, char ** argv) {
         const int rope_start = static_cast<int>(chunk) * chunk_frames % hs::kTemporalPeriod;
         for (int first = start; first < end; first += first_chunk ? chunk_frames : 1) {
             const int frames = first_chunk ? chunk_frames : 1;
-            int32_t s[frames_stat::kCount] = {};
             double call_start = now_microseconds();
             int error = benzene_horizonstream_frames(
                 session(), w.blocks, kBlocks * hs::kBlockReferences, w.kda, hs::kKeptOutputs * hs::kKdaReferences,
@@ -296,46 +284,40 @@ int run_horizonstream(int argc, char ** argv) {
                 special, hs::kDinov2SpecialTokens * hs::kHidden, static_cast<uint32_t>(frames), first_chunk ? 1u : 0u,
                 static_cast<uint32_t>(first - start), static_cast<uint32_t>(rope_start),
                 reinterpret_cast<uint16_t *>(call_kept),
-                keep_tokens ? static_cast<int>(hs::kKeptOutputs * frames * frame_kept) : 0, s, frames_stat::kCount);
-            const double call_end = now_microseconds();
+                keep_tokens ? static_cast<int>(hs::kKeptOutputs * frames * frame_kept) : 0);
+            const double frames_microseconds = now_microseconds() - call_start;
             if (!rpc_succeeded(error, "horizonstream_frames (frame %d)", first)) return 1;
             for (int k = 0; keep_tokens && k < hs::kKeptOutputs; k++) {
                 memcpy(kept.data() + (static_cast<size_t>(k) * S + first) * frame_kept,
                        call_kept + static_cast<size_t>(k) * frames * frame_kept,
                        frames * frame_kept * sizeof(_Float16));
             }
-            print_frames(first, frames, s, call_end - call_start);
+            printf("frames %d..%d: %.1f ms\n", first, first + frames - 1, frames_microseconds / 1e3);
             char line[96];
-            snprintf(line, sizeof line, "%d %d %.3f\n", first, frames, s[frames_stat::kTotalMicroseconds] / 1e3);
+            snprintf(line, sizeof line, "%d %d %.3f\n", first, frames, frames_microseconds / 1e3);
             times += line;
 
             if (!swap_heads(w, caches, true)) return 1;
             std::vector<float> pose(static_cast<size_t>(kIterations) * frames * window * kPoseValues);
-            int32_t camera_statistics[protocol::camera_head::stat::kCount] = {};
             call_start = now_microseconds();
             error = benzene_horizonstream_camera_head(session(), w.camera, protocol::camera_head::kReferences,
-                                                      pose.data(), static_cast<int>(pose.size()), camera_statistics,
-                                                      protocol::camera_head::stat::kCount);
+                                                      pose.data(), static_cast<int>(pose.size()));
             if (!rpc_succeeded(error, "horizonstream_camera_head")) return 1;
-            print_camera_head(camera_statistics, now_microseconds() - call_start);
+            print_camera_head(now_microseconds() - call_start);
             memcpy(cameras.data() + static_cast<size_t>(first) * window * kPoseValues,
                    pose.data() + static_cast<size_t>(kIterations - 1) * frames * window * kPoseValues,
                    sizeof(float) * frames * window * kPoseValues);
 
-            int32_t dpt_statistics[protocol::dpt_head::stat::kCount] = {};
             call_start = now_microseconds();
             error = benzene_horizonstream_dpt_head(
                 session(), w.dpt, protocol::dpt_head::kPredictionReferences, uv.data(), static_cast<int>(uv.size()),
-                depth.data() + static_cast<size_t>(first) * pixels * 2, static_cast<int>(frames * pixels * 2),
-                dpt_statistics, protocol::dpt_head::stat::kCount);
+                depth.data() + static_cast<size_t>(first) * pixels * 2, static_cast<int>(frames * pixels * 2));
             if (!rpc_succeeded(error, "horizonstream_dpt_head")) return 1;
-            print_dpt_head("depth", dpt_statistics, now_microseconds() - call_start);
+            print_dpt_head("depth", now_microseconds() - call_start);
 
             if (first + frames == end) {
                 float scale = 0.0f;
-                int32_t metric_statistics[hs::metric_stat::kCount] = {};
-                error = benzene_horizonstream_metric_scale(session(), w.metric, hs::kMetricReferences, &scale,
-                                                           metric_statistics, hs::metric_stat::kCount);
+                error = benzene_horizonstream_metric_scale(session(), w.metric, hs::kMetricReferences, &scale);
                 if (!rpc_succeeded(error, "horizonstream_metric_scale")) return 1;
                 printf("chunk %zu: frames %d..%d, metric scale %.4f\n", chunk, start, end - 1, scale);
                 for (int f = start; f < end; f++) scales[static_cast<size_t>(f)] = scale;

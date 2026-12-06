@@ -15,7 +15,8 @@ docker run --rm --platform linux/amd64 -u "$(id -u):$(id -g)" -e HOME=/tmp \
     cmake -S . -B '$OUT/build' -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_TOOLCHAIN_FILE='$SRC/host/cmake-toolchain.cmake' \
       -DHEXAGON_SDK_ROOT=\$HEXAGON_SDK_ROOT -DHEXAGON_TOOLS_ROOT=\$HEXAGON_TOOLS_ROOT \
-      -DCMAKE_INSTALL_PREFIX='$OUT/pkg' -DPREBUILT_LIB_DIR=linux_aarch64 -DDSP_VERSION=${DSP_VERSION:-v75} >/dev/null
+      -DCMAKE_INSTALL_PREFIX='$OUT/pkg' -DPREBUILT_LIB_DIR=linux_aarch64 -DDSP_VERSION=${DSP_VERSION:-v75} \
+      -DBENZENE_MEASUREMENT=${BENZENE_MEASUREMENT:-OFF} >/dev/null
     cmake --build '$OUT/build' -j \$(nproc)
     cmake --install '$OUT/build' >/dev/null
   "

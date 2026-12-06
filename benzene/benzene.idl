@@ -16,25 +16,39 @@ interface benzene : remote_handle64 {
     // Unmaps model slot `slot` (the host keeps the buffer and may map it again).
     AEEResult unmap_model(in uint32 slot);
 
+    // Graph measurement, in skels built with BENZENE_MEASUREMENT (the others answer AEE_EUNSUPPORTED); the layouts are
+    // protocol.h's measurement ones. selections, one per line: "call" (each compute call), "<graph>" or
+    // "<graph>/<path>" of the node names measurement_names lists; a repeat's element takes [i] (iteration i only) or
+    // [*] (each iteration on its own); the last element may be a range of sibling nodes, "A..B" (from A's end to B's
+    // end), "..B" or "A..". Replaces the earlier selections and starts the totals again.
+    AEEResult measurement_select(in string selections);
+    // The PMU events, kCounters per set (event bits 9:8 included); a graph's runs after its first take the sets in
+    // turn. None: time and pcycles only.
+    AEEResult measurement_events(in sequence<uint32> events);
+    // The totals since the last call, then cleared; length: the values they take (more than totals holds: none
+    // written, none cleared).
+    AEEResult measurement_totals(rout sequence<uint64> totals, rout uint32 length);
+    // The node paths of the graphs run since measurement_select, one per line, a repeat's followed by "\trepeat";
+    // length as measurement_totals'.
+    AEEResult measurement_names(rout sequence<uint8> text, rout uint32 length);
+
     // The language model's prefill of x [tokens][kLlmHidden] through the layers of references (kLlmLayerReferences
     // each); rope: cosines [tokens][64], then sines [tokens][64]; y: the hidden states after the last layer,
     // [tokens][kLlmHidden] or the last row [kLlmHidden]. The layers within the KV cache's layers fill it.
     AEEResult cosmos3_edge_llm_prefill(in sequence<int32> references, in sequence<float> x, in sequence<float> rope,
-                                       in uint32 tokens, rout sequence<float> y, rout sequence<int32> statistics);
+                                       in uint32 tokens, rout sequence<float> y);
     // One decode step: x, the token's embedding [kLlmHidden], at the KV cache's next position (rope: its cosines [64],
     // then sines [64]) through the layers of references, then the head (llm_head_reference) into logits [columns].
     // references_4bit (may be empty): the 4-bit decode weights instead, kLlmLayer4BitReferences per layer, then
     // {slot, offset} of the lm_head stream; the head's lm_head and scales are then unused.
     AEEResult cosmos3_edge_llm_decode_step(in sequence<int32> references, in sequence<int32> head,
                                            in sequence<int32> references_4bit, in sequence<float> x,
-                                           in sequence<float> rope, rout sequence<float> logits,
-                                           rout sequence<int32> statistics);
+                                           in sequence<float> rope, rout sequence<float> logits);
     // The vision encoder: references kVisionLayerReferences per layer, tail kVisionTailReferences; x [patches]
     // [kVisionHidden] patch + position embeddings; image_offsets: the patch boundaries of 1 .. kMaximumVisionImages
     // images; y [patches / kPatchesPerVisionToken][kLlmHidden] vision tokens.
     AEEResult cosmos3_edge_vision_encoder(in sequence<int32> references, in sequence<int32> tail, in sequence<float> x,
-                                          in sequence<int32> image_offsets, rout sequence<float> y,
-                                          rout sequence<int32> statistics);
+                                          in sequence<int32> image_offsets, rout sequence<float> y);
     // The session's KV cache for `layers` language model layers and up to `capacity` keys (capacity 0: frees it).
     AEEResult cosmos3_edge_kv_cache(in uint32 layers, in uint32 capacity);
     // Allocates the prefill workspace for `prefill_tokens` tokens and the decode workspace ahead of their first use.
@@ -47,24 +61,21 @@ interface benzene : remote_handle64 {
     // fp16 [kKeptOutputs][frames * tokens per frame][kKeptOutputWidth].
     AEEResult vggt_transformer(in sequence<int32> references, in sequence<int32> tail, in sequence<uint16> patches,
                                in sequence<float> positions, in sequence<float> special_tokens, in uint32 frames,
-                               in uint32 patch_rows, in uint32 patch_columns, rout sequence<uint16> kept_outputs,
-                               rout sequence<int32> statistics);
+                               in uint32 patch_rows, in uint32 patch_columns, rout sequence<uint16> kept_outputs);
     // The camera head on the camera tokens of the last vggt_transformer call: references camera_head::kReferences; pose
     // [camera_head::kIterations][frames][camera_head::kPoseValues] (every iteration).
-    AEEResult vggt_camera_head(in sequence<int32> references, rout sequence<float> pose,
-                               rout sequence<int32> statistics);
+    AEEResult vggt_camera_head(in sequence<int32> references, rout sequence<float> pose);
     // A DPT head (channels 2: depth, 4: world points) on the kept outputs of the last vggt_transformer call:
     // references dpt_head::kPredictionReferences; position_tables: the UV position tables (dsp/models/vggt/vggt.h
     // DptHeadArguments::position_tables); y [frames][height][width][channels] (the activated prediction, then the
     // confidence).
     AEEResult vggt_dpt_head(in sequence<int32> references, in uint32 channels, in sequence<float> position_tables,
-                            rout sequence<float> y, rout sequence<int32> statistics);
+                            rout sequence<float> y);
     // AnySplat's Gaussian head (its transformer, camera and depth heads are the vggt_* calls) for frame `frame` of the
     // last vggt_transformer call: references kGaussianReferences; position_tables as vggt_dpt_head's; image the frame's
     // pixels [3][height][width]; y [height][width][kGaussianOutputChannels] fp16, the raw Gaussian of every pixel.
     AEEResult anysplat_gaussian_head(in sequence<int32> references, in sequence<float> position_tables,
-                                     in uint32 frame, in sequence<uint8> image, rout sequence<uint16> y,
-                                     rout sequence<int32> statistics);
+                                     in uint32 frame, in sequence<uint8> image, rout sequence<uint16> y);
 
     // HorizonStream: a new stream of frames of patch_rows x patch_columns patches (the KDA blocks' states zeroed).
     AEEResult horizonstream_stream(in uint32 patch_rows, in uint32 patch_columns);
@@ -80,20 +91,18 @@ interface benzene : remote_handle64 {
                                    in sequence<int32> kv_caches, in sequence<uint16> patches,
                                    in sequence<float> positions, in sequence<float> special_tokens, in uint32 frames,
                                    in uint32 first_chunk, in uint32 chunk_frame, in uint32 rope_start,
-                                   rout sequence<uint16> kept_outputs, rout sequence<int32> statistics);
+                                   rout sequence<uint16> kept_outputs);
     // The camera head on the last horizonstream_frames call's frames: references camera_head::kReferences; pose
     // [camera_head::kIterations][frames][window][camera_head::kPoseValues] (every iteration; window: the first chunk's
     // frames).
-    AEEResult horizonstream_camera_head(in sequence<int32> references, rout sequence<float> pose,
-                                        rout sequence<int32> statistics);
+    AEEResult horizonstream_camera_head(in sequence<int32> references, rout sequence<float> pose);
     // The depth head on them: references dpt_head::kPredictionReferences; position_tables as vggt_dpt_head's; y
     // [frames][height][width][2] (the depth before the chunk's metric scale, the confidence).
     AEEResult horizonstream_dpt_head(in sequence<int32> references, in sequence<float> position_tables,
-                                     rout sequence<float> y, rout sequence<int32> statistics);
+                                     rout sequence<float> y);
     // The metric scale of the chunk (the frames since the last horizonstream_frames call with chunk_frame 0):
     // references kMetricReferences.
-    AEEResult horizonstream_metric_scale(in sequence<int32> references, rout float scale,
-                                         rout sequence<int32> statistics);
+    AEEResult horizonstream_metric_scale(in sequence<int32> references, rout float scale);
 
     // ABot-Recon: a new stream of frames of patch_rows x patch_columns patches.
     AEEResult abot_recon_stream(in uint32 patch_rows, in uint32 patch_columns);
@@ -105,17 +114,14 @@ interface benzene : remote_handle64 {
     // head calls.
     AEEResult abot_recon_frame(in sequence<int32> blocks, in sequence<int32> tail, in sequence<int32> kv_caches,
                                in sequence<uint16> patches, in sequence<float> positions,
-                               in sequence<float> special_tokens, rout sequence<uint16> output,
-                               rout sequence<int32> statistics);
+                               in sequence<float> special_tokens, rout sequence<uint16> output);
     // The point and confidence decoders and heads on the last abot_recon_frame call's frame: point and confidence
     // kHeadReferences each; points [height][width][kPointChannels] (x z, y z, z), confidence_map [height][width].
     AEEResult abot_recon_point_head(in sequence<int32> point, in sequence<int32> confidence,
-                                    rout sequence<float> points, rout sequence<float> confidence_map,
-                                    rout sequence<int32> statistics);
+                                    rout sequence<float> points, rout sequence<float> confidence_map);
     // The camera decoder (kHeadReferences) and the adjacent pose head (kCameraReferences) on it: pose [kPoseValues],
     // the frame's pose relative to the frame before it. Once per abot_recon_frame call, in stream order.
-    AEEResult abot_recon_camera_head(in sequence<int32> decoder, in sequence<int32> head, rout sequence<float> pose,
-                                     rout sequence<int32> statistics);
+    AEEResult abot_recon_camera_head(in sequence<int32> decoder, in sequence<int32> head, rout sequence<float> pose);
 
     // An extractor on a gray image [height][width]: references kReferences; the k <= max_keypoints keypoints (x, y),
     // their scores and fp16 descriptors [k][kDescriptorDimensions]; the features also stay in feature slot
@@ -156,7 +162,7 @@ interface benzene : remote_handle64 {
     // all full-size): copies of them.
     AEEResult sam2_image_encoder(in sequence<int32> references, in sequence<uint8> image,
                                  rout sequence<float> embedding, rout sequence<uint16> feat_s0,
-                                 rout sequence<uint16> feat_s1, rout sequence<int32> statistics);
+                                 rout sequence<uint16> feat_s1);
     // The memory bank of `slots` frame memories (0: frees it); a slot holds a memory once sam2_memory_encoder wrote it.
     AEEResult sam2_memory_bank(in uint32 slots);
     // The memory attention of an object on the current frame: references kMemoryAttentionReferences; memory_slots /
@@ -175,12 +181,10 @@ interface benzene : remote_handle64 {
     AEEResult sam2_mask_decoder(in sequence<int32> references, in int32 prompt, in sequence<float> points,
                                 in sequence<int32> labels, in sequence<uint8> mask, in uint32 multimask,
                                 rout sequence<float> low_res, rout sequence<float> ious, rout int32 chosen,
-                                rout float object_score, rout sequence<float> obj_ptr,
-                                rout sequence<int32> statistics);
+                                rout float object_score, rout sequence<float> obj_ptr);
     // The memory encoder of the last decoded mask into bank slot `slot`: references kMemoryEncoderReferences; features
     // (empty or fp16 [kTokens][kMemoryDimensions]): a copy of the slot.
-    AEEResult sam2_memory_encoder(in sequence<int32> references, in uint32 slot, rout sequence<uint16> features,
-                                  rout sequence<int32> statistics);
+    AEEResult sam2_memory_encoder(in sequence<int32> references, in uint32 slot, rout sequence<uint16> features);
 
     // RoMa v2: DINOv3 on one image into image slot `slot` (0: A, 1: B): references kFeatureReferences; patches
     // [patch_rows * patch_columns][kPatchInputs] fp16 (the ImageNet-normalized pixels, (c, ky, kx) order); rope_table
@@ -188,24 +192,22 @@ interface benzene : remote_handle64 {
     // fp16 [patches][kFeatureWidth]. A slot of another patch grid empties the other slot.
     AEEResult romav2_features(in sequence<int32> references, in sequence<uint16> patches,
                               in sequence<float> rope_table, in uint32 patch_rows, in uint32 patch_columns,
-                              in uint32 slot, rout sequence<uint16> features, rout sequence<int32> statistics);
+                              in uint32 slot, rout sequence<uint16> features);
     // The matcher on both slots' features: references kMatchReferences; rope_table the matcher's; fourier
     // [patches][kMatchWidth] the Fourier embedding of the patch grid; coarse (may be empty): the coarse warp [4 rows]
     // [4 columns][kCoarseChannels], which stays on the DSP for the refiners; matched (may be empty): the matcher's
     // outputs m_A, m_B fp16 [2][patches][kMatchWidth].
     AEEResult romav2_match(in sequence<int32> references, in sequence<float> rope_table, in sequence<float> fourier,
-                           rout sequence<float> coarse, rout sequence<uint16> matched,
-                           rout sequence<int32> statistics);
+                           rout sequence<float> coarse, rout sequence<uint16> matched);
     // VGG19-BN's int8 convolutions on an image into image slot `slot`'s fine maps: references kFineReferences; image
     // [height][width][kImageChannels] codes (R, G, B, zeros), height and width multiples of 16; maps (may be empty): a
     // copy of the slot's maps at 1, 1/2, 1/4 ([h][w][kFineChannels[k]] codes each, concatenated).
     AEEResult romav2_fine(in sequence<int32> references, in sequence<uint8> image, in uint32 height, in uint32 width,
-                          in uint32 slot, rout sequence<uint8> maps, rout sequence<int32> statistics);
+                          in uint32 slot, rout sequence<uint8> maps);
     // The refiners on the slots' fine maps from the last romav2_match's coarse warp: references kRefineReferences;
     // warp [height][width][2] (positions in B normalized to [-1, 1]), confidence [height][width][4] (the overlap logit,
     // the precision p00, p10, p11) at the image's resolution.
-    AEEResult romav2_refine(in sequence<int32> references, rout sequence<float> warp, rout sequence<float> confidence,
-                            rout sequence<int32> statistics);
+    AEEResult romav2_refine(in sequence<int32> references, rout sequence<float> warp, rout sequence<float> confidence);
 };
 
 #endif

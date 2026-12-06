@@ -19,8 +19,6 @@
 namespace benzene::host {
 namespace {
 
-namespace dpt_stat = protocol::dpt_head::stat;
-namespace gaussian_stat = protocol::anysplat::gaussian_stat;
 using protocol::anysplat::kGaussianChannels;
 using protocol::anysplat::kGaussianOutputChannels;
 
@@ -374,32 +372,21 @@ int run_anysplat(int argc, char ** argv) {
     std::vector<_Float16 *> raw(static_cast<size_t>(frames));
     auto * image = static_cast<uint8_t *>(allocate_rpc_memory(frame_pixels * 3));
     if (image == nullptr) return 1;
-    int32_t totals[gaussian_stat::kCount] = {};
     double call_microseconds = 0.0;
     for (int frame = 0; frame < frames; frame++) {
         if (stopped_by_signal()) return 1;
         raw[static_cast<size_t>(frame)] = static_cast<_Float16 *>(allocate_rpc_memory(raw_values * 2));
         if (raw[static_cast<size_t>(frame)] == nullptr) return 1;
         memcpy(image, bundle.images.get() + static_cast<size_t>(frame) * frame_pixels * 3, frame_pixels * 3);
-        int32_t s[gaussian_stat::kCount] = {};
         const double start = now_microseconds();
         const int error = benzene_anysplat_gaussian_head(
             session(), gaussian_references, protocol::anysplat::kGaussianReferences, uv.data(),
             static_cast<int>(uv.size()), static_cast<uint32_t>(frame), image, static_cast<int>(frame_pixels * 3),
-            reinterpret_cast<uint16_t *>(raw[static_cast<size_t>(frame)]), static_cast<int>(raw_values), s,
-            gaussian_stat::kCount);
+            reinterpret_cast<uint16_t *>(raw[static_cast<size_t>(frame)]), static_cast<int>(raw_values));
         call_microseconds += now_microseconds() - start;
         if (!rpc_succeeded(error, "anysplat_gaussian_head (frame %d)", frame)) return 1;
-        for (int i = 0; i < gaussian_stat::kCount; i++) totals[i] += s[i];
     }
-    printf(
-        "gaussian head %.0f ms (calls %.0f) | projects+resize %.1f layer_rn %.1f refinenets %.1f merger %.1f output "
-        "convs %.1f elementwise %.1f workspace %.1f\n",
-        totals[dpt_stat::kTotalMicroseconds] / 1e3, call_microseconds / 1e3,
-        totals[dpt_stat::kProjectsMicroseconds] / 1e3, totals[dpt_stat::kLayerRnMicroseconds] / 1e3,
-        totals[dpt_stat::kRefineNetsMicroseconds] / 1e3, totals[gaussian_stat::kMergerMicroseconds] / 1e3,
-        totals[dpt_stat::kOutputConvolutionsMicroseconds] / 1e3, totals[dpt_stat::kElementwiseMicroseconds] / 1e3,
-        totals[dpt_stat::kWorkspaceMicroseconds] / 1e3);
+    printf("gaussian head %.1f ms\n", call_microseconds / 1e3);
     if (keep_raw) {
         const std::string path = join_path(output, "gaussian_head.f16");
         const File file = open_file(path.c_str(), "wb");

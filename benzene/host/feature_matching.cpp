@@ -14,37 +14,14 @@ namespace lightglue_stat = protocol::lightglue::stat;
 
 const char * const kLightGlueParts[lightglue::part::kCount] = {"qkv", "out", "ffn1", "ln", "ffn2"};
 
-double lightglue_layer_microseconds(const int32_t * s) {
-    double layers = 0;
-    for (int layer = 0; layer < lightglue::kMaximumLayers; layer++) {
-        layers += s[lightglue_stat::kFirstLayerMicroseconds + layer];
-    }
-    return layers;
-}
-
-double lightglue_microseconds(const int32_t * s) {
-    return lightglue_layer_microseconds(s) + s[lightglue_stat::kSetupMicroseconds] +
-           s[lightglue_stat::kFinalProjectionMicroseconds] + s[lightglue_stat::kAssignmentMicroseconds];
-}
-
 void print_lightglue(int pair, const int32_t * s, bool adaptive, double call_milliseconds) {
-    const double layers = lightglue_layer_microseconds(s);
     const int layers_run = s[lightglue_stat::kLayersRun] > 0 ? s[lightglue_stat::kLayersRun] : 1;
     std::string tokens;
     for (int layer = 0; adaptive && layer < layers_run; layer++) {
-        tokens += (layer != 0 ? " " : " tokens ") + std::to_string(s[lightglue_stat::kFirstLayerTokens + layer]);
+        tokens += (layer != 0 ? " " : " | tokens ") + std::to_string(s[lightglue_stat::kFirstLayerTokens + layer]);
     }
-
-    const auto ms = [&](int statistic) { return s[statistic] / 1e3; };
-    const auto per_layer = [&](int statistic) { return s[statistic] / 1e3 / layers_run; };
-    printf(
-        "pair %d: lightglue %.2f ms (call %.2f) | %d matches | setup %.2f layers %.2f (%d run, %.2f per layer: qkv "
-        "%.2f attention %.2f out+FFN %.2f HVX %.2f%s) final %.2f assignment %.2f\n",
-        pair, lightglue_microseconds(s) / 1e3, call_milliseconds, s[lightglue_stat::kMatches],
-        ms(lightglue_stat::kSetupMicroseconds), layers / 1e3, layers_run, layers / 1e3 / layers_run,
-        per_layer(lightglue_stat::kQkvGemmMicroseconds), per_layer(lightglue_stat::kAttentionMicroseconds),
-        per_layer(lightglue_stat::kOutputAndFfnMicroseconds), per_layer(lightglue_stat::kHvxPassesMicroseconds),
-        tokens.c_str(), ms(lightglue_stat::kFinalProjectionMicroseconds), ms(lightglue_stat::kAssignmentMicroseconds));
+    printf("pair %d: lightglue %.2f ms | %d matches | %d layers run%s\n", pair, call_milliseconds,
+           s[lightglue_stat::kMatches], layers_run, tokens.c_str());
 }
 
 bool write_matches(const char * directory, int pair, int keypoints, const int32_t * matches, const float * scores) {

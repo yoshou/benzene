@@ -15,7 +15,6 @@ struct FeatureArguments {
     int patch_columns = 0;
     int slot = 0;
     _Float16 * features = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_features(runtime::Session & session, const FeatureArguments & arguments);
@@ -30,7 +29,6 @@ struct MatchArguments {
     int coarse_values = 0;
     _Float16 * matched = nullptr;
     int matched_values = 0;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_match(runtime::Session & session, const MatchArguments & arguments);
@@ -43,7 +41,6 @@ struct FineArguments {
     int slot = 0;
     uint8_t * maps = nullptr;
     int map_bytes = 0;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_fine(runtime::Session & session, const FineArguments & arguments);
@@ -53,7 +50,6 @@ struct RefineArguments {
     float * warp = nullptr;
     float * confidence = nullptr;
     int values = 0;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_refine(runtime::Session & session, const RefineArguments & arguments);

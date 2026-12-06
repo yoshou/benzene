@@ -8,7 +8,6 @@
 #include "dsp/models/romav2/state.h"
 #include "dsp/primitives/max_pool_int8.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
@@ -19,7 +18,6 @@ namespace benzene::models::romav2 {
 namespace {
 
 namespace rv = protocol::romav2;
-namespace fine_stat = protocol::romav2::fine_stat;
 namespace convolution_part = protocol::romav2::convolution_part;
 namespace image_part = protocol::romav2::image_part;
 namespace convolution_int8 = kernels::convolution_int8;
@@ -63,7 +61,6 @@ struct FineValues {
     const uint8_t * weights[rv::kFineConvolutions];
     uint8_t * maps;
     uint8_t * host_maps;
-    runtime::StageTimer * timer;
 };
 
 template <class... Edges>
@@ -207,14 +204,6 @@ struct PoolOf {
     }
 };
 
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const FineValues & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
 struct HostMaps {
     static runtime::Status run(runtime::Session & session,
                                const Fine<Reads<FineMap<0>>, Reads<FineMap<1>>, Reads<FineMap<2>>> & a) {
@@ -232,22 +221,17 @@ struct HostMaps {
 };
 
 using FineEntries =
-    schedule::Sequence<schedule::Serial<Lap<fine_stat::kWorkspaceMicroseconds>>,
-                       schedule::Bound<ImageCodesEntry, ImageConvolutionOf, ImageCodes, FirstCodes>,
+    schedule::Sequence<schedule::Bound<ImageCodesEntry, ImageConvolutionOf, ImageCodes, FirstCodes>,
                        schedule::Bound<Codes<64, 64>, ConvolutionOf<1, 1>, FirstCodes, FineMap<0>>,
-                       schedule::Serial<Lap<fine_stat::kConvolutionsMicroseconds>>,
                        schedule::Bound<PoolSchedule, PoolOf<0>, FineMap<0>, PooledCodes<0>>,
-                       schedule::Serial<Lap<fine_stat::kPoolsMicroseconds>>,
                        schedule::Bound<Codes<64, 128>, ConvolutionOf<2, 2>, PooledCodes<0>, HalfCodes>,
                        schedule::Bound<Codes<128, 128>, ConvolutionOf<3, 2>, HalfCodes, FineMap<1>>,
-                       schedule::Serial<Lap<fine_stat::kConvolutionsMicroseconds>>,
                        schedule::Bound<PoolSchedule, PoolOf<1>, FineMap<1>, PooledCodes<1>>,
-                       schedule::Serial<Lap<fine_stat::kPoolsMicroseconds>>,
                        schedule::Bound<Codes<128, 256>, ConvolutionOf<4, 4>, PooledCodes<1>, QuarterCodes<0>>,
                        schedule::Bound<Codes<256, 256>, ConvolutionOf<5, 4>, QuarterCodes<0>, QuarterCodes<1>>,
                        schedule::Bound<Codes<256, 256>, ConvolutionOf<6, 4>, QuarterCodes<1>, QuarterCodes<2>>,
                        schedule::Bound<Codes<256, 256>, ConvolutionOf<7, 4>, QuarterCodes<2>, FineMap<2>>,
-                       schedule::Serial<Lap<fine_stat::kConvolutionsMicroseconds>>, schedule::Serial<HostMaps>>;
+                       schedule::Serial<HostMaps>>;
 
 using FineGraph = schedule::Graph<FineValues, FineLayout, FineEntries>;
 
@@ -262,7 +246,6 @@ size_t fine_map_offset(int pixels, int scale_index) {
 runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    runtime::StageTimer call_timer(a.statistics);
     if (a.slot < 0 || a.slot >= rv::kImageSlots || a.image == nullptr || a.height < 16 || a.width < 16 ||
         a.height % 16 != 0 || a.width % 16 != 0 || a.height > 16 * rv::kMaximumPatchSide ||
         a.width > 16 * rv::kMaximumPatchSide) {
@@ -286,7 +269,6 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
         session, a.references + rv::kFineConvolutions * protocol::blob_references(convolution_part::kCount));
     if (!image) return std::unexpected(image.error());
 
-    runtime::StageTimer timer(a.statistics);
     if (const runtime::Status allocated = allocate_fine(state, pixels); !allocated) return allocated;
     state->fine_ready[a.slot] = false;
     values.height = a.height;
@@ -295,10 +277,8 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     values.padding_codes = image->part<uint8_t>(image_part::kPadding);
     values.maps = state->fine[a.slot].get();
     values.host_maps = a.maps;
-    values.timer = &timer;
     if (const runtime::Status status = FineGraph::run(use, values); !status) return status;
     state->fine_ready[a.slot] = true;
-    call_timer.lap(fine_stat::kTotalMicroseconds);
     return {};
 }
 

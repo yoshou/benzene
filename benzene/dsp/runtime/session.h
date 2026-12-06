@@ -21,6 +21,7 @@ class Session {
 
     static Result<Owner> open();
 
+    const void * identity() const { return shared_; }
     uint8_t * vtcm() const { return vtcm_; }
     uint32_t vtcm_bytes() const { return vtcm_bytes_; }
 

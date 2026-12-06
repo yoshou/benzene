@@ -22,7 +22,6 @@ struct FrameArguments {
     const float * positions = nullptr;
     const float * special_tokens = nullptr;
     _Float16 * output = nullptr;
-    int32_t * statistics = nullptr;
 };
 runtime::Status run_frame(runtime::Session & session, const FrameArguments & arguments);
 
@@ -33,7 +32,6 @@ struct PointHeadArguments {
     int point_values = 0;
     float * confidence_out = nullptr;
     int confidence_values = 0;
-    int32_t * statistics = nullptr;
 };
 runtime::Status run_point_head(runtime::Session & session, const PointHeadArguments & arguments);
 
@@ -41,7 +39,6 @@ struct CameraHeadArguments {
     const int32_t * decoder = nullptr;
     const int32_t * head = nullptr;
     float * pose = nullptr;
-    int32_t * statistics = nullptr;
 };
 runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArguments & arguments);
 

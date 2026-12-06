@@ -20,6 +20,6 @@ bool plan_dpt_heads(const ModelTable & table, const char * model, const DptHeadT
 
 std::vector<float> dpt_uv_tables(int patch_rows, int patch_columns, int height, int width);
 
-void print_dpt_head(const char * head, const int32_t * statistics, double call_microseconds);
+void print_dpt_head(const char * head, double call_microseconds);
 
 }

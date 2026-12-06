@@ -21,15 +21,10 @@ namespace rv = protocol::romav2;
 namespace block_part = protocol::vision_transformer::block_part;
 namespace dinov3_tail_part = protocol::romav2::dinov3_tail_part;
 namespace matcher_part = protocol::romav2::matcher_part;
-namespace feature_stat = protocol::romav2::feature_stat;
-namespace match_stat = protocol::romav2::match_stat;
-namespace fine_stat = protocol::romav2::fine_stat;
-namespace refine_stat = protocol::romav2::refine_stat;
 namespace convolution_part = protocol::romav2::convolution_part;
 namespace depthwise_part = protocol::romav2::depthwise_part;
 namespace refiner_part = protocol::romav2::refiner_part;
 namespace image_part = protocol::romav2::image_part;
-namespace dpt_stat = protocol::dpt_head::stat;
 
 constexpr float kMean[3] = {0.485f, 0.456f, 0.406f};
 constexpr float kStd[3] = {0.229f, 0.224f, 0.225f};
@@ -279,45 +274,8 @@ void image_codes(const uint8_t * planes, int height, int width, uint8_t * out) {
     }
 }
 
-void print_features(int slot, const int32_t * s, double call_microseconds) {
-    printf("romav2 features %c: %.1f ms (call %.1f) | ", slot == 0 ? 'A' : 'B',
-           s[feature_stat::kTotalMicroseconds] / 1e3, call_microseconds / 1e3);
-    print_block_stages(s);
-    printf(" | embedding %.1f features %.1f workspace %.1f\n", s[feature_stat::kEmbeddingMicroseconds] / 1e3,
-           s[feature_stat::kFeaturesMicroseconds] / 1e3, s[feature_stat::kWorkspaceMicroseconds] / 1e3);
-}
-
-void print_fine(int slot, const int32_t * s, double call_microseconds) {
-    printf("romav2 fine %c: %.1f ms (call %.1f) | convolutions %.1f pools %.1f workspace %.1f\n", slot == 0 ? 'A' : 'B',
-           s[fine_stat::kTotalMicroseconds] / 1e3, call_microseconds / 1e3,
-           s[fine_stat::kConvolutionsMicroseconds] / 1e3, s[fine_stat::kPoolsMicroseconds] / 1e3,
-           s[fine_stat::kWorkspaceMicroseconds] / 1e3);
-}
-
-void print_refine(const int32_t * s, double call_microseconds) {
-    printf("romav2 refine: %.1f ms (call %.1f) | workspace %.1f\n", s[refine_stat::kTotalMicroseconds] / 1e3,
-           call_microseconds / 1e3, s[refine_stat::kWorkspaceMicroseconds] / 1e3);
-    const int scales[rv::kRefinerScales] = {4, 2, 1};
-    for (int index = 0; index < rv::kRefinerScales; index++) {
-        const int32_t * t = s + index * refine_stat::kPerScale;
-        printf(
-            "  refiner %d: resample %.1f projection %.1f input %.1f blocks %.1f (depthwise %.1f) head %.1f update "
-            "%.1f\n",
-            scales[index], t[refine_stat::kResampleMicroseconds] / 1e3, t[refine_stat::kProjectionMicroseconds] / 1e3,
-            t[refine_stat::kInputMicroseconds] / 1e3, t[refine_stat::kBlocksMicroseconds] / 1e3,
-            t[refine_stat::kDepthwiseMicroseconds] / 1e3, t[refine_stat::kHeadMicroseconds] / 1e3,
-            t[refine_stat::kUpdateMicroseconds] / 1e3);
-    }
-}
-
-void print_match(const int32_t * s, double call_microseconds) {
-    printf("romav2 match: %.1f ms (call %.1f) | ", s[match_stat::kTotalMicroseconds] / 1e3, call_microseconds / 1e3);
-    print_block_stages(s);
-    printf(" | projector %.1f output %.1f embedding %.1f dpt %.1f workspace %.1f\n",
-           s[match_stat::kProjectorMicroseconds] / 1e3, s[match_stat::kOutputMicroseconds] / 1e3,
-           s[match_stat::kMatchEmbeddingMicroseconds] / 1e3, s[match_stat::kDptMicroseconds] / 1e3,
-           s[match_stat::kWorkspaceMicroseconds] / 1e3);
-    print_dpt_head("romav2 dpt", s + match_stat::kDptStatistics, 0.0);
+void print_call(const char * call, double call_microseconds) {
+    printf("romav2 %s: %.1f ms\n", call, call_microseconds / 1e3);
 }
 
 }
@@ -376,58 +334,53 @@ int run_romav2(int argc, char ** argv) {
         for (int slot = 0; slot < rv::kImageSlots; slot++) {
             if (stopped_by_signal()) return 1;
             image_patches(bundle.images.get() + slot * image_bytes, bundle.height, bundle.width, patch_rows);
-            int32_t s[feature_stat::kCount] = {};
             const double start = now_microseconds();
             const int error = benzene_romav2_features(
                 session(), weights.features, rv::kFeatureReferences, reinterpret_cast<const uint16_t *>(patch_rows),
                 patches * rv::kPatchInputs, dinov3_rope.data(), static_cast<int>(dinov3_rope.size()),
                 static_cast<uint32_t>(rows), static_cast<uint32_t>(columns), static_cast<uint32_t>(slot),
-                reinterpret_cast<uint16_t *>(features), keep ? static_cast<int>(feature_values) : 0, s,
-                feature_stat::kCount);
+                reinterpret_cast<uint16_t *>(features), keep ? static_cast<int>(feature_values) : 0);
             const double end = now_microseconds();
             if (!rpc_succeeded(error, "romav2_features (%d)", slot)) return 1;
-            print_features(slot, s, end - start);
+            print_call(slot == 0 ? "features A" : "features B", end - start);
             if (last && keep &&
                 !write_file(output, slot == 0 ? "features_a.f16" : "features_b.f16", features, feature_values * 2)) {
                 return 1;
             }
         }
 
-        int32_t s[match_stat::kCount] = {};
         const double start = now_microseconds();
         const int error = benzene_romav2_match(
             session(), weights.match, rv::kMatchReferences, matcher_rope.data(), static_cast<int>(matcher_rope.size()),
             fourier.data(), static_cast<int>(fourier.size()), coarse, static_cast<int>(coarse_values),
-            reinterpret_cast<uint16_t *>(matched), keep ? static_cast<int>(matched_values) : 0, s, match_stat::kCount);
+            reinterpret_cast<uint16_t *>(matched), keep ? static_cast<int>(matched_values) : 0);
         const double end = now_microseconds();
         if (!rpc_succeeded(error, "romav2_match")) return 1;
-        print_match(s, end - start);
+        print_call("match", end - start);
         if (last && !write_file(output, "coarse.f32", coarse, coarse_values * 4)) return 1;
         if (last && keep && !write_file(output, "matched.f16", matched, matched_values * 2)) return 1;
 
         for (int slot = 0; slot < rv::kImageSlots; slot++) {
             if (stopped_by_signal()) return 1;
             image_codes(bundle.images.get() + slot * image_bytes, bundle.height, bundle.width, codes);
-            int32_t f[fine_stat::kCount] = {};
             const double fine_start = now_microseconds();
             const int fine_error = benzene_romav2_fine(
                 session(), weights.fine, rv::kFineReferences, codes, static_cast<int>(pixels) * rv::kImageChannels,
                 static_cast<uint32_t>(bundle.height), static_cast<uint32_t>(bundle.width), static_cast<uint32_t>(slot),
-                maps, keep ? static_cast<int>(map_bytes) : 0, f, fine_stat::kCount);
+                maps, keep ? static_cast<int>(map_bytes) : 0);
             const double fine_end = now_microseconds();
             if (!rpc_succeeded(fine_error, "romav2_fine (%d)", slot)) return 1;
-            print_fine(slot, f, fine_end - fine_start);
+            print_call(slot == 0 ? "fine A" : "fine B", fine_end - fine_start);
             if (last && keep && !write_file(output, slot == 0 ? "maps_a.u8" : "maps_b.u8", maps, map_bytes)) return 1;
         }
 
-        int32_t r[refine_stat::kCount] = {};
         const double refine_start = now_microseconds();
         const int refine_error =
             benzene_romav2_refine(session(), weights.refine, rv::kRefineReferences, warp, static_cast<int>(pixels) * 2,
-                                  confidence, static_cast<int>(pixels) * 4, r, refine_stat::kCount);
+                                  confidence, static_cast<int>(pixels) * 4);
         const double refine_end = now_microseconds();
         if (!rpc_succeeded(refine_error, "romav2_refine")) return 1;
-        print_refine(r, refine_end - refine_start);
+        print_call("refine", refine_end - refine_start);
     }
     if (!write_file(output, "warp.f32", warp, pixels * 2 * 4)) return 1;
     if (!write_file(output, "confidence.f32", confidence, pixels * 4 * 4)) return 1;

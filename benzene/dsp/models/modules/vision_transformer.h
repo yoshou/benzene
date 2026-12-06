@@ -10,7 +10,6 @@
 #include "dsp/primitives/attention.h"
 #include "dsp/primitives/gemm_fp16.h"
 #include "dsp/primitives/gemm_w8a8.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/lane.h"
@@ -50,7 +49,6 @@ constexpr int kRopeTableValues = 64;
 alignas(128) extern const std::array<float, kRopeTablePositions * kRopeTableValues> kRopeTable;
 
 namespace block_part = protocol::vision_transformer::block_part;
-namespace block_stat = protocol::block_stat;
 namespace gemm_w8a8 = primitives::gemm_w8a8;
 namespace int8 = tile::int8;
 namespace attention = primitives::attention;
@@ -1454,27 +1452,10 @@ using EmbeddingEntries = schedule::Sequence<schedule::Bound<EmbeddingSchedule<kI
 
 struct BlockValues : Geometry {
     LayerWeights layer;
-    runtime::StageTimer * timer;
-    int32_t * statistics;
 };
 
 template <class... Edges>
 using Block = schedule::Placed<BlockValues, Edges...>;
-
-struct BlockStart {
-    static runtime::Status run(const BlockValues & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct BlockLap {
-    static runtime::Status run(const BlockValues & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
 
 inline QkvArguments block_qkv(const BlockValues & a, const float * x, const int * rows, int layout_rows, float epsilon,
                               const float * qk_norm, const Rope & rope, float * row_scales, _Float16 * queries,
@@ -1693,16 +1674,6 @@ struct MlpTables {
     }
 };
 
-template <int kWidth, MlpParts P>
-struct MlpStart {
-    static runtime::Status run(
-        const Block<schedule::Writes<activations::GeluTable>, schedule::Writes<Smoothing<4 * kWidth>>> & a) {
-        const BlockValues & values = a;
-        *values.timer = runtime::StageTimer(values.statistics);
-        return MlpTables<kWidth, P>::run(a);
-    }
-};
-
 struct MlpChunks {
     static constexpr int count(const BlockValues & a) { return (a.tokens + kMlpChunkTokens - 1) / kMlpChunkTokens; }
 };
@@ -1785,20 +1756,15 @@ struct BlockForm<BlockKind::kGlobal> {
 
 template <int kWidth, float kEpsilon, class X, MlpParts P>
 using MlpEntries = schedule::Sequence<
-    schedule::Serial<MlpStart<kWidth, P>>,
+    schedule::Serial<MlpTables<kWidth, P>>,
     schedule::Repeat<MlpChunks, schedule::Bound<Fc1Schedule<kWidth, 4 * kWidth>, MlpFc1<kWidth, kEpsilon, X, P>>,
-                     schedule::Serial<BlockLap<block_stat::kFc1Microseconds>>,
-                     schedule::Bound<Fc2Schedule<kWidth, 4 * kWidth>, MlpFc2<kWidth, X, P>>,
-                     schedule::Serial<BlockLap<block_stat::kFc2Microseconds>>>>;
+                     schedule::Bound<Fc2Schedule<kWidth, 4 * kWidth>, MlpFc2<kWidth, X, P>>>>;
 
 template <class Form>
 using BlockEntries =
-    schedule::Sequence<schedule::Serial<BlockStart>,
-                       schedule::Bound<QkvSchedule<3, Form::kWidth, true>, typename Form::Qkv>,
-                       schedule::Serial<BlockLap<block_stat::kQkvMicroseconds>>, typename Form::Attention,
-                       schedule::Serial<BlockLap<block_stat::kAttentionMicroseconds>>,
+    schedule::Sequence<schedule::Bound<QkvSchedule<3, Form::kWidth, true>, typename Form::Qkv>,
+                       typename Form::Attention,
                        schedule::Bound<ProjectionSchedule<Form::kWidth, Form::kWidth, true>, typename Form::Projection>,
-                       schedule::Serial<BlockLap<block_stat::kOutputMicroseconds>>,
                        MlpEntries<Form::kWidth, Form::kEpsilon, Tokens<Form::kWidth>, BlockMlpParts>>;
 
 using Dinov2BlockEntries = BlockEntries<BlockForm<BlockKind::kDinov2>>;

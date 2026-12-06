@@ -8,7 +8,6 @@
 #include "dsp/models/layer_weights.h"
 #include "dsp/models/modules/fp16_maps.h"
 #include "dsp/runtime/session.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
@@ -40,7 +39,6 @@ const uint8_t * convolution_weights(const HeadWeights & head, int which);
 
 namespace convolution = protocol::dpt_head::convolution;
 namespace convolution_part = protocol::dpt_head::convolution_part;
-namespace dpt_stat = protocol::dpt_head::stat;
 namespace prediction_part = protocol::dpt_head::prediction_part;
 namespace conv = kernels::convolution_fp16;
 using schedule::Reads;
@@ -163,27 +161,10 @@ struct TrunkValues : Geometry {
     const float * norm_gamma;
     const float * norm_beta;
     const float * positions;
-    runtime::StageTimer * timer;
-    int32_t * statistics;
 };
 
 template <class... Edges>
 using Trunk = schedule::Placed<TrunkValues, Edges...>;
-
-struct TimerStart {
-    static runtime::Status run(const TrunkValues & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const TrunkValues & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
 
 constexpr size_t position_offset(const Geometry & g, int output) {
     size_t offset = 0;
@@ -308,10 +289,8 @@ struct ProjectionOf {
 template <int kWidth, int kOutput>
 using ProjectionEntries = schedule::Sequence<
     schedule::Bound<TokenNormSchedule<kWidth>, TokenNormOf<kOutput, kWidth>>,
-    schedule::Serial<Lap<dpt_stat::kElementwiseMicroseconds>>,
     fp16_maps::ConvolutionEntries<conv::Shape<kWidth, 1, 1, 1, kProjectChannels[kOutput], 1, false, true>,
-                                  ToPositionedRows<kProjectChannels[kOutput]>, ProjectionOf<kOutput, kWidth>>,
-    schedule::Serial<Lap<dpt_stat::kProjectsMicroseconds>>>;
+                                  ToPositionedRows<kProjectChannels[kOutput]>, ProjectionOf<kOutput, kWidth>>>;
 
 template <int kConvolution, int kKernel, int kOutput, int kLayer>
 struct TransposedOf {
@@ -565,8 +544,8 @@ using LayerRnEntries = fp16_maps::ConvolutionEntries<
 
 template <int kWidth>
 using TrunkEntries = schedule::Sequence<
-    schedule::Serial<TimerStart>, ProjectionEntries<kWidth, 0>, ProjectionEntries<kWidth, 1>,
-    ProjectionEntries<kWidth, 2>, ProjectionEntries<kWidth, 3>,
+    ProjectionEntries<kWidth, 0>, ProjectionEntries<kWidth, 1>, ProjectionEntries<kWidth, 2>,
+    ProjectionEntries<kWidth, 3>,
     fp16_maps::ConvolutionEntries<conv::Shape<256, 1, 1, 1, 16 * 256, 1, false, true>, conv::ToTransposed<4, 256>,
                                   TransposedOf<convolution::kResize0, 4, 0, 1>>,
     fp16_maps::ConvolutionEntries<conv::Shape<512, 1, 1, 1, 4 * 512, 1, false, true>, conv::ToTransposed<2, 512>,
@@ -574,18 +553,15 @@ using TrunkEntries = schedule::Sequence<
     fp16_maps::ConvolutionEntries<
         conv::Shape<1024, 3, 3, 2, 1024, 1, false, true>, conv::ToRows<1024>,
         RowsOf<convolution::kResize3, ProjectedMap<3>, PatchGrid, ResizedMap<4>, LayerGrid<4>, conv::ToRows<1024>>>,
-    schedule::Serial<Lap<dpt_stat::kProjectsMicroseconds>>,
     LayerRnEntries<256, 4, convolution::kLayer1Rn, ResizedMap<1>, 1>,
     LayerRnEntries<512, 2, convolution::kLayer2Rn, ResizedMap<2>, 2>,
     LayerRnEntries<1024, 1, convolution::kLayer3Rn, ProjectedMap<2>, 3>,
-    LayerRnEntries<1024, 1, convolution::kLayer4Rn, ResizedMap<4>, 4>,
-    schedule::Serial<Lap<dpt_stat::kLayerRnMicroseconds>>, Refine4Entries,
+    LayerRnEntries<1024, 1, convolution::kLayer4Rn, ResizedMap<4>, 4>, Refine4Entries,
     RefineEntries<3, convolution::kRefine3Unit1Conv1>, RefineEntries<2, convolution::kRefine2Unit1Conv1>,
-    RefineEntries<1, convolution::kRefine1Unit1Conv1>, schedule::Serial<Lap<dpt_stat::kRefineNetsMicroseconds>>,
+    RefineEntries<1, convolution::kRefine1Unit1Conv1>,
     fp16_maps::ConvolutionEntries<conv::Shape<kFeatures, 3, 3, 1, kHeadFeatures, 8>, conv::ToRows<kHeadFeatures>,
                                   RowsOf<convolution::kOutputConv1, Path<1>, PathGrid<1>, HeadFeatures, PathGrid<1>,
-                                         conv::ToRows<kHeadFeatures>>>,
-    schedule::Serial<Lap<dpt_stat::kOutputConvolutionsMicroseconds>>>;
+                                         conv::ToRows<kHeadFeatures>>>>;
 
 inline ResampleArguments image_resample(const TrunkValues & a, const _Float16 * source, _Float16 * destination,
                                         ColumnSource * columns, bool accumulate) {
@@ -752,11 +728,8 @@ struct LastConvolutionOf {
 template <int kWidth>
 using PredictionEntries = schedule::Sequence<
     TrunkEntries<kWidth>, ResampleEntries<kHeadFeatures, ImageOf>,
-    schedule::Serial<Lap<dpt_stat::kElementwiseMicroseconds>>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 3, 3, 1, kHiddenFeatures, 8>, conv::ToF32Relu, HiddenOf>,
-    schedule::Serial<Lap<dpt_stat::kOutputConvolutionsMicroseconds>>,
-    schedule::Bound<LastConvolutionSchedule, LastConvolutionOf>,
-    schedule::Serial<Lap<dpt_stat::kElementwiseMicroseconds>>>;
+    schedule::Bound<LastConvolutionSchedule, LastConvolutionOf>>;
 
 struct PredictionArguments {
     const int32_t * references = nullptr;
@@ -770,7 +743,6 @@ struct PredictionArguments {
     const float * position_tables = nullptr;
     int channels = 0;
     float * out = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_prediction(const schedule::GraphUse & use, const PredictionArguments & arguments);

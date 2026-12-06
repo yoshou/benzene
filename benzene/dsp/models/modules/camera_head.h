@@ -20,7 +20,6 @@ struct Arguments {
     int group_tokens = 0;
     bool first_window_mask = false;
     float * pose = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run(const schedule::GraphUse & use, const Arguments & arguments);

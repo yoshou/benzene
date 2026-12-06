@@ -18,8 +18,6 @@ namespace {
 
 namespace ar = protocol::abot_recon;
 namespace block_part = protocol::vision_transformer::block_part;
-namespace frame_stat = protocol::abot_recon::frame_stat;
-namespace head_stat = protocol::abot_recon::head_stat;
 
 constexpr int kBlocks = 24 + ar::kLayers;
 constexpr uint64_t kBufferBytes = 248ull << 20;
@@ -160,20 +158,6 @@ void multiply(const float * a, const float * b, float * c) {
     }
 }
 
-void print_frame(int frame, const int32_t * s, double call_microseconds) {
-    printf("frame %d: %.1f ms (call %.1f) | dinov2 %.1f ", frame, s[frame_stat::kTotalMicroseconds] / 1e3,
-           call_microseconds / 1e3, s[frame_stat::kDinov2Microseconds] / 1e3);
-    print_block_stages(s);
-    printf(" kv cache %.1f\n", s[frame_stat::kKvCacheMicroseconds] / 1e3);
-}
-
-void print_head(const char * name, const int32_t * s, double call_microseconds) {
-    printf("  %s head %.1f ms (call %.1f) | projections %.1f ", name, s[head_stat::kTotalMicroseconds] / 1e3,
-           call_microseconds / 1e3, s[head_stat::kProjectionsMicroseconds] / 1e3);
-    print_block_stages(s);
-    printf(" prediction %.1f\n", s[head_stat::kPredictionMicroseconds] / 1e3);
-}
-
 }
 
 int run_abot_recon(int argc, char ** argv) {
@@ -233,7 +217,6 @@ int run_abot_recon(int argc, char ** argv) {
     std::vector<_Float16> decoder_output(keep_output ? static_cast<size_t>(S) * output_values : 0);
 
     for (int f = 0; f < S; f++) {
-        int32_t s[frame_stat::kCount] = {};
         double call_start = now_microseconds();
         int error = benzene_abot_recon_frame(
             session(), w.blocks, kBlocks * ar::kBlockReferences, w.tail, ar::kTailReferences, caches.references,
@@ -242,19 +225,18 @@ int run_abot_recon(int argc, char ** argv) {
             patches_per_frame * ar::kPatchInputs, positions.data(), static_cast<int>(positions.size()), special,
             ar::kDinov2SpecialTokens * ar::kHidden,
             keep_output ? reinterpret_cast<uint16_t *>(decoder_output.data() + f * output_values) : nullptr,
-            keep_output ? static_cast<int>(output_values) : 0, s, frame_stat::kCount);
+            keep_output ? static_cast<int>(output_values) : 0);
         const double frame_microseconds = now_microseconds() - call_start;
         if (!rpc_succeeded(error, "abot_recon_frame (frame %d)", f)) return 1;
-        print_frame(f, s, frame_microseconds);
+        printf("frame %d: %.1f ms\n", f, frame_microseconds / 1e3);
 
         float pose[ar::kPoseValues];
-        int32_t camera_statistics[head_stat::kCount] = {};
         call_start = now_microseconds();
-        error =
-            benzene_abot_recon_camera_head(session(), w.heads[2], ar::kHeadReferences, w.pose, ar::kCameraReferences,
-                                           pose, ar::kPoseValues, camera_statistics, head_stat::kCount);
+        error = benzene_abot_recon_camera_head(session(), w.heads[2], ar::kHeadReferences, w.pose,
+                                               ar::kCameraReferences, pose, ar::kPoseValues);
+        const double camera_microseconds = now_microseconds() - call_start;
         if (!rpc_succeeded(error, "abot_recon_camera_head (frame %d)", f)) return 1;
-        print_head("camera", camera_statistics, now_microseconds() - call_start);
+        printf("  camera head %.1f ms\n", camera_microseconds / 1e3);
         float * adjacent = relative.data() + static_cast<size_t>(f) * 16;
         memcpy(adjacent, pose, sizeof(pose));
         adjacent[12] = adjacent[13] = adjacent[14] = 0.0f;
@@ -266,20 +248,19 @@ int run_abot_recon(int argc, char ** argv) {
             multiply(world - 16, adjacent, world);
         }
 
-        int32_t point_statistics[head_stat::kCount] = {};
         call_start = now_microseconds();
         error = benzene_abot_recon_point_head(
             session(), w.heads[0], ar::kHeadReferences, w.heads[1], ar::kHeadReferences,
             points.data() + static_cast<size_t>(f) * pixels * ar::kPointChannels,
             static_cast<int>(pixels * ar::kPointChannels), confidence.data() + static_cast<size_t>(f) * pixels,
-            static_cast<int>(pixels), point_statistics, head_stat::kCount);
+            static_cast<int>(pixels));
+        const double point_microseconds = now_microseconds() - call_start;
         if (!rpc_succeeded(error, "abot_recon_point_head (frame %d)", f)) return 1;
-        print_head("point", point_statistics, now_microseconds() - call_start);
+        printf("  point head %.1f ms\n", point_microseconds / 1e3);
 
         char line[96];
-        snprintf(line, sizeof line, "%d %.3f %.3f %.3f\n", f, s[frame_stat::kTotalMicroseconds] / 1e3,
-                 camera_statistics[head_stat::kTotalMicroseconds] / 1e3,
-                 point_statistics[head_stat::kTotalMicroseconds] / 1e3);
+        snprintf(line, sizeof line, "%d %.3f %.3f %.3f\n", f, frame_microseconds / 1e3, camera_microseconds / 1e3,
+                 point_microseconds / 1e3);
         times += line;
         if (stopped_by_signal()) return 1;
     }

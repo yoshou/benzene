@@ -16,7 +16,6 @@
 #include "dsp/primitives/attention.h"
 #include "dsp/primitives/gemm_w8a8.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
@@ -51,10 +50,6 @@ namespace q4_part = protocol::cosmos3_edge::llm_layer_4bit_part;
 namespace tail_part = protocol::cosmos3_edge::vision_tail_part;
 namespace vision_part = protocol::cosmos3_edge::vision_layer_part;
 namespace head_reference = protocol::cosmos3_edge::llm_head_reference;
-namespace block_stat = protocol::block_stat;
-namespace decode_stat = protocol::cosmos3_edge::llm_decode_stat;
-namespace prefill_stat = protocol::cosmos3_edge::llm_prefill_stat;
-namespace vision_stat = protocol::cosmos3_edge::vision_stat;
 using protocol::cosmos3_edge::kLlmHidden;
 using protocol::cosmos3_edge::kLlmLayer4BitReferences;
 using protocol::cosmos3_edge::kLlmLayerReferences;
@@ -1428,28 +1423,8 @@ using TailFc2 = Gemm<kProjectorHidden, kOutputWidth, 2, 4, 5>;
 
 constexpr int kProjectorGroups = kProjectorHidden / (32 * TailFc1::kGroup);
 
-struct Timing {
-    runtime::StageTimer * timer;
-    int32_t * statistics;
-};
-
-struct TimerStart {
-    static runtime::Status run(const Timing & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const Timing & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
 template <int kK, class NormValue, class A>
-struct NormMultiply : Timing {
+struct NormMultiply {
     using Norm = NormValue;
     using Gemm = A;
     NormArguments<kK, NormValue> norm;
@@ -1458,7 +1433,7 @@ struct NormMultiply : Timing {
 };
 
 template <class A>
-struct HandoverMultiply : Timing {
+struct HandoverMultiply {
     using Gemm = A;
     HandoverArguments handover;
     A gemm;
@@ -1505,14 +1480,12 @@ struct GemmChunk {
     }
 };
 
-template <class L, class V, template <class, class> class Write, int kNormStatistic, int kGemmStatistic>
+template <class L, class V, template <class, class> class Write>
 using NormMultiplyEntries = schedule::Sequence<
     schedule::Start<w8a8::SliceStream<typename V::Gemm, L>, WeightsFeed<L, V>>,
     schedule::Repeat<StreamChunks<L, V>,
                      schedule::Bound<NormSchedule<L::kK, typename V::Norm, w8a8::ChunkTiles<L>>, NormChunk<L, V>>,
-                     schedule::Serial<Lap<kNormStatistic>>,
-                     schedule::Bound<w8a8::StreamSchedule<typename V::Gemm, L, Write>, GemmChunk<L, V>>,
-                     schedule::Serial<Lap<kGemmStatistic>>>>;
+                     schedule::Bound<w8a8::StreamSchedule<typename V::Gemm, L, Write>, GemmChunk<L, V>>>>;
 
 template <class L, class V, template <class, class> class Write>
 using HandoverMultiplyEntries = schedule::Sequence<
@@ -1520,7 +1493,7 @@ using HandoverMultiplyEntries = schedule::Sequence<
     schedule::Repeat<StreamChunks<L, V>, schedule::Bound<HandoverSchedule<w8a8::ChunkTiles<L>>, HandoverChunk<L, V>>,
                      schedule::Bound<w8a8::StreamSchedule<typename V::Gemm, L, Write>, GemmChunk<L, V>>>>;
 
-struct PrefillValues : Timing {
+struct PrefillValues {
     int tokens;
     int layer_count;
     const LayerWeights * layers;
@@ -1529,7 +1502,6 @@ struct PrefillValues : Timing {
     const float * rope;
     float * y;
     bool all_rows;
-    runtime::StageTimer * layers_timer;
 };
 
 template <class... Edges>
@@ -1624,20 +1596,6 @@ struct PrefillInputs {
     }
 };
 
-struct LayersStart {
-    static runtime::Status run(const PrefillValues & a) {
-        *a.layers_timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-struct LayersLap {
-    static runtime::Status run(const PrefillValues & a) {
-        a.layers_timer->lap(prefill_stat::kLayersMicroseconds);
-        return {};
-    }
-};
-
 struct PrefillOutputs {
     static runtime::Status run(runtime::Session & session, const Prefill<Reads<Rows>> & a) {
         const float * rows = a.read<Rows>();
@@ -1688,8 +1646,7 @@ struct QkvOf {
                                values.cache_values,
                                values.cache_capacity,
                                key_blocks_of(values.tokens)};
-        return {{values.timer, values.statistics},
-                {a.read<Rows>(), nullptr, values.tokens,
+        return {{a.read<Rows>(), nullptr, values.tokens,
                  RmsNorm{values.layer.part<float>(layer_part::kInputNormGamma), 1e-5f}, 0, 0, row_scales},
                 qkv,
                 row_blocks_of(values.tokens)};
@@ -1773,8 +1730,7 @@ struct Fc1Of {
         fc1.handover = {a.write<MlpHalves>(), a.write<MlpMaxima>(), kLlmMlpHidden / 32, kMlpGroups,
                         mlp_rows_of(values.tokens)};
         fc1.smoothing = values.layer.part<float>(layer_part::kFc2InverseScale);
-        return {{values.timer, values.statistics},
-                {a.read<Rows>() + static_cast<size_t>(rows.first) * kLlmHidden, nullptr, rows.rows,
+        return {{a.read<Rows>() + static_cast<size_t>(rows.first) * kLlmHidden, nullptr, rows.rows,
                  RmsNorm{values.layer.part<float>(layer_part::kPostAttentionNormGamma), 1e-5f}, 0, 0, row_scales},
                 fc1,
                 row_blocks_of(rows.rows)};
@@ -1796,8 +1752,7 @@ struct Fc2Of {
         fc2.column_scales = values.layer.part<float>(layer_part::kFc2Scales);
         fc2.out = a.write<Rows>() + static_cast<size_t>(rows.first) * kLlmHidden;
         fc2.stride = kLlmHidden;
-        return {{values.timer, values.statistics},
-                {{a.read<MlpHalves>(), a.read<MlpMaxima>(), kLlmMlpHidden / 32, kMlpGroups, mlp_rows_of(values.tokens)},
+        return {{{a.read<MlpHalves>(), a.read<MlpMaxima>(), kLlmMlpHidden / 32, kMlpGroups, mlp_rows_of(values.tokens)},
                  0,
                  0,
                  rows.rows,
@@ -1808,27 +1763,19 @@ struct Fc2Of {
 };
 
 using LayerEntries = schedule::Sequence<
-    schedule::Serial<TimerStart>,
-    schedule::With<QkvOf, NormMultiplyEntries<QkvLayout, QkvMultiply, WriteQkv, block_stat::kNorm1Microseconds,
-                                              block_stat::kQkvMicroseconds>>,
+    schedule::With<QkvOf, NormMultiplyEntries<QkvLayout, QkvMultiply, WriteQkv>>,
     schedule::With<CausalOf, schedule::Start<CausalKeyValues, CausalFeed>,
                    schedule::Repeat<KvHeads, schedule::Bound<CausalSchedule, CausalHead>>>,
-    schedule::Serial<Lap<block_stat::kAttentionMicroseconds>>,
     schedule::Bound<vt::ProjectionSchedule<kQueryWidth, kLlmHidden, true>, OutputOf>,
-    schedule::Serial<Lap<block_stat::kOutputMicroseconds>>,
-    schedule::Repeat<
-        MlpChunks,
-        schedule::With<Fc1Of, NormMultiplyEntries<LlmFc1, Fc1Multiply, ReluSquared, block_stat::kNorm2Microseconds,
-                                                  block_stat::kFc1Microseconds>>,
-        schedule::With<Fc2Of, HandoverMultiplyEntries<LlmFc2, Fc2Multiply, Accumulate>>,
-        schedule::Serial<Lap<block_stat::kFc2Microseconds>>>>;
+    schedule::Repeat<MlpChunks, schedule::With<Fc1Of, NormMultiplyEntries<LlmFc1, Fc1Multiply, ReluSquared>>,
+                     schedule::With<Fc2Of, HandoverMultiplyEntries<LlmFc2, Fc2Multiply, Accumulate>>>>;
 
-using PrefillGraph = schedule::Graph<PrefillValues, PrefillLayout,
-                                     schedule::Sequence<schedule::Serial<PrefillInputs>, schedule::Serial<LayersStart>,
-                                                        schedule::Repeat<Layers, schedule::With<LayerOf, LayerEntries>>,
-                                                        schedule::Serial<LayersLap>, schedule::Serial<PrefillOutputs>>>;
+using PrefillGraph = schedule::Graph<
+    PrefillValues, PrefillLayout,
+    schedule::Sequence<schedule::Serial<PrefillInputs>, schedule::Repeat<Layers, schedule::With<LayerOf, LayerEntries>>,
+                       schedule::Serial<PrefillOutputs>>>;
 
-struct DecodeStepValues : Timing {
+struct DecodeStepValues {
     const DecodeWeights * layers;
     int layer_count;
     KvCache * cache;
@@ -1904,9 +1851,8 @@ struct DecodeInputs {
     }
 };
 
-struct DecodeStart {
+struct PrefetchFirst {
     static runtime::Status run(const DecodeStepValues & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
         prefetch_row_parameters(a.layer_count > 0 ? a.layers[0].weights.part<float>(layer_part::kInputNormGamma)
                                                   : a.head_gamma);
         return {};
@@ -2055,23 +2001,18 @@ struct DecodeOutputs {
 
 using DecodeLayerEntries =
     schedule::Sequence<schedule::Serial<PrefetchPart<layer_part::kOutputInverseScale>>, GemvEntries<QkvGemv>,
-                       schedule::Serial<Lap<decode_stat::kNormAndQkvMicroseconds>>, schedule::Serial<RopeAppend>,
-                       schedule::Serial<Lap<decode_stat::kRopeAndAppendMicroseconds>>,
-                       schedule::Bound<DecodeAttentionSchedule, DecodeAttentionOf>, schedule::Serial<MergeChunks>,
-                       schedule::Serial<Lap<decode_stat::kAttentionMicroseconds>>,
+                       schedule::Serial<RopeAppend>, schedule::Bound<DecodeAttentionSchedule, DecodeAttentionOf>,
+                       schedule::Serial<MergeChunks>,
                        schedule::Serial<PrefetchPart<layer_part::kPostAttentionNormGamma>>, GemvEntries<OutputGemv>,
-                       schedule::Serial<Lap<decode_stat::kOutputMicroseconds>>, GemvEntries<Fc1Gemv>,
-                       schedule::Serial<Lap<decode_stat::kNorm2AndFc1Microseconds>>, schedule::Serial<PrefetchNext>,
-                       GemvEntries<Fc2Gemv>, schedule::Serial<Lap<decode_stat::kFc2Microseconds>>>;
+                       GemvEntries<Fc1Gemv>, schedule::Serial<PrefetchNext>, GemvEntries<Fc2Gemv>>;
 
 using DecodeStepGraph = schedule::Graph<
     DecodeStepValues, DecodeStepLayout,
-    schedule::Sequence<schedule::Serial<DecodeInputs>, schedule::Serial<DecodeStart>,
+    schedule::Sequence<schedule::Serial<DecodeInputs>, schedule::Serial<PrefetchFirst>,
                        schedule::Repeat<DecodeLayers, schedule::With<DecodeLayerOf, DecodeLayerEntries>>,
-                       GemvEntries<HeadGemv>, schedule::Serial<Lap<decode_stat::kHeadMicroseconds>>,
-                       schedule::Serial<DecodeOutputs>>>;
+                       GemvEntries<HeadGemv>, schedule::Serial<DecodeOutputs>>>;
 
-struct VisionEncoderValues : Timing {
+struct VisionEncoderValues {
     const LayerWeights * layers;
     int layer_count;
     LayerWeights tail;
@@ -2163,9 +2104,8 @@ struct VisionEncoderLayout {
     }
 };
 
-struct VisionStart {
+struct VisionGroupTables {
     static runtime::Status run(const Vision<Writes<GroupTables>> & a) {
-        a.timer->lap(vision_stat::kWorkspaceMicroseconds);
         GroupTable * tables = a.write<GroupTables>();
         for (int group = 0; group < a.group_count; group++) {
             fill_group_table(a.plan->groups[group], a.image_offsets, tables[group]);
@@ -2197,13 +2137,9 @@ struct BatchOf {
 
 struct BatchInputs {
     static runtime::Status run(runtime::Session & session, const Batch<Writes<VisionRows>> & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
-        const runtime::Status status = runtime::copy_memory(session, a.write<VisionRows>(),
-                                                            a.x + static_cast<size_t>(a.input_patch) * kVisionHidden,
-                                                            static_cast<size_t>(a.patches) * kVisionHidden * 4);
-        if (!status) return status;
-        a.timer->lap(vision_stat::kGroupSetupMicroseconds);
-        return {};
+        return runtime::copy_memory(session, a.write<VisionRows>(),
+                                    a.x + static_cast<size_t>(a.input_patch) * kVisionHidden,
+                                    static_cast<size_t>(a.patches) * kVisionHidden * 4);
     }
 };
 
@@ -2262,8 +2198,7 @@ struct VisionQkvOf {
                                      a.write<VisionQueryTiles>(),
                                      a.write<VisionKeyTiles>(),
                                      a.write<VisionValueTiles>()};
-        return {{values.timer, values.statistics},
-                {a.read<VisionRows>() + static_cast<size_t>(values.first_patch) * kVisionHidden,
+        return {{a.read<VisionRows>() + static_cast<size_t>(values.first_patch) * kVisionHidden,
                  a.read<GroupTables>()[values.group].patch_of_row, values.layout_rows,
                  LayerNorm{values.layer.part<float>(vision_part::kNorm1Gamma),
                            values.layer.part<float>(vision_part::kNorm1Beta), 1e-6f},
@@ -2305,20 +2240,10 @@ struct VisionHead {
     }
 };
 
-struct LayersElapsed {
-    static runtime::Status run(const Timing & a) {
-        a.statistics[vision_stat::kLayersMicroseconds] += a.timer->elapsed();
-        return {};
-    }
-};
-
 using GroupEntries = schedule::Sequence<
-    schedule::Serial<TimerStart>,
-    schedule::With<VisionQkvOf, NormMultiplyEntries<VisionQkvLayout, VisionQkvMultiply, WriteVisionQkv,
-                                                    block_stat::kNorm1Microseconds, block_stat::kQkvMicroseconds>>,
+    schedule::With<VisionQkvOf, NormMultiplyEntries<VisionQkvLayout, VisionQkvMultiply, WriteVisionQkv>>,
     schedule::With<VisionAttentionOf, schedule::Start<VisionKeyValues, VisionFeed>,
-                   schedule::Repeat<VisionHeads, schedule::Bound<VisionAttentionSchedule, VisionHead>>>,
-    schedule::Serial<Lap<block_stat::kAttentionMicroseconds>>, schedule::Serial<LayersElapsed>>;
+                   schedule::Repeat<VisionHeads, schedule::Bound<VisionAttentionSchedule, VisionHead>>>>;
 
 struct VisionOutputOf {
     static vt::ProjectionArguments of(
@@ -2387,13 +2312,9 @@ struct VisionFc2Of {
 
 using VisionLayerEntries = schedule::Sequence<
     schedule::With<AttentionPhase, schedule::Repeat<BatchGroups, schedule::With<GroupOf, GroupEntries>>,
-                   schedule::Serial<TimerStart>,
-                   schedule::Bound<vt::ProjectionSchedule<kVisionHidden, kVisionHidden, true>, VisionOutputOf>,
-                   schedule::Serial<Lap<block_stat::kOutputMicroseconds>>>,
+                   schedule::Bound<vt::ProjectionSchedule<kVisionHidden, kVisionHidden, true>, VisionOutputOf>>,
     schedule::Serial<VisionMlpTables>, schedule::Bound<vt::Fc1Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc1Of>,
-    schedule::Serial<Lap<block_stat::kFc1Microseconds>>,
-    schedule::Bound<vt::Fc2Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc2Of>,
-    schedule::Serial<Lap<block_stat::kFc2Microseconds>>, schedule::Serial<LayersElapsed>>;
+    schedule::Bound<vt::Fc2Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc2Of>>;
 
 struct TailValues : BatchValues {
     int first_patch;
@@ -2413,7 +2334,6 @@ struct TailOf {
 
 struct TailTables {
     static runtime::Status run(const Tail<Writes<ErfGeluTable>> & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
         vector::place_gelu_table(a.write<ErfGeluTable>(), vector::GeluForm::kErf);
         return {};
     }
@@ -2435,8 +2355,7 @@ struct TailFc1Of {
         fc1.handover = {a.write<ProjectorHalves>(), a.write<ProjectorMaxima>(), kProjectorHidden / 32, kProjectorGroups,
                         kProjectorRows};
         fc1.smoothing = values.tail.part<float>(tail_part::kFc2InverseScale);
-        return {{values.timer, values.statistics},
-                {a.read<VisionRows>() + static_cast<size_t>(values.first_patch) * kVisionHidden, nullptr, values.tokens,
+        return {{a.read<VisionRows>() + static_cast<size_t>(values.first_patch) * kVisionHidden, nullptr, values.tokens,
                  TailNorm{values.tail.part<float>(tail_part::kPostNormGamma),
                           values.tail.part<float>(tail_part::kPostNormBeta),
                           values.tail.part<float>(tail_part::kMergerNormGamma),
@@ -2461,8 +2380,7 @@ struct TailFc2Of {
         fc2.bias = values.tail.part<float>(tail_part::kFc2Bias);
         fc2.out = values.output;
         fc2.stride = kOutputWidth;
-        return {{values.timer, values.statistics},
-                {{a.read<ProjectorHalves>(), a.read<ProjectorMaxima>(), kProjectorHidden / 32, kProjectorGroups,
+        return {{{a.read<ProjectorHalves>(), a.read<ProjectorMaxima>(), kProjectorHidden / 32, kProjectorGroups,
                   kProjectorRows},
                  0,
                  0,
@@ -2473,12 +2391,10 @@ struct TailFc2Of {
     }
 };
 
-using TailEntries = schedule::Sequence<
-    schedule::Serial<TailTables>,
-    schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, Gelu, vision_stat::kTailMicroseconds,
-                                                  vision_stat::kTailMicroseconds>>,
-    schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, Assign>>,
-    schedule::Serial<Lap<vision_stat::kTailMicroseconds>>>;
+using TailEntries =
+    schedule::Sequence<schedule::Serial<TailTables>,
+                       schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, Gelu>>,
+                       schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, Assign>>>;
 
 using BatchEntries =
     schedule::Sequence<schedule::Serial<BatchInputs>,
@@ -2487,7 +2403,7 @@ using BatchEntries =
 
 using VisionEncoderGraph =
     schedule::Graph<VisionEncoderValues, VisionEncoderLayout,
-                    schedule::Sequence<schedule::Serial<VisionStart>,
+                    schedule::Sequence<schedule::Serial<VisionGroupTables>,
                                        schedule::Repeat<Batches, schedule::With<BatchOf, BatchEntries>>>>;
 
 struct VisionShape {
@@ -2559,11 +2475,7 @@ runtime::Status run_prefill(runtime::Session & session, const PrefillArguments &
         return std::unexpected(runtime::Error::kBadParameter);
     }
 
-    runtime::StageTimer timer(arguments.statistics);
-    runtime::StageTimer layers_timer(arguments.statistics);
     PrefillValues values{};
-    values.timer = &timer;
-    values.statistics = arguments.statistics;
     values.tokens = arguments.tokens;
     values.layer_count = layers;
     values.layers = weights;
@@ -2572,7 +2484,6 @@ runtime::Status run_prefill(runtime::Session & session, const PrefillArguments &
     values.rope = arguments.rope;
     values.y = arguments.y;
     values.all_rows = arguments.all_rows;
-    values.layers_timer = &layers_timer;
     const runtime::Status status = PrefillGraph::run(use, values);
     if (!status) return status;
     if (cache.layers > 0) cache.keys_count = arguments.tokens;
@@ -2625,10 +2536,7 @@ runtime::Status run_decode_step(runtime::Session & session, const DecodeStepArgu
     const int columns = head[head_reference::kColumns];
     if (columns < 32 || columns % 32 != 0) return std::unexpected(runtime::Error::kBadParameter);
 
-    runtime::StageTimer timer(arguments.statistics);
     DecodeStepValues values{};
-    values.timer = &timer;
-    values.statistics = arguments.statistics;
     values.layers = weights;
     values.layer_count = layers;
     values.cache = &cache;
@@ -2675,14 +2583,11 @@ runtime::Status run_vision_encoder(runtime::Session & session, const VisionEncod
     }
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    runtime::StageTimer timer(arguments.statistics);
     VisionPlan plan;
     const runtime::Result<VisionShape> shape = plan_vision(arguments.image_offsets, arguments.images, plan);
     if (!shape) return std::unexpected(shape.error());
 
     VisionEncoderValues values{};
-    values.timer = &timer;
-    values.statistics = arguments.statistics;
     values.layers = weights;
     values.layer_count = arguments.layers;
     values.tail = *tail;

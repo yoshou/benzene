@@ -12,17 +12,33 @@ constexpr int blob_references(int parts) {
     return 2 + parts;
 }
 
-namespace block_stat {
-enum : int {
-    kNorm1Microseconds = 0,
-    kQkvMicroseconds,
-    kAttentionMicroseconds,
-    kOutputMicroseconds,
-    kNorm2Microseconds,
-    kFc1Microseconds,
-    kFc2Microseconds,
-    kCount
+namespace measurement {
+
+constexpr int kCounters = 8;
+constexpr int kMaximumSelections = 32;
+constexpr int kMaximumSets = 16;
+constexpr uint32_t kHighestEvent = 0x3ff;
+
+enum class Resolution : uint64_t {
+    kUnresolved = 0,
+    kResolved,
+    kMalformed,
+    kNoPath,
+    kAmbiguous,
 };
+
+namespace totals_part {
+enum : int { kSets = 0, kCounters, kSelections, kUnmeasuredRuns, kCount };
+}
+
+namespace selection_part {
+enum : int { kResolution = 0, kUnclosed, kInvalid, kDropped, kFirstRuns, kRecords, kCount };
+}
+
+namespace record_part {
+enum : int { kKey = 0, kSet, kFirst, kIntervals, kNanoseconds, kPcycles, kCount };
+}
+
 }
 
 namespace cosmos3_edge {
@@ -108,33 +124,6 @@ enum : int {
 
 constexpr int kVisionTailReferences = blob_references(vision_tail_part::kCount);
 
-namespace llm_prefill_stat {
-enum : int { kLayersMicroseconds = block_stat::kCount, kCount };
-}
-
-namespace llm_decode_stat {
-enum : int {
-    kNormAndQkvMicroseconds = 0,
-    kRopeAndAppendMicroseconds,
-    kAttentionMicroseconds,
-    kOutputMicroseconds,
-    kNorm2AndFc1Microseconds,
-    kFc2Microseconds,
-    kHeadMicroseconds,
-    kCount
-};
-}
-
-namespace vision_stat {
-enum : int {
-    kLayersMicroseconds = block_stat::kCount,
-    kTailMicroseconds,
-    kWorkspaceMicroseconds,
-    kGroupSetupMicroseconds,
-    kCount
-};
-}
-
 }
 
 namespace vision_transformer {
@@ -211,19 +200,6 @@ namespace convolution_part {
 enum : int { kWeights = 0, kCount };
 }
 
-namespace stat {
-enum : int {
-    kProjectsMicroseconds = 0,
-    kLayerRnMicroseconds,
-    kRefineNetsMicroseconds,
-    kOutputConvolutionsMicroseconds,
-    kElementwiseMicroseconds,
-    kTotalMicroseconds,
-    kWorkspaceMicroseconds,
-    kCount
-};
-}
-
 namespace prediction_part {
 enum : int { kNormGamma = 0, kNormBeta, kLastConvWeights, kLastConvBias, kCount };
 }
@@ -265,10 +241,6 @@ enum : int {
 constexpr int kReferences =
     kTrunkBlocks * blob_references(vision_transformer::block_part::kCount) + blob_references(camera_part::kCount);
 
-namespace stat {
-enum : int { kMicroseconds = 0, kCount };
-}
-
 }
 
 namespace vggt {
@@ -288,17 +260,6 @@ enum : int { kDinov2NormGamma = 0, kDinov2NormBeta, kCameraTokens, kRegisterToke
 
 constexpr int kTailReferences = blob_references(tail_part::kCount);
 
-namespace transformer_stat {
-enum : int {
-    kDinov2OutputMicroseconds = block_stat::kCount,
-    kKeptOutputsMicroseconds,
-    kWorkspaceMicroseconds,
-    kTotalMicroseconds,
-    kEmbeddingMicroseconds,
-    kCount
-};
-}
-
 }
 
 namespace anysplat {
@@ -316,10 +277,6 @@ enum : int { kNormGamma = 0, kNormBeta, kMergerWeights, kOutputWeights, kCount }
 constexpr int kGaussianReferences =
     dpt_head::convolution::kCount * blob_references(dpt_head::convolution_part::kCount) +
     blob_references(gaussian_head_part::kCount);
-
-namespace gaussian_stat {
-enum : int { kMergerMicroseconds = dpt_head::stat::kCount, kCount };
-}
 
 }
 
@@ -395,23 +352,6 @@ enum : int { kWeights1 = 0, kBias1, kWeights2, kBias2, kWeights3, kBias3, kCount
 }
 
 constexpr int kMetricReferences = blob_references(metric_part::kCount);
-
-namespace frames_stat {
-enum : int {
-    kDinov2Microseconds = block_stat::kCount,
-    kGateMicroseconds,
-    kKvCacheMicroseconds,
-    kKdaMicroseconds,
-    kKeptOutputsMicroseconds,
-    kWorkspaceMicroseconds,
-    kTotalMicroseconds,
-    kCount
-};
-}
-
-namespace metric_stat {
-enum : int { kMicroseconds = 0, kCount };
-}
 
 }
 
@@ -532,14 +472,6 @@ enum : int { kDinov2NormGamma = 0, kDinov2NormBeta, kRegisterTokens, kPatchEmbed
 
 constexpr int kTailReferences = blob_references(tail_part::kCount);
 
-namespace frame_stat {
-enum : int { kDinov2Microseconds = block_stat::kCount, kKvCacheMicroseconds, kTotalMicroseconds, kCount };
-}
-
-namespace head_stat {
-enum : int { kProjectionsMicroseconds = block_stat::kCount, kPredictionMicroseconds, kTotalMicroseconds, kCount };
-}
-
 }
 
 namespace superpoint {
@@ -566,17 +498,7 @@ enum : int {
 constexpr int kReferences = 1 + convolution::kCount;
 
 namespace stat {
-enum : int {
-    kKeypoints = 0,
-    kCandidates = 1,
-    kFirstConvolutionMicroseconds = 2,
-    kHeadsMicroseconds = 10,
-    kSoftmaxMicroseconds = 11,
-    kNmsMicroseconds = 12,
-    kKeypointSelectionMicroseconds = 13,
-    kDescriptorsMicroseconds = 14,
-    kCount = 15
-};
+enum : int { kKeypoints = 0, kCandidates, kCount };
 }
 
 }
@@ -621,23 +543,7 @@ enum : int {
 constexpr int kReferences = 1 + tensor::kCount;
 
 namespace stat {
-enum : int {
-    kKeypoints = 0,
-    kCandidates = 1,
-    kImageMeanBits = 2,
-    kImageInverseStdBits = 3,
-    kBlock1Microseconds = 4,
-    kBackboneMicroseconds = 5,
-    kFusionMicroseconds = 6,
-    kHeadsMicroseconds = 7,
-    kHeatmapMicroseconds = 8,
-    kNmsMicroseconds = 9,
-    kKeypointSelectionMicroseconds = 10,
-    kDescriptorsMicroseconds = 11,
-    kReliabilityMicroseconds = 12,
-    kCellNormalizationMicroseconds = 13,
-    kCount = 14
-};
+enum : int { kKeypoints = 0, kCandidates, kImageMeanBits, kImageInverseStdBits, kCount };
 }
 
 }
@@ -700,30 +606,7 @@ enum : int {
 constexpr int kReferences = 1 + tensor::kCount;
 
 namespace stat {
-enum : int {
-    kKeypoints = 0,
-    kCandidates = 1,
-    kBlock1Microseconds = 2,
-    kBlock2Microseconds = 3,
-    kDeformableMicroseconds = 4,
-    kScoreHeadMicroseconds = 5,
-    kNmsMicroseconds = 6,
-    kKeypointSelectionMicroseconds = 7,
-    kDescriptorsMicroseconds = 8,
-    kBlock1Conv1Microseconds = 9,
-    kBlock1Conv2Microseconds = 10,
-    kConv1Microseconds = 11,
-    kPart1Microseconds = 12,
-    kBlock2Conv1Microseconds = 13,
-    kBlock2Conv2Microseconds = 14,
-    kBlock3Microseconds = 15,
-    kDeformableSamplingMicroseconds = 16,
-    kScoreUpsamplingMicroseconds = 17,
-    kDescriptorPatchesMicroseconds = 18,
-    kDescriptorSamplesMicroseconds = 19,
-    kDescriptorConvolutionsMicroseconds = 20,
-    kCount = 21
-};
+enum : int { kKeypoints = 0, kCandidates, kCount };
 }
 
 }
@@ -782,20 +665,7 @@ constexpr int references(Model model) {
 }
 
 namespace stat {
-enum : int {
-    kMatches = 0,
-    kSetupMicroseconds = 1,
-    kFirstLayerMicroseconds = 2,
-    kFinalProjectionMicroseconds = 11,
-    kAssignmentMicroseconds = 12,
-    kQkvGemmMicroseconds = 13,
-    kAttentionMicroseconds = 14,
-    kHvxPassesMicroseconds = 15,
-    kLayersRun = 16,
-    kFirstLayerTokens = 17,
-    kOutputAndFfnMicroseconds = 26,
-    kCount = 27
-};
+enum : int { kMatches = 0, kLayersRun, kFirstLayerTokens, kCount = kFirstLayerTokens + kMaximumLayers };
 }
 
 }
@@ -878,29 +748,7 @@ enum : int { kNormGamma = 0, kNormBeta, kClassToken, kPatchEmbedding, kCount };
 }
 
 namespace stat {
-enum : int {
-    kKeypoints = 0,
-    kDetectorEncoderMicroseconds = 1,
-    kDetectorBlock1Microseconds = 2,
-    kDetectorHiddenMicroseconds = 3,
-    kDetectorOutMicroseconds = 4,
-    kDetectorContextMicroseconds = 5,
-    kSoftmaxMicroseconds = 6,
-    kSelectionMicroseconds = 7,
-    kPositionMicroseconds = 8,
-    kDescriptorEncoderMicroseconds = 9,
-    kDinov2Microseconds = 10,
-    kDescriptorBlock1Microseconds = 11,
-    kDescriptorHiddenMicroseconds = 12,
-    kDescriptorOutMicroseconds = 13,
-    kDescriptorContextMicroseconds = 14,
-    kSparseMicroseconds = 15,
-    kTotalMicroseconds = 16,
-    kDetectorDepthwiseMicroseconds = 17,
-    kDescriptorDepthwiseMicroseconds = 18,
-    kDinov2BlockMicroseconds = 19,
-    kCount = kDinov2BlockMicroseconds + block_stat::kCount
-};
+enum : int { kKeypoints = 0, kCount };
 }
 
 }
@@ -945,17 +793,6 @@ enum : int { kPixelValues = 0, kPatchEmbedding, kPositions, kLateral3, kLateral2
 constexpr int kImageEncoderReferences =
     kHieraBlocks * kHieraBlockReferences + blob_references(image_encoder_part::kCount);
 
-namespace image_encoder_stat {
-enum : int {
-    kPatchEmbeddingMicroseconds = block_stat::kCount,
-    kPoolingMicroseconds,
-    kNeckMicroseconds,
-    kWorkspaceMicroseconds,
-    kTotalMicroseconds,
-    kCount
-};
-}
-
 namespace memory_layer_part {
 enum : int {
     kNorm1Gamma = 0,
@@ -997,19 +834,7 @@ constexpr int kMemoryAttentionReferences =
     kMemoryLayers * blob_references(memory_layer_part::kCount) + blob_references(memory_attention_part::kCount);
 
 namespace memory_attention_stat {
-enum : int {
-    kNormsMicroseconds = 0,
-    kSelfProjectionsMicroseconds,
-    kSelfAttentionMicroseconds,
-    kMemoryInputsMicroseconds,
-    kCrossProjectionsMicroseconds,
-    kCrossAttentionMicroseconds,
-    kOutputsMicroseconds,
-    kMlpMicroseconds,
-    kTotalMicroseconds,
-    kMemoryTokens,
-    kCount
-};
+enum : int { kMemoryTokens = 0, kCount };
 }
 
 namespace decoder_layer_part {
@@ -1120,30 +945,6 @@ enum : int {
 
 constexpr int kMemoryEncoderReferences = blob_references(memory_encoder_part::kCount);
 
-namespace memory_encoder_stat {
-enum : int {
-    kMaskMicroseconds = 0,
-    kDownsamplerMicroseconds,
-    kFuserMicroseconds,
-    kOutputMicroseconds,
-    kTotalMicroseconds,
-    kCount
-};
-}
-
-namespace mask_decoder_stat {
-enum : int {
-    kPromptMicroseconds = 0,
-    kTokenMicroseconds,
-    kImageMicroseconds,
-    kAttentionMicroseconds,
-    kUpscalingMicroseconds,
-    kHeadsMicroseconds,
-    kTotalMicroseconds,
-    kCount
-};
-}
-
 }
 
 namespace romav2 {
@@ -1172,16 +973,6 @@ enum : int { kNormGamma = 0, kNormBeta, kSpecialTokens, kPatchEmbedding, kCount 
 
 constexpr int kFeatureReferences = kDinov3Blocks * kBlockReferences + blob_references(dinov3_tail_part::kCount);
 
-namespace feature_stat {
-enum : int {
-    kEmbeddingMicroseconds = block_stat::kCount,
-    kFeaturesMicroseconds,
-    kWorkspaceMicroseconds,
-    kTotalMicroseconds,
-    kCount
-};
-}
-
 namespace matcher_part {
 enum : int {
     kProjectorWeights = 0,
@@ -1202,19 +993,6 @@ enum : int {
 constexpr int kMatchReferences =
     blob_references(matcher_part::kCount) + kMatcherBlocks * kBlockReferences + dpt_head::kPredictionReferences;
 constexpr int kCoarseChannels = 3;
-
-namespace match_stat {
-enum : int {
-    kProjectorMicroseconds = block_stat::kCount,
-    kOutputMicroseconds,
-    kMatchEmbeddingMicroseconds,
-    kDptMicroseconds,
-    kWorkspaceMicroseconds,
-    kTotalMicroseconds,
-    kDptStatistics,
-    kCount = kDptStatistics + dpt_head::stat::kCount
-};
-}
 
 constexpr int kImageChannels = 32;
 constexpr int kFineConvolutions = 8;
@@ -1242,10 +1020,6 @@ enum : int { kPadding = 0, kCount };
 constexpr int kFineReferences =
     kFineConvolutions * blob_references(convolution_part::kCount) + blob_references(image_part::kCount);
 
-namespace fine_stat {
-enum : int { kConvolutionsMicroseconds = 0, kPoolsMicroseconds, kWorkspaceMicroseconds, kTotalMicroseconds, kCount };
-}
-
 namespace refiner_part {
 enum : int { kDisplacementWeights = 0, kDisplacementBias, kInputReciprocalScales, kInputOffsets, kCount };
 }
@@ -1255,22 +1029,6 @@ constexpr int kRefinerReferences =
     kRefinerBlocks * (blob_references(depthwise_part::kCount) + blob_references(convolution_part::kCount)) +
     blob_references(refiner_part::kCount);
 constexpr int kRefineReferences = kRefinerScales * kRefinerReferences;
-
-namespace refine_stat {
-enum : int {
-    kProjectionMicroseconds = 0,
-    kInputMicroseconds,
-    kBlocksMicroseconds,
-    kDepthwiseMicroseconds,
-    kHeadMicroseconds,
-    kUpdateMicroseconds,
-    kResampleMicroseconds,
-    kPerScale
-};
-constexpr int kWorkspaceMicroseconds = kRefinerScales * kPerScale;
-constexpr int kTotalMicroseconds = kWorkspaceMicroseconds + 1;
-constexpr int kCount = kTotalMicroseconds + 1;
-}
 
 }
 

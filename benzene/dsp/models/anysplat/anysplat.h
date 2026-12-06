@@ -16,7 +16,6 @@ struct GaussianHeadArguments {
     int image_values = 0;
     _Float16 * out = nullptr;
     int out_values = 0;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHeadArguments & arguments);

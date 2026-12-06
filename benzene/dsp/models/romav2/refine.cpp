@@ -10,7 +10,6 @@
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
 #include "dsp/primitives/depthwise_int8.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/scalar/bilinear.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
@@ -24,7 +23,6 @@ namespace benzene::models::romav2 {
 namespace {
 
 namespace rv = protocol::romav2;
-namespace refine_stat = protocol::romav2::refine_stat;
 namespace convolution_part = protocol::romav2::convolution_part;
 namespace depthwise_part = protocol::romav2::depthwise_part;
 namespace refiner_part = protocol::romav2::refiner_part;
@@ -126,9 +124,6 @@ struct RefineValues {
     const Refiner * refiners;
     float * warp;
     float * confidence;
-    runtime::StageTimer * timer;
-    runtime::StageTimer * part_timer;
-    int32_t * statistics;
 };
 
 template <class... Edges>
@@ -221,39 +216,6 @@ struct FilterPacking : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
         return sizeof(depthwise_int8::PackedFilter<rv::kRefinerHidden[0]>);
     }
 };
-
-struct Restart {
-    static runtime::Status run(const RefineValues & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const RefineValues & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
-struct PartStart {
-    static runtime::Status run(const RefineValues & a) {
-        *a.part_timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct PartLap {
-    static runtime::Status run(const RefineValues & a) {
-        a.part_timer->lap(kStatistic);
-        return {};
-    }
-};
-
-template <int kIndex, int kStatistic>
-using ScaleLap = Lap<kIndex * refine_stat::kPerScale + kStatistic>;
 
 struct CoarseArguments {
     const float * coarse;
@@ -1100,9 +1062,8 @@ struct HiddenBlock {
     using Source = HiddenCodes<kIndex, kBlock % 2 == 0 ? 0 : 2>;
     using Target = HiddenCodes<kIndex, kBlock % 2 == 0 ? 2 : 0>;
     using Entries = schedule::Sequence<
-        schedule::Serial<PartStart>, schedule::Serial<PackFilter<kIndex, kBlock>>,
+        schedule::Serial<PackFilter<kIndex, kBlock>>,
         schedule::Bound<DepthwiseSchedule<kHidden>, DepthwiseOf<kIndex, kBlock>, Source, HiddenCodes<kIndex, 1>>,
-        schedule::Serial<PartLap<kIndex * refine_stat::kPerScale + refine_stat::kDepthwiseMicroseconds>>,
         schedule::Bound<Codes<kHidden, kHidden>, PointwiseOf<kIndex, kBlock>, HiddenCodes<kIndex, 1>, Target>>;
 };
 
@@ -1123,25 +1084,19 @@ template <int kIndex>
 using ScaleEntries = schedule::Sequence<
     schedule::Bound<Projection<kIndex>, ProjectionOf<kIndex>, FineFeatures<0, kIndex>, Projected<kIndex, 0>>,
     schedule::Bound<Projection<kIndex>, ProjectionOf<kIndex>, FineFeatures<1, kIndex>, Projected<kIndex, 1>>,
-    schedule::Serial<ScaleLap<kIndex, refine_stat::kProjectionMicroseconds>>, schedule::Serial<TablesSetup<kIndex>>,
-    schedule::Bound<InputSchedule<kIndex>, InputOf<kIndex>>,
-    schedule::Serial<ScaleLap<kIndex, refine_stat::kInputMicroseconds>>, HiddenBlocks<kIndex>,
-    schedule::Serial<ScaleLap<kIndex, refine_stat::kBlocksMicroseconds>>,
+    schedule::Serial<TablesSetup<kIndex>>, schedule::Bound<InputSchedule<kIndex>, InputOf<kIndex>>,
+    HiddenBlocks<kIndex>,
     schedule::Bound<Rows<InputShape<kIndex>::kHidden, rv::kHeadColumns>, HeadOf<kIndex>,
                     typename HiddenBlock<kIndex, rv::kRefinerBlocks - 1>::Target, HeadRows<kIndex>>,
-    schedule::Serial<ScaleLap<kIndex, refine_stat::kHeadMicroseconds>>,
-    schedule::Bound<UpdateSchedule, UpdateOf<kIndex>>,
-    schedule::Serial<ScaleLap<kIndex, refine_stat::kUpdateMicroseconds>>>;
+    schedule::Bound<UpdateSchedule, UpdateOf<kIndex>>>;
 
 template <int kIndex>
 using ResampleEntries =
-    schedule::Sequence<schedule::Serial<ResampleSetup<kIndex>>, schedule::Bound<ResampleSchedule, ResampleOf<kIndex>>,
-                       schedule::Serial<ScaleLap<kIndex, refine_stat::kResampleMicroseconds>>>;
+    schedule::Sequence<schedule::Serial<ResampleSetup<kIndex>>, schedule::Bound<ResampleSchedule, ResampleOf<kIndex>>>;
 
-using RefineEntries = schedule::Sequence<schedule::Serial<Lap<refine_stat::kWorkspaceMicroseconds>>,
-                                         schedule::Bound<CoarseSchedule, CoarseOf>, schedule::Serial<Restart>,
-                                         ScaleEntries<0>, ResampleEntries<1>, ScaleEntries<1>, ResampleEntries<2>,
-                                         ScaleEntries<2>, schedule::Bound<OutputSchedule, OutputOf>>;
+using RefineEntries =
+    schedule::Sequence<schedule::Bound<CoarseSchedule, CoarseOf>, ScaleEntries<0>, ResampleEntries<1>, ScaleEntries<1>,
+                       ResampleEntries<2>, ScaleEntries<2>, schedule::Bound<OutputSchedule, OutputOf>>;
 
 using RefineGraph = schedule::Graph<RefineValues, RefineLayout, RefineEntries>;
 
@@ -1150,7 +1105,6 @@ using RefineGraph = schedule::Graph<RefineValues, RefineLayout, RefineEntries>;
 runtime::Status run_refine(runtime::Session & session, const RefineArguments & a) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    runtime::StageTimer call_timer(a.statistics);
     State * state = session.state<State>();
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     const int H = 16 * state->patch_rows;
@@ -1167,15 +1121,9 @@ runtime::Status run_refine(runtime::Session & session, const RefineArguments & a
         if (!loaded) return loaded;
     }
 
-    runtime::StageTimer timer(a.statistics);
-    runtime::StageTimer part_timer(a.statistics);
-    const RefineValues values{
-        H,           W,           state->coarse.get(), {state->fine[0].get(), state->fine[1].get()},
-        refiners,    a.warp,      a.confidence,        &timer,
-        &part_timer, a.statistics};
-    if (const runtime::Status status = RefineGraph::run(use, values); !status) return status;
-    call_timer.lap(refine_stat::kTotalMicroseconds);
-    return {};
+    const RefineValues values{H,        W,      state->coarse.get(), {state->fine[0].get(), state->fine[1].get()},
+                              refiners, a.warp, a.confidence};
+    return RefineGraph::run(use, values);
 }
 
 }

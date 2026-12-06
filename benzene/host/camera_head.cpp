@@ -47,9 +47,8 @@ bool plan_camera_head(const ModelTable & table, const char * model, const char *
     return true;
 }
 
-void print_camera_head(const int32_t * statistics, double call_microseconds) {
-    printf("camera head %.0f ms (call %.0f)\n", statistics[protocol::camera_head::stat::kMicroseconds] / 1e3,
-           call_microseconds / 1e3);
+void print_camera_head(double call_microseconds) {
+    printf("camera head %.1f ms\n", call_microseconds / 1e3);
 }
 
 }

@@ -16,7 +16,6 @@ struct PrefillArguments {
     int tokens = 0;
     bool all_rows = false;
     float * y = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_prefill(runtime::Session & session, const PrefillArguments & arguments);
@@ -30,7 +29,6 @@ struct DecodeStepArguments {
     const float * x = nullptr;
     const float * rope = nullptr;
     float * logits = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_decode_step(runtime::Session & session, const DecodeStepArguments & arguments);
@@ -43,7 +41,6 @@ struct VisionEncoderArguments {
     const int32_t * image_offsets = nullptr;
     int images = 0;
     float * y = nullptr;
-    int32_t * statistics = nullptr;
 };
 
 runtime::Status run_vision_encoder(runtime::Session & session, const VisionEncoderArguments & arguments);

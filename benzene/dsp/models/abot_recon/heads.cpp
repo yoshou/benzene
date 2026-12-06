@@ -12,7 +12,6 @@
 #include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/modules/segment_attention.h"
 #include "dsp/models/modules/vision_transformer.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph.h"
@@ -25,12 +24,10 @@
 namespace benzene::models::abot_recon {
 namespace {
 
-namespace block_stat = protocol::block_stat;
 namespace camera_part = protocol::abot_recon::camera_part;
 namespace refiner_part = protocol::abot_recon::refiner_part;
 namespace temporal_part = protocol::abot_recon::temporal_part;
 namespace head_part = protocol::abot_recon::head_part;
-namespace head_stat = protocol::abot_recon::head_stat;
 namespace conv = kernels::convolution_fp16;
 namespace vt = vision_transformer;
 using protocol::abot_recon::kBlockReferences;
@@ -66,28 +63,10 @@ struct HeadValues : vt::Geometry {
     const LayerWeights * blocks;
     LayerWeights head;
     const _Float16 * decoder_rows;
-    runtime::StageTimer * timer;
-    runtime::StageTimer * block_timer;
-    int32_t * statistics;
 };
 
 template <class... Edges>
 using Head = schedule::Placed<HeadValues, Edges...>;
-
-struct HeadStart {
-    static runtime::Status run(const HeadValues & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct HeadLap {
-    static runtime::Status run(const HeadValues & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
 
 struct InputProjection {
     static vt::ProjectionArguments of(const Head<Writes<vt::RowScales>, Writes<vt::Tokens<kHidden>>> & a) {
@@ -109,9 +88,7 @@ struct HeadBlocks {
 };
 
 struct HeadBlock {
-    static vt::BlockValues of(const HeadValues & a, int block) {
-        return {a, a.blocks[block], a.block_timer, a.statistics};
-    }
+    static vt::BlockValues of(const HeadValues & a, int block) { return {a, a.blocks[block]}; }
 };
 
 struct HeadQkv {
@@ -127,13 +104,9 @@ struct HeadQkv {
     }
 };
 
-using HeadBlockEntries =
-    schedule::Sequence<schedule::Serial<vt::BlockStart>, schedule::Bound<vt::QkvSchedule<3, kHidden, false>, HeadQkv>,
-                       schedule::Serial<vt::BlockLap<block_stat::kQkvMicroseconds>>,
-                       FrameAttentionEntries<segment_attention::Unweighted>,
-                       schedule::Serial<vt::BlockLap<block_stat::kAttentionMicroseconds>>,
-                       schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, vt::FrameProjection<kHidden>>,
-                       schedule::Serial<vt::BlockLap<block_stat::kOutputMicroseconds>>, BlockMlpEntries>;
+using HeadBlockEntries = schedule::Sequence<
+    schedule::Bound<vt::QkvSchedule<3, kHidden, false>, HeadQkv>, FrameAttentionEntries<segment_attention::Unweighted>,
+    schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, vt::FrameProjection<kHidden>>, BlockMlpEntries>;
 
 struct HeadRows : schedule::Tensor<_Float16> {
     static constexpr size_t bytes(const vt::Geometry & g) {
@@ -215,14 +188,11 @@ struct OutputOf {
 
 template <int kWidth>
 using HeadDecoderEntries =
-    schedule::Sequence<schedule::Serial<HeadStart>,
-                       schedule::Bound<vt::ProjectionSchedule<kOutputWidth, kHidden, false>, InputProjection>,
-                       schedule::Serial<HeadLap<head_stat::kProjectionsMicroseconds>>,
+    schedule::Sequence<schedule::Bound<vt::ProjectionSchedule<kOutputWidth, kHidden, false>, InputProjection>,
                        schedule::Repeat<HeadBlocks, schedule::With<HeadBlock, HeadBlockEntries>>,
-                       schedule::Serial<HeadStart>, schedule::Bound<HalfSchedule, HalfOf>,
+                       schedule::Bound<HalfSchedule, HalfOf>,
                        fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, kWidth, 4, false, true>,
-                                                     conv::ToRows<kWidth>, OutputOf<kWidth>>,
-                       schedule::Serial<HeadLap<head_stat::kProjectionsMicroseconds>>>;
+                                                     conv::ToRows<kWidth>, OutputOf<kWidth>>>;
 
 struct PredictionValues : HeadValues {
     float * out;
@@ -325,9 +295,6 @@ struct PointValues : vt::Geometry {
     LayerWeights heads[2];
     float * outputs[2];
     const _Float16 * decoder_rows;
-    runtime::StageTimer * timer;
-    runtime::StageTimer * block_timer;
-    int32_t * statistics;
 };
 
 struct PointLayout {
@@ -341,18 +308,16 @@ struct PointLayout {
 template <int kHead>
 struct PointHeadOf {
     static PredictionValues of(const PointValues & a) {
-        return {{a, a.blocks[kHead], a.heads[kHead], a.decoder_rows, a.timer, a.block_timer, a.statistics},
-                a.outputs[kHead]};
+        return {{a, a.blocks[kHead], a.heads[kHead], a.decoder_rows}, a.outputs[kHead]};
     }
 };
 
 template <int kHead, int kChannels>
 using PointHeadEntries = schedule::With<
-    PointHeadOf<kHead>, HeadDecoderEntries<kHidden>, schedule::Serial<HeadStart>,
+    PointHeadOf<kHead>, HeadDecoderEntries<kHidden>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, padded_columns(kChannels), 4, false, true>,
                                   conv::ToF32Rows<padded_columns(kChannels)>, PredictionOf<kChannels>>,
-    schedule::Bound<PixelSchedule<kChannels>, PixelsOf<kChannels>>,
-    schedule::Serial<HeadLap<head_stat::kPredictionMicroseconds>>>;
+    schedule::Bound<PixelSchedule<kChannels>, PixelsOf<kChannels>>>;
 
 using PointGraph =
     schedule::Graph<PointValues, PointLayout,
@@ -1148,14 +1113,13 @@ using CameraGraph = schedule::Graph<
     CameraValues, CameraLayout,
     schedule::Sequence<
         schedule::Serial<vt::FrameRowTables>, schedule::Serial<FramePositionTable>, HeadDecoderEntries<kCameraWidth>,
-        schedule::Serial<HeadStart>, schedule::Bound<FloatSchedule, CameraTokensOf>, schedule::Serial<ClearDescriptor>,
+        schedule::Bound<FloatSchedule, CameraTokensOf>, schedule::Serial<ClearDescriptor>,
         schedule::Repeat<Registers, schedule::With<RegisterOf, schedule::Serial<NormalizeRegister>,
                                                    MlpRows<CameraWeights, camera_part::kDescriptorNormGamma, Described,
                                                            kCameraWidth>,
                                                    schedule::Serial<AddDescribed>>>,
         schedule::Serial<AverageDescriptor>, schedule::Bound<MeanSchedule, MeanOf>,
-        schedule::Either<Seen, PoseEntries, schedule::Serial<IdentityPose>>, schedule::Serial<FinishCamera>,
-        schedule::Serial<HeadLap<head_stat::kPredictionMicroseconds>>>>;
+        schedule::Either<Seen, PoseEntries, schedule::Serial<IdentityPose>>, schedule::Serial<FinishCamera>>>;
 
 runtime::Status head_layers(runtime::Session & session, const int32_t * references, LayerWeights * blocks,
                             LayerWeights & head) {
@@ -1197,19 +1161,10 @@ runtime::Status run_point_head(runtime::Session & session, const PointHeadArgume
         if (!resolved) return resolved;
         values.blocks[head] = blocks[head];
     }
-    runtime::StageTimer call_timer(a.statistics);
-    runtime::StageTimer timer(a.statistics);
-    runtime::StageTimer block_timer(a.statistics);
     values.outputs[0] = a.points;
     values.outputs[1] = a.confidence_out;
     values.decoder_rows = state->output.get();
-    values.timer = &timer;
-    values.block_timer = &block_timer;
-    values.statistics = a.statistics;
-    const runtime::Status status = PointGraph::run(use, values);
-    if (!status) return status;
-    call_timer.lap(head_stat::kTotalMicroseconds);
-    return {};
+    return PointGraph::run(use, values);
 }
 
 runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArguments & a) {
@@ -1236,22 +1191,13 @@ runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArgu
     }
     const runtime::Status resolved = head_layers(session, a.decoder, blocks, values.head);
     if (!resolved) return resolved;
-    runtime::StageTimer call_timer(a.statistics);
-    runtime::StageTimer timer(a.statistics);
-    runtime::StageTimer block_timer(a.statistics);
     values.blocks = blocks;
     values.decoder_rows = state->output.get();
-    values.timer = &timer;
-    values.block_timer = &block_timer;
-    values.statistics = a.statistics;
     values.camera = *camera;
     values.refiner = *refiner;
     values.temporal = *temporal;
     values.state = &state->camera;
     values.pose = a.pose;
-    const runtime::Status status = CameraGraph::run(use, values);
-    if (!status) return status;
-    call_timer.lap(head_stat::kTotalMicroseconds);
-    return {};
+    return CameraGraph::run(use, values);
 }
 }

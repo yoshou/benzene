@@ -12,9 +12,15 @@ include_directories(
 
 # (no source file directly in this directory: the SDK's cmake helpers treat top-level C++ files as a request to
 # package libc++ with the skel)
+if(NOT DEFINED BENZENE_MEASUREMENT)
+    message(FATAL_ERROR "BENZENE_MEASUREMENT is ON or OFF")
+endif()
 set(RUNTIME_SOURCES
     runtime/session.cpp
     runtime/thread_pool.cpp)
+if(BENZENE_MEASUREMENT)
+    list(APPEND RUNTIME_SOURCES runtime/measurement.cpp)
+endif()
 set(SCALAR_SOURCES
     scalar/bilinear.cpp)
 set(VECTOR_SOURCES
@@ -56,6 +62,7 @@ set(RPC_SOURCES
     rpc/horizonstream_calls.cpp
     rpc/lightglue_calls.cpp
     rpc/loma_calls.cpp
+    rpc/measurement_calls.cpp
     rpc/romav2_calls.cpp
     rpc/sam2_calls.cpp
     rpc/session_calls.cpp
@@ -64,7 +71,7 @@ set(RPC_SOURCES
 set(SKEL benzene_skel)
 add_library(${SKEL} SHARED ${RUNTIME_SOURCES} ${SCALAR_SOURCES} ${VECTOR_SOURCES} ${MODEL_SOURCES} ${RPC_SOURCES}
             ${CMAKE_CURRENT_BINARY_DIR}/benzene_skel.c)
-target_compile_definitions(${SKEL} PRIVATE NDEBUG=1)
+target_compile_definitions(${SKEL} PRIVATE NDEBUG=1 BENZENE_MEASUREMENT=$<BOOL:${BENZENE_MEASUREMENT}>)
 # the kernels use the IEEE sf / hf HVX instructions (v75 executes them; without the flag the backend cannot select them)
 target_compile_options(${SKEL} PRIVATE -mhvx-ieee-fp)
 # C++ without the parts that need the C++ runtime library, which the DSP process does not load: no exceptions, RTTI,

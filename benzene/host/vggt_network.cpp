@@ -16,9 +16,7 @@ namespace benzene::host {
 namespace {
 
 namespace block_part = protocol::vision_transformer::block_part;
-namespace dpt_stat = protocol::dpt_head::stat;
 namespace tail_part = protocol::vggt::tail_part;
-namespace transformer_stat = protocol::vggt::transformer_stat;
 using protocol::vggt::kHidden;
 using protocol::vggt::kPatchSize;
 using protocol::vggt::kSpecialTokens;
@@ -128,7 +126,6 @@ bool run_vggt_transformer(const char * name, const VggtWeights & weights, const 
     const int patch_rows = bundle.height / kPatchSize;
     const int patch_columns = bundle.width / kPatchSize;
     const int tokens = bundle.frames * (kSpecialTokens + patch_rows * patch_columns);
-    int32_t statistics[transformer_stat::kCount] = {};
     const double start = now_microseconds();
     const int error = benzene_vggt_transformer(
         session(), weights.blocks, kVggtBlocks * protocol::vggt::kBlockReferences, weights.tail,
@@ -136,44 +133,35 @@ bool run_vggt_transformer(const char * name, const VggtWeights & weights, const 
         bundle.frames * patch_rows * patch_columns * protocol::vggt::kPatchInputs, grid_positions.data(),
         patch_rows * patch_columns * kHidden, special, kSpecialTokens * kHidden, static_cast<uint32_t>(bundle.frames),
         static_cast<uint32_t>(patch_rows), static_cast<uint32_t>(patch_columns), reinterpret_cast<uint16_t *>(kept),
-        static_cast<int>(kept_values), statistics, transformer_stat::kCount);
+        static_cast<int>(kept_values));
     const double end = now_microseconds();
     if (!rpc_succeeded(error, "vggt_transformer")) return false;
-    printf("%s %d frames %dx%d (%d tokens): transformer %.0f ms (call %.0f) | ", name, bundle.frames, bundle.height,
-           bundle.width, tokens, statistics[transformer_stat::kTotalMicroseconds] / 1e3, (end - start) / 1e3);
-    print_block_stages(statistics);
-    printf(" | embedding %.1f dinov2 output %.1f kept outputs %.1f workspace %.1f\n",
-           statistics[transformer_stat::kEmbeddingMicroseconds] / 1e3,
-           statistics[transformer_stat::kDinov2OutputMicroseconds] / 1e3,
-           statistics[transformer_stat::kKeptOutputsMicroseconds] / 1e3,
-           statistics[transformer_stat::kWorkspaceMicroseconds] / 1e3);
+    printf("%s %d frames %dx%d (%d tokens): transformer %.1f ms\n", name, bundle.frames, bundle.height, bundle.width,
+           tokens, (end - start) / 1e3);
     return true;
 }
 
 bool run_vggt_camera_head(const VggtWeights & weights, int frames, std::vector<float> * pose) {
     pose->assign(static_cast<size_t>(protocol::camera_head::kIterations) * frames * protocol::camera_head::kPoseValues,
                  0.0f);
-    int32_t statistics[protocol::camera_head::stat::kCount] = {};
     const double start = now_microseconds();
-    const int error =
-        benzene_vggt_camera_head(session(), weights.camera, protocol::camera_head::kReferences, pose->data(),
-                                 static_cast<int>(pose->size()), statistics, protocol::camera_head::stat::kCount);
+    const int error = benzene_vggt_camera_head(session(), weights.camera, protocol::camera_head::kReferences,
+                                               pose->data(), static_cast<int>(pose->size()));
     const double end = now_microseconds();
     if (!rpc_succeeded(error, "vggt_camera_head")) return false;
-    print_camera_head(statistics, end - start);
+    print_camera_head(end - start);
     return true;
 }
 
 bool run_vggt_dpt_head(const char * head, const int32_t * references, int channels, const std::vector<float> & uv,
                        float * out, size_t values) {
-    int32_t s[dpt_stat::kCount] = {};
     const double start = now_microseconds();
     const int error = benzene_vggt_dpt_head(session(), references, protocol::dpt_head::kPredictionReferences,
                                             static_cast<uint32_t>(channels), uv.data(), static_cast<int>(uv.size()),
-                                            out, static_cast<int>(values), s, dpt_stat::kCount);
+                                            out, static_cast<int>(values));
     const double end = now_microseconds();
     if (!rpc_succeeded(error, "vggt_dpt_head (%s)", head)) return false;
-    print_dpt_head(head, s, end - start);
+    print_dpt_head(head, end - start);
     return true;
 }
 

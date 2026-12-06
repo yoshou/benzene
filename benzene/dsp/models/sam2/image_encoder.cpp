@@ -14,7 +14,6 @@
 #include "dsp/primitives/gemm_fp16.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
@@ -36,9 +35,7 @@ namespace gemm_fp16 = primitives::gemm_fp16;
 namespace activations = primitives::activations;
 namespace rows = tile::rows;
 namespace block_part = protocol::sam2::hiera_block_part;
-namespace block_stat = protocol::block_stat;
 namespace encoder_part = protocol::sam2::image_encoder_part;
-namespace encoder_stat = protocol::sam2::image_encoder_stat;
 using fp16::kVectors;
 using protocol::sam2::kFeatS0Channels;
 using protocol::sam2::kFeatS1Channels;
@@ -1215,7 +1212,6 @@ struct EncoderArguments {
     float * embedding;
     _Float16 * feat_s0;
     _Float16 * feat_s1;
-    runtime::StageTimer * timer;
 };
 
 struct EncoderLayout {
@@ -1299,14 +1295,6 @@ struct LateralRows : schedule::Tensor<_Float16> {
 struct GeluPlacement {
     static runtime::Status run(const Encoder<Writes<activations::GeluTable>> & a) {
         vector::place_gelu_table(a.write<activations::GeluTable>());
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const EncoderArguments & a) {
-        a.timer->lap(kStatistic);
         return {};
     }
 };
@@ -1606,9 +1594,7 @@ struct MlpEntry<0, Block0, false> {
 };
 
 template <int kIndex>
-using HieraBlockEntries =
-    schedule::Sequence<typename AttentionEntry<kIndex>::Type, schedule::Serial<Lap<block_stat::kAttentionMicroseconds>>,
-                       typename MlpEntry<kIndex>::Type, schedule::Serial<Lap<block_stat::kFc1Microseconds>>>;
+using HieraBlockEntries = schedule::Sequence<typename AttentionEntry<kIndex>::Type, typename MlpEntry<kIndex>::Type>;
 
 template <int... kIndex>
 schedule::Sequence<HieraBlockEntries<kIndex>...> hiera_entries(std::integer_sequence<int, kIndex...>);
@@ -1685,12 +1671,10 @@ struct HostCopies {
 
 using EncoderGraph = schedule::Graph<
     EncoderArguments, EncoderLayout,
-    schedule::Sequence<schedule::Serial<GeluPlacement>, schedule::Serial<Lap<encoder_stat::kWorkspaceMicroseconds>>,
-                       schedule::Serial<ImageArrival>, StripSchedule, schedule::Bound<StemSchedule, StemOf>,
-                       schedule::Serial<Lap<encoder_stat::kPatchEmbeddingMicroseconds>>, HieraEntries,
-                       schedule::Bound<FeatS0Schedule, FeatS0Of>, schedule::Bound<FeatS1Schedule, FeatS1Of>,
-                       schedule::Bound<LateralSchedule, LateralOf>, schedule::Bound<TopDownSchedule, TopDownOf>,
-                       schedule::Serial<Lap<encoder_stat::kNeckMicroseconds>>, schedule::Serial<HostCopies>>>;
+    schedule::Sequence<schedule::Serial<GeluPlacement>, schedule::Serial<ImageArrival>, StripSchedule,
+                       schedule::Bound<StemSchedule, StemOf>, HieraEntries, schedule::Bound<FeatS0Schedule, FeatS0Of>,
+                       schedule::Bound<FeatS1Schedule, FeatS1Of>, schedule::Bound<LateralSchedule, LateralOf>,
+                       schedule::Bound<TopDownSchedule, TopDownOf>, schedule::Serial<HostCopies>>>;
 
 runtime::Status allocate_features(FrameFeatures * f) {
     if (f->embedding) return {};
@@ -1708,7 +1692,6 @@ runtime::Status allocate_features(FrameFeatures * f) {
 }
 
 runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoderArguments & arguments) {
-    runtime::StageTimer call_timer(arguments.statistics);
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
     LayerWeights blocks[kHieraBlocks];
@@ -1722,17 +1705,15 @@ runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoder
         layer_in_model(session, arguments.references + kHieraBlocks * kHieraBlockReferences);
     if (!encoder) return std::unexpected(encoder.error());
 
-    runtime::StageTimer timer(arguments.statistics);
     FrameFeatures * features = frame_features(session);
     if (features == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     features->valid = false;
     runtime::Status status = allocate_features(features);
     if (!status) return status;
-    status = EncoderGraph::run(use, {blocks, *encoder, arguments.image, features, arguments.embedding,
-                                     arguments.feat_s0, arguments.feat_s1, &timer});
+    status = EncoderGraph::run(
+        use, {blocks, *encoder, arguments.image, features, arguments.embedding, arguments.feat_s0, arguments.feat_s1});
     if (!status) return status;
     features->valid = true;
-    call_timer.lap(encoder_stat::kTotalMicroseconds);
     return {};
 }
 

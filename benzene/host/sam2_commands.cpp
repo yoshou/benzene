@@ -18,9 +18,6 @@ namespace benzene::host {
 namespace {
 
 namespace attention_stat = protocol::sam2::memory_attention_stat;
-namespace decoder_stat = protocol::sam2::mask_decoder_stat;
-namespace encoder_stat = protocol::sam2::image_encoder_stat;
-namespace memory_stat = protocol::sam2::memory_encoder_stat;
 using protocol::sam2::DecoderPrompt;
 using protocol::sam2::kFeatS0Channels;
 using protocol::sam2::kFeatS1Channels;
@@ -231,16 +228,7 @@ struct Times {
     double attention = 0;
     double decoder = 0;
     double memory = 0;
-    int32_t encoder_statistics[encoder_stat::kCount] = {};
-    int32_t attention_statistics[attention_stat::kCount] = {};
-    int32_t decoder_statistics[decoder_stat::kCount] = {};
-    int32_t memory_statistics[memory_stat::kCount] = {};
 };
-
-template <size_t N>
-void add_statistics(int32_t (&sum)[N], const int32_t (&statistics)[N]) {
-    for (size_t i = 0; i < N; i++) sum[i] += statistics[i];
-}
 
 class Tracker {
   public:
@@ -315,7 +303,6 @@ class Tracker {
     bool encode_frame(int frame) {
         if (frame == current_frame_) return true;
         const bool steps = frame < steps_->frames;
-        int32_t statistics[encoder_stat::kCount] = {};
         const double start = now_microseconds();
         const int error = benzene_sam2_image_encoder(
             session(), weights_.image_encoder, protocol::sam2::kImageEncoderReferences,
@@ -324,10 +311,9 @@ class Tracker {
             reinterpret_cast<uint16_t *>(steps ? steps_->feat_s0 : nullptr),
             steps ? static_cast<int>(kFeatS0Values) : 0,
             reinterpret_cast<uint16_t *>(steps ? steps_->feat_s1 : nullptr),
-            steps ? static_cast<int>(kFeatS1Values) : 0, statistics, encoder_stat::kCount);
+            steps ? static_cast<int>(kFeatS1Values) : 0);
         times_.encoder += now_microseconds() - start;
         if (!rpc_succeeded(error, "sam2_image_encoder (frame %d)", frame)) return false;
-        add_statistics(times_.encoder_statistics, statistics);
         if (steps) {
             steps_->embeddings.insert(steps_->embeddings.end(), steps_->embedding,
                                       steps_->embedding + kEmbeddingValues);
@@ -380,7 +366,6 @@ class Tracker {
             steps ? static_cast<int>(kEmbeddingValues) : 0, statistics, attention_stat::kCount);
         times_.attention += now_microseconds() - start;
         if (!rpc_succeeded(error, "sam2_memory_attention (frame %d, object %d)", frame, o)) return false;
-        add_statistics(times_.attention_statistics, statistics);
         if (steps) {
             steps_->conditioneds.insert(steps_->conditioneds.end(), steps_->conditioned,
                                         steps_->conditioned + kEmbeddingValues);
@@ -391,7 +376,6 @@ class Tracker {
 
     bool decode(DecoderPrompt kind, const Prompt & prompt, bool multimask, Decoded * decoded) {
         decoded->low_res.resize(kLowResValues);
-        int32_t statistics[decoder_stat::kCount] = {};
         const bool mask = kind == DecoderPrompt::kMask;
         const double start = now_microseconds();
         const int error = benzene_sam2_mask_decoder(
@@ -400,24 +384,20 @@ class Tracker {
             static_cast<int>(prompt.labels.size()), mask ? prompt.mask : nullptr,
             mask ? static_cast<int>(kMaskBytes) : 0, multimask ? 1 : 0, decoded->low_res.data(),
             static_cast<int>(kLowResValues), decoded->ious, kMaskTokens, &decoded->chosen, &decoded->object_score,
-            decoded->obj_ptr, kHidden, statistics, decoder_stat::kCount);
+            decoded->obj_ptr, kHidden);
         times_.decoder += now_microseconds() - start;
         if (!rpc_succeeded(error, "sam2_mask_decoder")) return false;
-        add_statistics(times_.decoder_statistics, statistics);
         return true;
     }
 
     bool encode_memory(int slot, int frame, int o) {
         const bool steps = frame < steps_->frames;
-        int32_t statistics[memory_stat::kCount] = {};
         const double start = now_microseconds();
         const int error = benzene_sam2_memory_encoder(
             session(), weights_.memory_encoder, protocol::sam2::kMemoryEncoderReferences, static_cast<uint32_t>(slot),
-            reinterpret_cast<uint16_t *>(steps ? steps_->memory : nullptr), steps ? kMemoryValues : 0, statistics,
-            memory_stat::kCount);
+            reinterpret_cast<uint16_t *>(steps ? steps_->memory : nullptr), steps ? kMemoryValues : 0);
         times_.memory += now_microseconds() - start;
         if (!rpc_succeeded(error, "sam2_memory_encoder (frame %d, object %d)", frame, o)) return false;
-        add_statistics(times_.memory_statistics, statistics);
         if (steps) {
             steps_->memories.insert(steps_->memories.end(), steps_->memory, steps_->memory + kMemoryValues);
             steps_->memory_keys.push_back(frame * bundle_.objects + o);
@@ -455,36 +435,10 @@ bool write_steps(const char * output, const Steps & steps) {
 }
 
 void print_times(const Times & times, int frames, int calls) {
-    const auto ms = [](int32_t microseconds) { return microseconds / 1e3; };
-    printf("%d frames: image encoder %.0f ms (call %.0f) | ", frames,
-           ms(times.encoder_statistics[encoder_stat::kTotalMicroseconds]), times.encoder / 1e3);
-    print_block_stages(times.encoder_statistics);
-    printf(" | patch embedding %.1f pooling %.1f neck %.1f\n",
-           ms(times.encoder_statistics[encoder_stat::kPatchEmbeddingMicroseconds]),
-           ms(times.encoder_statistics[encoder_stat::kPoolingMicroseconds]),
-           ms(times.encoder_statistics[encoder_stat::kNeckMicroseconds]));
-    const int32_t * a = times.attention_statistics;
-    printf(
-        "%d objects x frames: memory attention %.0f ms (call %.0f) | norms %.1f self %.1f + %.1f memory inputs %.1f "
-        "cross %.1f + %.1f outputs %.1f mlp %.1f\n",
-        calls, ms(a[attention_stat::kTotalMicroseconds]), times.attention / 1e3,
-        ms(a[attention_stat::kNormsMicroseconds]), ms(a[attention_stat::kSelfProjectionsMicroseconds]),
-        ms(a[attention_stat::kSelfAttentionMicroseconds]), ms(a[attention_stat::kMemoryInputsMicroseconds]),
-        ms(a[attention_stat::kCrossProjectionsMicroseconds]), ms(a[attention_stat::kCrossAttentionMicroseconds]),
-        ms(a[attention_stat::kOutputsMicroseconds]), ms(a[attention_stat::kMlpMicroseconds]));
-    const int32_t * d = times.decoder_statistics;
-    printf(
-        "mask decoder %.0f ms (call %.0f) | prompt %.1f tokens %.1f image %.1f attention %.1f upscaling %.1f heads "
-        "%.1f\n",
-        ms(d[decoder_stat::kTotalMicroseconds]), times.decoder / 1e3, ms(d[decoder_stat::kPromptMicroseconds]),
-        ms(d[decoder_stat::kTokenMicroseconds]), ms(d[decoder_stat::kImageMicroseconds]),
-        ms(d[decoder_stat::kAttentionMicroseconds]), ms(d[decoder_stat::kUpscalingMicroseconds]),
-        ms(d[decoder_stat::kHeadsMicroseconds]));
-    const int32_t * m = times.memory_statistics;
-    printf("memory encoder %.0f ms (call %.0f) | mask %.1f downsampler %.1f fuser %.1f output %.1f\n",
-           ms(m[memory_stat::kTotalMicroseconds]), times.memory / 1e3, ms(m[memory_stat::kMaskMicroseconds]),
-           ms(m[memory_stat::kDownsamplerMicroseconds]), ms(m[memory_stat::kFuserMicroseconds]),
-           ms(m[memory_stat::kOutputMicroseconds]));
+    printf("%d frames: image encoder %.0f ms\n", frames, times.encoder / 1e3);
+    printf("%d objects x frames: memory attention %.0f ms\n", calls, times.attention / 1e3);
+    printf("mask decoder %.0f ms\n", times.decoder / 1e3);
+    printf("memory encoder %.0f ms\n", times.memory / 1e3);
 }
 
 }

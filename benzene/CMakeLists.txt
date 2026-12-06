@@ -4,6 +4,7 @@ cmake_minimum_required(VERSION 3.22.2)
 project(benzene C CXX)
 
 set(DSP_VERSION v75 CACHE STRING "Hexagon arch of the skel")
+option(BENZENE_MEASUREMENT "graph measurement in the DSP skel" OFF)
 include(${HEXAGON_SDK_ROOT}/build/cmake/hexagon_fun.cmake)
 include(ExternalProject)
 
@@ -22,6 +23,7 @@ add_executable(benzene
     host/horizonstream_commands.cpp
     host/loma_commands.cpp
     host/main.cpp
+    host/measurement.cpp
     host/model_file.cpp
     host/romav2_commands.cpp
     host/sam2_commands.cpp
@@ -46,4 +48,5 @@ ExternalProject_Add(benzene-dsp
         -DHEXAGON_SDK_ROOT=${HEXAGON_SDK_ROOT}
         -DHEXAGON_TOOLS_ROOT=${HEXAGON_TOOLS_ROOT}
         -DDSP_VERSION=${DSP_VERSION}
+        -DBENZENE_MEASUREMENT=${BENZENE_MEASUREMENT}
         -DPREBUILT_LIB_DIR=toolv21_${DSP_VERSION})

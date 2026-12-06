@@ -10,7 +10,6 @@
 #include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/vggt/vggt.h"
 #include "dsp/runtime/cache.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/vector/vector.h"
@@ -21,8 +20,6 @@ namespace {
 
 namespace conv = kernels::convolution_fp16;
 namespace convolution = protocol::dpt_head::convolution;
-namespace dpt_stat = protocol::dpt_head::stat;
-namespace gaussian_stat = protocol::anysplat::gaussian_stat;
 namespace head_part = protocol::anysplat::gaussian_head_part;
 using dpt_head::ImageFeatures;
 using dpt_head::ImageGrid;
@@ -66,13 +63,6 @@ struct PixelValues : schedule::Tensor<_Float16, schedule::Memory::kDdr> {
 struct Strips : dpt_head::Map<ImageGrid, kMergerStrip, _Float16, schedule::Memory::kDdr> {};
 
 struct GaussianHidden : dpt_head::Map<ImageGrid, kHeadFeatures> {};
-
-struct GaussianStart {
-    static runtime::Status run(const GaussianValues & a) {
-        a.timer->lap(dpt_stat::kWorkspaceMicroseconds);
-        return {};
-    }
-};
 
 struct HostImage {
     static runtime::Status run(const GaussianValues & a) {
@@ -188,17 +178,14 @@ struct GaussianOutputOf {
 };
 
 using GaussianEntries = schedule::Sequence<
-    schedule::Serial<GaussianStart>, dpt_head::TrunkEntries<kKeptOutputWidth>, schedule::Serial<HostImage>,
-    schedule::Serial<PixelValueTable>, schedule::Bound<StripSchedule, StripsOf>,
+    dpt_head::TrunkEntries<kKeptOutputWidth>, schedule::Serial<HostImage>, schedule::Serial<PixelValueTable>,
+    schedule::Bound<StripSchedule, StripsOf>,
     fp16_maps::ConvolutionEntries<conv::Shape<kMergerStrip, kMergerKernel, 1, 1, kHeadFeatures, 8>, FeatureRows,
                                   MergerOf>,
-    schedule::Serial<dpt_head::Lap<gaussian_stat::kMergerMicroseconds>>,
     dpt_head::ResampleEntries<kHeadFeatures, dpt_head::ImageSumOf>,
-    schedule::Serial<dpt_head::Lap<dpt_stat::kElementwiseMicroseconds>>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 3, 3, 1, kHeadFeatures, 8>, FeatureRows, GaussianHiddenOf>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 1, 1, 1, kGaussianOutputChannels, 4, false, true>,
-                                  GaussianRows, GaussianOutputOf>,
-    schedule::Serial<dpt_head::Lap<dpt_stat::kOutputConvolutionsMicroseconds>>>;
+                                  GaussianRows, GaussianOutputOf>>;
 
 using GaussianGraph = schedule::Graph<GaussianValues, GaussianLayout, GaussianEntries>;
 
@@ -207,7 +194,6 @@ using GaussianGraph = schedule::Graph<GaussianValues, GaussianLayout, GaussianEn
 runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHeadArguments & arguments) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    runtime::StageTimer call_timer(arguments.statistics);
     const vggt::KeptOutputs kept = vggt::kept_outputs(session);
     const int pixels = kept.patch_rows * kPatchSize * kept.patch_columns * kPatchSize;
     if (kept.outputs[0] == nullptr || arguments.frame < 0 || arguments.frame >= kept.frames ||
@@ -224,7 +210,6 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     }
     const LayerWeights & own = head.parts[convolution::kCount];
 
-    runtime::StageTimer timer(arguments.statistics);
     GaussianValues values{};
     static_cast<dpt_head::Geometry &>(values) =
         dpt_head::image_geometry(kept.patch_rows, kept.patch_columns, kPatchSize);
@@ -234,16 +219,11 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     values.norm_gamma = own.part<float>(head_part::kNormGamma);
     values.norm_beta = own.part<float>(head_part::kNormBeta);
     values.positions = arguments.position_tables;
-    values.timer = &timer;
-    values.statistics = arguments.statistics;
     values.image = arguments.image;
     values.merger_weights = own.part<uint8_t>(head_part::kMergerWeights);
     values.output_weights = own.part<uint8_t>(head_part::kOutputWeights);
     values.out = arguments.out;
-    const runtime::Status status = GaussianGraph::run(use, values);
-    if (!status) return status;
-    call_timer.lap(dpt_stat::kTotalMicroseconds);
-    return {};
+    return GaussianGraph::run(use, values);
 }
 
 }

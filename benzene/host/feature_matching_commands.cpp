@@ -81,78 +81,6 @@ const char * const kAlikedTensors[protocol::aliked::tensor::kCount] = {
 
 using ExtractCall = int (*)(remote_handle64, const int32_t *, int, const uint8_t *, int, uint32_t, uint32_t, uint32_t,
                             float, uint32_t, float *, int, float *, int, uint16_t *, int, int32_t *, int);
-using PrintStatistics = void (*)(int pair, int image, int height, int width, const int32_t * statistics,
-                                 double call_milliseconds);
-
-double superpoint_microseconds(const int32_t * s) {
-    double total = 0;
-    for (int q = superpoint_stat::kFirstConvolutionMicroseconds; q <= superpoint_stat::kDescriptorsMicroseconds; q++) {
-        total += s[q];
-    }
-    return total;
-}
-
-double xfeat_microseconds(const int32_t * s) {
-    double total = 0;
-    for (int q = xfeat_stat::kBlock1Microseconds; q <= xfeat_stat::kDescriptorsMicroseconds; q++) total += s[q];
-    return total;
-}
-
-void print_superpoint(int pair, int image, int height, int width, const int32_t * s, double call_milliseconds) {
-    double convolutions = 0;
-    for (int i = superpoint_stat::kFirstConvolutionMicroseconds; i <= superpoint_stat::kHeadsMicroseconds; i++) {
-        convolutions += s[i];
-    }
-
-    const auto ms = [&](int statistic) { return s[statistic] / 1e3; };
-    const auto conv = [&](int layer) { return ms(superpoint_stat::kFirstConvolutionMicroseconds + layer); };
-    printf(
-        "pair %d image %d %dx%d: superpoint %.2f ms (call %.2f) | %d keypoints of %d | conv %.2f (1a %.2f 1b %.2f 2a "
-        "%.2f 2b %.2f 3a %.2f 3b %.2f 4a %.2f 4b %.2f heads %.2f) softmax %.2f nms %.2f kp %.2f desc %.2f\n",
-        pair, image, height, width, superpoint_microseconds(s) / 1e3, call_milliseconds, s[superpoint_stat::kKeypoints],
-        s[superpoint_stat::kCandidates], convolutions / 1e3, conv(0), conv(1), conv(2), conv(3), conv(4), conv(5),
-        conv(6), conv(7), ms(superpoint_stat::kHeadsMicroseconds), ms(superpoint_stat::kSoftmaxMicroseconds),
-        ms(superpoint_stat::kNmsMicroseconds), ms(superpoint_stat::kKeypointSelectionMicroseconds),
-        ms(superpoint_stat::kDescriptorsMicroseconds));
-}
-
-void print_xfeat(int pair, int image, int height, int width, const int32_t * s, double call_milliseconds) {
-    const auto ms = [&](int statistic) { return s[statistic] / 1e3; };
-    printf(
-        "pair %d image %d %dx%d: xfeat %.2f ms (call %.2f) | %d keypoints of %d | block1 %.2f backbone %.2f fusion "
-        "%.2f heads %.2f heatmap %.2f (reliability %.2f) nms %.2f kp %.2f desc %.2f (normalize %.2f)\n",
-        pair, image, height, width, xfeat_microseconds(s) / 1e3, call_milliseconds, s[xfeat_stat::kKeypoints],
-        s[xfeat_stat::kCandidates], ms(xfeat_stat::kBlock1Microseconds), ms(xfeat_stat::kBackboneMicroseconds),
-        ms(xfeat_stat::kFusionMicroseconds), ms(xfeat_stat::kHeadsMicroseconds), ms(xfeat_stat::kHeatmapMicroseconds),
-        ms(xfeat_stat::kReliabilityMicroseconds), ms(xfeat_stat::kNmsMicroseconds),
-        ms(xfeat_stat::kKeypointSelectionMicroseconds), ms(xfeat_stat::kDescriptorsMicroseconds),
-        ms(xfeat_stat::kCellNormalizationMicroseconds));
-}
-
-double aliked_microseconds(const int32_t * s) {
-    double total = 0;
-    for (int q = aliked_stat::kBlock1Microseconds; q <= aliked_stat::kDescriptorsMicroseconds; q++) total += s[q];
-    return total;
-}
-
-void print_aliked(int pair, int image, int height, int width, const int32_t * s, double call_milliseconds) {
-    const auto ms = [&](int statistic) { return s[statistic] / 1e3; };
-    printf(
-        "pair %d image %d %dx%d: aliked %.2f ms (call %.2f) | %d keypoints of %d | block1 %.2f (conv1 %.2f conv2 %.2f "
-        "agg1 %.2f part1 %.2f) block2 %.2f (conv1 %.2f conv2 %.2f) blocks3-4 %.2f (block3 %.2f sampling %.2f) score "
-        "head %.2f (upsampling %.2f) nms %.2f kp %.2f desc %.2f (patches %.2f samples %.2f convolutions %.2f)\n",
-        pair, image, height, width, aliked_microseconds(s) / 1e3, call_milliseconds, s[aliked_stat::kKeypoints],
-        s[aliked_stat::kCandidates], ms(aliked_stat::kBlock1Microseconds), ms(aliked_stat::kBlock1Conv1Microseconds),
-        ms(aliked_stat::kBlock1Conv2Microseconds), ms(aliked_stat::kConv1Microseconds),
-        ms(aliked_stat::kPart1Microseconds), ms(aliked_stat::kBlock2Microseconds),
-        ms(aliked_stat::kBlock2Conv1Microseconds), ms(aliked_stat::kBlock2Conv2Microseconds),
-        ms(aliked_stat::kDeformableMicroseconds), ms(aliked_stat::kBlock3Microseconds),
-        ms(aliked_stat::kDeformableSamplingMicroseconds), ms(aliked_stat::kScoreHeadMicroseconds),
-        ms(aliked_stat::kScoreUpsamplingMicroseconds), ms(aliked_stat::kNmsMicroseconds),
-        ms(aliked_stat::kKeypointSelectionMicroseconds), ms(aliked_stat::kDescriptorsMicroseconds),
-        ms(aliked_stat::kDescriptorPatchesMicroseconds), ms(aliked_stat::kDescriptorSamplesMicroseconds),
-        ms(aliked_stat::kDescriptorConvolutionsMicroseconds));
-}
 
 struct Extractor {
     const char * name;
@@ -162,14 +90,20 @@ struct Extractor {
     int tensor_count;
     int statistics;
     int keypoints_statistic;
+    int candidates_statistic;
     int descriptor_dimensions;
     float default_threshold;
     float adaptive_depth_confidence;
     float adaptive_width_confidence;
     ExtractCall extract;
-    PrintStatistics print;
     bool writes_normalization;
 };
+
+void print_extraction(const Extractor & extractor, int pair, int image, int height, int width, const int32_t * s,
+                      double call_milliseconds) {
+    printf("pair %d image %d %dx%d: %s %.2f ms | %d keypoints of %d\n", pair, image, height, width, extractor.name,
+           call_milliseconds, s[extractor.keypoints_statistic], s[extractor.candidates_statistic]);
+}
 
 const Extractor kSuperPoint{
     .name = "superpoint",
@@ -179,12 +113,12 @@ const Extractor kSuperPoint{
     .tensor_count = protocol::superpoint::convolution::kCount,
     .statistics = superpoint_stat::kCount,
     .keypoints_statistic = superpoint_stat::kKeypoints,
+    .candidates_statistic = superpoint_stat::kCandidates,
     .descriptor_dimensions = protocol::superpoint::kDescriptorDimensions,
     .default_threshold = 0.0005f,
     .adaptive_depth_confidence = 0.95f,
     .adaptive_width_confidence = 0.99f,
     .extract = benzene_superpoint,
-    .print = print_superpoint,
     .writes_normalization = false,
 };
 
@@ -196,12 +130,12 @@ const Extractor kXFeat{
     .tensor_count = protocol::xfeat::tensor::kCount,
     .statistics = xfeat_stat::kCount,
     .keypoints_statistic = xfeat_stat::kKeypoints,
+    .candidates_statistic = xfeat_stat::kCandidates,
     .descriptor_dimensions = protocol::xfeat::kDescriptorDimensions,
     .default_threshold = 0.05f,
     .adaptive_depth_confidence = -1.0f,
     .adaptive_width_confidence = 0.95f,
     .extract = benzene_xfeat,
-    .print = print_xfeat,
     .writes_normalization = true,
 };
 
@@ -213,12 +147,12 @@ const Extractor kAliked{
     .tensor_count = protocol::aliked::tensor::kCount,
     .statistics = aliked_stat::kCount,
     .keypoints_statistic = aliked_stat::kKeypoints,
+    .candidates_statistic = aliked_stat::kCandidates,
     .descriptor_dimensions = protocol::aliked::kDescriptorDimensions,
     .default_threshold = 0.2f,
     .adaptive_depth_confidence = 0.95f,
     .adaptive_width_confidence = 0.99f,
     .extract = benzene_aliked,
-    .print = print_aliked,
     .writes_normalization = false,
 };
 
@@ -250,7 +184,7 @@ int extract(const Extractor & extractor, const std::vector<int32_t> & references
     const double end = now_microseconds();
     if (!rpc_succeeded(error, "%s (pair %d image %d)", extractor.name, pair, slot)) return -1;
 
-    extractor.print(pair, slot, height, width, statistics.data(), (end - start) / 1e3);
+    print_extraction(extractor, pair, slot, height, width, statistics.data(), (end - start) / 1e3);
     const int keypoints = statistics[static_cast<size_t>(extractor.keypoints_statistic)];
     if (!write_features(directory, extractor.output_extension, pair, slot, keypoints, buffers.keypoints[slot],
                         buffers.scores[slot], buffers.descriptors[slot],

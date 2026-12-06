@@ -16,7 +16,6 @@
 #include "dsp/primitives/depthwise_int8.h"
 #include "dsp/primitives/max_pool_int8.h"
 #include "dsp/runtime/cache.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/runtime/status.h"
 #include "dsp/scalar/bilinear.h"
 #include "dsp/schedule/graph.h"
@@ -83,42 +82,6 @@ constexpr size_t pixels(int height, int width, int divisor) {
 constexpr size_t round_rows(size_t rows) {
     return (rows + kGatherWidth - 1) / kGatherWidth * kGatherWidth;
 }
-
-struct Timing {
-    runtime::StageTimer * timer;
-    runtime::StageTimer * part_timer;
-    int32_t * statistics;
-};
-
-struct Restart {
-    static runtime::Status run(const Timing & a) {
-        *a.timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const Timing & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
-struct PartStart {
-    static runtime::Status run(const Timing & a) {
-        *a.part_timer = runtime::StageTimer(a.statistics);
-        return {};
-    }
-};
-
-template <int kStatistic>
-struct PartLap {
-    static runtime::Status run(const Timing & a) {
-        a.part_timer->lap(kStatistic);
-        return {};
-    }
-};
 
 const uint8_t * convolution_weights(const LayerWeights & weights) {
     return weights.part<uint8_t>(convolution_part::kWeights);
@@ -1636,7 +1599,7 @@ struct CodeUnits {
 
 using TokenCodeSchedule = Rowwise<CodeArguments, TokenCodes<CodeArguments, CodeLayout>, CodeUnits>;
 
-struct DetectorArguments : Timing {
+struct DetectorArguments {
     const LayerWeights * weights;
     const uint8_t * image;
     int height;
@@ -1647,7 +1610,7 @@ struct DetectorArguments : Timing {
     float * scores;
 };
 
-struct DescriptorArguments : vision_transformer::Geometry, Timing {
+struct DescriptorArguments : vision_transformer::Geometry {
     const LayerWeights * weights;
     const uint8_t * image;
     int height;
@@ -1658,7 +1621,6 @@ struct DescriptorArguments : vision_transformer::Geometry, Timing {
     int count;
     float * descriptors;
     _Float16 * features;
-    runtime::StageTimer * block_timer;
 };
 
 template <class... Edges>
@@ -1941,15 +1903,12 @@ struct CornerRows : schedule::Tensor<float> {
 };
 
 struct DetectorLayout {
-    static constexpr DetectorArguments planned() {
-        return {{nullptr, nullptr, nullptr}, nullptr, nullptr, 768, 1024, 0, 2048, nullptr, nullptr};
-    }
+    static constexpr DetectorArguments planned() { return {nullptr, nullptr, 768, 1024, 0, 2048, nullptr, nullptr}; }
 };
 
 struct DescriptorLayout {
     static constexpr DescriptorArguments planned() {
         return {vision_transformer::frame_geometry(1, 1 + 34 * 46, 34, 46, 1),
-                {nullptr, nullptr, nullptr},
                 nullptr,
                 nullptr,
                 476,
@@ -1958,7 +1917,6 @@ struct DescriptorLayout {
                 nullptr,
                 nullptr,
                 2048,
-                nullptr,
                 nullptr,
                 nullptr};
     }
@@ -2008,8 +1966,7 @@ using DetectorEncoder = schedule::Sequence<
     schedule::Bound<PoolSchedule, PoolOf<DetectorArguments, 2, 128, 256>, DetectorLayer<1>, DetectorPool<1>>,
     DetectorEncoding<2, 128, 256, DetectorPool<1>>, DetectorEncoding<3, 256, 256, DetectorLayer<2>>,
     schedule::Bound<PoolSchedule, PoolOf<DetectorArguments, 4, 256, 512>, DetectorLayer<3>, DetectorPool<2>>,
-    DetectorEncoding<4, 256, 512, DetectorPool<2>>, DetectorEncoding<5, 512, 512, DetectorLayer<4>>,
-    schedule::Serial<Lap<stat::kDetectorEncoderMicroseconds>>>;
+    DetectorEncoding<4, 256, 512, DetectorPool<2>>, DetectorEncoding<5, 512, 512, DetectorLayer<4>>>;
 
 using DescriptorEncoder = schedule::Sequence<
     DescriptorEncoding<0, 1, 64, DescriptorImage>, DescriptorEncoding<1, 64, 64, DescriptorLayer<0>>,
@@ -2020,10 +1977,9 @@ using DescriptorEncoder = schedule::Sequence<
     DescriptorEncoding<6, 256, 256, DescriptorLayer<5>>, DescriptorEncoding<7, 256, 256, DescriptorLayer<6>>,
     schedule::Bound<PoolSchedule, PoolOf<DescriptorArguments, 4, 256, 512>, DescriptorLayer<7>, DescriptorPool<2>>,
     DescriptorEncoding<8, 256, 512, DescriptorPool<2>>, DescriptorEncoding<9, 512, 512, DescriptorLayer<8>>,
-    DescriptorEncoding<10, 512, 512, DescriptorLayer<9>>, DescriptorEncoding<11, 512, 512, DescriptorLayer<10>>,
-    schedule::Serial<Lap<stat::kDescriptorEncoderMicroseconds>>>;
+    DescriptorEncoding<10, 512, 512, DescriptorLayer<9>>, DescriptorEncoding<11, 512, 512, DescriptorLayer<10>>>;
 
-struct RefinerValues : Timing {
+struct RefinerValues {
     int height;
     int width;
     const LayerWeights * weights;
@@ -2085,11 +2041,10 @@ struct HiddenBlock {
     using Target = std::conditional_t<kIntoBoth, RefinerBoth, std::conditional_t<kBlock % 2 == 0, HiddenA, HiddenB>>;
     using Pointwise = std::conditional_t<kIntoBoth, UpdatedCodes<S::kWidth, S::kWidth>, Codes<S::kWidth, 1, S::kWidth>>;
     using Entries = schedule::Sequence<
-        schedule::Serial<PartStart>, schedule::Serial<PackFilter<S::kWidth, kBlock>>,
+        schedule::Serial<PackFilter<S::kWidth, kBlock>>,
         schedule::Bound<DepthwiseSchedule<S::kWidth>,
                         DepthwiseOf<kBlock, kFromBoth ? S::kWidth : 0, kFromBoth ? S::kBoth : S::kWidth>, Source,
                         RefinerMiddle>,
-        schedule::Serial<PartLap<S::kDepthwiseStatistic>>,
         schedule::Bound<Pointwise, PointwiseOf<refiner_part::pointwise(kBlock), 0, kIntoBoth ? S::kBoth : S::kWidth>,
                         RefinerMiddle, Target>>;
 };
@@ -2146,7 +2101,7 @@ template <class S>
 struct RefinerOf {
     static RefinerValues of(const typename S::Arguments & a) {
         const Size size = S::size(a);
-        return {a, size.height, size.width, a.weights + S::kReferences};
+        return {size.height, size.width, a.weights + S::kReferences};
     }
 };
 
@@ -2158,20 +2113,14 @@ using Refiner = schedule::With<
     schedule::Bound<Codes<S::kWidth, 1, S::kWidth>,
                     PointwiseOf<refiner_part::kBlock1Conv2, S::kWide ? S::kWidth : 0, S::kWide ? S::kBoth : S::kWidth>,
                     RefinerMiddle, std::conditional_t<S::kWide, RefinerBoth, RefinerX0>>,
-    schedule::Serial<Lap<S::kBlock1Statistic>>,
     typename HiddenBlocksOf<S, std::make_integer_sequence<int, S::kHiddenBlocks>>::Type,
-    typename ConcatenationEntry<S>::Type, schedule::Serial<Lap<S::kHiddenStatistic>>,
-    typename ContextRowsEntry<S>::Type, typename DeltaRowsEntry<S>::Type, schedule::Serial<Lap<S::kOutStatistic>>>;
+    typename ConcatenationEntry<S>::Type, typename ContextRowsEntry<S>::Type, typename DeltaRowsEntry<S>::Type>;
 
 struct DetectorRefiner {
     using Arguments = DetectorArguments;
     using Deltas = LogitRows;
     static constexpr int kDeltaColumns = 8;
     static constexpr int kHiddenBlocks = loma::kDetectorHiddenBlocks;
-    static constexpr int kBlock1Statistic = stat::kDetectorBlock1Microseconds;
-    static constexpr int kHiddenStatistic = stat::kDetectorHiddenMicroseconds;
-    static constexpr int kOutStatistic = stat::kDetectorOutMicroseconds;
-    static constexpr int kDepthwiseStatistic = stat::kDetectorDepthwiseMicroseconds;
 };
 
 template <int kScale, int kInput, int kWidth, int kContext, class SourceTensor>
@@ -2197,10 +2146,6 @@ struct DescriptorRefiner {
     using Arguments = DescriptorArguments;
     static constexpr int kDeltaColumns = kDimensions;
     static constexpr int kHiddenBlocks = loma::kDescriptorHiddenBlocks;
-    static constexpr int kBlock1Statistic = stat::kDescriptorBlock1Microseconds;
-    static constexpr int kHiddenStatistic = stat::kDescriptorHiddenMicroseconds;
-    static constexpr int kOutStatistic = stat::kDescriptorOutMicroseconds;
-    static constexpr int kDepthwiseStatistic = stat::kDescriptorDepthwiseMicroseconds;
 };
 
 template <int kScale, int kInput, int kWidth, int kContext, int kDeltas, class SourceTensor, class DeltasTensor>
@@ -2311,15 +2256,12 @@ template <int kScale>
 using LogitUpsampling = schedule::Sequence<schedule::Bound<HorizontalSchedule, HorizontalLogitsOf<kScale>>,
                                            schedule::Bound<VerticalSchedule, VerticalLogitsOf<kScale>>>;
 
-using DetectorScales =
-    schedule::Sequence<Refiner<DetectorScale<0>>, schedule::Bound<CopyLogitsSchedule, CopyLogitsOf>,
-                       InPlaceContext<DetectorScale<0>, DetectorScale<1>>,
-                       schedule::Serial<Lap<stat::kDetectorContextMicroseconds>>, Refiner<DetectorScale<1>>,
-                       LogitUpsampling<1>, InPlaceContext<DetectorScale<1>, DetectorScale<2>>,
-                       schedule::Serial<Lap<stat::kDetectorContextMicroseconds>>, Refiner<DetectorScale<2>>,
-                       LogitUpsampling<2>, FeatureContext<DetectorScale<2>, DetectorScale<3>, DetectorLayer<0>>,
-                       schedule::Serial<Lap<stat::kDetectorContextMicroseconds>>, Refiner<DetectorScale<3>>,
-                       LogitUpsampling<3>, schedule::Serial<Lap<stat::kDetectorContextMicroseconds>>>;
+using DetectorScales = schedule::Sequence<Refiner<DetectorScale<0>>, schedule::Bound<CopyLogitsSchedule, CopyLogitsOf>,
+                                          InPlaceContext<DetectorScale<0>, DetectorScale<1>>, Refiner<DetectorScale<1>>,
+                                          LogitUpsampling<1>, InPlaceContext<DetectorScale<1>, DetectorScale<2>>,
+                                          Refiner<DetectorScale<2>>, LogitUpsampling<2>,
+                                          FeatureContext<DetectorScale<2>, DetectorScale<3>, DetectorLayer<0>>,
+                                          Refiner<DetectorScale<3>>, LogitUpsampling<3>>;
 
 struct MaximumOf {
     static MaximumJob of(const Detector<Reads<ScaleLogits<3>>, Writes<RowMaxima>> & a) {
@@ -2445,14 +2387,11 @@ struct PositionOf {
 using KeypointEntries =
     schedule::Sequence<schedule::Bound<MaximumSchedule, MaximumOf>, schedule::Serial<SoftmaxMaximum>,
                        schedule::Bound<ExponentialSchedule, ExponentialOf>, schedule::Serial<SoftmaxTotal>,
-                       schedule::Bound<NmsSchedule, NmsOf>, schedule::Serial<Lap<stat::kSoftmaxMicroseconds>>,
-                       schedule::Serial<KeypointSelection>, schedule::Serial<Lap<stat::kSelectionMicroseconds>>,
-                       schedule::Bound<PositionSchedule, PositionOf>,
-                       schedule::Serial<Lap<stat::kPositionMicroseconds>>>;
+                       schedule::Bound<NmsSchedule, NmsOf>, schedule::Serial<KeypointSelection>,
+                       schedule::Bound<PositionSchedule, PositionOf>>;
 
-using DetectorGraph =
-    schedule::Graph<DetectorArguments, DetectorLayout,
-                    schedule::Sequence<schedule::Serial<Restart>, DetectorEncoder, DetectorScales, KeypointEntries>>;
+using DetectorGraph = schedule::Graph<DetectorArguments, DetectorLayout,
+                                      schedule::Sequence<DetectorEncoder, DetectorScales, KeypointEntries>>;
 
 struct Dinov2Embedding {
     static vision_transformer::EmbeddingValues of(const DescriptorArguments & a) {
@@ -2468,7 +2407,7 @@ struct Dinov2Blocks {
 
 struct Dinov2Block {
     static vision_transformer::BlockValues of(const DescriptorArguments & a, int block) {
-        return {a, a.weights[loma::dinov2_block(block)], a.block_timer, a.statistics + stat::kDinov2BlockMicroseconds};
+        return {a, a.weights[loma::dinov2_block(block)]};
     }
 };
 
@@ -2492,7 +2431,7 @@ using Dinov2Entries = schedule::Sequence<
     schedule::With<Dinov2Embedding, vision_transformer::EmbeddingEntries<loma::kDinov2PatchInputs>>,
     schedule::Repeat<Dinov2Blocks, schedule::With<Dinov2Block, vision_transformer::Dinov2BlockEntries>>,
     schedule::With<Dinov2PatchNorm, vision_transformer::PatchNormEntries>,
-    schedule::Bound<TokenCodeSchedule, Dinov2Codes>, schedule::Serial<Lap<stat::kDinov2Microseconds>>>;
+    schedule::Bound<TokenCodeSchedule, Dinov2Codes>>;
 
 struct SampleTapRows {
     BilinearTap * rows21;
@@ -2591,21 +2530,18 @@ struct SparseRowsOf {
 };
 
 template <int kScale, class PixelList, int kPoints, class Target>
-using SparseDeltas = schedule::Sequence<
-    schedule::Bound<GatherSchedule, GatherOf<DescriptorScale<kScale>::kBoth, PixelList, kPoints>>,
-    schedule::Bound<Rows<DescriptorScale<kScale>::kBoth, kDimensions>, SparseRowsOf<kScale, kPoints>, Gathered, Target>,
-    schedule::Serial<Lap<stat::kSparseMicroseconds>>>;
+using SparseDeltas =
+    schedule::Sequence<schedule::Bound<GatherSchedule, GatherOf<DescriptorScale<kScale>::kBoth, PixelList, kPoints>>,
+                       schedule::Bound<Rows<DescriptorScale<kScale>::kBoth, kDimensions>, SparseRowsOf<kScale, kPoints>,
+                                       Gathered, Target>>;
 
 using DescriptorScales = schedule::Sequence<
-    Refiner<DescriptorScale<0>>, InPlaceContext<DescriptorScale<0>, DescriptorScale<1>>,
-    schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>, Refiner<DescriptorScale<1>>, DescriptionUpsampling<1>,
-    InPlaceContext<DescriptorScale<1>, DescriptorScale<2>>, schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>,
-    Refiner<DescriptorScale<2>>, DescriptionUpsampling<2>, InPlaceContext<DescriptorScale<2>, DescriptorScale<3>>,
-    schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>, Refiner<DescriptorScale<3>>,
+    Refiner<DescriptorScale<0>>, InPlaceContext<DescriptorScale<0>, DescriptorScale<1>>, Refiner<DescriptorScale<1>>,
+    DescriptionUpsampling<1>, InPlaceContext<DescriptorScale<1>, DescriptorScale<2>>, Refiner<DescriptorScale<2>>,
+    DescriptionUpsampling<2>, InPlaceContext<DescriptorScale<2>, DescriptorScale<3>>, Refiner<DescriptorScale<3>>,
     FeatureContext<DescriptorScale<3>, DescriptorScale<4>, DescriptorLayer<1>>,
-    schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>,
     SparseDeltas<3, HalfPixels, kCorners * kSources, SparseRows>, Refiner<DescriptorScale<4>>,
-    schedule::Serial<Lap<stat::kDescriptorContextMicroseconds>>, SparseDeltas<4, FullPixels, kCorners, CornerRows>>;
+    SparseDeltas<4, FullPixels, kCorners, CornerRows>>;
 
 struct CombinePrefetch {
     static runtime::Status run(const Descriptor<Reads<SparseRows>> & a) {
@@ -2641,10 +2577,9 @@ struct HalfOf {
 
 using DescriptorGraph = schedule::Graph<
     DescriptorArguments, DescriptorLayout,
-    schedule::Sequence<schedule::Serial<Restart>, DescriptorEncoder, Dinov2Entries, schedule::Serial<SampleTapsSetup>,
-                       schedule::Bound<SampleSchedule, SampleOf>, schedule::Serial<Restart>, DescriptorScales,
-                       schedule::Serial<CombinePrefetch>, schedule::Bound<CombineSchedule, CombineOf>,
-                       schedule::Serial<Lap<stat::kSparseMicroseconds>>, schedule::Bound<HalfSchedule, HalfOf>>>;
+    schedule::Sequence<DescriptorEncoder, Dinov2Entries, schedule::Serial<SampleTapsSetup>,
+                       schedule::Bound<SampleSchedule, SampleOf>, DescriptorScales, schedule::Serial<CombinePrefetch>,
+                       schedule::Bound<CombineSchedule, CombineOf>, schedule::Bound<HalfSchedule, HalfOf>>>;
 
 bool detector_fits(const Arguments & a) {
     const int height = a.detector_height;
@@ -2663,7 +2598,6 @@ bool descriptor_fits(const Arguments & a) {
 }
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {
-    runtime::StageTimer timer(arguments.statistics);
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
     if (arguments.count < 1 || arguments.count > kMaximumKeypoints || arguments.detector_zero_point < 0 ||
@@ -2687,11 +2621,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
 
     const size_t detector_pixels = static_cast<size_t>(arguments.detector_height) * arguments.detector_width;
     runtime::invalidate_host_input(arguments.detector_image, detector_pixels);
-    runtime::StageTimer stage_timer(arguments.statistics);
-    runtime::StageTimer part_timer(arguments.statistics);
-    const Timing timing{&stage_timer, &part_timer, arguments.statistics};
-    const DetectorArguments detector{timing,
-                                     weights,
+    const DetectorArguments detector{weights,
                                      arguments.detector_image,
                                      arguments.detector_height,
                                      arguments.detector_width,
@@ -2708,9 +2638,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
 
     const size_t descriptor_pixels = static_cast<size_t>(arguments.descriptor_height) * arguments.descriptor_width;
     runtime::invalidate_host_input(arguments.descriptor_image, descriptor_pixels);
-    runtime::StageTimer block_timer(arguments.statistics);
     const DescriptorArguments descriptor{geometry,
-                                         timing,
                                          weights,
                                          arguments.descriptor_image,
                                          arguments.descriptor_height,
@@ -2720,8 +2648,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.keypoints,
                                          arguments.count,
                                          arguments.descriptors,
-                                         features->descriptors.get(),
-                                         &block_timer};
+                                         features->descriptors.get()};
     status = DescriptorGraph::run(use, descriptor);
     if (!status) return status;
 
@@ -2730,7 +2657,6 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     features->width = arguments.detector_width;
     memcpy(features->keypoints.get(), arguments.keypoints, static_cast<size_t>(arguments.count) * 2 * 4);
     arguments.statistics[stat::kKeypoints] = arguments.count;
-    timer.lap(stat::kTotalMicroseconds);
     return {};
 }
 

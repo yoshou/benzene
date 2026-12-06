@@ -9,7 +9,6 @@
 #include "dsp/models/sam2/state.h"
 #include "dsp/primitives/activations.h"
 #include "dsp/primitives/gemm_fp16.h"
-#include "dsp/runtime/stage_timer.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/fp16.h"
@@ -29,7 +28,6 @@ namespace fp16 = tile::fp16;
 namespace gemm_fp16 = primitives::gemm_fp16;
 namespace activations = primitives::activations;
 namespace rows = tile::rows;
-namespace stat = protocol::sam2::memory_encoder_stat;
 using fp16::kVectors;
 using protocol::sam2::kGrid;
 using protocol::sam2::kHidden;
@@ -558,19 +556,7 @@ using OutputSchedule = schedule::Pipeline<
                     schedule::Stage<WriteMemory<EncoderArguments, EncoderLayout>, schedule::OnWorkers<1>>>,
     TokenBlockUnits>;
 
-struct Timing {
-    runtime::StageTimer * timer;
-};
-
-template <int kStatistic>
-struct Lap {
-    static runtime::Status run(const Timing & a) {
-        a.timer->lap(kStatistic);
-        return {};
-    }
-};
-
-struct EncodingArguments : Timing {
+struct EncodingArguments {
     LayerWeights encoder;
     const FrameFeatures * features;
     const Decoded * decoded;
@@ -865,20 +851,17 @@ struct HostCopy {
 using EncodingGraph = schedule::Graph<
     EncodingArguments, EncodingLayout,
     schedule::Sequence<
-        RowInterpolationSchedule, ColumnInterpolationSchedule, schedule::Serial<Lap<stat::kMaskMicroseconds>>,
-        schedule::Bound<StridedSchedule, FirstStridedOf>, schedule::Bound<StridedSchedule, SecondStridedOf>,
-        schedule::Bound<StridedSchedule, ThirdStridedOf>, schedule::Bound<DownsamplerSchedule, DownsamplerOf>,
-        schedule::Serial<Lap<stat::kDownsamplerMicroseconds>>, schedule::Bound<ProjectionSchedule, ProjectionOf>,
+        RowInterpolationSchedule, ColumnInterpolationSchedule, schedule::Bound<StridedSchedule, FirstStridedOf>,
+        schedule::Bound<StridedSchedule, SecondStridedOf>, schedule::Bound<StridedSchedule, ThirdStridedOf>,
+        schedule::Bound<DownsamplerSchedule, DownsamplerOf>, schedule::Bound<ProjectionSchedule, ProjectionOf>,
         schedule::Serial<GeluPlacement>, schedule::Serial<DepthwisePreparation<0>>,
         schedule::Bound<FuserSchedule, FuserOf<0>>, schedule::Serial<DepthwisePreparation<1>>,
-        schedule::Bound<FuserSchedule, FuserOf<1>>, schedule::Serial<Lap<stat::kFuserMicroseconds>>,
-        schedule::Bound<OutputSchedule, OutputOf>, schedule::Serial<HostCopy>,
-        schedule::Serial<Lap<stat::kOutputMicroseconds>>>>;
+        schedule::Bound<FuserSchedule, FuserOf<1>>, schedule::Bound<OutputSchedule, OutputOf>,
+        schedule::Serial<HostCopy>>>;
 
 }
 
 runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncoderArguments & a) {
-    runtime::StageTimer call_timer(a.statistics);
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
     FrameFeatures * features = frame_features(session);
@@ -891,12 +874,7 @@ runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncod
     const runtime::Result<LayerWeights> encoder = layer_in_model(session, a.references);
     if (!encoder) return std::unexpected(encoder.error());
 
-    runtime::StageTimer timer(a.statistics);
-    const runtime::Status status =
-        EncodingGraph::run(use, {{&timer}, *encoder, features, decoded, bank, a.slot, a.features});
-    if (!status) return status;
-    call_timer.lap(stat::kTotalMicroseconds);
-    return {};
+    return EncodingGraph::run(use, {*encoder, features, decoded, bank, a.slot, a.features});
 }
 
 }
