@@ -1,20 +1,22 @@
-"""Weight formats, RTN / GPTQ weight quantization, and SmoothQuant + int8 activation fake-quant.
+"""Weight formats, RTN / GPTQ weight quantization, Hadamard rotation, and SmoothQuant + int8/int4 activation fake-quant.
 
 All weight formats reproduce llama.cpp block layouts bit-exactly in their dequantized
 values, so the Hexagon (HVX/HMX) kernels written with hexagon-clang can be validated
 against this file:
 
-  q8_0   : 32-element blocks, fp16 d,  x = d * q,          q in [-127, 127]
-  q4_0   : 32-element blocks, fp16 d,  x = d * (q - 8),    q in [0, 15]
-  iq4_nl : 32-element blocks, fp16 d,  x = d * K[q],       K = IQ4_NL non-linear codebook
+  q8_0      : 32-element blocks, fp16 d,  x = d * q,          q in [-127, 127]
+  q4_0      : 32-element blocks, fp16 d,  x = d * (q - 8),    q in [0, 15]
+  int4_g128 : 128-element blocks, fp16 d, x = d * (q - 8),    q in [0, 15]
+  iq4_nl    : 32-element blocks, fp16 d,  x = d * K[q],       K = IQ4_NL non-linear codebook
   int8_pc / int4_pc : per-output-channel symmetric (for an integer-activation path)
 
-Activation fake-quant (A8) is per-token dynamic symmetric int8 after an optional
-per-input-channel SmoothQuant division (fusable into the quantize pass on HVX).
+Activation fake-quant is per-token or per-block dynamic symmetric int8/int4 after an optional
+Hadamard input rotation (QuaRot / QuantVGGT) and/or per-input-channel SmoothQuant division.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 
@@ -47,7 +49,7 @@ class Format:
             return w.abs().amax(-1) / 7.0
         idx = w.abs().argmax(-1, keepdim=True)
         mx = w.gather(-1, idx).squeeze(-1)  # signed extreme
-        if self.name == "q4_0":
+        if self.name in ("q4_0", "int4_g128"):
             return mx / -8.0
         if self.name == "iq4_nl":
             return mx / IQ4NL_K[0].item()  # map the extreme onto -127
@@ -62,7 +64,7 @@ class Format:
             q = x.round().clamp(-127, 127)
         elif self.name == "int4_pc":
             q = x.round().clamp(-7, 7)
-        elif self.name == "q4_0":
+        elif self.name in ("q4_0", "int4_g128"):
             q = x.round().clamp(-8, 7)
         elif self.name == "iq4_nl":
             k = IQ4NL_K.to(w.device)
@@ -85,8 +87,8 @@ class Format:
         best_e = ((self.quant(w, best_d) - w).pow(2) * wt).sum(-1)
         for r in torch.linspace(0.70, 1.10, grid).tolist():
             cands = [d0 * r]
-            if self.name in ("q4_0", "iq4_nl"):
-                cands.append(-d0 * r * (7 / 8 if self.name == "q4_0" else 113 / 127))
+            if self.name in ("q4_0", "int4_g128", "iq4_nl"):
+                cands.append(-d0 * r * (7 / 8 if self.name in ("q4_0", "int4_g128") else 113 / 127))
             for c in cands:
                 d = _fp16(c)
                 e = ((self.quant(w, d) - w).pow(2) * wt).sum(-1)
@@ -102,6 +104,7 @@ class Format:
 FORMATS = {
     "q8_0": Format("q8_0", 32, 8),
     "q4_0": Format("q4_0", 32, 4),
+    "int4_g128": Format("int4_g128", 128, 4),
     "iq4_nl": Format("iq4_nl", 32, 4),
     "int8_pc": Format("int8_pc", 0, 8),
     "int4_pc": Format("int4_pc", 0, 4),
@@ -228,29 +231,86 @@ def gptq(
     return Q[:, inv], scales
 
 
+# --------------------------------------------------------------------------- Hadamard rotations
+_HADAMARD_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+
+
+def _hadamard_matrix(n: int, device: torch.device) -> torch.Tensor:
+    """Normalized Sylvester Hadamard matrix H_n (H_n @ H_n.T = I_n), n a power of 2."""
+    assert n > 0 and (n & (n - 1)) == 0, f"Hadamard size {n} is not a power of 2"
+    key = (n, str(device))
+    if key not in _HADAMARD_CACHE:
+        H = torch.tensor([[1.0]], device=device, dtype=torch.float32)
+        while H.shape[0] < n:
+            H = torch.cat([torch.cat([H, H], dim=1), torch.cat([H, -H], dim=1)], dim=0)
+        _HADAMARD_CACHE[key] = H * (n ** -0.5)
+    return _HADAMARD_CACHE[key]
+
+
+def apply_hadamard(x: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Multiply the last dimension of x on the right by block-diagonal normalized Hadamard (I ⊗ H_B)."""
+    if block_size <= 1:
+        return x
+    orig = x.shape
+    k = orig[-1]
+    assert k % block_size == 0, f"K={k} not divisible by Hadamard block_size={block_size}"
+    if block_size <= 256:
+        H = _hadamard_matrix(block_size, x.device).to(x.dtype)
+        return (x.reshape(-1, block_size) @ H).reshape(orig)
+    bits = int(math.log2(block_size))
+    a = 1 << (bits // 2)
+    b = block_size // a
+    Ha = _hadamard_matrix(a, x.device).to(x.dtype)
+    Hb = _hadamard_matrix(b, x.device).to(x.dtype)
+    y = torch.matmul(Ha, torch.matmul(x.reshape(-1, a, b), Hb))
+    return y.reshape(orig)
+
+
+def hadamard_signs(name: str, cols: int, device: torch.device | str, seed: int = 12345) -> torch.Tensor:
+    """Deterministic random +/-1 sign vector of length cols for layer `name`."""
+    h = int(hashlib.sha1(f"{seed}:{name}".encode()).hexdigest()[:8], 16)
+    g = torch.Generator(device="cpu").manual_seed(h)
+    return (torch.randint(0, 2, (cols,), generator=g).float() * 2.0 - 1.0).to(device)
+
+
+def rotate_hessian(H: torch.Tensor, signs: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Exact rotated Hessian R^T H R for orthogonal R = diag(signs) (I ⊗ H_B)."""
+    Hs = H * signs[:, None] * signs[None, :]
+    Hr = apply_hadamard(Hs, block_size)
+    Hr = apply_hadamard(Hr.T.contiguous(), block_size).T.contiguous()
+    return 0.5 * (Hr + Hr.T)
+
+
 # --------------------------------------------------------------------------- activations
 class ActQuantLinear(torch.nn.Module):
-    """Linear with 8-bit activation fake-quant and optional SmoothQuant vector.
+    """Linear with 8/4-bit activation fake-quant, optional Hadamard rotation, and optional SmoothQuant vector.
 
-    y = Qa(x / s) @ Qw(W * s)^T + b   (s = 1 when smoothing is disabled)
+    y = Qa(((x * signs) @ (I ⊗ H_B)) / s) @ Qw(((W * signs) @ (I ⊗ H_B)) * s)^T + b
 
     Activation modes (what the Hexagon kernel would do):
-      "tok"    per-token dynamic symmetric int8
-      "tok16"  per-token dynamic 16-bit (two uint8 planes on integer HMX, llama.cpp PR 29740)
-      "blk32"  dynamic symmetric int8 per 32-element block with fp16 scale
-               (llama.cpp HVX path: activations requantized to Q8_0, vrmpy dot products)
-      "static" static per-tensor asymmetric uint8 from calibration min/max
-               (HMX int8 path: activation.ub tiles, only per-column output scaling)
+      "tok"      per-token dynamic symmetric int8
+      "tok4"     per-token dynamic symmetric int4 ([-7, 7], fp16 scale)
+      "tok16"    per-token dynamic 16-bit (two uint8 planes on integer HMX, llama.cpp PR 29740)
+      "blk32"    dynamic symmetric int8 per 32-element block with fp16 scale
+                 (llama.cpp HVX path: activations requantized to Q8_0, vrmpy dot products)
+      "blk32_4"  dynamic symmetric int4 per 32-element block with fp16 scale
+      "blk128_4" dynamic symmetric int4 per 128-element block with fp16 scale
+      "static"   static per-tensor asymmetric uint8 from calibration min/max
+                 (HMX int8 path: activation.ub tiles, only per-column output scaling)
     """
 
     def __init__(self, lin: torch.nn.Linear, w_q: torch.Tensor, smooth: torch.Tensor | None,
-                 mode: str = "tok", ch_range: tuple[torch.Tensor, torch.Tensor] | None = None):
+                 mode: str = "tok", ch_range: tuple[torch.Tensor, torch.Tensor] | None = None,
+                 rot_block: int = 1, rot_signs: torch.Tensor | None = None, clip: float = 1.0):
         super().__init__()
         self.in_features, self.out_features = lin.in_features, lin.out_features
         self.weight = torch.nn.Parameter(w_q.to(lin.weight.dtype), requires_grad=False)
         self.bias = lin.bias
+        self.rot_block = rot_block
+        self.register_buffer("rot_signs", None if rot_signs is None else rot_signs.to(lin.weight.dtype))
         self.register_buffer("inv_s", None if smooth is None else (1.0 / smooth).to(lin.weight.dtype))
         self.mode = mode
+        self.clip = clip
         if mode == "static":
             lo, hi = (t.float().to(w_q.device) for t in ch_range)
             if smooth is not None:
@@ -260,13 +320,21 @@ class ActQuantLinear(torch.nn.Module):
             self.a_zp = float(round(-lo / self.a_scale))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.rot_block > 1:
+            if self.rot_signs is not None:
+                x = x * self.rot_signs
+            x = apply_hadamard(x, self.rot_block)
         if self.inv_s is not None:
             x = x * self.inv_s
         xf = x.float()
         if self.mode == "tok":
-            d = _fp16(xf.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 127)
+            d = _fp16(xf.abs().amax(-1, keepdim=True).clamp_min(1e-8) * self.clip / 127)
             d = torch.where(d == 0, torch.ones_like(d), d)  # a zero row (its scale is 0 in fp16): zero codes
             xq = (xf / d).round().clamp(-127, 127) * d
+        elif self.mode == "tok4":
+            d = _fp16(xf.abs().amax(-1, keepdim=True).clamp_min(1e-8) * self.clip / 7)
+            d = torch.where(d == 0, torch.ones_like(d), d)
+            xq = (xf / d).round().clamp(-7, 7) * d
         elif self.mode == "tok16":  # llama.cpp PR 29740 integer HMX: 16-bit offset-binary per token
             d = xf.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 32767
             xq = torch.floor(xf / d + 0.5).clamp(-32768, 32767) * d
@@ -274,9 +342,17 @@ class ActQuantLinear(torch.nn.Module):
             k = xf.shape[-1]
             pad = padded_cols(k) - k
             xb = torch.nn.functional.pad(xf, (0, pad)).unflatten(-1, (-1, 32))
-            d = _fp16(xb.abs().amax(-1, keepdim=True) / 127)
+            d = _fp16(xb.abs().amax(-1, keepdim=True) * self.clip / 127)
             d = torch.where(d == 0, torch.ones_like(d), d)
             xq = ((xb / d).round().clamp(-127, 127) * d).flatten(-2)[..., :k]
+        elif self.mode in ("blk32_4", "blk128_4"):
+            g = 32 if self.mode == "blk32_4" else 128
+            k = xf.shape[-1]
+            pad = padded_cols(k, g) - k
+            xb = torch.nn.functional.pad(xf, (0, pad)).unflatten(-1, (-1, g))
+            d = _fp16(xb.abs().amax(-1, keepdim=True).clamp_min(1e-8) * self.clip / 7)
+            d = torch.where(d == 0, torch.ones_like(d), d)
+            xq = ((xb / d).round().clamp(-7, 7) * d).flatten(-2)[..., :k]
         elif self.mode == "static":
             q = (xf / self.a_scale).round() + self.a_zp
             xq = (q.clamp(0, 255) - self.a_zp) * self.a_scale
