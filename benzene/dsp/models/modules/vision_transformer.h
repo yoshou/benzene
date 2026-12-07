@@ -390,14 +390,16 @@ struct QkvLayout {
     }
 }
 
+template <int kAxes>
 [[gnu::always_inline]] inline void rope_lanes(const Rope & rope, int row, int t, Vector<float> & cosines,
                                               Vector<float> & sines) {
-    if (rope.axes == 2) {
+    if constexpr (kAxes == 2) {
         const float * angles = rope.tables[0] + static_cast<size_t>(rope.positions[2 * row + t]) * kRopeTableValues;
         cosines = vector::load(angles);
         sines = vector::load(angles + 32);
         return;
     }
+#pragma clang loop unroll(full)
     for (int axis = 0; axis < 3; axis++) {
         const float * angles = rope.tables[axis] + (static_cast<size_t>(rope.positions[3 * row + axis]) * 2 + t) * 64;
         cosines = axis == 0 ? vector::load(angles) : cosines * vector::load(angles);
@@ -505,43 +507,72 @@ struct QkvTiles {
 
     [[gnu::always_inline]] static void group_words(const A & a, const Vector<uint8_t> * sums, int block, int half,
                                                    int head, int group, Words (&words)[32]) {
+        const bool norm = group < 2 && L::qk_norm(a) != nullptr;
+        const int axes = group < 2 ? L::rope(a).axes : 0;
+        if (norm) {
+            if (axes == 2) {
+                group_quads<true, 2>(a, sums, block, half, head, group, words);
+            } else if (axes != 0) {
+                group_quads<true, 3>(a, sums, block, half, head, group, words);
+            } else {
+                group_quads<true, 0>(a, sums, block, half, head, group, words);
+            }
+        } else if (axes == 2) {
+            group_quads<false, 2>(a, sums, block, half, head, group, words);
+        } else if (axes != 0) {
+            group_quads<false, 3>(a, sums, block, half, head, group, words);
+        } else {
+            group_quads<false, 0>(a, sums, block, half, head, group, words);
+        }
+    }
+
+    template <bool kNorm, int kAxes>
+    [[gnu::always_inline]] static void group_quads(const A & a, const Vector<uint8_t> * sums, int block, int half,
+                                                   int head, int group, Words (&words)[32]) {
         const float * row_scales = L::row_scales(a) + 32 * block;
         const int first_block = group * (L::kHidden / 32) + head * kHeadTiles;
         const Vector<float> scales[2] = {vector::load(L::column_scales(a) + 32 * first_block),
                                          vector::load(L::column_scales(a) + 32 * first_block + 32)};
         const Vector<float> biases[2] = {vector::load(L::bias(a) + 32 * first_block),
                                          vector::load(L::bias(a) + 32 * first_block + 32)};
-        const bool norm = group < 2 && L::qk_norm(a) != nullptr;
-        const bool rope = group < 2 && L::rope(a).axes != 0;
         Vector<float> gamma[2];
         Vector<float> beta[2];
-        if (norm) {
+        if constexpr (kNorm) {
             for (int t = 0; t < 2; t++) {
                 gamma[t] = vector::load_unaligned(L::qk_norm(a) + 128 * group + 32 * t);
                 beta[t] = vector::load_unaligned(L::qk_norm(a) + 128 * group + 64 + 32 * t);
             }
         }
-        for (int quad = 0; quad < 8; quad++) {
-            Vector<float> v[2][4];
+        for (int pair = 0; pair < 8; pair += 2) {
+            Vector<float> v[2][2][4];
 #pragma clang loop unroll(full)
-            for (int t = 0; t < 2; t++) {
-                int8::quad_values(sums + static_cast<size_t>(first_block + t) * int8::kSumVectors, 8 * half + quad,
-                                  row_scales + 4 * quad, scales[t], biases[t], v[t]);
-            }
-            if (norm) normalize_heads(v, gamma, beta);
+            for (int p = 0; p < 2; p++) {
 #pragma clang loop unroll(full)
-            for (int r = 0; r < 4; r++) {
-                if (rope) {
-                    const int row = 32 * block + 4 * quad + r;
-#pragma clang loop unroll(full)
-                    for (int t = 0; t < 2; t++) {
-                        Vector<float> cosines;
-                        Vector<float> sines;
-                        rope_lanes(L::rope(a), row, t, cosines, sines);
-                        v[t][r] = v[t][r] * cosines + rotate_right_bytes(v[t][r], 64) * sines;
-                    }
+                for (int t = 0; t < 2; t++) {
+                    int8::quad_values(sums + static_cast<size_t>(first_block + t) * int8::kSumVectors,
+                                      8 * half + pair + p, row_scales + 4 * (pair + p), scales[t], biases[t], v[p][t]);
                 }
-                words[4 * quad + r] = vector::reinterpret<uint32_t>(to_float16(v[0][r], v[1][r]));
+            }
+            if constexpr (kNorm) {
+                normalize_heads(v[0], gamma, beta);
+                normalize_heads(v[1], gamma, beta);
+            }
+#pragma clang loop unroll(full)
+            for (int p = 0; p < 2; p++) {
+#pragma clang loop unroll(full)
+                for (int r = 0; r < 4; r++) {
+                    if constexpr (kAxes != 0) {
+                        const int row = 32 * block + 4 * (pair + p) + r;
+#pragma clang loop unroll(full)
+                        for (int t = 0; t < 2; t++) {
+                            Vector<float> cosines;
+                            Vector<float> sines;
+                            rope_lanes<kAxes>(L::rope(a), row, t, cosines, sines);
+                            v[p][t][r] = v[p][t][r] * cosines + rotate_right_bytes(v[p][t][r], 64) * sines;
+                        }
+                    }
+                    words[4 * (pair + p) + r] = vector::reinterpret<uint32_t>(to_float16(v[p][0][r], v[p][1][r]));
+                }
             }
         }
     }

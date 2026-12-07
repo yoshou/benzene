@@ -767,7 +767,7 @@ using CausalSchedule = schedule::Pipeline<
 constexpr int kMlpChunkRows = 1536;
 
 using LlmFc1 = Gemm<kLlmHidden, kLlmMlpHidden, 32, 32, 24>;
-using LlmFc2 = Gemm<kLlmMlpHidden, kLlmHidden, 2, 6, 6>;
+using LlmFc2 = Gemm<kLlmMlpHidden, kLlmHidden, 2, 4, 8>;
 static_assert(kMlpChunkRows == 64 * LlmFc1::kChunkBlocks && kMlpChunkRows % (64 * LlmFc2::kChunkBlocks) == 0);
 
 constexpr int kMlpGroups = kLlmMlpHidden / (32 * LlmFc1::kGroup);
