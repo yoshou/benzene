@@ -18,18 +18,21 @@ from __future__ import annotations
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
-from benzene.quantization import FORMATS, clip_values, gptq, rtn
+from benzene.quantization import FORMATS, clip_values, gptq, gptaq, rtn
 
-from ..lightglue import matcher
+from ..lightglue import evaluation, matcher
 from .calibrate import X5, load_calibration
-from .device_model import LAYERS, SIGNED_INPUTS, DeviceXFeat, border_tap_sums
-from .runner import ADAPTIVE
+from .device_model import LAYERS, SIGNED_INPUTS, STRIDE2, DeviceXFeat, border_tap_sums
+from .runner import ADAPTIVE, load_pair
 
 XFEAT_RECIPES: dict[str, dict | str | None] = {
     "fp32": None,
     "fp16": "fp16",
     "dev": dict(w="gptq", clip="mse"),
+    "dev_gptaq": dict(w="gptaq", clip="mse", gptaq_alpha=0.5),
+    "dev_gptaq_bc": dict(w="gptaq", clip="mse", gptaq_alpha=0.25, bias_corr=True),
     "dev_rtn": dict(w="rtn", clip="mse"),
     "dev_p4": dict(w="gptq", clip="p4"),
     "dev_max": dict(w="gptq", clip="max"),
@@ -115,6 +118,102 @@ def as_f32(x: torch.Tensor) -> np.ndarray:
     return x.double().numpy().astype(np.float32)
 
 
+@torch.no_grad()
+def _quantize_dev_gptaq(net, spec: dict, calibration: dict, scales: dict, device: str, verbose: bool) -> dict:
+    """Sequential fixed-scale GPTAQ on XFeat producing exact DeviceXFeat records."""
+    fmt = FORMATS["int8_pc"]
+    alpha = float(spec.get("gptaq_alpha", 0.5))
+    damp = float(spec.get("gptaq_damp", 0.05))
+    bias_corr = bool(spec.get("bias_corr", False))
+    # Initialize baseline GPTQ records so RAW_INPUTS and downstream shapes/fusion constants are ready
+    records = quantize_dev(net, {**spec, "w": "gptq"}, calibration, device, verbose=False)
+    calib_imgs = []
+    for f in evaluation.calibration_files(spec.get("gptaq_calib")):
+        pair = load_pair(f)
+        calib_imgs.extend([pair["image0"], pair["image1"]])
+    convs_fp = {n: net.get_submodule(statistics_key(n)) for n in LAYERS}
+
+    for name in LAYERS:
+        if name in RAW_INPUTS:
+            if verbose:
+                print(f"  {name}: gptq (raw pixels)")
+            continue
+        W, bias = folded(net, name)
+        Cout, Cin, kh, kw = W.shape
+        K = Cin * kh * kw
+        stride = 2 if name in STRIDE2 else 1
+        padding = kh // 2
+        s_in = scales[name]
+        dead = calibration[statistics_key(name)]["amax"].double() <= 0
+        s_in_dev = s_in.float().to(device)[None, :, None, None]
+
+        dev_net = DeviceXFeat(records, device)
+        fp_buf, q_buf = [], []
+
+        def _cap_fp(_m, inp):
+            fp_buf.append(inp[0].detach()[0])
+
+        orig_conv_fn = dev_net.convolution
+
+        def _cap_q(layer_name, codes):
+            if layer_name == name:
+                q_buf.append(codes.detach())
+            return orig_conv_fn(layer_name, codes)
+
+        dev_net.convolution = _cap_q
+        h_fp = convs_fp[name].register_forward_pre_hook(_cap_fp)
+
+        H_qq = torch.zeros(K, K, device=device, dtype=torch.float32)
+        C_fq = torch.zeros(K, K, device=device, dtype=torch.float32)
+        sum_x = torch.zeros(K, device=device, dtype=torch.float64) if bias_corr else None
+        sum_xh = torch.zeros(K, device=device, dtype=torch.float64) if bias_corr else None
+        n_total = 0
+        for img in calib_imgs:
+            x = img.to(device).float()[None, None]
+            net(x)
+            dev_net(x)
+            xf = fp_buf.pop().float()[None]
+            xq = q_buf.pop().float()[None] * s_in_dev
+            uf = F.unfold(xf, (kh, kw), padding=padding, stride=stride)[0]
+            uq = F.unfold(xq, (kh, kw), padding=padding, stride=stride)[0]
+            H_qq.addmm_(uq, uq.T)
+            C_fq.addmm_(uf, uq.T)
+            if bias_corr:
+                sum_x += uf.double().sum(dim=1)
+                sum_xh += uq.double().sum(dim=1)
+            n_total += uf.shape[1]
+        h_fp.remove()
+        H_qq /= n_total
+        C_fq /= n_total
+
+        dead_k = dead.repeat_interleave(kh * kw).to(device)
+        s_k = s_in.repeat_interleave(kh * kw).float().to(device)
+        W_mat = W.reshape(Cout, K).float().to(device)
+        Q, ws = gptaq(W_mat, H_qq, C_fq, fmt, alpha=alpha, gptaq_damp=damp, dead=dead_k, input_scale=s_k)
+        Q64, s_w = Q.double().cpu(), ws.double().cpu().reshape(-1)
+        codes = torch.where(s_w[:, None] > 0, (Q64 / torch.where(s_w > 0, s_w, 1)[:, None]).round(), 0).clamp(-127, 127)
+        s_w = torch.where(s_w > 0, s_w, torch.ones_like(s_w))
+
+        new_bias = bias
+        if bias_corr:
+            mean_x = (sum_x / n_total).cpu()
+            mean_xh = (sum_xh / n_total).cpu()
+            W_hat_mat = (codes * s_w[:, None]) / s_in.repeat_interleave(kh * kw)[None, :]
+            W_orig64 = W.reshape(Cout, K).clone()
+            W_orig64[:, dead.repeat_interleave(kh * kw)] = 0.0
+            new_bias = bias + W_orig64 @ mean_x - W_hat_mat @ mean_xh
+
+        records[name]["codes"] = codes.to(torch.int8).reshape(Cout, Cin, kh, kw)
+        if name == "block1.3" or name not in CONSUMER:
+            records[name].update(scale=as_f32(s_w), bias=as_f32(new_bias))
+        else:
+            s_y = scales[CONSUMER[name]]
+            records[name].update(m=as_f32(s_w / s_y), b=as_f32(new_bias / s_y + 0.5))
+        if verbose:
+            print(f"  {name}: gptaq(a={alpha}) {tuple(W.shape)}, input scale {s_in.min():.3g}..{s_in.max():.3g}")
+    return records
+
+
 def quantize_dev(net, spec: dict, calibration: dict, device: str, verbose: bool = True) -> dict:
     """The device records of every layer (device_model.DeviceXFeat, export_hexmodel)."""
     scales = {}  # per input: the static scale
@@ -122,6 +221,8 @@ def quantize_dev(net, spec: dict, calibration: dict, device: str, verbose: bool 
         if name not in RAW_INPUTS:
             scales[name] = input_scales(calibration[statistics_key(name)], spec["clip"])
     scales[X5] = input_scales(calibration[X5], spec["clip"])
+    if spec["w"] == "gptaq":
+        return _quantize_dev_gptaq(net, spec, calibration, scales, device, verbose)
     records = {}
     for name in LAYERS:
         W, bias = folded(net, name)

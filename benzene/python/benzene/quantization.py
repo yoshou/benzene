@@ -1,4 +1,4 @@
-"""Weight formats, RTN / GPTQ weight quantization, Hadamard rotation, and SmoothQuant + int8/int4 activation fake-quant.
+"""Weight formats, RTN / GPTQ / GPTAQ weight quantization, Hadamard rotation, and SmoothQuant + int8/int4 activation fake-quant.
 
 All weight formats reproduce llama.cpp block layouts bit-exactly in their dequantized
 values, so the Hexagon (HVX/HMX) kernels written with hexagon-clang can be validated
@@ -157,12 +157,15 @@ def gptq(
     blocksize: int = 128,
     act_order: bool = True,
     grid: int = 24,
+    scale_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """GPTQ (Frantar et al.) with contiguous fp16-scale blocks.
 
     With act_order the column order follows diag(H) but block scales are fixed up
     front from the original weights ("static groups"), so the result stays in the
-    contiguous llama.cpp layout.
+    contiguous llama.cpp layout. When ``scale_weights`` is given, block/channel
+    scales are fixed from ``scale_weights`` (used by GPTAQ to prevent range
+    expansion after asymmetric weight shifts).
     """
     W = w.float().clone()
     rows, cols = W.shape
@@ -174,9 +177,13 @@ def gptq(
     hdiag = torch.diag(H).clone()
 
     scales = None
-    if act_order or g == cols:
+    if act_order or g == cols or scale_weights is not None:
+        Ws = W if scale_weights is None else scale_weights.float()
+        if scale_weights is not None:
+            Ws = Ws.clone()
+            Ws[:, dead] = 0
         scales = torch.stack(
-            [fmt.find_scale(W[:, j * g : (j + 1) * g], hdiag[j * g : (j + 1) * g], grid)
+            [fmt.find_scale(Ws[:, j * g : (j + 1) * g], hdiag[j * g : (j + 1) * g], grid)
              for j in range(cols // g)], dim=1)  # [rows, ngroups]
     perm = torch.argsort(hdiag, descending=True) if act_order else torch.arange(cols, device=W.device)
     W = W[:, perm]
@@ -229,6 +236,92 @@ def gptq(
         W[:, i2:] -= Err1 @ Hinv[i1:i2, i2:]
     inv = torch.argsort(perm)
     return Q[:, inv], scales
+
+
+# --------------------------------------------------------------------------- GPTAQ
+@torch.no_grad()
+def gptaq_shift(
+    w: torch.Tensor,
+    H_qq: torch.Tensor,
+    C_fq: torch.Tensor,
+    alpha: float = 0.5,
+    percdamp: float = 0.05,
+    dead: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Asymmetric calibration weight shift (GPTAQ, ICML 2025):
+
+      W* = W + alpha * W (C_fq - H_qq) (H_qq + damp * I)^-1
+
+    where H_qq = X_hat^T X_hat / n and C_fq = X_fp^T X_hat / n (non-centered).
+    """
+    W = w.float().clone()
+    if alpha <= 0.0:
+        return W
+    cols = W.shape[1]
+    H = H_qq.float()
+    C = C_fq.float()
+    live = torch.diag(H) > 1e-10
+    if dead is not None:
+        live = live & (~dead.to(H.device))
+    if not live.any():
+        return W
+    H_sub = H[live][:, live]
+    D_sub = (C - H)[:, live]
+    damp = max(percdamp * torch.diag(H_sub).mean().item(), 1e-6)
+    eye = torch.eye(H_sub.shape[0], device=H.device, dtype=torch.float32)
+    L, info = None, -1
+    for attempt in range(4):
+        L, info = _cholesky(H_sub + eye * (damp * (10 ** attempt)))
+        if info == 0:
+            break
+    rhs = (W @ D_sub).T  # [K_live, rows]
+    if info == 0:
+        delta = torch.cholesky_solve(rhs, L).T
+    else:
+        H64 = (H_sub + eye * (damp * 100.0)).double().cpu()
+        delta = torch.linalg.solve(H64, rhs.double().cpu()).float().to(W.device).T
+    W[:, live] = W[:, live] + alpha * delta
+    return W
+
+
+@torch.no_grad()
+def gptaq(
+    w: torch.Tensor,
+    H_qq: torch.Tensor,
+    C_fq: torch.Tensor,
+    fmt: Format,
+    alpha: float = 0.5,
+    gptaq_damp: float = 0.05,
+    percdamp: float = 0.01,
+    blocksize: int = 128,
+    act_order: bool = True,
+    grid: int = 24,
+    dead: torch.Tensor | None = None,
+    input_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fixed-scale GPTAQ: applies the asymmetric shift W* on (H_qq, C_fq) in the unscaled
+    input space, optionally folds `input_scale` (per-K SmoothQuant or per-channel CNN scale)
+    into W*, W, and H_qq, and runs GPTQ on W* with scales fixed from the unshifted weight `w`."""
+    w_orig = w.float()
+    w_star = gptaq_shift(w_orig, H_qq, C_fq, alpha=alpha, percdamp=gptaq_damp, dead=dead)
+    H_use = H_qq.float()
+    if input_scale is not None:
+        s = input_scale.float().to(w_orig.device)
+        inv_s = 1.0 / s
+        w_orig = w_orig * s[None, :]
+        w_star = w_star * s[None, :]
+        H_use = H_use * inv_s[:, None] * inv_s[None, :]
+    if dead is not None:
+        d = dead.to(w_orig.device)
+        w_orig = w_orig.clone()
+        w_star = w_star.clone()
+        H_use = H_use.clone()
+        w_orig[:, d] = 0
+        w_star[:, d] = 0
+        H_use[d, :] = 0
+        H_use[:, d] = 0
+    return gptq(w_star, H_use, fmt, percdamp=percdamp, blocksize=blocksize,
+                act_order=act_order, grid=grid, scale_weights=w_orig)
 
 
 # --------------------------------------------------------------------------- Hadamard rotations
@@ -533,12 +626,25 @@ def quantize_activation(x: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor
     return s * ((x / s + z).round().clamp(0, 255) - z)
 
 
-def int8_weight_codes(weight: torch.Tensor, s_in: torch.Tensor, H: torch.Tensor, method: str, device: str):
+def int8_weight_codes(
+    weight: torch.Tensor,
+    s_in: torch.Tensor,
+    H: torch.Tensor,
+    method: str,
+    device: str,
+    C_fq: torch.Tensor | None = None,
+    gptaq_alpha: float = 0.5,
+    gptaq_damp: float = 0.05,
+):
     """int8 codes [N, K] and per-output-channel scales [N] (fp64) of weight [N, K] (fp64) with the per-K input scales
-    folded in (GPTQ with the Hessian H of the unscaled input)."""
+    folded in (GPTQ/GPTAQ with the Hessian H of the unscaled input)."""
     Wm = weight * s_in[None]
     fmt = FORMATS["int8_pc"]
-    if method == "gptq":
+    if method == "gptaq":
+        assert C_fq is not None, "gptaq requires cross-covariance C_fq = X_fp^T X_hat / n"
+        Q, ws = gptaq(weight.float().to(device), H.float().to(device), C_fq.float().to(device), fmt,
+                      alpha=gptaq_alpha, gptaq_damp=gptaq_damp, input_scale=s_in)
+    elif method == "gptq":
         f = 1.0 / s_in
         Hs = H.double() * f[:, None] * f[None, :]
         Q, ws = gptq(Wm.float().to(device), Hs.float().to(device), fmt)

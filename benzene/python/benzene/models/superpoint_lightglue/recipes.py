@@ -24,12 +24,14 @@ the final projection of the match assignment.
 
 from __future__ import annotations
 
+import copy
+
 import torch
 import torch.nn.functional as F
 
-from benzene.quantization import FORMATS, ActQuantLinear, clip_values, gptq, rtn, smooth_vector
+from benzene.quantization import FORMATS, ActQuantLinear, clip_values, gptq, gptaq, rtn, smooth_vector
 
-from ..lightglue import matcher
+from ..lightglue import evaluation, matcher
 from .calibrate import lg_linears, load_calibration, sp_convs
 from .runner import ADAPTIVE
 
@@ -54,9 +56,14 @@ SP_RECIPES: dict[str, dict | str | None] = {
     # channel q = clamp(trunc(fp32(acc) * m + b), 0, 255) in fp32 (m = s_acc / s_y, b = bias / s_y + 0.5) for the
     # consumer's calibrated per-channel scale s_y; the 1x1 heads put out fp32 acc * s_acc + bias
     "dev": dict(w="gptq", a="c", clip="mse", dev=True),
+    # fixed-scale GPTAQ (ICML 2025 asymmetric calibration) producing exact DeviceConvolution records (zero DSP change)
+    "dev_gptaq": dict(w="gptaq", a="c", clip="mse", dev=True, gptaq_alpha=0.5),
+    "dev_gptaq_bc": dict(w="gptaq", a="c", clip="mse", dev=True, gptaq_alpha=0.5, bias_corr=True),
 }
 SP_ORDER = ("conv1a", "conv1b", "conv2a", "conv2b", "conv3a", "conv3b", "conv4a", "conv4b", "convPa", "convDa", "convPb",
             "convDb")
+SP_SEQ_ORDER = ("conv1a", "conv1b", "conv2a", "conv2b", "conv3a", "conv3b", "conv4a", "conv4b", "convPa", "convPb",
+                "convDa", "convDb")
 SP_CONSUMER = {"conv1a": "conv1b", "conv1b": "conv2a", "conv2a": "conv2b", "conv2b": "conv3a", "conv3a": "conv3b",
                "conv3b": "conv4a", "conv4a": "conv4b", "conv4b": "convPa", "convPa": "convPb", "convDa": "convDb"}
 SP_PRODUCER = {**{v: k for k, v in SP_CONSUMER.items()}, "convDa": "conv4b"}
@@ -190,9 +197,108 @@ def dev_scales(statistics: dict, spec: dict, first: bool) -> torch.Tensor:
     return s
 
 
+def _sp_after_conv(name: str, y: torch.Tensor) -> torch.Tensor:
+    if name in ("convPb", "convDb"):
+        return y
+    y = F.relu(y)
+    if name in ("conv1b", "conv2b", "conv3b"):
+        y = F.max_pool2d(y, 2, 2)
+    return y
+
+
+@torch.no_grad()
+def _quantize_sp_dev_gptaq(sp, spec: dict, calib: dict, device: str, verbose: bool = True) -> dict:
+    """Sequential fixed-scale GPTAQ on SuperPoint producing exact DeviceConvolution records."""
+    fmt = FORMATS["int8_pc"]
+    alpha = float(spec.get("gptaq_alpha", 0.5))
+    damp = float(spec.get("gptaq_damp", 0.05))
+    bias_corr = bool(spec.get("bias_corr", False))
+    convs = sp_convs(sp)
+    calib_imgs = []
+    for f in evaluation.calibration_files(spec.get("gptaq_calib")):
+        pair = evaluation.load_pair(f)
+        calib_imgs.extend([pair["image0"], pair["image1"]])
+
+    xs_fp = [img.float()[None, None] / 255.0 for img in calib_imgs]
+    xs_q = [x.clone() for x in xs_fp]
+    saved_4b_fp = saved_4b_q = None
+    records: dict[str, dict] = {}
+
+    for name in SP_SEQ_ORDER:
+        if name == "convDa":
+            xs_fp, xs_q = saved_4b_fp, saved_4b_q
+        conv = convs[name]
+        W = conv.weight.detach().double().cpu()
+        bias = conv.bias.detach().double().cpu()
+        Cout, Cin, kh, kw = W.shape
+        K = Cin * kh * kw
+        s_in = dev_scales(calib[name], spec, name == "conv1a")
+        dead = calib[name]["amax"].double() <= 0
+        s_in_dev = s_in.float().to(device)[None, :, None, None]
+
+        H_qq = torch.zeros(K, K, device=device, dtype=torch.float32)
+        C_fq = torch.zeros(K, K, device=device, dtype=torch.float32)
+        sum_x = torch.zeros(K, device=device, dtype=torch.float64) if bias_corr else None
+        sum_xh = torch.zeros(K, device=device, dtype=torch.float64) if bias_corr else None
+        n_total = 0
+        for xf_cpu, xq_cpu in zip(xs_fp, xs_q):
+            xf = xf_cpu.to(device).float()
+            xq_raw = xq_cpu.to(device).float()
+            xq = (xq_raw / s_in_dev).round().clamp(0, 255) * s_in_dev
+            uf = F.unfold(xf, conv.kernel_size, conv.dilation, conv.padding, conv.stride)[0]
+            uq = F.unfold(xq, conv.kernel_size, conv.dilation, conv.padding, conv.stride)[0]
+            H_qq.addmm_(uq, uq.T)
+            C_fq.addmm_(uf, uq.T)
+            if bias_corr:
+                sum_x += uf.double().sum(dim=1)
+                sum_xh += uq.double().sum(dim=1)
+            n_total += uf.shape[1]
+        H_qq /= n_total
+        C_fq /= n_total
+
+        dead_k = dead.repeat_interleave(kh * kw).to(device)
+        s_k = s_in.repeat_interleave(kh * kw).float().to(device)
+        W_mat = W.reshape(Cout, K).float().to(device)
+        Q, ws = gptaq(W_mat, H_qq, C_fq, fmt, alpha=alpha, gptaq_damp=damp, dead=dead_k, input_scale=s_k)
+        Q, s_acc = Q.double().cpu(), ws.double().cpu().reshape(-1)
+        codes = torch.where(s_acc[:, None] > 0, (Q / torch.where(s_acc > 0, s_acc, 1)[:, None]).round(), 0).clamp(-127, 127)
+        s_acc = torch.where(s_acc > 0, s_acc, torch.ones_like(s_acc))
+
+        new_bias = bias
+        if bias_corr:
+            mean_x = (sum_x / n_total).cpu()
+            mean_xh = (sum_xh / n_total).cpu()
+            W_hat_mat = (codes * s_acc[:, None]) / s_in.repeat_interleave(kh * kw)[None, :]
+            W_orig_mat = W.reshape(Cout, K).clone()
+            W_orig_mat[:, dead.repeat_interleave(kh * kw)] = 0.0
+            new_bias = bias + W_orig_mat @ mean_x - W_hat_mat @ mean_xh
+
+        rec = {"codes": codes.to(torch.int8).reshape(Cout, Cin, kh, kw), "s_in": s_in, "s_acc": s_acc, "m": None}
+        cons = SP_CONSUMER.get(name)
+        if cons is not None:
+            s_y = dev_scales(calib[cons], spec, False)
+            rec.update(s_out=s_y, m=(s_acc / s_y).float(), b=(new_bias / s_y + 0.5).float())
+        records[name] = rec
+        conv_use = copy.deepcopy(conv)
+        if bias_corr:
+            conv_use.bias.data.copy_(new_bias.float().to(device))
+        dev_conv = DeviceConvolution(conv_use, rec)
+        setattr(sp, name, dev_conv)
+        if verbose:
+            print(f"  {name}: gptaq(a={alpha}) {tuple(W.shape)}, input scale {s_in.min():.3g}..{s_in.max():.3g}")
+        if name not in ("convPb", "convDb"):
+            xs_fp = [_sp_after_conv(name, conv(x.to(device))).cpu() for x in xs_fp]
+            xs_q = [_sp_after_conv(name, dev_conv(x.to(device))).cpu() for x in xs_q]
+            if name == "conv4b":
+                saved_4b_fp, saved_4b_q = xs_fp, xs_q
+    return records
+
+
 def quantize_sp_dev(sp, spec: dict, calib: dict, device: str, verbose: bool = True) -> dict:
     """The device recipe: layers in network order; each consumer's per-channel input scale (calibrated) is folded into
     its weights and is its producer's requantization target."""
+    if spec["w"] == "gptaq":
+        return _quantize_sp_dev_gptaq(sp, spec, calib, device, verbose)
     fmt = FORMATS["int8_pc"]
     convs = sp_convs(sp)
     records: dict[str, dict] = {}
