@@ -1768,8 +1768,11 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
         return std::unexpected(runtime::Error::kNoMemory);
     }
     const bool mask_prompt = a.prompt == DecoderPrompt::kMask;
-    if (!features->valid || (mask_prompt ? a.mask == nullptr : !conditioned->valid) || a.point_count < 0 ||
-        a.point_count > kMaximumPoints || (mask_prompt && a.point_count != 0)) {
+    if ((!mask_prompt && a.prompt != DecoderPrompt::kPoints) || !features->valid ||
+        (mask_prompt ? a.mask == nullptr : !conditioned->valid) || a.point_count < 0 ||
+        a.point_count > kMaximumPoints || (mask_prompt && a.point_count != 0) ||
+        (a.point_count > 0 && (a.points == nullptr || a.labels == nullptr)) || a.low_res == nullptr ||
+        a.ious == nullptr || a.chosen == nullptr || a.object_score == nullptr || a.obj_ptr == nullptr) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     for (int p = 0; p < a.point_count; p++) {
@@ -1777,10 +1780,10 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
     }
 
     LayerWeights layers[kDecoderLayers];
-    for (int l = 0; l < kDecoderLayers; l++) {
-        const runtime::Result<LayerWeights> layer = layer_in_model(session, a.references + l * kLayerReferences);
-        if (!layer) return std::unexpected(layer.error());
-        layers[l] = *layer;
+    if (const runtime::Status resolved =
+            layers_in_model<kLayerReferences>(session, a.references, kDecoderLayers, layers);
+        !resolved) {
+        return resolved;
     }
     const int32_t * own_references = a.references + kDecoderLayers * kLayerReferences;
     const runtime::Result<LayerWeights> decoder = layer_in_model(session, own_references);

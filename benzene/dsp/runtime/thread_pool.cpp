@@ -73,13 +73,16 @@ Status run_on_spawned_threads(int thread_count, ThreadFunction worker, void * jo
     if (thread_count > kMaximumSpawnedThreads) thread_count = kMaximumSpawnedThreads;
 
     for (int index = 1; index < thread_count; index++) {
+        threads[index] = SpawnedThread{worker, job, index, 0, allocate_stack()};
+        if (!threads[index].stack) return std::unexpected(Error::kNoMemory);
+    }
+    for (int index = 1; index < thread_count; index++) {
         SpawnedThread & thread = threads[index];
-        thread = SpawnedThread{worker, job, index, 0, allocate_stack()};
-        const Status created =
-            thread.stack ? create_thread(&thread.handle, thread.stack.get(), "benzene", spawned_thread_main, &thread)
-                         : std::unexpected(Error::kNoMemory);
-        if (!created) {
-            for (int started = 1; started < index; started++) static_cast<void>(threads[started].stack.release());
+        if (!create_thread(&thread.handle, thread.stack.get(), "benzene", spawned_thread_main, &thread)) {
+            for (int started = 1; started < index; started++) {
+                int status;
+                qurt_thread_join(threads[started].handle, &status);
+            }
             return std::unexpected(Error::kFailed);
         }
     }

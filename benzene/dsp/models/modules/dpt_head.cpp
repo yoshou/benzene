@@ -6,13 +6,8 @@
 namespace benzene::models::dpt_head {
 
 runtime::Status load_head(const runtime::Session & session, const int32_t * references, HeadWeights * head) {
-    for (int i = 0; i <= convolution::kCount; i++) {
-        const runtime::Result<LayerWeights> part =
-            layer_in_model(session, references + i * protocol::blob_references(convolution_part::kCount));
-        if (!part) return std::unexpected(part.error());
-        head->parts[i] = *part;
-    }
-    return {};
+    return layers_in_model<protocol::blob_references(convolution_part::kCount)>(session, references,
+                                                                                convolution::kCount + 1, head->parts);
 }
 
 int position_table_values(int patch_rows, int patch_columns, int patch_size) {

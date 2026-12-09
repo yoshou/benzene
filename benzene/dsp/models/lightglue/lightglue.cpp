@@ -1494,52 +1494,94 @@ float sigmoid_f16(float z) {
 }
 
 template <class Shape>
-void evaluate_heads(const HeadJob * job, int item) {
+[[gnu::always_inline]] inline Vector<float> project_token_head(const _Float16 * token_rows, const float * parameters,
+                                                               int item) {
     constexpr int kVectors = Shape::kTokenRowStride / 64;
-    constexpr int kMatchability = matchability_parameters<Shape>();
-    const auto * confidence_weights = vector::vectors(job->parameters);
-    const auto * matchability_weights = vector::vectors(job->parameters + kMatchability);
-    Vector<float> confidence_sums = Vector<float>::zero();
-    Vector<float> matchability_sums = Vector<float>::zero();
+    const auto * weights = vector::vectors(parameters);
+    Vector<float> sums = Vector<float>::zero();
 
     for (int first_row = 32 * item; first_row < 32 * item + 32; first_row += 4) {
-        Vector<float> confidence[4];
-        Vector<float> matchability[4];
+        Vector<float> group[4];
 #pragma clang loop unroll(full)
-        for (int q = 0; q < 4; q++) {
-            confidence[q] = Vector<float>::zero();
-            matchability[q] = Vector<float>::zero();
-        }
+        for (int q = 0; q < 4; q++) group[q] = Vector<float>::zero();
 
 #pragma clang loop unroll(full)
         for (int k = 0; k < kVectors; k++) {
 #pragma clang loop unroll(full)
             for (int q = 0; q < 4; q++) {
                 const VectorPair<float> x = to_float32(
-                    vector::vectors(job->token_rows + static_cast<size_t>(first_row + q) * Shape::kTokenRowStride)[k]);
-                confidence[q] =
-                    confidence[q] + (x.low() * confidence_weights[2 * k] + x.high() * confidence_weights[2 * k + 1]);
-                matchability[q] = matchability[q] +
-                                  (x.low() * matchability_weights[2 * k] + x.high() * matchability_weights[2 * k + 1]);
+                    vector::vectors(token_rows + static_cast<size_t>(first_row + q) * Shape::kTokenRowStride)[k]);
+                group[q] = group[q] + (x.low() * weights[2 * k] + x.high() * weights[2 * k + 1]);
             }
         }
 
-        vector::sum_to_all_lanes_batch<4>(confidence);
-        vector::sum_to_all_lanes_batch<4>(matchability);
+        vector::sum_to_all_lanes_batch<4>(group);
 #pragma clang loop unroll(full)
-        for (int q = 0; q < 4; q++) {
-            confidence_sums = slide_down(confidence[q], confidence_sums, 4);
-            matchability_sums = slide_down(matchability[q], matchability_sums, 4);
+        for (int q = 0; q < 4; q++) sums = slide_down(group[q], sums, 4);
+    }
+
+    return sums + parameters[Shape::kTokenRowStride];
+}
+
+template <class Shape>
+void evaluate_heads(const HeadJob * job, int item) {
+    constexpr int kMatchability = matchability_parameters<Shape>();
+    if (job->confidence && job->matchability) {
+        constexpr int kVectors = Shape::kTokenRowStride / 64;
+        const auto * confidence_weights = vector::vectors(job->parameters);
+        const auto * matchability_weights = vector::vectors(job->parameters + kMatchability);
+        Vector<float> confidence_sums = Vector<float>::zero();
+        Vector<float> matchability_sums = Vector<float>::zero();
+
+        for (int first_row = 32 * item; first_row < 32 * item + 32; first_row += 4) {
+            Vector<float> confidence[4];
+            Vector<float> matchability[4];
+#pragma clang loop unroll(full)
+            for (int q = 0; q < 4; q++) {
+                confidence[q] = Vector<float>::zero();
+                matchability[q] = Vector<float>::zero();
+            }
+
+#pragma clang loop unroll(full)
+            for (int k = 0; k < kVectors; k++) {
+#pragma clang loop unroll(full)
+                for (int q = 0; q < 4; q++) {
+                    const VectorPair<float> x = to_float32(
+                        vector::vectors(job->token_rows + static_cast<size_t>(first_row + q) * Shape::kTokenRowStride)
+                            [k]);
+                    confidence[q] =
+                        confidence[q] + (x.low() * confidence_weights[2 * k] + x.high() * confidence_weights[2 * k + 1]);
+                    matchability[q] = matchability[q] + (x.low() * matchability_weights[2 * k] +
+                                                         x.high() * matchability_weights[2 * k + 1]);
+                }
+            }
+
+            vector::sum_to_all_lanes_batch<4>(confidence);
+            vector::sum_to_all_lanes_batch<4>(matchability);
+#pragma clang loop unroll(full)
+            for (int q = 0; q < 4; q++) {
+                confidence_sums = slide_down(confidence[q], confidence_sums, 4);
+                matchability_sums = slide_down(matchability[q], matchability_sums, 4);
+            }
         }
+
+        confidence_sums = confidence_sums + job->parameters[Shape::kTokenRowStride];
+        store(job->confidence_logits + 32 * item,
+              to_float32_deinterleaved(to_float16_interleaved(confidence_sums, confidence_sums)).low());
+        matchability_sums = matchability_sums + job->parameters[kMatchability + Shape::kTokenRowStride];
+        store(job->matchability_logits + 32 * item,
+              to_float32_deinterleaved(to_float16_interleaved(matchability_sums, matchability_sums)).low());
+        return;
     }
 
     if (job->confidence) {
-        confidence_sums = confidence_sums + job->parameters[Shape::kTokenRowStride];
+        const Vector<float> confidence_sums = project_token_head<Shape>(job->token_rows, job->parameters, item);
         store(job->confidence_logits + 32 * item,
               to_float32_deinterleaved(to_float16_interleaved(confidence_sums, confidence_sums)).low());
     }
     if (job->matchability) {
-        matchability_sums = matchability_sums + job->parameters[kMatchability + Shape::kTokenRowStride];
+        const Vector<float> matchability_sums =
+            project_token_head<Shape>(job->token_rows, job->parameters + kMatchability, item);
         store(job->matchability_logits + 32 * item,
               to_float32_deinterleaved(to_float16_interleaved(matchability_sums, matchability_sums)).low());
     }
@@ -1634,32 +1676,8 @@ inline float horizontal_max_f32(Vector<float> v) {
 
 template <class Shape>
 void compute_matchability(const MatchabilityJob * job, int item) {
-    constexpr int kVectors = Shape::kTokenRowStride / 64;
-    const auto * weights = vector::vectors(job->parameters);
-    Vector<float> z = Vector<float>::zero();
-
-    for (int first_row = 32 * item; first_row < 32 * item + 32; first_row += 4) {
-        Vector<float> sums[4];
-#pragma clang loop unroll(full)
-        for (int q = 0; q < 4; q++) sums[q] = Vector<float>::zero();
-
-#pragma clang loop unroll(full)
-        for (int k = 0; k < kVectors; k++) {
-#pragma clang loop unroll(full)
-            for (int q = 0; q < 4; q++) {
-                const VectorPair<float> x = to_float32(
-                    vector::vectors(job->token_rows + static_cast<size_t>(first_row + q) * Shape::kTokenRowStride)[k]);
-                sums[q] = sums[q] + (x.low() * weights[2 * k] + x.high() * weights[2 * k + 1]);
-            }
-        }
-
-        vector::sum_to_all_lanes_batch<4>(sums);
-#pragma clang loop unroll(full)
-        for (int q = 0; q < 4; q++) z = slide_down(sums[q], z, 4);
-    }
-
     alignas(128) float logits[32];
-    store(logits, z + job->parameters[Shape::kTokenRowStride]);
+    store(logits, project_token_head<Shape>(job->token_rows, job->parameters, item));
     for (int i = 0; i < 32; i++) {
         const int row = 32 * item + i;
         const bool token =
@@ -3128,21 +3146,20 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
 
     const Features * first = feature_slot(session, arguments.first_slot);
     const Features * second = feature_slot(session, arguments.second_slot);
-    const int model_slot = arguments.references[0];
-    if (!session.model_mapped(model_slot) || first == nullptr || second == nullptr || first->count < 1 ||
-        second->count < 1 || first->dimensions != Shape::kInputDimensions ||
-        second->dimensions != Shape::kInputDimensions) {
+    if (first == nullptr || second == nullptr || first->count < 1 || second->count < 1 ||
+        first->dimensions != Shape::kInputDimensions || second->dimensions != Shape::kInputDimensions) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
+    const runtime::Result<LayerWeights> weights =
+        parts_in_model(session, arguments.references, protocol::lightglue::references(kModel), 0);
+    if (!weights) return std::unexpected(weights.error());
 
     const int first_rows = scalar::round_up(first->count, 32);
     const int rows = first_rows + scalar::round_up(second->count, 32);
     MatchState state{first->count, second->count, first_rows, rows, Shape::kLayers - 1, false};
     if (rows > kMaximumTokens) return std::unexpected(runtime::Error::kBadParameter);
 
-    const MatchArguments match{
-        &arguments, first,        second,       LayerWeights{session.model_base(model_slot), arguments.references},
-        &state,     first->count, second->count};
+    const MatchArguments match{&arguments, first, second, *weights, &state, first->count, second->count};
     return MatchGraph<kModel>::run(use, match);
 }
 

@@ -6,6 +6,7 @@
 #include "dsp/rpc/rpc_helpers.h"
 #include "benzene/protocol.h"
 
+using benzene::rpc::same_length;
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
@@ -48,8 +49,9 @@ AEEResult benzene_sam2_memory_attention(remote_handle64 handle, const int32_t * 
                                         int pointer_distances_length, uint32_t distance_scale, float * conditioned,
                                         int conditioned_length) {
     Session * session = session_from_handle(handle);
-    if (session == nullptr || references_length != protocol::kMemoryAttentionReferences ||
-        memory_times_length != memory_slots_length || pointers_length != pointer_distances_length * protocol::kHidden ||
+    if (session == nullptr || references_length != protocol::kMemoryAttentionReferences || memory_slots_length < 0 ||
+        memory_times_length != memory_slots_length || pointer_distances_length < 0 ||
+        !same_length(pointers_length, static_cast<uint64_t>(pointer_distances_length) * protocol::kHidden) ||
         (conditioned_length != 0 && conditioned_length != protocol::kTokens * protocol::kHidden) ||
         distance_scale > 65536) {
         return AEE_EBADPARM;
@@ -77,8 +79,8 @@ AEEResult benzene_sam2_mask_decoder(remote_handle64 handle, const int32_t * refe
     Session * session = session_from_handle(handle);
     const bool mask_prompt = prompt == static_cast<int32_t>(protocol::DecoderPrompt::kMask);
     if (session == nullptr || references_length != protocol::kMaskDecoderReferences ||
-        (!mask_prompt && prompt != static_cast<int32_t>(protocol::DecoderPrompt::kPoints)) ||
-        points_length != 2 * labels_length ||
+        (!mask_prompt && prompt != static_cast<int32_t>(protocol::DecoderPrompt::kPoints)) || labels_length < 0 ||
+        !same_length(points_length, static_cast<uint64_t>(2) * labels_length) ||
         mask_length != (mask_prompt ? protocol::kImageSize * protocol::kImageSize : 0) || multimask > 1 ||
         low_res_length != protocol::kLowRes * protocol::kLowRes || ious_length != protocol::kMaskTokens ||
         obj_ptr_length != protocol::kHidden) {

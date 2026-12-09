@@ -6,7 +6,6 @@
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/graph.h"
 
-#pragma GCC visibility push(hidden)
 namespace benzene::models::romav2 {
 
 struct RopeBlockValues : vision_transformer::BlockValues {
@@ -59,4 +58,3 @@ struct TableRopeForm {
 };
 
 }
-#pragma GCC visibility pop

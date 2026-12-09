@@ -33,16 +33,19 @@ size_t map_bytes(int pixels, int scale_index) {
     return static_cast<size_t>(pixels) / (scale * scale) * rv::kFineChannels[scale_index];
 }
 
-runtime::Status allocate_fine(State * state, int pixels) {
-    if (state->fine_pixels == pixels) return {};
-    state->fine_pixels = 0;
+runtime::Status allocate_fine(State * state, int height, int width) {
+    if (state->fine_height == height && state->fine_width == width) return {};
+    state->fine_height = 0;
+    state->fine_width = 0;
+    const int pixels = height * width;
     for (int slot = 0; slot < rv::kImageSlots; slot++) {
         state->fine_ready[slot] = false;
         if (!allocate_with_slack(state->fine[slot], fine_map_offset(pixels, 3))) {
             return std::unexpected(runtime::Error::kNoMemory);
         }
     }
-    state->fine_pixels = pixels;
+    state->fine_height = height;
+    state->fine_width = width;
     return {};
 }
 
@@ -246,9 +249,9 @@ size_t fine_map_offset(int pixels, int scale_index) {
 runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    if (a.slot < 0 || a.slot >= rv::kImageSlots || a.image == nullptr || a.height < 16 || a.width < 16 ||
-        a.height % 16 != 0 || a.width % 16 != 0 || a.height > 16 * rv::kMaximumPatchSide ||
-        a.width > 16 * rv::kMaximumPatchSide) {
+    if (a.slot < 0 || a.slot >= rv::kImageSlots || a.image == nullptr ||
+        reinterpret_cast<uintptr_t>(a.image) % 128 != 0 || a.height < 16 || a.width < 16 || a.height % 16 != 0 ||
+        a.width % 16 != 0 || a.height > 16 * rv::kMaximumPatchSide || a.width > 16 * rv::kMaximumPatchSide) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     State * state = session.state<State>();
@@ -269,7 +272,7 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
         session, a.references + rv::kFineConvolutions * protocol::blob_references(convolution_part::kCount));
     if (!image) return std::unexpected(image.error());
 
-    if (const runtime::Status allocated = allocate_fine(state, pixels); !allocated) return allocated;
+    if (const runtime::Status allocated = allocate_fine(state, a.height, a.width); !allocated) return allocated;
     state->fine_ready[a.slot] = false;
     values.height = a.height;
     values.width = a.width;

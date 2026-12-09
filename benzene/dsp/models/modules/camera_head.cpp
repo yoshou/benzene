@@ -1136,10 +1136,10 @@ runtime::Status run(const schedule::GraphUse & use, const Arguments & a) {
     }
     runtime::Session & session = use.session();
     LayerWeights blocks[kTrunkBlocks];
-    for (int b = 0; b < kTrunkBlocks; b++) {
-        const runtime::Result<LayerWeights> block = layer_in_model(session, a.references + b * kTrunkBlockReferences);
-        if (!block) return std::unexpected(block.error());
-        blocks[b] = *block;
+    if (const runtime::Status resolved =
+            layers_in_model<kTrunkBlockReferences>(session, a.references, kTrunkBlocks, blocks);
+        !resolved) {
+        return resolved;
     }
     const runtime::Result<LayerWeights> head =
         layer_in_model(session, a.references + kTrunkBlocks * kTrunkBlockReferences);

@@ -16,7 +16,6 @@
 #include "dsp/vector/prefetch.h"
 #include "dsp/vector/vector.h"
 
-#pragma GCC visibility push(hidden)
 namespace benzene::models::segment_attention {
 
 namespace attention = primitives::attention;
@@ -773,4 +772,3 @@ template <Segmenting S>
 using Entries = schedule::Sequence<schedule::Serial<Tables<S>>, typename ChoiceChain<S, 0>::Type>;
 
 }
-#pragma GCC visibility pop

@@ -17,7 +17,6 @@
 #include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
-#pragma GCC visibility push(hidden)
 namespace benzene::models::dpt_head {
 
 constexpr int kKeptOutputs = 4;
@@ -748,4 +747,3 @@ struct PredictionArguments {
 runtime::Status run_prediction(const schedule::GraphUse & use, const PredictionArguments & arguments);
 
 }
-#pragma GCC visibility pop

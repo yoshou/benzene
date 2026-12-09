@@ -20,7 +20,6 @@
 #include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
-#pragma GCC visibility push(hidden)
 namespace benzene::models::horizonstream::kda {
 
 namespace conv = kernels::convolution_fp16;
@@ -544,4 +543,3 @@ using Entries = schedule::Sequence<
         schedule::Bound<vt::Fc2Schedule<kHidden, kMlpHidden>, vt::MlpFc2<kHidden, X, LayerMlpParts>>>>;
 
 }
-#pragma GCC visibility pop

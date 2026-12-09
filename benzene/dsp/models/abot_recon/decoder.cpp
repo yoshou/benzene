@@ -443,23 +443,19 @@ runtime::Status run_frame(runtime::Session & session, const FrameArguments & a) 
     const runtime::Result<LayerWeights> tail = layer_in_model(session, a.tail);
     if (!tail) return std::unexpected(tail.error());
     LayerWeights blocks[kBlocks];
-    for (int block = 0; block < kBlocks; block++) {
-        const runtime::Result<LayerWeights> layer = layer_in_model(session, a.blocks + block * kBlockReferences);
-        if (!layer) return std::unexpected(layer.error());
-        blocks[block] = *layer;
+    if (const runtime::Status resolved = layers_in_model<kBlockReferences>(session, a.blocks, kBlocks, blocks);
+        !resolved) {
+        return resolved;
     }
     const uint32_t cache_bytes = protocol::abot_recon::kv_cache_bytes(state->frame_tiles);
     uint8_t * cache_keys[kKvCacheLayers];
     uint8_t * cache_values[kKvCacheLayers];
     for (int layer = 0; layer < kKvCacheLayers; layer++) {
-        const int slot = a.kv_caches[2 * layer];
-        const auto offset = static_cast<uint32_t>(a.kv_caches[2 * layer + 1]);
-        if (!session.model_mapped(slot) || offset > session.model_bytes(slot) ||
-            session.model_bytes(slot) - offset < cache_bytes) {
-            return std::unexpected(runtime::Error::kBadParameter);
-        }
-        cache_keys[layer] = session.model_base(slot) + offset;
-        cache_values[layer] = cache_keys[layer] + cache_bytes / 2;
+        const runtime::Result<uint8_t *> region =
+            mapped_region_in_model(session, a.kv_caches + 2 * layer, cache_bytes);
+        if (!region) return std::unexpected(region.error());
+        cache_keys[layer] = *region;
+        cache_values[layer] = *region + cache_bytes / 2;
     }
 
     FrameValues values{};

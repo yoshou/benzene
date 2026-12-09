@@ -255,19 +255,20 @@ runtime::Status run_transformer(runtime::Session & session, const TransformerArg
     if (kept == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     const vision_transformer::Geometry geometry = vision_transformer::frame_geometry(
         arguments.frames, arguments.tokens_per_frame, arguments.patch_rows, arguments.patch_columns, kSpecialTokens);
-    if (arguments.blocks != kBlocks || !vision_transformer::geometry_fits(geometry) ||
-        !session.model_mapped(arguments.tail[0])) {
+    if (arguments.blocks != kBlocks || !vision_transformer::geometry_fits(geometry) || arguments.references == nullptr) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
+    const runtime::Result<LayerWeights> tail = layer_in_model(session, arguments.tail);
+    if (!tail) return std::unexpected(tail.error());
     LayerWeights blocks[kBlocks];
     for (int block = 0; block < kBlocks; block++) {
         const int32_t * references = arguments.references + block * protocol::vggt::kBlockReferences;
-        if (!session.model_mapped(references[0]) || block_kind(references) != expected_kind(block)) {
+        const runtime::Result<uint8_t *> blob = mapped_region_in_model(session, references, 1);
+        if (!blob || block_kind(references) != expected_kind(block)) {
             return std::unexpected(runtime::Error::kBadParameter);
         }
-        blocks[block] = LayerWeights{session.model_base(references[0]) + references[1], references + 3};
+        blocks[block] = LayerWeights{*blob, references + 3};
     }
-    const LayerWeights tail{session.model_base(arguments.tail[0]) + arguments.tail[1], arguments.tail + 2};
 
     kept->valid = false;
     _Float16 * kept_rows[kKeptOutputs];
@@ -279,7 +280,7 @@ runtime::Status run_transformer(runtime::Session & session, const TransformerArg
     AggregatorArguments a{};
     static_cast<vision_transformer::Geometry &>(a) = geometry;
     a.blocks = blocks;
-    a.tail = tail;
+    a.tail = *tail;
     a.patches = arguments.patches;
     a.positions = arguments.positions;
     a.special_tokens = arguments.special_tokens;

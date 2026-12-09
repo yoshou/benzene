@@ -45,9 +45,9 @@ BENZENE_VECTOR_FUNCTION Vector<float> exp2(Vector<float> y) {
 template <int Count>
 BENZENE_VECTOR_FUNCTION void exp2_batch(Vector<float> * values) {
     constexpr float kTaylorCoefficients[7] = {1.0f, 1.0f, 0.5f, 1.0f / 6, 1.0f / 24, 1.0f / 120, 1.0f / 720};
-    Vector<int32_t> integer_part[8];
-    Vector<float> fraction[8];
-    Vector<float> power[8];
+    Vector<int32_t> integer_part[Count];
+    Vector<float> fraction[Count];
+    Vector<float> power[Count];
 
 #pragma clang loop unroll(full)
     for (int k = 0; k < Count; k++) values[k] = min(max(values[k], -100.0f), 100.0f);

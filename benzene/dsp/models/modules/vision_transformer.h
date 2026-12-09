@@ -27,7 +27,6 @@
 #include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
-#pragma GCC visibility push(hidden)
 namespace benzene::models::vision_transformer {
 
 constexpr int kHidden = 1024;
@@ -1861,4 +1860,3 @@ struct PatchNormOf {
 using PatchNormEntries = schedule::Bound<PatchNormSchedule, PatchNormOf>;
 
 }
-#pragma GCC visibility pop

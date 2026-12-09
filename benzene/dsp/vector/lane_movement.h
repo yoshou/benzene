@@ -92,8 +92,9 @@ template <class Lane>
 inline void interleave_four(Vector<Lane> v0, Vector<Lane> v1, Vector<Lane> v2, Vector<Lane> v3, Vector<Lane> * out) {
     const VectorPair<Lane> p01 = interleave(v1, v0);
     const VectorPair<Lane> p23 = interleave(v3, v2);
-    const VectorPair<Lane> low = interleave_chunks<2>(p23.low(), p01.low());
-    const VectorPair<Lane> high = interleave_chunks<2>(p23.high(), p01.high());
+    constexpr int kPairBytes = 2 * static_cast<int>(sizeof(Lane));
+    const VectorPair<Lane> low = interleave_chunks<kPairBytes>(p23.low(), p01.low());
+    const VectorPair<Lane> high = interleave_chunks<kPairBytes>(p23.high(), p01.high());
     out[0] = low.low();
     out[1] = low.high();
     out[2] = high.low();

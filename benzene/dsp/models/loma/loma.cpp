@@ -1002,7 +1002,8 @@ void nms_row(const A & a, int y, uint32_t * histogram, uint32_t & largest) {
         const Vector<float> centre = current[1];
         Mask maximum = reinterpret<int32_t>(centre) == reinterpret<int32_t>(m);
         if (count < 32) maximum = maximum & Mask::first_bytes(4 * count);
-        const Vector<uint32_t> codes = reinterpret<uint32_t>(select(maximum, centre, zero));
+        const Vector<uint32_t> codes =
+            select(maximum, reinterpret<uint32_t>(centre), Vector<uint32_t>::splat(0xFFFFFFFFu));
         if (count == 32) {
             store_unaligned(candidates + x, codes);
         } else {
@@ -2334,17 +2335,11 @@ struct KeypointSelection {
         }
 
         size_t selected = 0;
-        const uint32_t floor_bits = bucket >= 0 ? static_cast<uint32_t>(bucket) << 16 : 1u;
-        if (floor_bits > 0) {
-            for (int y = 0; y < a.height; y++) {
-                const uint64_t * list = row_lists + static_cast<size_t>(y) * a.width;
-                for (int k = 0; k < row_counts[y]; k++) {
-                    if (static_cast<uint32_t>(list[k] >> 32) >= floor_bits) selection[selected++] = list[k];
-                }
-            }
-        } else {
-            for (size_t p = 0; p < P; p++) {
-                selection[selected++] = (static_cast<uint64_t>(candidates[p]) << 32) | (0xFFFFFFFFu - p);
+        const uint32_t floor_bits = bucket > 0 ? static_cast<uint32_t>(bucket) << 16 : 1u;
+        for (int y = 0; y < a.height; y++) {
+            const uint64_t * list = row_lists + static_cast<size_t>(y) * a.width;
+            for (int k = 0; k < row_counts[y]; k++) {
+                if (static_cast<uint32_t>(list[k] >> 32) >= floor_bits) selection[selected++] = list[k];
             }
         }
         std::sort(selection, selection + selected, [](uint64_t x, uint64_t y) { return x > y; });
@@ -2359,7 +2354,13 @@ struct KeypointSelection {
             values[n] = std::bit_cast<float>(bits);
         }
         for (size_t p = 0; n < a.count && p < P; p++) {
-            if (candidates[p] == 0) {
+            if (candidates[p] == 0u) {
+                chosen[n] = static_cast<int32_t>(p);
+                values[n++] = 0.0f;
+            }
+        }
+        for (size_t p = 0; n < a.count && p < P; p++) {
+            if (candidates[p] == 0xFFFFFFFFu) {
                 chosen[n] = static_cast<int32_t>(p);
                 values[n++] = 0.0f;
             }
@@ -2611,11 +2612,10 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
         vision_transformer::frame_geometry(1, 1 + rows * columns, rows, columns, 1);
     if (!vision_transformer::geometry_fits(geometry)) return std::unexpected(runtime::Error::kBadParameter);
     LayerWeights weights[loma::kTensors];
-    for (int t = 0; t < loma::kTensors; t++) {
-        const runtime::Result<LayerWeights> layer =
-            layer_in_model(session, arguments.references + t * loma::kReferenceStride);
-        if (!layer) return std::unexpected(layer.error());
-        weights[t] = *layer;
+    if (const runtime::Status resolved =
+            layers_in_model<loma::kReferenceStride>(session, arguments.references, loma::kTensors, weights);
+        !resolved) {
+        return resolved;
     }
 
     const size_t detector_pixels = static_cast<size_t>(arguments.detector_height) * arguments.detector_width;

@@ -1123,10 +1123,9 @@ using CameraGraph = schedule::Graph<
 
 runtime::Status head_layers(runtime::Session & session, const int32_t * references, LayerWeights * blocks,
                             LayerWeights & head) {
-    for (int block = 0; block < kHeadBlocks; block++) {
-        const runtime::Result<LayerWeights> layer = layer_in_model(session, references + block * kBlockReferences);
-        if (!layer) return std::unexpected(layer.error());
-        blocks[block] = *layer;
+    if (const runtime::Status resolved = layers_in_model<kBlockReferences>(session, references, kHeadBlocks, blocks);
+        !resolved) {
+        return resolved;
     }
     const runtime::Result<LayerWeights> parts = layer_in_model(session, references + kHeadBlocks * kBlockReferences);
     if (!parts) return std::unexpected(parts.error());

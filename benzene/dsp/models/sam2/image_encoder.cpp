@@ -1694,20 +1694,29 @@ runtime::Status allocate_features(FrameFeatures * f) {
 runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoderArguments & arguments) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
+    if (arguments.image == nullptr ||
+        (arguments.embedding != nullptr && (arguments.feat_s0 == nullptr || arguments.feat_s1 == nullptr))) {
+        return std::unexpected(runtime::Error::kBadParameter);
+    }
     LayerWeights blocks[kHieraBlocks];
-    for (int b = 0; b < kHieraBlocks; b++) {
-        const runtime::Result<LayerWeights> block =
-            layer_in_model(session, arguments.references + b * kHieraBlockReferences);
-        if (!block) return std::unexpected(block.error());
-        blocks[b] = *block;
+    if (const runtime::Status resolved =
+            layers_in_model<kHieraBlockReferences>(session, arguments.references, kHieraBlocks, blocks);
+        !resolved) {
+        return resolved;
     }
     const runtime::Result<LayerWeights> encoder =
         layer_in_model(session, arguments.references + kHieraBlocks * kHieraBlockReferences);
     if (!encoder) return std::unexpected(encoder.error());
 
     FrameFeatures * features = frame_features(session);
-    if (features == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    Conditioned * conditioned = conditioned_embedding(session);
+    Decoded * decoded = decoded_mask(session);
+    if (features == nullptr || conditioned == nullptr || decoded == nullptr) {
+        return std::unexpected(runtime::Error::kNoMemory);
+    }
     features->valid = false;
+    conditioned->valid = false;
+    decoded->valid = false;
     runtime::Status status = allocate_features(features);
     if (!status) return status;
     status = EncoderGraph::run(

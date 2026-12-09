@@ -1109,8 +1109,8 @@ runtime::Status run_refine(runtime::Session & session, const RefineArguments & a
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     const int H = 16 * state->patch_rows;
     const int W = 16 * state->patch_columns;
-    if (!state->coarse_ready || !state->fine_ready[0] || !state->fine_ready[1] || state->fine_pixels != H * W ||
-        a.values != H * W || a.warp == nullptr || a.confidence == nullptr) {
+    if (!state->coarse_ready || !state->fine_ready[0] || !state->fine_ready[1] || state->fine_height != H ||
+        state->fine_width != W || a.values != H * W || a.warp == nullptr || a.confidence == nullptr) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
 

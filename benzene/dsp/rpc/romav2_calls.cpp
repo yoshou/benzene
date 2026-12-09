@@ -6,6 +6,7 @@
 #include "dsp/rpc/rpc_helpers.h"
 #include "benzene/protocol.h"
 
+using benzene::rpc::same_length;
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
@@ -64,8 +65,8 @@ AEEResult benzene_romav2_fine(remote_handle64 handle, const int32_t * references
                               const uint8_t * image, int image_length, uint32_t height, uint32_t width, uint32_t slot,
                               uint8_t * maps, int maps_length) {
     Session * session = session_from_handle(handle);
-    if (session == nullptr || references_length != protocol::kFineReferences ||
-        image_length != static_cast<int>(height * width) * protocol::kImageChannels) {
+    if (session == nullptr || references_length != protocol::kFineReferences || height > 0xFFFFu || width > 0xFFFFu ||
+        !same_length(image_length, static_cast<uint64_t>(height) * width * protocol::kImageChannels)) {
         return AEE_EBADPARM;
     }
     const romav2::FineArguments arguments{
@@ -83,8 +84,8 @@ AEEResult benzene_romav2_fine(remote_handle64 handle, const int32_t * references
 AEEResult benzene_romav2_refine(remote_handle64 handle, const int32_t * references, int references_length, float * warp,
                                 int warp_length, float * confidence, int confidence_length) {
     Session * session = session_from_handle(handle);
-    if (session == nullptr || references_length != protocol::kRefineReferences || warp_length % 2 != 0 ||
-        confidence_length != 2 * warp_length) {
+    if (session == nullptr || references_length != protocol::kRefineReferences || warp_length < 0 ||
+        warp_length % 2 != 0 || !same_length(confidence_length, static_cast<uint64_t>(2) * warp_length)) {
         return AEE_EBADPARM;
     }
     const romav2::RefineArguments arguments{

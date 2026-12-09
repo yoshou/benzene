@@ -8,7 +8,6 @@
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/graph.h"
 
-#pragma GCC visibility push(hidden)
 namespace benzene::models::abot_recon {
 
 constexpr float kBlockEpsilon = 1e-6f;
@@ -53,4 +52,3 @@ struct FramePositionTable {
 };
 
 }
-#pragma GCC visibility pop

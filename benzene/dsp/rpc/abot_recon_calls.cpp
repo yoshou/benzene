@@ -6,6 +6,7 @@
 #include "dsp/rpc/rpc_helpers.h"
 #include "benzene/protocol.h"
 
+using benzene::rpc::same_length;
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
@@ -25,12 +26,15 @@ AEEResult benzene_abot_recon_frame(remote_handle64 handle, const int32_t * block
                                    const float * positions, int positions_length, const float * special_tokens,
                                    int special_tokens_length, uint16_t * output, int output_length) {
     Session * session = session_from_handle(handle);
-    const int patch_count = positions_length / protocol::kHidden;
-    if (session == nullptr || blocks_length != (24 + protocol::kLayers) * protocol::kBlockReferences ||
+    if (session == nullptr || positions_length < 0) return AEE_EBADPARM;
+    const uint64_t patch_count = static_cast<uint64_t>(positions_length) / protocol::kHidden;
+    if (blocks_length != (24 + protocol::kLayers) * protocol::kBlockReferences ||
         tail_length != protocol::kTailReferences || kv_caches_length != protocol::kKvCacheReferences ||
-        positions_length != patch_count * protocol::kHidden || patches_length != patch_count * protocol::kPatchInputs ||
+        !same_length(positions_length, patch_count * protocol::kHidden) ||
+        !same_length(patches_length, patch_count * protocol::kPatchInputs) ||
         special_tokens_length != protocol::kDinov2SpecialTokens * protocol::kHidden ||
-        (output_length != 0 && output_length != (protocol::kRegisterTokens + patch_count) * protocol::kOutputWidth)) {
+        (output_length != 0 &&
+         !same_length(output_length, (protocol::kRegisterTokens + patch_count) * protocol::kOutputWidth))) {
         return AEE_EBADPARM;
     }
     return aee_code(abot_recon::run_frame(

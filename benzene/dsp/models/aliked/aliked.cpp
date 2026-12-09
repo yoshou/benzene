@@ -3283,12 +3283,13 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const int height = arguments.height;
     const int width = arguments.width;
     Features * features = feature_slot(session, arguments.slot);
-    const int model_slot = arguments.references[0];
-    if (!session.model_mapped(model_slot) || height % 32 != 0 || width % 32 != 0 || height < 64 || width < 64 ||
-        width > kMaximumWidth || height > kMaximumDescriptorHeight || arguments.max_keypoints < 1 ||
-        features == nullptr) {
+    if (height % 32 != 0 || width % 32 != 0 || height < 64 || width < 64 || width > kMaximumWidth ||
+        height > kMaximumDescriptorHeight || arguments.max_keypoints < 1 || features == nullptr) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
+    const runtime::Result<LayerWeights> model =
+        parts_in_model(session, arguments.references, protocol::aliked::kReferences);
+    if (!model) return std::unexpected(model.error());
 
     const runtime::Status status =
         reserve_features(features, arguments.max_keypoints, protocol::aliked::kDescriptorDimensions);
@@ -3296,8 +3297,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     features->count = 0;
     features->height = height;
     features->width = width;
-    const LayerWeights model{session.model_base(model_slot), arguments.references + 1};
-    const GraphArguments graph_arguments{model,
+    const GraphArguments graph_arguments{*model,
                                          height,
                                          width,
                                          arguments.max_keypoints,

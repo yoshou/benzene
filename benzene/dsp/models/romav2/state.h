@@ -16,7 +16,8 @@ struct State {
     bool coarse_ready;
     runtime::HeapArray<float> coarse;
     bool fine_ready[protocol::romav2::kImageSlots];
-    int fine_pixels;
+    int fine_height;
+    int fine_width;
     runtime::HeapArray<uint8_t> fine[protocol::romav2::kImageSlots];
 };
 

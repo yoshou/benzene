@@ -10,6 +10,7 @@
 
 namespace {
 
+using benzene::rpc::same_length;
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
@@ -21,9 +22,12 @@ AEEResult extract(remote_handle64 handle, const int32_t * references, int refere
                   uint32_t feature_slot, float * keypoints, int keypoints_length, float * scores, int scores_length,
                   uint16_t * descriptors, int descriptors_length, uint32_t * count) {
     Session * session = session_from_handle(handle);
-    if (session == nullptr || references_length != kReferences || image_length != static_cast<int>(height * width) ||
-        keypoints_length != static_cast<int>(2 * max_keypoints) || scores_length != static_cast<int>(max_keypoints) ||
-        descriptors_length != static_cast<int>(kDescriptorDimensions * max_keypoints)) {
+    if (session == nullptr || count == nullptr || references_length != kReferences || height > 0x7FFFFFFFu ||
+        width > 0x7FFFFFFFu || max_keypoints > 0x7FFFFFFFu ||
+        !same_length(image_length, static_cast<uint64_t>(height) * width) ||
+        !same_length(keypoints_length, static_cast<uint64_t>(2) * max_keypoints) ||
+        !same_length(scores_length, max_keypoints) ||
+        !same_length(descriptors_length, static_cast<uint64_t>(kDescriptorDimensions) * max_keypoints)) {
         return AEE_EBADPARM;
     }
 

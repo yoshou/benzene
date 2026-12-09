@@ -8,6 +8,7 @@
 
 namespace cosmos3_edge = benzene::models::cosmos3_edge;
 namespace protocol = benzene::protocol::cosmos3_edge;
+using benzene::rpc::same_length;
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
@@ -18,12 +19,13 @@ AEEResult benzene_cosmos3_edge_llm_prefill(remote_handle64 handle, const int32_t
                                            const float * x, int x_length, const float * rope, int rope_length,
                                            uint32_t tokens, float * y, int y_length) {
     Session * session = session_from_handle(handle);
-    const auto token_count = static_cast<int>(tokens);
-    if (session == nullptr || references_length % protocol::kLlmLayerReferences != 0 ||
-        x_length != token_count * kLlmHidden || (y_length != x_length && y_length != kLlmHidden) ||
-        rope_length != token_count * kRopeValuesPerToken) {
+    if (session == nullptr || references_length < 0 || references_length % protocol::kLlmLayerReferences != 0 ||
+        !same_length(x_length, static_cast<uint64_t>(tokens) * kLlmHidden) ||
+        (y_length != x_length && y_length != kLlmHidden) ||
+        !same_length(rope_length, static_cast<uint64_t>(tokens) * kRopeValuesPerToken)) {
         return AEE_EBADPARM;
     }
+    const auto token_count = static_cast<int>(tokens);
     const cosmos3_edge::PrefillArguments arguments{.references = references,
                                                    .layers = references_length / protocol::kLlmLayerReferences,
                                                    .x = x,
@@ -40,11 +42,13 @@ AEEResult benzene_cosmos3_edge_llm_decode_step(remote_handle64 handle, const int
                                                const float * x, int x_length, const float * rope, int rope_length,
                                                float * logits, int logits_length) {
     Session * session = session_from_handle(handle);
-    const int layers_4bit = (references_4bit_length - 2) / protocol::kLlmLayer4BitReferences;
-    if (session == nullptr || references_length % protocol::kLlmLayerReferences != 0 ||
+    const int layers_4bit =
+        references_4bit_length >= 2 ? (references_4bit_length - 2) / protocol::kLlmLayer4BitReferences : 0;
+    if (session == nullptr || references_length < 0 || references_length % protocol::kLlmLayerReferences != 0 ||
+        references_4bit_length < 0 ||
         (references_4bit_length != 0 &&
          references_4bit_length != layers_4bit * protocol::kLlmLayer4BitReferences + 2) ||
-        head_length != protocol::llm_head_reference::kCount || x_length != kLlmHidden ||
+        head == nullptr || head_length != protocol::llm_head_reference::kCount || x_length != kLlmHidden ||
         rope_length != kRopeValuesPerToken || logits_length != head[protocol::llm_head_reference::kColumns]) {
         return AEE_EBADPARM;
     }
@@ -66,10 +70,13 @@ AEEResult benzene_cosmos3_edge_vision_encoder(remote_handle64 handle, const int3
                                               int y_length) {
     Session * session = session_from_handle(handle);
     const int images = image_offsets_length - 1;
-    if (session == nullptr || references_length % protocol::kVisionLayerReferences != 0 ||
-        tail_length != protocol::kVisionTailReferences || images < 1 || images > protocol::kMaximumVisionImages ||
-        x_length != image_offsets[images] * protocol::kVisionHidden ||
-        y_length != image_offsets[images] / protocol::kPatchesPerVisionToken * kLlmHidden) {
+    if (session == nullptr || references_length < 0 || references_length % protocol::kVisionLayerReferences != 0 ||
+        tail_length != protocol::kVisionTailReferences || image_offsets == nullptr || images < 1 ||
+        images > protocol::kMaximumVisionImages || image_offsets[0] != 0 || image_offsets[images] < 0 ||
+        image_offsets[images] % protocol::kPatchesPerVisionToken != 0 ||
+        !same_length(x_length, static_cast<uint64_t>(image_offsets[images]) * protocol::kVisionHidden) ||
+        !same_length(y_length,
+                     static_cast<uint64_t>(image_offsets[images] / protocol::kPatchesPerVisionToken) * kLlmHidden)) {
         return AEE_EBADPARM;
     }
     const cosmos3_edge::VisionEncoderArguments arguments{.references = references,
@@ -84,7 +91,7 @@ AEEResult benzene_cosmos3_edge_vision_encoder(remote_handle64 handle, const int3
 
 AEEResult benzene_cosmos3_edge_kv_cache(remote_handle64 handle, uint32_t layers, uint32_t capacity) {
     Session * session = session_from_handle(handle);
-    if (session == nullptr) return AEE_EBADPARM;
+    if (session == nullptr || layers > 0x7FFFFFFFu || capacity > 0x7FFFFFFFu) return AEE_EBADPARM;
     return aee_code(cosmos3_edge::initialize_kv_cache(*session, static_cast<int>(layers), static_cast<int>(capacity)));
 }
 

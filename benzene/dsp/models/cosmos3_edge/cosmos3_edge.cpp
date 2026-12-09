@@ -72,6 +72,7 @@ constexpr int kKvWidth = kKvHeads * kHeadDimensions;
 constexpr int kQkvColumns = kQueryWidth + 2 * kKvWidth;
 constexpr int kLlmMlpHidden = 9216;
 constexpr int kMaximumKeyBlocks = 128;
+constexpr int kMaximumKvCacheBlocks = 1024;
 constexpr int kMaximumKvCacheLayers = 64;
 constexpr int kMaximumLayers = 64;
 
@@ -79,7 +80,7 @@ constexpr int kVisionHeads = 16;
 constexpr int kVisionHeadDimensions = 72;
 constexpr int kVisionHeadTiles = 3;
 constexpr int kVisionMlpHidden = 4320;
-constexpr int kMaximumImages = 64;
+constexpr int kMaximumImages = protocol::cosmos3_edge::kMaximumVisionImages;
 constexpr int kGroupPatches = 2048;
 constexpr int kBatchPatches = 5 * kGroupPatches;
 constexpr int kGroupRows = 2112;
@@ -2414,6 +2415,7 @@ struct VisionShape {
 };
 
 runtime::Result<VisionShape> plan_vision(const int32_t * offsets, int images, VisionPlan & plan) {
+    if (offsets == nullptr || offsets[0] != 0) return std::unexpected(runtime::Error::kBadParameter);
     VisionShape shape{0, 0, 0, 0};
     for (int first = 0; first < images; shape.batches++) {
         int end = first + 1;
@@ -2452,15 +2454,15 @@ runtime::Result<VisionShape> plan_vision(const int32_t * offsets, int images, Vi
 runtime::Status run_prefill(runtime::Session & session, const PrefillArguments & arguments) {
     const int layers = arguments.layers;
     if (layers < 1 || layers > kMaximumLayers || arguments.tokens < 1 ||
-        key_blocks_of(arguments.tokens) > kMaximumKeyBlocks) {
+        key_blocks_of(arguments.tokens) > kMaximumKeyBlocks || arguments.x == nullptr || arguments.rope == nullptr ||
+        arguments.y == nullptr) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     LayerWeights weights[kMaximumLayers];
-    for (int index = 0; index < layers; index++) {
-        const runtime::Result<LayerWeights> layer =
-            layer_in_model(session, arguments.references + index * kLlmLayerReferences);
-        if (!layer) return std::unexpected(runtime::Error::kBadParameter);
-        weights[index] = *layer;
+    if (const runtime::Status resolved =
+            layers_in_model<kLlmLayerReferences>(session, arguments.references, layers, weights);
+        !resolved) {
+        return resolved;
     }
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
@@ -2471,7 +2473,7 @@ runtime::Status run_prefill(runtime::Session & session, const PrefillArguments &
     LanguageModelState * state = session.state<LanguageModelState>();
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     KvCache & cache = state->kv_cache;
-    if (cache.layers > 0 && arguments.tokens > cache.capacity * 32) {
+    if (cache.layers > 0 && (layers > cache.layers || arguments.tokens > cache.capacity * 32)) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
 
@@ -2501,37 +2503,53 @@ runtime::Status run_decode_step(runtime::Session & session, const DecodeStepArgu
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     KvCache & cache = state->kv_cache;
     const int layers = arguments.layers;
-    if (layers < 0 || layers > kMaximumLayers ||
+    if (layers < 0 || layers > kMaximumLayers || arguments.x == nullptr || arguments.rope == nullptr ||
+        arguments.logits == nullptr ||
         (layers > 0 && (layers > cache.layers || cache.keys_count >= cache.capacity * 32))) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
-    DecodeWeights weights[kMaximumLayers];
-    for (int index = 0; index < layers; index++) {
-        const runtime::Result<LayerWeights> layer =
-            layer_in_model(session, arguments.references + index * kLlmLayerReferences);
-        if (!layer) return std::unexpected(runtime::Error::kBadParameter);
-        weights[index] = {*layer, nullptr, nullptr};
+    LayerWeights base_weights[kMaximumLayers];
+    if (const runtime::Status resolved =
+            layers_in_model<kLlmLayerReferences>(session, arguments.references, layers, base_weights);
+        !resolved) {
+        return resolved;
     }
+    DecodeWeights weights[kMaximumLayers];
+    for (int index = 0; index < layers; index++) weights[index] = {base_weights[index], nullptr, nullptr};
     const bool decode_4bit = arguments.references_4bit != nullptr;
     const int layers_4bit = decode_4bit ? arguments.layers_4bit : 0;
+    const uint8_t * lm_head_4bit = nullptr;
     if (decode_4bit) {
         if (layers_4bit < layers) return std::unexpected(runtime::Error::kBadParameter);
-        for (int i = 0; i <= layers_4bit; i++) {
-            if (!session.model_mapped(arguments.references_4bit[i * kLlmLayer4BitReferences])) {
-                return std::unexpected(runtime::Error::kBadParameter);
+        for (int i = 0; i < layers_4bit; i++) {
+            const runtime::Result<LayerWeights> layer_4bit =
+                layer_in_model(session, arguments.references_4bit + i * kLlmLayer4BitReferences);
+            if (!layer_4bit) return std::unexpected(layer_4bit.error());
+            if (i < layers) {
+                weights[i].blob_4bit = layer_4bit->blob;
+                weights[i].offsets_4bit = layer_4bit->offsets;
             }
         }
-        for (int index = 0; index < layers; index++) {
-            const int32_t * reference_4bit = arguments.references_4bit + index * kLlmLayer4BitReferences;
-            weights[index].blob_4bit = session.model_base(reference_4bit[0]) + reference_4bit[1];
-            weights[index].offsets_4bit = reference_4bit + 2;
-        }
+        const runtime::Result<uint8_t *> lm_head =
+            mapped_region_in_model(session, arguments.references_4bit + layers_4bit * kLlmLayer4BitReferences, 1);
+        if (!lm_head) return std::unexpected(lm_head.error());
+        lm_head_4bit = *lm_head;
     }
     const int32_t * head = arguments.head;
-    if (!session.model_mapped(head[head_reference::kNormSlot]) ||
-        (!decode_4bit && (!session.model_mapped(head[head_reference::kLmHeadSlot]) ||
-                          !session.model_mapped(head[head_reference::kScalesSlot])))) {
-        return std::unexpected(runtime::Error::kBadParameter);
+    if (head == nullptr) return std::unexpected(runtime::Error::kBadParameter);
+    const runtime::Result<uint8_t *> head_norm =
+        mapped_region_in_model(session, head[head_reference::kNormSlot], head[head_reference::kNormOffset], 1);
+    if (!head_norm) return std::unexpected(head_norm.error());
+    const uint8_t * head_stream = lm_head_4bit;
+    const float * head_scales = nullptr;
+    if (!decode_4bit) {
+        const runtime::Result<uint8_t *> stream =
+            mapped_region_in_model(session, head[head_reference::kLmHeadSlot], head[head_reference::kLmHeadOffset], 1);
+        const runtime::Result<uint8_t *> scales =
+            mapped_region_in_model(session, head[head_reference::kScalesSlot], head[head_reference::kScalesOffset], 1);
+        if (!stream || !scales) return std::unexpected(runtime::Error::kBadParameter);
+        head_stream = *stream;
+        head_scales = reinterpret_cast<const float *>(*scales);
     }
     const int columns = head[head_reference::kColumns];
     if (columns < 32 || columns % 32 != 0) return std::unexpected(runtime::Error::kBadParameter);
@@ -2545,20 +2563,10 @@ runtime::Status run_decode_step(runtime::Session & session, const DecodeStepArgu
     values.capacity_chunks = (cache.capacity + kDecodeChunkBlocks - 1) / kDecodeChunkBlocks;
     values.x = arguments.x;
     values.rope = arguments.rope;
-    values.head_gamma = reinterpret_cast<const float *>(session.model_base(head[head_reference::kNormSlot]) +
-                                                        head[head_reference::kNormOffset]);
-    if (decode_4bit) {
-        const int32_t * lm_head = arguments.references_4bit + layers_4bit * kLlmLayer4BitReferences;
-        values.head_format = gemv::Format::kQ4;
-        values.head_stream = session.model_base(lm_head[0]) + lm_head[1];
-        values.head_scales = nullptr;
-    } else {
-        values.head_format = gemv::Format::kInt8;
-        values.head_stream =
-            session.model_base(head[head_reference::kLmHeadSlot]) + head[head_reference::kLmHeadOffset];
-        values.head_scales = reinterpret_cast<const float *>(session.model_base(head[head_reference::kScalesSlot]) +
-                                                             head[head_reference::kScalesOffset]);
-    }
+    values.head_gamma = reinterpret_cast<const float *>(*head_norm);
+    values.head_format = decode_4bit ? gemv::Format::kQ4 : gemv::Format::kInt8;
+    values.head_stream = head_stream;
+    values.head_scales = head_scales;
     values.columns = columns;
     values.logits = arguments.logits;
     const runtime::Status status = DecodeStepGraph::run(use, values);
@@ -2571,15 +2579,15 @@ runtime::Status run_vision_encoder(runtime::Session & session, const VisionEncod
     const runtime::Result<LayerWeights> tail = layer_in_model(session, arguments.tail);
     if (!tail) return std::unexpected(tail.error());
     if (arguments.layers < 0 || arguments.layers > kMaximumLayers || arguments.images < 1 ||
-        arguments.images > kMaximumImages) {
+        arguments.images > kMaximumImages || arguments.x == nullptr || arguments.image_offsets == nullptr ||
+        arguments.y == nullptr) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     LayerWeights weights[kMaximumLayers];
-    for (int index = 0; index < arguments.layers; index++) {
-        const runtime::Result<LayerWeights> layer =
-            layer_in_model(session, arguments.references + index * kVisionLayerReferences);
-        if (!layer) return std::unexpected(runtime::Error::kBadParameter);
-        weights[index] = *layer;
+    if (const runtime::Status resolved =
+            layers_in_model<kVisionLayerReferences>(session, arguments.references, arguments.layers, weights);
+        !resolved) {
+        return resolved;
     }
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
@@ -2612,7 +2620,9 @@ runtime::Status initialize_kv_cache(runtime::Session & session, int layers, int 
     KvCache & cache = state->kv_cache;
     cache = KvCache{};
     if (capacity <= 0 || layers <= 0) return {};
-    if (layers > kMaximumKvCacheLayers) return std::unexpected(runtime::Error::kBadParameter);
+    if (layers > kMaximumKvCacheLayers || capacity > kMaximumKvCacheBlocks * 32) {
+        return std::unexpected(runtime::Error::kBadParameter);
+    }
     const int blocks = (capacity + 31) / 32;
     const size_t halfwords = static_cast<size_t>(kKvHeads) * blocks * kHeadTiles * fp16::kHalfwords;
     for (int layer = 0; layer < layers; layer++) {

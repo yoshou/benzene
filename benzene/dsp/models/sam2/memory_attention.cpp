@@ -981,7 +981,7 @@ runtime::Status allocate_memory_bank(runtime::Session & session, int slots) {
     if (const runtime::Status taken = use.status(); !taken) return taken;
     MemoryBank * bank = memory_bank(session);
     if (bank == nullptr) return std::unexpected(runtime::Error::kNoMemory);
-    if (slots < 0) return std::unexpected(runtime::Error::kBadParameter);
+    if (slots < 0 || slots > 4096) return std::unexpected(runtime::Error::kBadParameter);
     bank->features.reset();
     bank->slots = 0;
     if (slots == 0) return {};
@@ -1000,10 +1000,14 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
     FrameFeatures * features = frame_features(session);
     MemoryBank * bank = memory_bank(session);
     Conditioned * conditioned = conditioned_embedding(session);
-    if (features == nullptr || bank == nullptr || conditioned == nullptr)
+    Decoded * decoded = decoded_mask(session);
+    if (features == nullptr || bank == nullptr || conditioned == nullptr || decoded == nullptr) {
         return std::unexpected(runtime::Error::kNoMemory);
+    }
     if (!features->valid || a.memories < 0 || a.memories > kMaximumMemories || a.pointer_count < 0 ||
-        a.pointer_count > kMaximumPointers || (a.memories == 0 && a.pointer_count != 0) || a.distance_scale < 1) {
+        a.pointer_count > kMaximumPointers || (a.memories == 0 && a.pointer_count != 0) || a.distance_scale < 1 ||
+        (a.memories > 0 && (a.memory_slots == nullptr || a.memory_times == nullptr)) ||
+        (a.pointer_count > 0 && (a.pointers == nullptr || a.pointer_distances == nullptr))) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     for (int m = 0; m < a.memories; m++) {
@@ -1014,15 +1018,16 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
     }
 
     LayerWeights layers[kMemoryLayers];
-    for (int l = 0; l < kMemoryLayers; l++) {
-        const runtime::Result<LayerWeights> layer = layer_in_model(session, a.references + l * kLayerReferences);
-        if (!layer) return std::unexpected(layer.error());
-        layers[l] = *layer;
+    if (const runtime::Status resolved =
+            layers_in_model<kLayerReferences>(session, a.references, kMemoryLayers, layers);
+        !resolved) {
+        return resolved;
     }
     const runtime::Result<LayerWeights> own = layer_in_model(session, a.references + kMemoryLayers * kLayerReferences);
     if (!own) return std::unexpected(own.error());
 
     conditioned->valid = false;
+    decoded->valid = false;
     if (!conditioned->embedding && !runtime::allocate(conditioned->embedding, static_cast<size_t>(kTokens) * kHidden)) {
         return std::unexpected(runtime::Error::kNoMemory);
     }

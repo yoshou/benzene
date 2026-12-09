@@ -209,11 +209,10 @@ runtime::Status run_features(runtime::Session & session, const FeatureArguments 
     if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
 
     LayerWeights blocks[rv::kDinov3Blocks];
-    for (int block = 0; block < rv::kDinov3Blocks; block++) {
-        const runtime::Result<LayerWeights> layer =
-            layer_in_model(session, a.references + block * rv::kBlockReferences);
-        if (!layer) return std::unexpected(layer.error());
-        blocks[block] = *layer;
+    if (const runtime::Status resolved =
+            layers_in_model<rv::kBlockReferences>(session, a.references, rv::kDinov3Blocks, blocks);
+        !resolved) {
+        return resolved;
     }
     const runtime::Result<LayerWeights> tail =
         layer_in_model(session, a.references + rv::kDinov3Blocks * rv::kBlockReferences);

@@ -1294,8 +1294,13 @@ struct SeluCodes {
         requires SeluLayout<L, A>
     static void prepare(const A & a, int cb, Constants & c) {
         const float * selu = L::selu(a) + 32 * cb;
-        Vector<float> * fields = &c.positive_scale;
-        for (int k = 0; k < 10; k++) fields[k] = vector::load(selu + static_cast<size_t>(k) * L::kColumns);
+        const auto row = [&](int k) { return vector::load(selu + static_cast<size_t>(k) * L::kColumns); };
+        c.positive_scale = row(0);
+        c.positive_offset = row(1);
+        c.exponent_scale = row(2);
+        c.exponent_offset = row(3);
+        c.negative_offset = row(4);
+        for (int k = 0; k < 5; k++) c.exponential[k] = row(5 + k);
     }
     [[gnu::always_inline]] static void codes(const Constants & c, Vector<float> (&rows)[4]) {
 #pragma clang loop unroll(full)

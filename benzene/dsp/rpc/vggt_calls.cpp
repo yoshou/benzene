@@ -6,6 +6,7 @@
 #include "dsp/rpc/rpc_helpers.h"
 #include "benzene/protocol.h"
 
+using benzene::rpc::same_length;
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
@@ -18,15 +19,19 @@ AEEResult benzene_vggt_transformer(remote_handle64 handle, const int32_t * refer
                                    int special_tokens_length, uint32_t frames, uint32_t patch_rows,
                                    uint32_t patch_columns, uint16_t * kept_outputs, int kept_outputs_length) {
     Session * session = session_from_handle(handle);
-    const auto tokens_per_frame = static_cast<int>(protocol::kSpecialTokens + patch_rows * patch_columns);
-    const auto kept_values =
-        static_cast<int>(protocol::kKeptOutputs * frames * tokens_per_frame * protocol::kKeptOutputWidth);
-    if (session == nullptr || references_length % protocol::kBlockReferences != 0 ||
-        tail_length != protocol::kTailReferences ||
-        patches_length != static_cast<int>(frames * patch_rows * patch_columns * protocol::kPatchInputs) ||
-        positions_length != static_cast<int>(patch_rows * patch_columns * protocol::kHidden) ||
+    if (session == nullptr || references_length < 0 || references_length % protocol::kBlockReferences != 0 ||
+        tail_length != protocol::kTailReferences || frames > 0xFFFFu || patch_rows > 0xFFFFu ||
+        patch_columns > 0xFFFFu) {
+        return AEE_EBADPARM;
+    }
+    const uint64_t patch_count = static_cast<uint64_t>(patch_rows) * patch_columns;
+    const uint64_t tokens_per_frame = protocol::kSpecialTokens + patch_count;
+    const uint64_t kept_values =
+        protocol::kKeptOutputs * static_cast<uint64_t>(frames) * tokens_per_frame * protocol::kKeptOutputWidth;
+    if (!same_length(patches_length, static_cast<uint64_t>(frames) * patch_count * protocol::kPatchInputs) ||
+        !same_length(positions_length, patch_count * protocol::kHidden) ||
         special_tokens_length != protocol::kSpecialTokens * protocol::kHidden ||
-        (kept_outputs_length != 0 && kept_outputs_length != kept_values)) {
+        (kept_outputs_length != 0 && !same_length(kept_outputs_length, kept_values))) {
         return AEE_EBADPARM;
     }
     const vggt::TransformerArguments arguments{
@@ -37,7 +42,7 @@ AEEResult benzene_vggt_transformer(remote_handle64 handle, const int32_t * refer
         .positions = positions,
         .special_tokens = special_tokens,
         .frames = static_cast<int>(frames),
-        .tokens_per_frame = tokens_per_frame,
+        .tokens_per_frame = static_cast<int>(tokens_per_frame),
         .patch_rows = static_cast<int>(patch_rows),
         .patch_columns = static_cast<int>(patch_columns),
         .kept_outputs = kept_outputs_length != 0 ? reinterpret_cast<_Float16 *>(kept_outputs) : nullptr,

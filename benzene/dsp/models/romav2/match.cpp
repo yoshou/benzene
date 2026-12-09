@@ -838,11 +838,10 @@ runtime::Status run_match(runtime::Session & session, const MatchArguments & a) 
     if (!matcher) return std::unexpected(matcher.error());
     const int32_t * block_references = a.references + protocol::blob_references(matcher_part::kCount);
     LayerWeights blocks[rv::kMatcherBlocks];
-    for (int block = 0; block < rv::kMatcherBlocks; block++) {
-        const runtime::Result<LayerWeights> layer =
-            layer_in_model(session, block_references + block * rv::kBlockReferences);
-        if (!layer) return std::unexpected(layer.error());
-        blocks[block] = *layer;
+    if (const runtime::Status resolved =
+            layers_in_model<rv::kBlockReferences>(session, block_references, rv::kMatcherBlocks, blocks);
+        !resolved) {
+        return resolved;
     }
     dpt_head::HeadWeights head{};
     if (const runtime::Status loaded =

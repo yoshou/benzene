@@ -6,6 +6,7 @@
 #include "dsp/rpc/rpc_helpers.h"
 #include "benzene/protocol.h"
 
+using benzene::rpc::same_length;
 using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
@@ -27,15 +28,17 @@ AEEResult benzene_horizonstream_frames(remote_handle64 handle, const int32_t * b
                                        uint32_t first_chunk, uint32_t chunk_frame, uint32_t rope_start,
                                        uint16_t * kept_outputs, int kept_outputs_length) {
     Session * session = session_from_handle(handle);
-    const int patch_count = positions_length / protocol::kHidden;
-    const int kept_values =
-        protocol::kKeptOutputs * static_cast<int>(frames) * (1 + patch_count) * protocol::kKeptOutputWidth;
-    if (session == nullptr || blocks_length != (24 + 2 * protocol::kLayers) * protocol::kBlockReferences ||
+    if (session == nullptr || positions_length < 0 || frames > 0x7FFFFFFFu) return AEE_EBADPARM;
+    const uint64_t patch_count = static_cast<uint64_t>(positions_length) / protocol::kHidden;
+    const uint64_t kept_values =
+        protocol::kKeptOutputs * static_cast<uint64_t>(frames) * (1 + patch_count) * protocol::kKeptOutputWidth;
+    if (blocks_length != (24 + 2 * protocol::kLayers) * protocol::kBlockReferences ||
         kda_length != protocol::kKeptOutputs * protocol::kKdaReferences || tail_length != protocol::kTailReferences ||
-        kv_caches_length != protocol::kKvCacheReferences || positions_length != patch_count * protocol::kHidden ||
-        patches_length != static_cast<int>(frames) * patch_count * protocol::kPatchInputs ||
+        kv_caches_length != protocol::kKvCacheReferences ||
+        !same_length(positions_length, patch_count * protocol::kHidden) ||
+        !same_length(patches_length, static_cast<uint64_t>(frames) * patch_count * protocol::kPatchInputs) ||
         special_tokens_length != protocol::kDinov2SpecialTokens * protocol::kHidden ||
-        (kept_outputs_length != 0 && kept_outputs_length != kept_values)) {
+        (kept_outputs_length != 0 && !same_length(kept_outputs_length, kept_values))) {
         return AEE_EBADPARM;
     }
     return aee_code(horizonstream::run_frames(
