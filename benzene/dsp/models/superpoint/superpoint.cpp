@@ -4,8 +4,8 @@
 #include <concepts>
 #include <cstring>
 
-#include "dsp/models/feature_slots.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/feature_slots.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/cell_heatmap.h"
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/primitives/convolution_int8.h"
@@ -192,11 +192,10 @@ using schedule::Writes;
 template <class... Edges>
 using With = schedule::Placed<GraphArguments, Edges...>;
 
-struct ConvolutionValues {
-    int height;
-    int width;
-    const uint8_t * weights;
-};
+struct ConvolutionTag {};
+using ConvolutionValues = int8_maps::Values<ConvolutionTag>;
+using CodesUses = int8_maps::CodesUses<ConvolutionValues>;
+using RowsUses = int8_maps::RowsUses<ConvolutionValues>;
 
 template <int kConvolution, int kDivisor>
 struct ConvolutionOf {
@@ -212,43 +211,16 @@ struct CompactConvolution {
     }
 };
 
-struct Input {
-    using Element = uint8_t;
-};
-struct Output {
-    using Element = uint8_t;
-};
-struct RowsOutput {
-    using Element = float;
-};
-
-using CodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<Output>>;
-using RowsUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<RowsOutput>>;
-
-template <class S>
-struct Between : S {
-    static const uint8_t * input(const CodesUses & a) { return a.read<Input>(); }
-    static const uint8_t * input(const RowsUses & a) { return a.read<Input>(); }
-    static int height(const ConvolutionValues & a) { return a.height; }
-    static int width(const ConvolutionValues & a) { return a.width; }
-    static Vector<uint8_t> padding(const ConvolutionValues &, int) { return Vector<uint8_t>::zero(); }
-    static const uint8_t * stream(const ConvolutionValues & a) { return a.weights; }
-    static uint8_t * maps(const CodesUses & a, int cb) { return a.write<Output>() + 32 * cb; }
-    static int map_stride(const ConvolutionValues &) { return S::kColumns; }
-    static float * out(const RowsUses & a) { return a.write<RowsOutput>(); }
-    static int out_stride(const ConvolutionValues &) { return S::kColumns; }
-    static int out_columns(const ConvolutionValues &) { return S::kColumns; }
-};
-
 template <int kChannels, int kTaps, int kColumns, bool kPool, int kRowBlocks, int kStripRows = 0>
 using Shape = convolution_int8::Shape<kChannels, kTaps, 1, kColumns, kPool, kRowBlocks, kStripRows>;
 
 template <class S, int kConvolution, int kDivisor, class Source, class Maps>
-using Codes =
-    schedule::Bound<int8_maps::CodesEntry<CodesUses, Between<S>>, ConvolutionOf<kConvolution, kDivisor>, Source, Maps>;
+using Codes = schedule::Bound<int8_maps::CodesEntry<CodesUses, int8_maps::Layout<S>>,
+                              ConvolutionOf<kConvolution, kDivisor>, Source, Maps>;
 
-using DescriptorRows = schedule::Bound<int8_maps::RowsSchedule<RowsUses, Between<Shape<256, 1, 256, false, 1>>>,
-                                       CompactConvolution, CompactRows, CellDescriptors>;
+using DescriptorRows =
+    schedule::Bound<int8_maps::RowsSchedule<RowsUses, int8_maps::Layout<Shape<256, 1, 256, false, 1>>>,
+                    CompactConvolution, CompactRows, CellDescriptors>;
 
 struct ImageCopy {
     static runtime::Status run(runtime::Session & session, const With<Writes<Image>> & a) {
@@ -374,8 +346,8 @@ struct HeatmapRows {
                 vector::vectors(heatmap + static_cast<size_t>(y) * stride)[stride / 32 - 1] = Vector<float>::zero();
             }
         }
-        const CellHeatmapJob job{L::logits(a), heatmap, L::width(a) / 8, stride};
-        softmax_cell_row(job, unit.index);
+        const cell_heatmap::CellHeatmapJob job{L::logits(a), heatmap, L::width(a) / 8, stride};
+        cell_heatmap::softmax_cell_row(job, unit.index);
     }
 };
 

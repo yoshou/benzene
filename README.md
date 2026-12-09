@@ -61,7 +61,7 @@ Each layer builds strictly on the layers before it:
 | `schedule` | Compile-time tile pipelines (`pipeline.h`, `vtcm_layout.h`) and `schedule::Graph` (`graph.h`, `arena.h`) managing placed VTCM/DDR tensors and bounded packed DDR workspaces |
 | `tile` | HMX matrix-engine instructions, operand formats (int8 / fp16), accumulators, attention, layer norm |
 | `primitives` | Single-unit pipeline computations and resource budgets (GEMM, GEMV, int8/fp16 conv, int8 depthwise & max pool, attention, gated delta rule, activations) |
-| `kernels` | Operator pipeline schedules and entries (`gemm_w8a8`, `gemv`, `convolution_int8`, `convolution_fp16`, `gated_delta_rule`) |
+| `kernels` | Multi-stage operator pipeline schedules and entries (`gemm_w8a8`, `convolution_int8`, `convolution_fp16`) |
 | `models/modules` | Shared network building blocks (ViT blocks with K/V head striping, segment attention, DPT head, camera head, int8/fp16 feature maps, heatmap/NMS/sorting) |
 | `models` | Model-specific execution graphs (every RPC compute entry is a `schedule::Graph`) |
 | `rpc` | FastRPC entrypoints implementing `benzene/benzene.idl` |

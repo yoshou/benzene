@@ -2,7 +2,7 @@
 
 #include <AEEStdErr.h>
 
-#include "dsp/models/feature_slots.h"
+#include "dsp/models/modules/feature_slots.h"
 #include "dsp/models/lightglue/lightglue.h"
 #include "dsp/rpc/rpc_helpers.h"
 #include "benzene/protocol.h"

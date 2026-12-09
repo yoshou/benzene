@@ -320,7 +320,7 @@ struct DeepWriteRows {
         write_quads(a, unit.index, 16 * part.index / kParts, 16 * (part.index + 1) / kParts, sums.data);
     }
 
-    static inline void write_quads(const A & a, int unit, int first_quad, int end_quad,
+    static void write_quads(const A & a, int unit, int first_quad, int end_quad,
                                    const Vector<uint8_t> * __restrict sums) {
         for (int quad = first_quad; quad < end_quad; quad++) {
             const int next = L::token(a, next_quad_row(unit, quad, first_quad, end_quad));

@@ -81,7 +81,6 @@ using Buffer = schedule::Buffer<Vector<_Float16>, static_cast<size_t>(kTiles) * 
 [[gnu::always_inline]] inline void transpose_tile_pair(const Vector<_Float16> * a, const Vector<_Float16> * b,
                                                        Vector<_Float16> * a_transposed,
                                                        Vector<_Float16> * b_transposed) {
-    using vector::transpose_network::Words;
     Words rows[32];
 #pragma clang loop unroll(full)
     for (int line = 0; line < 16; line++) {
@@ -89,20 +88,10 @@ using Buffer = schedule::Buffer<Vector<_Float16>, static_cast<size_t>(kTiles) * 
         rows[2 * line] = vector::reinterpret<uint32_t>(pair.low());
         rows[2 * line + 1] = vector::reinterpret<uint32_t>(pair.high());
     }
-    vector::transpose_network::shuffle_stage<0>(rows, vector::transpose_network::StagePairs{});
-    vector::transpose_network::shuffle_stage<1>(rows, vector::transpose_network::StagePairs{});
-    vector::transpose_network::shuffle_stage<2>(rows, vector::transpose_network::StagePairs{});
-    vector::transpose_network::shuffle_stage<3>(rows, vector::transpose_network::StagePairs{});
-    vector::transpose_network::shuffle_stage<4>(rows, vector::transpose_network::StagePairs{});
-#pragma clang loop unroll(full)
-    for (int line = 0; line < 16; line++) {
-        a_transposed[line] = vector::reinterpret<_Float16>(rows[line]);
-        b_transposed[line] = vector::reinterpret<_Float16>(rows[16 + line]);
-    }
+    transpose_rows(rows, a_transposed, b_transposed);
 }
 
 [[gnu::always_inline]] inline void transpose_tile(const Vector<_Float16> * a, Vector<_Float16> * a_transposed) {
-    using vector::transpose_network::Words;
     Words rows[32];
 #pragma clang loop unroll(full)
     for (int line = 0; line < 16; line++) {
@@ -110,13 +99,7 @@ using Buffer = schedule::Buffer<Vector<_Float16>, static_cast<size_t>(kTiles) * 
         rows[2 * line] = vector::reinterpret<uint32_t>(pair.low());
         rows[2 * line + 1] = vector::reinterpret<uint32_t>(pair.high());
     }
-    vector::transpose_network::shuffle_stage<0>(rows, vector::transpose_network::StagePairs{});
-    vector::transpose_network::shuffle_stage<1>(rows, vector::transpose_network::StagePairs{});
-    vector::transpose_network::shuffle_stage<2>(rows, vector::transpose_network::StagePairs{});
-    vector::transpose_network::shuffle_stage<3>(rows, vector::transpose_network::StagePairs{});
-    vector::transpose_network::shuffle_stage<4>(rows, vector::transpose_network::StagePairs{});
-#pragma clang loop unroll(full)
-    for (int line = 0; line < 16; line++) a_transposed[line] = vector::reinterpret<_Float16>(rows[line]);
+    transpose_rows(rows, a_transposed, nullptr);
 }
 
 [[gnu::always_inline]] inline void write_output_block(Vector<_Float16> * block, Vector<float> scales) {

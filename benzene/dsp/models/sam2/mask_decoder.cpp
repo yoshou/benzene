@@ -6,7 +6,7 @@
 #include <type_traits>
 #include <utility>
 
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
 #include "dsp/primitives/attention.h"

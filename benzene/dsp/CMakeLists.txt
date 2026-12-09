@@ -32,7 +32,6 @@ set(MODEL_SOURCES
     models/aliked/aliked.cpp
     models/anysplat/anysplat.cpp
     models/cosmos3_edge/cosmos3_edge.cpp
-    models/feature_slots.cpp
     models/horizonstream/aggregator.cpp
     models/horizonstream/heads.cpp
     models/lightglue/layer_norm_gelu.cpp
@@ -41,6 +40,7 @@ set(MODEL_SOURCES
     models/modules/camera_head.cpp
     models/modules/cell_heatmap.cpp
     models/modules/dpt_head.cpp
+    models/modules/feature_slots.cpp
     models/modules/vision_transformer.cpp
     models/romav2/features.cpp
     models/romav2/fine.cpp

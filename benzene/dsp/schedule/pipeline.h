@@ -16,6 +16,7 @@
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/scalar/round.h"
 #include "dsp/schedule/vtcm_layout.h"
 
 namespace benzene::schedule {
@@ -87,11 +88,6 @@ struct Region {
 template <runtime::DmaBypass kBypassValue>
 struct Stream {
     static constexpr runtime::DmaBypass kBypass = kBypassValue;
-};
-
-template <class R>
-struct Bytes {
-    size_t value;
 };
 
 template <class W>
@@ -522,9 +518,7 @@ constexpr int stream_region(List<Ws...>, int between) {
     return region;
 }
 
-constexpr size_t round_up(size_t bytes, size_t alignment) {
-    return (bytes + alignment - 1) / alignment * alignment;
-}
+constexpr size_t round_up(size_t bytes, size_t alignment) { return scalar::round_up<size_t>(bytes, alignment); }
 
 }
 
@@ -595,205 +589,12 @@ struct StreamState {
     int slots;
     size_t slot_bytes;
     uint8_t * base;
-    uint32_t firsts[kMaximumSlots];
     uint32_t ends[kMaximumSlots];
 };
 
 inline int slot_of(const StreamState & s, int segment) {
     return s.slots == 2 ? (segment & 1) : s.slots == 1 ? 0 : segment % s.slots;
 }
-
-template <class... Regions>
-class Frame {
-  public:
-    static constexpr bool kIsFrame = true;
-    using RegionList = detail::List<Regions...>;
-    using StreamList = typename detail::Filter<detail::IsStream, RegionList>::Type;
-    static constexpr int kRegions = static_cast<int>(sizeof...(Regions));
-    static constexpr int kStreams = detail::size(StreamList{});
-    static_assert(detail::size(typename detail::Deduplicate<detail::List<>, RegionList>::Type{}) == kRegions,
-                  "distinct regions");
-    static_assert(kStreams <= kMaximumFrameStreams);
-
-    template <class... More>
-    using With = Frame<Regions..., More...>;
-
-    template <class R>
-    static constexpr bool kHolds = detail::contains<R>(RegionList{});
-
-    template <class... Sizes>
-    explicit Frame(runtime::Session & session, Sizes... sizes)
-        : Frame(Placed<0>{}, session, nullptr, nullptr, sizes...) {}
-
-    template <class... Parents, class... Sizes>
-    explicit Frame(Frame<Parents...> & parent, Sizes... sizes)
-        : Frame(Placed<static_cast<int>(sizeof...(Parents))>{}, parent.session(), parent.regions_, parent.streams_,
-                sizes...) {
-        static_assert(std::is_same_v<detail::List<Parents...>, typename Prefix<sizeof...(Parents)>::Type>,
-                      "a frame made from another holds the other's regions first");
-    }
-
-    ~Frame() {
-        bool pushed = false;
-        for (int s = 0; s < kStreams; s++) {
-            pushed = pushed || (streams_[s] == &own_streams_[s] && own_streams_[s].pushed > 0);
-        }
-        if (pushed && resources_ != nullptr) drain_on_driver(below_, *resources_->driver_ring);
-    }
-    Frame(const Frame &) = delete;
-    Frame & operator=(const Frame &) = delete;
-
-    runtime::Status status() const {
-        if (!placed_) return std::unexpected(runtime::Error::kNoMemory);
-        return {};
-    }
-
-    runtime::Session & session() { return below_; }
-
-    template <class R>
-    typename R::Element * get() const {
-        static_assert(kHolds<R>);
-        return reinterpret_cast<typename R::Element *>(regions_[detail::index_of<R>(RegionList{})]);
-    }
-
-    template <class W>
-    void start(const typename W::Source & source, int segments) {
-        StreamState & s = stream<W>();
-        if (s.pushed > 0 && resources_ != nullptr) drain_on_driver(below_, *resources_->driver_ring);
-        s.source = &source;
-        s.segments = segments;
-        s.pushed = 0;
-        s.released = 0;
-    }
-
-    template <class W>
-    StreamState & stream() {
-        static_assert(detail::contains<W>(StreamList{}));
-        return *streams_[detail::index_of<W>(StreamList{})];
-    }
-
-    StreamState * const * streams() const { return streams_; }
-
-  private:
-    template <class...>
-    friend class Frame;
-
-    template <size_t kCount>
-    struct Prefix {
-        template <size_t... k>
-        static detail::List<typename detail::At<static_cast<int>(k), RegionList>::Type...> make(
-            std::index_sequence<k...>);
-        using Type = decltype(make(std::make_index_sequence<kCount>{}));
-    };
-
-    template <int kInherited>
-    struct Placed {};
-
-    template <class R>
-    using SizeOf = std::conditional_t<detail::IsStream<R>::value, Slots<R>, Bytes<R>>;
-
-    template <int kInherited, class R>
-    static constexpr bool kTakesSize = detail::index_of<R>(RegionList{}) >= kInherited && !detail::kSizedInType<R>;
-
-    template <int kInherited, class Size>
-    static constexpr bool kNamed = ((std::is_same_v<Size, SizeOf<Regions>> && kTakesSize<kInherited, Regions>) || ...);
-
-    template <class Size, class... Sizes>
-    static constexpr int kGiven = (std::is_same_v<Size, Sizes> + ... + 0);
-
-    template <int kInherited, class... Sizes>
-    Frame(Placed<kInherited>, runtime::Session & session, uint8_t * const * parent_regions,
-          StreamState * const * parent_streams, Sizes... sizes)
-        : resources_(session_resources(session)),
-          bytes_{region_bytes<kInherited, Regions>(sizes...)...},
-          top_(aligned_top(session)),
-          placed_(resources_ != nullptr && own_bytes(kInherited) <= static_cast<size_t>(top_ - session.vtcm())),
-          below_(session.with_vtcm_bytes(placed_ ? static_cast<uint32_t>(top_ - session.vtcm() - own_bytes(kInherited))
-                                                 : 0)) {
-        static_assert((kNamed<kInherited, Sizes> && ...), "sizes only for the frame's own regions sized at run time");
-        static_assert(((kGiven<SizeOf<Regions>, Sizes...> == (kTakesSize<kInherited, Regions> ? 1 : 0)) && ...),
-                      "one size for each of the frame's own regions sized at run time");
-        uint8_t * at = top_;
-        for (int r = 0; r < kRegions; r++) {
-            if (r < kInherited) {
-                regions_[r] = parent_regions[r];
-                continue;
-            }
-            at -= bytes_[r];
-            regions_[r] = placed_ ? at : nullptr;
-        }
-        ((init_stream<kInherited, Regions>(parent_streams, sizes...)), ...);
-    }
-
-    template <int kInherited, class R, class... Sizes>
-    static size_t region_bytes(Sizes... sizes) {
-        if constexpr (detail::index_of<R>(RegionList{}) < kInherited) {
-            return 0;
-        } else if constexpr (detail::IsStream<R>::value) {
-            const Slots<R> slots = slots_of<R>(sizes...);
-            return static_cast<size_t>(slots.count) * detail::round_up(slots.bytes, kRegionAlignment);
-        } else if constexpr (detail::kSizedInType<R>) {
-            return detail::round_up(R::kCount * sizeof(typename R::Element), kRegionAlignment);
-        } else {
-            return detail::round_up(given<Bytes<R>>(sizes...).value, kRegionAlignment);
-        }
-    }
-
-    template <class W, class... Sizes>
-    static Slots<W> slots_of(Sizes... sizes) {
-        if constexpr (detail::kSizedInType<W>) {
-            return {W::kSlots, W::kSlotBytes};
-        } else {
-            return given<Slots<W>>(sizes...);
-        }
-    }
-
-    template <class Wanted, class Size, class... Sizes>
-    static Wanted given(Size size, Sizes... sizes) {
-        if constexpr (std::is_same_v<Size, Wanted>) {
-            return size;
-        } else {
-            return given<Wanted>(sizes...);
-        }
-    }
-
-    template <int kInherited, class R, class... Sizes>
-    void init_stream(StreamState * const * parent_streams, Sizes... sizes) {
-        if constexpr (detail::IsStream<R>::value) {
-            constexpr int kRegion = detail::index_of<R>(RegionList{});
-            constexpr int kStream = detail::index_of<R>(StreamList{});
-            if constexpr (kRegion < kInherited) {
-                streams_[kStream] = parent_streams[kStream];
-            } else {
-                const Slots<R> slots = slots_of<R>(sizes...);
-                own_streams_[kStream] = StreamState{
-                    nullptr,           0,  0, 0, slots.count, detail::round_up(slots.bytes, kRegionAlignment),
-                    regions_[kRegion], {}, {}};
-                streams_[kStream] = &own_streams_[kStream];
-            }
-        }
-    }
-
-    static uint8_t * aligned_top(const runtime::Session & session) {
-        const uintptr_t top = reinterpret_cast<uintptr_t>(session.vtcm()) + session.vtcm_bytes();
-        return reinterpret_cast<uint8_t *>(top / kRegionAlignment * kRegionAlignment);
-    }
-
-    size_t own_bytes(int inherited) const {
-        size_t bytes = 0;
-        for (int r = inherited; r < kRegions; r++) bytes += bytes_[r];
-        return bytes;
-    }
-
-    Resources * resources_;
-    std::array<size_t, sizeof...(Regions)> bytes_;
-    uint8_t * top_;
-    bool placed_;
-    runtime::Session below_;
-    uint8_t * regions_[kRegions > 0 ? kRegions : 1];
-    StreamState own_streams_[kStreams > 0 ? kStreams : 1];
-    StreamState * streams_[kStreams > 0 ? kStreams : 1];
-};
 
 template <class Primitive, class... Options>
 struct Stage {

@@ -23,52 +23,52 @@ constexpr int high_vector(int stage, int pair) {
     return low_vector(stage, pair) + (16 >> stage);
 }
 
-[[gnu::always_inline]] static inline void shuffle_words(Words & high, Words & low) {
+[[gnu::always_inline]] inline void shuffle_words(Words & high, Words & low) {
     asm("vshuff(%0,%1,%2)" : "+v"(high.bits), "+v"(low.bits) : "r"(-4));
 }
 
-[[gnu::always_inline]] static inline void deal_words(Words & high, Words & low) {
+[[gnu::always_inline]] inline void deal_words(Words & high, Words & low) {
     asm("vdeal(%0,%1,%2)" : "+v"(high.bits), "+v"(low.bits) : "r"(-4));
 }
 
 template <int Stage, size_t... Pair>
-[[gnu::always_inline]] static inline void shuffle_stage(Words (&vectors)[32], std::index_sequence<Pair...>) {
+[[gnu::always_inline]] inline void shuffle_stage(Words (&vectors)[32], std::index_sequence<Pair...>) {
     (shuffle_words(vectors[high_vector(Stage, Pair)], vectors[low_vector(Stage, Pair)]), ...);
 }
 
 template <int Stage, size_t... Pair>
-[[gnu::always_inline]] static inline void deal_stage(Words (&vectors)[32], std::index_sequence<Pair...>) {
+[[gnu::always_inline]] inline void deal_stage(Words (&vectors)[32], std::index_sequence<Pair...>) {
     (deal_words(vectors[high_vector(Stage, Pair)], vectors[low_vector(Stage, Pair)]), ...);
 }
 
 template <size_t... Row>
-[[gnu::always_inline]] static inline void load_rows(Words (&vectors)[32], const uint8_t * source, size_t stride,
+[[gnu::always_inline]] inline void load_rows(Words (&vectors)[32], const uint8_t * source, size_t stride,
                                                     std::index_sequence<Row...>) {
     ((vectors[Row] = load<uint32_t>(source + Row * stride)), ...);
 }
 
 template <size_t... Column>
-[[gnu::always_inline]] static inline void store_two_tiles(const Words (&vectors)[32], Words * first_tile,
+[[gnu::always_inline]] inline void store_two_tiles(const Words (&vectors)[32], Words * first_tile,
                                                           Words * second_tile, std::index_sequence<Column...>) {
     ((first_tile[Column] = vectors[Column]), ...);
     ((second_tile[Column] = vectors[16 + Column]), ...);
 }
 
 template <size_t... Column>
-[[gnu::always_inline]] static inline void load_columns(Words (&vectors)[32], const Words * columns,
+[[gnu::always_inline]] inline void load_columns(Words (&vectors)[32], const Words * columns,
                                                        std::index_sequence<Column...>) {
     ((vectors[Column] = columns[Column]), ...);
 }
 
 template <size_t... Row>
-[[gnu::always_inline]] static inline void store_rows(const Words (&vectors)[32], uint8_t * destination, size_t stride,
+[[gnu::always_inline]] inline void store_rows(const Words (&vectors)[32], uint8_t * destination, size_t stride,
                                                      std::index_sequence<Row...>) {
     ((store(destination + Row * stride, vectors[Row])), ...);
 }
 
 }
 
-static inline void transpose_words_32x32_in_registers(const void * source, size_t stride, Vector<uint32_t> * first_tile,
+inline void transpose_words_32x32_in_registers(const void * source, size_t stride, Vector<uint32_t> * first_tile,
                                                       Vector<uint32_t> * second_tile) {
     using namespace transpose_network;
     Words vectors[32];
@@ -81,7 +81,7 @@ static inline void transpose_words_32x32_in_registers(const void * source, size_
     store_two_tiles(vectors, first_tile, second_tile, std::make_index_sequence<16>{});
 }
 
-static inline void untranspose_words_32x32_in_registers(const Vector<uint32_t> * columns, void * destination,
+inline void untranspose_words_32x32_in_registers(const Vector<uint32_t> * columns, void * destination,
                                                         size_t stride) {
     using namespace transpose_network;
     Words vectors[32];
@@ -94,7 +94,7 @@ static inline void untranspose_words_32x32_in_registers(const Vector<uint32_t> *
     store_rows(vectors, static_cast<uint8_t *>(destination), stride, std::make_index_sequence<32>{});
 }
 
-static inline void transpose_words_32x32(const void * source, size_t stride, int row_count,
+inline void transpose_words_32x32(const void * source, size_t stride, int row_count,
                                          Vector<uint32_t> * first_tile, Vector<uint32_t> * second_tile,
                                          Vector<uint32_t> * scratch0, Vector<uint32_t> * scratch1) {
     if (row_count == 32) {
@@ -130,7 +130,7 @@ static inline void transpose_words_32x32(const void * source, size_t stride, int
     }
 }
 
-static inline void untranspose_words_32x32(const Vector<uint32_t> * columns, void * destination, size_t stride,
+inline void untranspose_words_32x32(const Vector<uint32_t> * columns, void * destination, size_t stride,
                                            int row_count, Vector<uint32_t> * scratch0, Vector<uint32_t> * scratch1) {
     if (row_count == 32) {
         untranspose_words_32x32_in_registers(columns, destination, stride);
@@ -161,7 +161,7 @@ static inline void untranspose_words_32x32(const Vector<uint32_t> * columns, voi
     }
 }
 
-static inline void transpose_words_32x64(const Vector<uint32_t> * input, Vector<uint32_t> * result,
+inline void transpose_words_32x64(const Vector<uint32_t> * input, Vector<uint32_t> * result,
                                          Vector<uint32_t> * scratch) {
     const Vector<uint32_t> * source = input;
     Vector<uint32_t> * destination = result;
@@ -176,7 +176,7 @@ static inline void transpose_words_32x64(const Vector<uint32_t> * input, Vector<
     }
 }
 
-static inline void untranspose_words_64x32(const Vector<uint32_t> * input, Vector<uint32_t> * result,
+inline void untranspose_words_64x32(const Vector<uint32_t> * input, Vector<uint32_t> * result,
                                            Vector<uint32_t> * scratch) {
     const Vector<uint32_t> * source = input;
     Vector<uint32_t> * destination = result;

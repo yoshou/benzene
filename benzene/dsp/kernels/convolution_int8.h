@@ -3,7 +3,6 @@
 #include <cstddef>
 
 #include "dsp/primitives/convolution_int8.h"
-#include "dsp/runtime/heap.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::kernels::convolution_int8 {
@@ -17,11 +16,6 @@ using primitives::convolution_int8::OverriddenCodes;
 using primitives::convolution_int8::SeluCodes;
 using primitives::convolution_int8::Shape;
 using primitives::convolution_int8::Tiling;
-
-template <class T>
-bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
-    return runtime::allocate_bytes(buffer, bytes + kSlack);
-}
 
 inline constexpr size_t kLeastStagedUnitBytes = 40 * 1024;
 

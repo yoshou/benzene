@@ -8,7 +8,7 @@
 #include "dsp/models/abot_recon/abot_recon.h"
 #include "dsp/models/abot_recon/blocks.h"
 #include "dsp/models/abot_recon/state.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/segment_attention.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/heap.h"

@@ -7,7 +7,7 @@
 #include <cstring>
 
 #include "dsp/kernels/convolution_fp16.h"
-#include "dsp/kernels/gated_delta_rule.h"
+#include "dsp/primitives/gated_delta_rule.h"
 #include "dsp/models/horizonstream/state.h"
 #include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/modules/vision_transformer.h"
@@ -388,7 +388,7 @@ struct PrepareOf {
 };
 
 struct RecurrenceOf {
-    static kernels::gated_delta_rule::Arguments of(
+    static primitives::gated_delta_rule::Arguments of(
         const schedule::Placed<ChunkValues, Reads<QueryRows>, Reads<KeyRows>, Reads<ValueRows>, Reads<DecayRows>,
                                Reads<BetaRows>, Writes<RecurrentRows>> & a) {
         const ChunkValues & values = a;
@@ -532,7 +532,7 @@ using Entries = schedule::Sequence<
                     RowsGemmEntries<kLowRank, kHidden, kda_part::kDecayWeights, DecayRankRows, DecayRows>,
                     RowsGemmEntries<kLowRank, kHidden, kda_part::kOutputGateWeights, GateRankRows, GateRows>,
                     schedule::Bound<PrepareSchedule, PrepareOf>,
-                    schedule::Bound<kernels::gated_delta_rule::Schedule, RecurrenceOf>,
+                    schedule::Bound<primitives::gated_delta_rule::Schedule, RecurrenceOf>,
                     schedule::Bound<GatingSchedule, GatingOf>,
                     schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, OutputProjectionOf<X>>,
                     schedule::Serial<CarryProjections>>>,

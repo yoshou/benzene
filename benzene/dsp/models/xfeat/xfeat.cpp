@@ -10,14 +10,15 @@
 #include <hexagon_types.h>
 
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/feature_slots.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/feature_slots.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/cell_heatmap.h"
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/score_sort.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/scalar/bilinear.h"
 #include "dsp/scalar/round.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
@@ -567,11 +568,8 @@ struct UpsampleTap {
 };
 
 UpsampleTap upsample_tap(int i, int factor, int size) {
-    const float source = (static_cast<float>(i) + 0.5f) / static_cast<float>(factor) - 0.5f;
-    const float clamped = source < 0.0f ? 0.0f : source;
-    const int first = static_cast<int>(clamped);
-    const float lambda = clamped - static_cast<float>(first);
-    return {first, first < size - 1 ? first + 1 : first, 1.0f - lambda, lambda};
+    const scalar::BilinearTap tap = scalar::bilinear_tap_scale(i, size, 1.0f / static_cast<float>(factor));
+    return {tap.i0, tap.i1, tap.l0, tap.l1};
 }
 
 inline void channels_f32(const uint8_t * pixel, Vector<float> * out) {
@@ -812,7 +810,7 @@ void sort_band(const SortJob * job, int band) {
     const size_t offset = static_cast<size_t>(band) * job->capacity;
     float * sorted_scores;
     int32_t * sorted_positions;
-    sort_descending(job->scores + offset, job->positions + offset, job->other_scores + offset,
+    score_sort::sort_descending(job->scores + offset, job->positions + offset, job->other_scores + offset,
                     job->other_positions + offset, job->counts[band], &sorted_scores, &sorted_positions);
     job->sorted[band] = {sorted_scores, sorted_positions};
 }
@@ -1117,63 +1115,23 @@ struct ConvolutionOf {
     }
 };
 
-struct Input {
-    using Element = uint8_t;
-};
-struct Output {
-    using Element = uint8_t;
-};
-struct RowsOutput {
-    using Element = float;
-};
-
 template <class S>
-struct Weighted : S {
-    static int height(const ConvolutionValues & a) { return a.height; }
-    static int width(const ConvolutionValues & a) { return a.width; }
+struct MapLayout : int8_maps::Layout<S> {
     static Vector<uint8_t> padding(const ConvolutionValues & a, int) { return Vector<uint8_t>::splat(a.zero_point); }
-    static const uint8_t * stream(const ConvolutionValues & a) { return a.weights; }
-    static int map_stride(const ConvolutionValues &) { return S::kColumns; }
     static const float * multipliers(const ConvolutionValues & a) { return a.multipliers; }
     static const float * biases(const ConvolutionValues & a) { return a.biases; }
-    static int out_stride(const ConvolutionValues &) { return S::kColumns; }
-    static int out_columns(const ConvolutionValues &) { return S::kColumns; }
 };
 
-template <class S>
-struct From : Weighted<S> {
-    template <class N>
-    static const uint8_t * input(const N & a) {
-        return a.template read<Input>();
-    }
-};
-
-template <class Base>
-struct To : Base {
-    template <class N>
-    static uint8_t * maps(const N & a, int cb) {
-        return a.template write<Output>() + 32 * cb;
-    }
-};
-
-template <class Base>
-struct ToRows : Base {
-    template <class N>
-    static float * out(const N & a) {
-        return a.template write<RowsOutput>();
-    }
-};
-
-using CodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<Output>>;
-using RowsUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<RowsOutput>>;
+using CodesUses = int8_maps::CodesUses<ConvolutionValues>;
+using RowsUses = int8_maps::RowsUses<ConvolutionValues>;
 
 template <class S, int kTensor, int kDivisor, class Source, class Maps, int kZeroPoint = 0>
-using Codes = schedule::Bound<int8_maps::CodesEntry<CodesUses, To<From<S>>>,
+using Codes = schedule::Bound<int8_maps::CodesEntry<CodesUses, MapLayout<S>>,
                               ConvolutionOf<kTensor, kDivisor, kZeroPoint>, Source, Maps>;
 
 template <class S, int kTensor, class Source, class Target>
 using Rows =
-    schedule::Bound<int8_maps::RowsSchedule<RowsUses, ToRows<From<S>>>, ConvolutionOf<kTensor, 8>, Source, Target>;
+    schedule::Bound<int8_maps::RowsSchedule<RowsUses, MapLayout<S>>, ConvolutionOf<kTensor, 8>, Source, Target>;
 
 struct KeypointConvolution {
     static ConvolutionValues of(const With<Reads<Scaling>> & graph) {
@@ -1187,7 +1145,7 @@ struct KeypointConvolution {
     }
 };
 
-using KeypointLayout = To<From<PointwiseShape>>;
+using KeypointLayout = MapLayout<PointwiseShape>;
 using KeypointLayer0 =
     schedule::Bound<int8_maps::CodesEntry<CodesUses, KeypointLayout, convolution_int8::OverriddenCodes<KeypointLayout>>,
                     KeypointConvolution, KeypointInput, KeypointFirst>;
@@ -1663,8 +1621,8 @@ template <class A, CellSoftmaxLayout<A> L>
 struct HeatmapRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static void run(const A & a, schedule::Unit unit) {
-        const CellHeatmapJob job{L::logits(a), L::heatmap(a), L::width(a) / 8, heatmap_stride(L::width(a))};
-        softmax_cell_row(job, unit.index);
+        const cell_heatmap::CellHeatmapJob job{L::logits(a), L::heatmap(a), L::width(a) / 8, heatmap_stride(L::width(a))};
+        cell_heatmap::softmax_cell_row(job, unit.index);
     }
 };
 

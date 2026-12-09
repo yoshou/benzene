@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <utility>
 
-namespace benzene::models {
+namespace benzene::models::score_sort {
 
 inline uint32_t descending_float_key(float score) {
     const uint32_t bits = std::bit_cast<uint32_t>(score);

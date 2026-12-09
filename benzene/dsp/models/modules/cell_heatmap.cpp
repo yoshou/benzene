@@ -8,7 +8,7 @@
 #include "dsp/vector/reductions.h"
 #include "dsp/vector/vector.h"
 
-namespace benzene::models {
+namespace benzene::models::cell_heatmap {
 namespace {
 
 using vector::Mask;
@@ -43,26 +43,13 @@ inline void softmax_cells(const CellHeatmapJob & job, int cell, int count, Vecto
     e[5] = select(dustbin_lane, e[5], Vector<float>::zero());
 
     Vector<float> sum[2];
-    Vector<float> denominator[2];
     Vector<float> reciprocal[2];
 #pragma clang loop unroll(full)
     for (int c = 0; c < 2; c++) sum[c] = e[3 * c] + e[3 * c + 1] + e[3 * c + 2];
     sum[0] = vector::sum_to_all_lanes(sum[0]);
     sum[1] = vector::sum_to_all_lanes(sum[1]);
     if (count < 2) sum[1] = Vector<float>::splat(1.0f);
-
-#pragma clang loop unroll(full)
-    for (int c = 0; c < 2; c++) {
-        denominator[c] = sum[c];
-        reciprocal[c] = reinterpret<float>(0x7EF311C3 - reinterpret<int32_t>(denominator[c]));
-    }
-    for (int step = 0; step < 3; step++) {
-        Vector<float> correction[2];
-#pragma clang loop unroll(full)
-        for (int c = 0; c < 2; c++) correction[c] = 2.0f - denominator[c] * reciprocal[c];
-#pragma clang loop unroll(full)
-        for (int c = 0; c < 2; c++) reciprocal[c] = reciprocal[c] * correction[c];
-    }
+    vector::reciprocal_batch<2>(sum, reciprocal);
 
 #pragma clang loop unroll(full)
     for (int c = 0; c < 2; c++) {

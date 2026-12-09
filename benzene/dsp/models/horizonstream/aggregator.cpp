@@ -9,7 +9,7 @@
 #include "dsp/models/horizonstream/horizonstream.h"
 #include "dsp/models/horizonstream/kda.h"
 #include "dsp/models/horizonstream/state.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/segment_attention.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/heap.h"

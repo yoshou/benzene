@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 
+#include "dsp/vector/math.h"
+
 namespace benzene::vector {
 namespace {
 
@@ -12,9 +14,9 @@ consteval float exp2_softmax(float y) {
     y = y > -26.0f ? y : -26.0f;
     const auto integer_part = static_cast<int32_t>(y);
     const float fraction = y - static_cast<float>(integer_part);
-    float power = fraction * 0.039662234485149384f + 0.23124286532402039f;
-    power = power * fraction + 0.6916316747665405f;
-    power = power * fraction + 1.000005841255188f;
+    float power = fraction * math_constants::kExp2Softmax[0] + math_constants::kExp2Softmax[1];
+    power = power * fraction + math_constants::kExp2Softmax[2];
+    power = power * fraction + math_constants::kExp2Softmax[3];
     return __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, power) + (static_cast<uint32_t>(integer_part) << 23));
 }
 
@@ -26,26 +28,27 @@ consteval float reciprocal(float x) {
 }
 
 consteval float gelu_tanh(float x) {
-    const float z_log2e = x * (x * x * 0.1029432396f + 2.302208198f);
+    const float z_log2e = x * (x * x * math_constants::kGeluTanhCubic + math_constants::kGeluTanhLinear);
     const float t = exp2_softmax(__builtin_bit_cast(float, __builtin_bit_cast(uint32_t, z_log2e) | 0x80000000u));
-    float r = t * -0.10448431223630905f + 0.4179374575614929f;
-    r = r * t + -0.7705726027488708f;
-    r = r * t + 0.9534206390380859f;
-    r = r * t + -0.9962756633758545f;
-    r = r * t + 0.9999489784240723f;
+    float r = t * math_constants::kGeluTanh[0] + math_constants::kGeluTanh[1];
+    r = r * t + math_constants::kGeluTanh[2];
+    r = r * t + math_constants::kGeluTanh[3];
+    r = r * t + math_constants::kGeluTanh[4];
+    r = r * t + math_constants::kGeluTanh[5];
     return x * (__builtin_bit_cast(int32_t, z_log2e) < 0 ? r * t : r);
 }
 
 consteval float gelu_erf(float x) {
-    const float z = __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, x) & 0x7fffffffu) * 0.70710678118654752f;
-    const float t = reciprocal(z * 0.3275911f + 1.0f);
-    float p = t * 1.061405429f + -1.453152027f;
-    p = p * t + 1.421413741f;
-    p = p * t + -0.284496736f;
-    p = p * t + 0.254829592f;
+    const float z =
+        __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, x) & 0x7fffffffu) * math_constants::kInvSqrt2;
+    const float t = reciprocal(z * math_constants::kGeluErfScale + 1.0f);
+    float p = t * math_constants::kGeluErf[0] + math_constants::kGeluErf[1];
+    p = p * t + math_constants::kGeluErf[2];
+    p = p * t + math_constants::kGeluErf[3];
+    p = p * t + math_constants::kGeluErf[4];
     p = p * t;
 
-    const float gaussian = exp2_softmax(-(z * z * 1.4426950408889634f));
+    const float gaussian = exp2_softmax(-(z * z * math_constants::kLog2E));
     const float half_q = p * gaussian * 0.5f;
     const float one_minus_half_q = 1.0f + -half_q;
     return x * (__builtin_bit_cast(int32_t, x) < 0 ? half_q : one_minus_half_q);

@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #include "dsp/kernels/convolution_fp16.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/fp16_maps.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"

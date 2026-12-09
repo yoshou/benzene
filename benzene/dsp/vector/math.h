@@ -6,6 +6,21 @@
 
 namespace benzene::vector {
 
+namespace math_constants {
+
+inline constexpr float kLog2E = 1.4426950408889634f;
+inline constexpr float kInvSqrt2 = 0.70710678118654752f;
+inline constexpr float kExp2Softmax[4] = {0.039662234485149384f, 0.23124286532402039f, 0.6916316747665405f,
+                                          1.000005841255188f};
+inline constexpr float kGeluTanhCubic = 0.1029432396f;
+inline constexpr float kGeluTanhLinear = 2.302208198f;
+inline constexpr float kGeluTanh[6] = {-0.10448431223630905f, 0.4179374575614929f,  -0.7705726027488708f,
+                                       0.9534206390380859f,   -0.9962756633758545f, 0.9999489784240723f};
+inline constexpr float kGeluErfScale = 0.3275911f;
+inline constexpr float kGeluErf[5] = {1.061405429f, -1.453152027f, 1.421413741f, -0.284496736f, 0.254829592f};
+
+}
+
 BENZENE_VECTOR_FUNCTION Vector<float> add_to_exponent(Vector<float> x, Vector<int32_t> n) {
     return reinterpret<float>(reinterpret<int32_t>(x) + (n << 23));
 }
@@ -25,9 +40,9 @@ BENZENE_VECTOR_FUNCTION Vector<float> exp2_softmax(Vector<float> y) {
     y = max(y, -26.0f);
     const Vector<int32_t> integer_part = truncate_to_int32(y);
     const Vector<float> fraction = y - to_float(integer_part);
-    Vector<float> power = fraction * 0.039662234485149384f + 0.23124286532402039f;
-    power = power * fraction + 0.6916316747665405f;
-    power = power * fraction + 1.000005841255188f;
+    Vector<float> power = fraction * math_constants::kExp2Softmax[0] + math_constants::kExp2Softmax[1];
+    power = power * fraction + math_constants::kExp2Softmax[2];
+    power = power * fraction + math_constants::kExp2Softmax[3];
     return add_to_exponent(power, integer_part);
 }
 
@@ -99,7 +114,7 @@ BENZENE_VECTOR_FUNCTION Vector<float> log1p_unit(Vector<float> t) {
 }
 
 BENZENE_VECTOR_FUNCTION Vector<float> exponential(Vector<float> x) {
-    return exp2(x * 1.4426950408889634f);
+    return exp2(x * math_constants::kLog2E);
 }
 
 BENZENE_VECTOR_FUNCTION Vector<float> sigmoid(Vector<float> x) {
@@ -120,26 +135,26 @@ BENZENE_VECTOR_FUNCTION void reciprocal_batch(const Vector<float> * x, Vector<fl
 }
 
 BENZENE_VECTOR_FUNCTION Vector<float> gelu_tanh(Vector<float> x) {
-    const Vector<float> z_log2e = x * (x * x * 0.1029432396f + 2.302208198f);
+    const Vector<float> z_log2e = x * (x * x * math_constants::kGeluTanhCubic + math_constants::kGeluTanhLinear);
     const Vector<float> t = exp2_softmax(minus_absolute(z_log2e));
-    Vector<float> r = t * -0.10448431223630905f + 0.4179374575614929f;
-    r = r * t + -0.7705726027488708f;
-    r = r * t + 0.9534206390380859f;
-    r = r * t + -0.9962756633758545f;
-    r = r * t + 0.9999489784240723f;
+    Vector<float> r = t * math_constants::kGeluTanh[0] + math_constants::kGeluTanh[1];
+    r = r * t + math_constants::kGeluTanh[2];
+    r = r * t + math_constants::kGeluTanh[3];
+    r = r * t + math_constants::kGeluTanh[4];
+    r = r * t + math_constants::kGeluTanh[5];
     return x * select(sign_bit_set(z_log2e), r * t, r);
 }
 
 BENZENE_VECTOR_FUNCTION Vector<float> gelu_erf(Vector<float> x) {
-    const Vector<float> z = absolute(x) * 0.70710678118654752f;
-    const Vector<float> t = reciprocal(z * 0.3275911f + 1.0f);
-    Vector<float> p = t * 1.061405429f + -1.453152027f;
-    p = p * t + 1.421413741f;
-    p = p * t + -0.284496736f;
-    p = p * t + 0.254829592f;
+    const Vector<float> z = absolute(x) * math_constants::kInvSqrt2;
+    const Vector<float> t = reciprocal(z * math_constants::kGeluErfScale + 1.0f);
+    Vector<float> p = t * math_constants::kGeluErf[0] + math_constants::kGeluErf[1];
+    p = p * t + math_constants::kGeluErf[2];
+    p = p * t + math_constants::kGeluErf[3];
+    p = p * t + math_constants::kGeluErf[4];
     p = p * t;
 
-    const Vector<float> gaussian = exp2_softmax(-(z * z * 1.4426950408889634f));
+    const Vector<float> gaussian = exp2_softmax(-(z * z * math_constants::kLog2E));
     const Vector<float> half_q = p * gaussian * 0.5f;
     const Vector<float> one_minus_half_q = 1.0f + -half_q;
     return x * select(sign_bit_set(x), half_q, one_minus_half_q);
@@ -152,22 +167,21 @@ BENZENE_VECTOR_FUNCTION void gelu_erf_batch(Vector<float> * x) {
     Vector<float> p[Count];
     Vector<float> gaussian[Count];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < Count; k++) z[k] = absolute(x[k]) * 0.70710678118654752f;
+    for (int k = 0; k < Count; k++) z[k] = absolute(x[k]) * math_constants::kInvSqrt2;
 #pragma clang loop unroll(full)
-    for (int k = 0; k < Count; k++) p[k] = z[k] * 0.3275911f + 1.0f;
+    for (int k = 0; k < Count; k++) p[k] = z[k] * math_constants::kGeluErfScale + 1.0f;
     reciprocal_batch<Count>(p, t);
 #pragma clang loop unroll(full)
-    for (int k = 0; k < Count; k++) p[k] = t[k] * 1.061405429f + -1.453152027f;
-    constexpr float kCoefficients[3] = {1.421413741f, -0.284496736f, 0.254829592f};
+    for (int k = 0; k < Count; k++) p[k] = t[k] * math_constants::kGeluErf[0] + math_constants::kGeluErf[1];
 #pragma clang loop unroll(full)
-    for (int c = 0; c < 3; c++) {
+    for (int c = 2; c < 5; c++) {
 #pragma clang loop unroll(full)
-        for (int k = 0; k < Count; k++) p[k] = p[k] * t[k] + kCoefficients[c];
+        for (int k = 0; k < Count; k++) p[k] = p[k] * t[k] + math_constants::kGeluErf[c];
     }
 #pragma clang loop unroll(full)
     for (int k = 0; k < Count; k++) p[k] = p[k] * t[k];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < Count; k++) gaussian[k] = exp2_softmax(-(z[k] * z[k] * 1.4426950408889634f));
+    for (int k = 0; k < Count; k++) gaussian[k] = exp2_softmax(-(z[k] * z[k] * math_constants::kLog2E));
 #pragma clang loop unroll(full)
     for (int k = 0; k < Count; k++) {
         const Vector<float> half_q = p[k] * gaussian[k] * 0.5f;

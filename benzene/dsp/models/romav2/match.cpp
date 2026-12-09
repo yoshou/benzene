@@ -3,7 +3,7 @@
 #include <cstdint>
 
 #include "dsp/kernels/convolution_fp16.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/dpt_head.h"
 #include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/modules/vision_transformer.h"

@@ -313,7 +313,7 @@ struct Im2col {
         }
     }
 
-    static inline void padding_lines(const Pairs & padding, Vector<uint8_t> * __restrict tiles, int taps, int quad,
+    static void padding_lines(const Pairs & padding, Vector<uint8_t> * __restrict tiles, int taps, int quad,
                                      int quads) {
         for (int tap = 0; tap < taps; tap++) {
             for (int i = 0; i < quads; i++) {
@@ -322,11 +322,11 @@ struct Im2col {
         }
     }
 
-    static inline void row_taps(const uint8_t * __restrict row, int width, int x, int quads, const Pairs & padding,
+    static void row_taps(const uint8_t * __restrict row, int width, int x, int quads, const Pairs & padding,
                                 Vector<uint8_t> * __restrict tap_tiles, int quad) {
         Pairs even = load_pairs(row, x);
         Pairs odd = middle_pairs(x >= 2 ? load_pairs(row, x - 2) : padding, even);
-        const auto quad_taps = [&](int i, const Pairs & second, const Pairs & next) __attribute__((always_inline)) {
+        const auto quad_taps = [&] [[gnu::always_inline]] (int i, const Pairs & second, const Pairs & next) {
             const Pairs first_middle = middle_pairs(even, second);
             const Pairs second_middle = middle_pairs(second, next);
             store_tap_lines(odd, first_middle, tap_tiles, quad + i);
@@ -347,11 +347,11 @@ struct Im2col {
         return interleave_halves(interleave_halves(pixels));
     }
 
-    static inline void row_taps32(const uint8_t * __restrict row, int width, int x, int quads, Vector<uint8_t> padding,
+    static void row_taps32(const uint8_t * __restrict row, int width, int x, int quads, Vector<uint8_t> padding,
                                   Vector<uint8_t> * __restrict tap_tiles, int quad) {
         Vector<uint8_t> previous = x >= 4 ? vector::load<uint8_t>(row + static_cast<size_t>(x - 4) * 32) : padding;
         Vector<uint8_t> current = vector::load<uint8_t>(row + static_cast<size_t>(x) * 32);
-        const auto quad_taps = [&](int i, Vector<uint8_t> next) __attribute__((always_inline)) {
+        const auto quad_taps = [&] [[gnu::always_inline]] (int i, Vector<uint8_t> next) {
             tap_tiles[quad + i] = line_of_pixels(slide_down(current, previous, 96));
             tap_tiles[kVectors + quad + i] = line_of_pixels(current);
             tap_tiles[2 * kVectors + quad + i] = line_of_pixels(slide_down(next, current, 32));
@@ -364,7 +364,7 @@ struct Im2col {
         quad_taps(quads - 1, s + 4 < width ? vector::load<uint8_t>(row + static_cast<size_t>(s + 4) * 32) : padding);
     }
 
-    static inline void row_taps32_stride2(const uint8_t * __restrict row, int x, int quads, Vector<uint8_t> padding,
+    static void row_taps32_stride2(const uint8_t * __restrict row, int x, int quads, Vector<uint8_t> padding,
                                           Vector<uint8_t> * __restrict tap_tiles, int quad) {
         Vector<uint8_t> previous = x > 0 ? vector::load<uint8_t>(row + static_cast<size_t>(2 * x - 4) * 32) : padding;
         for (int i = 0; i < quads; i++) {
@@ -378,10 +378,11 @@ struct Im2col {
         }
     }
 
-    static inline void row_taps64_stride2(const uint8_t * __restrict row, int x, int quads, const Pairs & padding,
+    static void row_taps64_stride2(const uint8_t * __restrict row, int x, int quads, const Pairs & padding,
                                           Vector<uint8_t> * __restrict tap_tiles, int quad) {
-        const auto pixel_pairs = [&](size_t k)
-                                     __attribute__((always_inline)) { return vector::load<uint8_t>(row + k * 128); };
+        const auto pixel_pairs = [&] [[gnu::always_inline]] (size_t k) {
+            return vector::load<uint8_t>(row + k * 128);
+        };
         Pairs odd = padding;
         if (x > 0) {
             odd.v[0] = interleave_halves(interleave_chunks<64>(pixel_pairs(x - 1), pixel_pairs(x - 2)).high());
@@ -590,7 +591,7 @@ struct Im2col {
     template <bool kRows>
     static void block_taps(const uint8_t * const (&rows)[4], int width, int x, int quads, const Pairs & padding,
                            Vector<uint8_t> * __restrict tiles, int quad) {
-        const auto pairs_at = [&](int m, int s) __attribute__((always_inline)) {
+        const auto pairs_at = [&] [[gnu::always_inline]] (int m, int s) {
             if constexpr (kRows) {
                 return load_pairs(rows[m], s);
             } else {
@@ -1167,8 +1168,8 @@ struct WriteCodes {
             const int rows = G::output_tiles(a, unit);
             const int width = L::width(a);
             if constexpr (L::kPool) {
-                const auto step_codes = [&](int step, int first_cb,
-                                            Vector<uint8_t>(&codes)[kGroup]) __attribute__((always_inline)) {
+                const auto step_codes = [&] [[gnu::always_inline]] (int step, int first_cb,
+                                                                    Vector<uint8_t>(&codes)[kGroup]) {
                     const int p = step / 8;
                     const int k = step % 8;
 #pragma clang loop unroll(full)
@@ -1181,13 +1182,13 @@ struct WriteCodes {
                         codes[i] = pooled_codes<kIncreasing>(slices, quads, constants[cb]);
                     }
                 };
-                const auto step_pixel = [&](int step) __attribute__((always_inline)) {
+                const auto step_pixel = [&] [[gnu::always_inline]] (int step) {
                     return static_cast<size_t>(y / 2 + step / 8) * (width / 2) + x / 2 + 4 * (step % 8);
                 };
                 steps<kLayout>(rows / 2 * 8, 4, step_codes, step_pixel, maps, stride);
             } else {
-                const auto step_codes = [&](int step, int first_cb,
-                                            Vector<uint8_t>(&codes)[kGroup]) __attribute__((always_inline)) {
+                const auto step_codes = [&] [[gnu::always_inline]] (int step, int first_cb,
+                                                                    Vector<uint8_t>(&codes)[kGroup]) {
 #pragma clang loop unroll(full)
                     for (int i = 0; i < kGroup; i++) {
                         const int cb = first_cb + i;
@@ -1195,7 +1196,7 @@ struct WriteCodes {
                                               step % 16, constants[cb]);
                     }
                 };
-                const auto step_pixel = [&](int step) __attribute__((always_inline)) {
+                const auto step_pixel = [&] [[gnu::always_inline]] (int step) {
                     return static_cast<size_t>(y + step / 16) * width + x + 4 * (step % 16);
                 };
                 steps<kLayout>(rows * 16, 4, step_codes, step_pixel, maps, stride);
@@ -1207,8 +1208,8 @@ struct WriteCodes {
             int count = (pixels - first + 3) / 4;
             count = count > L::kRowBlocks * kTileSteps ? L::kRowBlocks * kTileSteps : count;
             const int left = pixels - first - 4 * (count - 1);
-            const auto step_codes = [&](int step, int first_cb,
-                                        Vector<uint8_t>(&codes)[kGroup]) __attribute__((always_inline)) {
+            const auto step_codes = [&] [[gnu::always_inline]] (int step, int first_cb,
+                                                                Vector<uint8_t>(&codes)[kGroup]) {
                 const Vector<uint8_t> * __restrict tile_sums =
                     sums + static_cast<size_t>(step / kTileSteps) * kTileSums;
                 const int in_tile = step % kTileSteps;
@@ -1238,7 +1239,7 @@ struct WriteCodes {
                     }
                 }
             };
-            const auto step_pixel = [&](int step) __attribute__((always_inline)) {
+            const auto step_pixel = [&] [[gnu::always_inline]] (int step) {
                 return static_cast<size_t>(first + 4 * step);
             };
             steps<kLayout>(count, left < 4 ? left : 4, step_codes, step_pixel, maps, stride);
@@ -1354,7 +1355,7 @@ struct WriteRows {
             }
             return;
         }
-        const auto step_rows = [&]<bool kWhole>(int step, int count) __attribute__((always_inline)) {
+        const auto step_rows = [&]<bool kWhole> [[gnu::always_inline]] (int step, int count) {
             const Vector<uint8_t> * __restrict tile_sums =
                 sums.data + static_cast<size_t>(step / 16) * kColumnBlocks * 4 * kVectors;
             float * pixel_rows = out + static_cast<size_t>(first + 4 * step) * stride;
@@ -1376,7 +1377,7 @@ struct WriteRows {
                 }
             }
         };
-        const auto all_steps = [&]<bool kWhole>() __attribute__((always_inline)) {
+        const auto all_steps = [&]<bool kWhole> [[gnu::always_inline]] () {
             const int whole = last_rows < 4 ? steps - 1 : steps;
             int step = 0;
             for (; step + 1 < whole; step += 2) {

@@ -9,8 +9,8 @@
 #include <utility>
 
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/feature_slots.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/feature_slots.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/primitives/depthwise_int8.h"
@@ -101,17 +101,8 @@ Quantizer quantizer_of(const LayerWeights & weights) {
     return {weights.part<float>(quantizer_part::kReciprocalScales), weights.part<float>(quantizer_part::kOffsets)};
 }
 
-struct Input {
-    using Element = uint8_t;
-};
-
-struct Output {
-    using Element = uint8_t;
-};
-
-struct RowsOutput {
-    using Element = float;
-};
+using int8_maps::Input;
+using int8_maps::Output;
 
 struct ConvolutionValues {
     int height;
@@ -123,28 +114,20 @@ struct ConvolutionValues {
     int columns;
 };
 
-using CodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<Output>>;
-using UpdatedCodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Updates<Output>>;
-using RowsUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<RowsOutput>>;
+using CodesUses = int8_maps::CodesUses<ConvolutionValues>;
+using UpdatedCodesUses = int8_maps::UpdatedCodesUses<ConvolutionValues>;
+using RowsUses = int8_maps::RowsUses<ConvolutionValues>;
 
 template <class S>
-struct MapLayout : S {
-    template <class U>
-    static const uint8_t * input(const U & a) {
-        return a.template read<Input>();
-    }
-    static int height(const ConvolutionValues & a) { return a.height; }
-    static int width(const ConvolutionValues & a) { return a.width; }
+struct MapLayout : int8_maps::Layout<S> {
     static Vector<uint8_t> padding(const ConvolutionValues & a, int) {
         return Vector<uint8_t>::splat(static_cast<uint8_t>(a.zero_point));
     }
-    static const uint8_t * stream(const ConvolutionValues & a) { return a.weights; }
     template <class U>
     static uint8_t * maps(const U & a, int column_block) {
-        return a.template write<Output>() + a.offset + 32 * column_block;
+        return a.template write<int8_maps::Output>() + a.offset + 32 * column_block;
     }
     static int map_stride(const ConvolutionValues & a) { return a.stride; }
-    static float * out(const RowsUses & a) { return a.write<RowsOutput>(); }
     static int out_stride(const ConvolutionValues & a) { return a.stride; }
     static int out_columns(const ConvolutionValues & a) { return a.columns; }
 };

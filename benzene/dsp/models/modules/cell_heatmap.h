@@ -1,6 +1,6 @@
 #pragma once
 
-namespace benzene::models {
+namespace benzene::models::cell_heatmap {
 
 struct CellHeatmapJob {
     const float * logits;

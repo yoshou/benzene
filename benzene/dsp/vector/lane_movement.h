@@ -12,7 +12,7 @@ constexpr WordLaneBits make_word_lane_bits() {
     for (int lane = 0; lane < 32; lane++) lane_bits.bits[lane] = 1u << lane;
     return lane_bits;
 }
-alignas(128) static constexpr WordLaneBits kWordLaneBits = make_word_lane_bits();
+alignas(128) inline constexpr WordLaneBits kWordLaneBits = make_word_lane_bits();
 
 template <class Lane>
 BENZENE_VECTOR_FUNCTION Vector<Lane> rotate_right_bytes(Vector<Lane> v, int bytes) {

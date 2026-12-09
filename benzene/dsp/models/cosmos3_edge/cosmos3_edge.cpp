@@ -9,8 +9,8 @@
 #include <cstring>
 
 #include "dsp/kernels/gemm_w8a8.h"
-#include "dsp/kernels/gemv.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/primitives/gemv.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention.h"
@@ -40,7 +40,7 @@ namespace {
 namespace attention = primitives::attention;
 namespace fp16 = tile::fp16;
 namespace activations = primitives::activations;
-namespace gemv = kernels::gemv;
+namespace gemv = primitives::gemv;
 namespace gemm_w8a8 = primitives::gemm_w8a8;
 namespace int8 = tile::int8;
 namespace vt = vision_transformer;

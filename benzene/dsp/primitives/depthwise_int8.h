@@ -146,7 +146,7 @@ struct Convolution {
         return blocks < schedule::kLanes ? blocks : schedule::kLanes;
     }
 
-    static inline BandMemory band_memory(int width) {
+    static BandMemory band_memory(int width) {
         constexpr int kMaximumRowBytes = 72 << 10;
         const size_t scratch = static_cast<size_t>(L::kChunks) * ((width + 3) / 4) * vector::kVectorBytes;
         return {static_cast<size_t>(width + 8) * L::kChunks * vector::kVectorBytes,
@@ -293,12 +293,12 @@ struct Convolution {
                 const int full = width / 4;
                 if (reinterpret_cast<uintptr_t>(out) % 128 == 0) {
                     spans_of(group_a, group_b, full, k, wa, wb, initial, multipliers, biases,
-                             [out](int s, Vector<uint8_t> codes) __attribute__((always_inline)) {
+                             [out] [[gnu::always_inline]] (int s, Vector<uint8_t> codes) {
                                  vector::store(out + static_cast<size_t>(4 * s) * L::kChannels, codes);
                              });
                 } else {
                     spans_of(group_a, group_b, full, k, wa, wb, initial, multipliers, biases,
-                             [out](int s, Vector<uint8_t> codes) __attribute__((always_inline)) {
+                             [out] [[gnu::always_inline]] (int s, Vector<uint8_t> codes) {
                                  vector::store_unaligned(out + static_cast<size_t>(4 * s) * L::kChannels, codes);
                              });
                 }
@@ -313,7 +313,7 @@ struct Convolution {
             } else {
                 Vector<uint8_t> * chunk = scratch + static_cast<size_t>(k) * spans;
                 spans_of(group_a, group_b, spans, k, wa, wb, initial, multipliers, biases,
-                         [chunk](int s, Vector<uint8_t> codes) __attribute__((always_inline)) { chunk[s] = codes; });
+                         [chunk] [[gnu::always_inline]] (int s, Vector<uint8_t> codes) { chunk[s] = codes; });
             }
         }
         if constexpr (L::kChunks > 1) write_pixels(scratch, spans, width, out);

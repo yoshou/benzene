@@ -9,8 +9,8 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/models/feature_slots.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/feature_slots.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/lightglue/layer_norm_gelu.h"
 #include "dsp/primitives/attention.h"
 #include "dsp/runtime/session.h"

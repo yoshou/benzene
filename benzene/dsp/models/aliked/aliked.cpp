@@ -11,13 +11,14 @@
 #include <hexagon_types.h>
 
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/feature_slots.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/feature_slots.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/score_sort.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/status.h"
 #include "dsp/runtime/thread_pool.h"
+#include "dsp/scalar/bilinear.h"
 #include "dsp/scalar/round.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
@@ -1063,15 +1064,12 @@ UpsampleTaps row_taps(const int * indices, const float * weights, int part, int 
 }
 
 void fill_upsample_taps(int source, int target, int * indices, float * weights, int first, int end) {
-    const float scale = static_cast<float>(source - 1) / static_cast<float>(target - 1);
     for (int i = first; i < end; i++) {
-        const float position = scale * static_cast<float>(i);
-        const int index = static_cast<int>(position);
-        const float second_weight = position - static_cast<float>(index);
-        indices[i] = index;
-        indices[target + i] = index < source - 1 ? index + 1 : index;
-        weights[target + i] = second_weight;
-        weights[i] = 1.0f - second_weight;
+        const scalar::BilinearTap tap = scalar::bilinear_tap_aligned(i, source, target);
+        indices[i] = tap.i0;
+        indices[target + i] = tap.i1;
+        weights[i] = tap.l0;
+        weights[target + i] = tap.l1;
     }
 }
 
@@ -2274,20 +2272,8 @@ struct ConvolutionValues {
     const float * selu;
 };
 
-struct Input {
-    using Element = uint8_t;
-};
-struct Output {
-    using Element = uint8_t;
-};
-struct RowsOutput {
-    using Element = float;
-};
-
 template <class S>
-struct Weighted : S {
-    static int height(const ConvolutionValues & a) { return a.height; }
-    static int width(const ConvolutionValues & a) { return a.width; }
+struct Weighted : int8_maps::Layout<S> {
     static Vector<uint8_t> padding(const ConvolutionValues & a, int g) {
         alignas(128) uint8_t bytes[128] = {};
         if (a.padding != nullptr) {
@@ -2295,36 +2281,23 @@ struct Weighted : S {
         }
         return vector::load<uint8_t>(bytes);
     }
-    static const uint8_t * stream(const ConvolutionValues & a) { return a.weights; }
     static const float * selu(const ConvolutionValues & a) { return a.selu; }
-    template <class N>
-    static const uint8_t * input(const N & a) {
-        return a.template read<Input>();
-    }
 };
 
 template <class S, int kStride>
 struct SeluMaps : Weighted<S> {
-    template <class N>
-    static uint8_t * maps(const N & a, int cb) {
-        return a.template write<Output>() + 32 * cb;
-    }
     static int map_stride(const ConvolutionValues &) { return kStride; }
 };
 
 template <class S, int kStride, int kColumns>
 struct FloatRows : Weighted<S> {
-    template <class N>
-    static float * out(const N & a) {
-        return a.template write<RowsOutput>();
-    }
     static int out_stride(const ConvolutionValues &) { return kStride; }
     static int out_columns(const ConvolutionValues &) { return kColumns; }
 };
 
-using CodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<Output>>;
-using CodesIntoUses = schedule::Placed<ConvolutionValues, Reads<Input>, Updates<Output>>;
-using RowsUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<RowsOutput>>;
+using CodesUses = int8_maps::CodesUses<ConvolutionValues>;
+using CodesIntoUses = int8_maps::UpdatedCodesUses<ConvolutionValues>;
+using RowsUses = int8_maps::RowsUses<ConvolutionValues>;
 
 template <class S, class V, class Source, class Target, class Uses = CodesUses, int kStride = S::kColumns>
 using Codes = schedule::Bound<
@@ -2945,7 +2918,7 @@ struct KeypointSort {
         }
         float * sorted_scores;
         int32_t * sorted_positions;
-        sort_descending(scores, positions, candidate_scores, candidate_positions, count, &sorted_scores,
+        score_sort::sort_descending(scores, positions, candidate_scores, candidate_positions, count, &sorted_scores,
                         &sorted_positions);
 
         Selection & selection = *a.write<SelectedKeypoints>();

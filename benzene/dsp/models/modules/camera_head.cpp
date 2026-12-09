@@ -6,7 +6,7 @@
 #include <cstdint>
 
 #include "dsp/kernels/gemm_w8a8.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention.h"
 #include "dsp/runtime/cache.h"

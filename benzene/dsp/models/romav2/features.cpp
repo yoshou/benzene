@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/rope_blocks.h"

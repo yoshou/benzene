@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/camera_head.h"
 #include "dsp/models/modules/dpt_head.h"
 #include "dsp/models/modules/vision_transformer.h"

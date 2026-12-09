@@ -1557,7 +1557,7 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
     [[gnu::always_inline]] static bool size_stream(const A & a, StreamState & state) {
         const Slots<W> slots = slots_of<W>(a);
         if (slots.count < 1 || slots.count > kMaximumSlots) return false;
-        state = StreamState{nullptr, 0, 0, 0, slots.count, round_up(slots.bytes, kAlignment), nullptr, {}, {}};
+        state = StreamState{nullptr, 0, 0, 0, slots.count, round_up(slots.bytes, kAlignment), nullptr, {}};
         return true;
     }
 

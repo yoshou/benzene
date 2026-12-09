@@ -2,7 +2,7 @@
 #include <cstdint>
 
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
@@ -22,11 +22,15 @@ namespace convolution_part = protocol::romav2::convolution_part;
 namespace image_part = protocol::romav2::image_part;
 namespace convolution_int8 = kernels::convolution_int8;
 namespace max_pool_int8 = primitives::max_pool_int8;
-using convolution_int8::allocate_with_slack;
 using convolution_int8::kSlack;
 using schedule::Reads;
 using schedule::Writes;
 using vector::Vector;
+
+template <class T>
+bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
+    return runtime::allocate_bytes(buffer, bytes + kSlack);
+}
 
 size_t map_bytes(int pixels, int scale_index) {
     const int scale = 1 << scale_index;
@@ -113,55 +117,28 @@ struct QuarterCodes : schedule::Tensor<uint8_t> {
     static constexpr size_t bytes(const FineValues & a) { return scaled_pixels(a, 4) * rv::kFineChannels[2] + kSlack; }
 };
 
-struct Input {
-    using Element = uint8_t;
-};
-
-struct Output {
-    using Element = uint8_t;
-};
-
-struct ConvolutionValues {
-    int height;
-    int width;
-    const uint8_t * weights;
-};
+using int8_maps::Input;
+using int8_maps::Output;
+struct ConvolutionTag {};
+using ConvolutionValues = int8_maps::Values<ConvolutionTag>;
+using CodesUses = int8_maps::CodesUses<ConvolutionValues>;
 
 struct ImageConvolutionValues : ConvolutionValues {
     const uint8_t * padding_codes;
-};
-
-template <class S>
-struct CodesLayout : S {
-    template <class U>
-    static const uint8_t * input(const U & a) {
-        return a.template read<Input>();
-    }
-    static int height(const ConvolutionValues & a) { return a.height; }
-    static int width(const ConvolutionValues & a) { return a.width; }
-    static Vector<uint8_t> padding(const ConvolutionValues &, int) { return Vector<uint8_t>::zero(); }
-    static const uint8_t * stream(const ConvolutionValues & a) { return a.weights; }
-    template <class U>
-    static uint8_t * maps(const U & a, int column_block) {
-        return a.template write<Output>() + 32 * column_block;
-    }
-    static int map_stride(const ConvolutionValues &) { return S::kColumns; }
 };
 
 template <int kChannels, int kColumns>
 using LayerShape =
     convolution_int8::Shape<kChannels, 9, 1, kColumns, false, convolution_int8::kRowBlocks<kChannels, 9>>;
 
-struct ImageLayout : CodesLayout<LayerShape<rv::kImageChannels, rv::kFineChannels[0]>> {
+struct ImageLayout : int8_maps::Layout<LayerShape<rv::kImageChannels, rv::kFineChannels[0]>> {
     static Vector<uint8_t> padding(const ImageConvolutionValues & a, int) { return vector::load(a.padding_codes); }
 };
 
 template <int kChannels, int kColumns>
-using Codes = int8_maps::CodesEntry<schedule::Placed<ConvolutionValues, Reads<Input>, Writes<Output>>,
-                                    CodesLayout<LayerShape<kChannels, kColumns>>>;
+using Codes = int8_maps::CodesEntry<CodesUses, int8_maps::Layout<LayerShape<kChannels, kColumns>>>;
 
-using ImageCodesEntry =
-    int8_maps::CodesEntry<schedule::Placed<ImageConvolutionValues, Reads<Input>, Writes<Output>>, ImageLayout>;
+using ImageCodesEntry = int8_maps::CodesEntry<int8_maps::CodesUses<ImageConvolutionValues>, ImageLayout>;
 
 struct ImageConvolutionOf {
     static ImageConvolutionValues of(const FineValues & a) {

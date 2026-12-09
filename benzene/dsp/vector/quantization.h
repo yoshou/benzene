@@ -23,19 +23,19 @@ extern const std::array<Int8Scale, kInt8ScaleEntries> kInt8Scales;
 
 constexpr int kActivationTileBytes = 2048;
 
-static inline Vector<uint8_t> int8_activation_line(Vector<float> row0, Vector<float> row1, Vector<float> row2,
+inline Vector<uint8_t> int8_activation_line(Vector<float> row0, Vector<float> row1, Vector<float> row2,
                                                    Vector<float> row3) {
     const Vector<int8_t> codes =
         round_to_int8_interleaved(to_float16_interleaved(row0, row1), to_float16_interleaved(row2, row3));
     return reinterpret<uint8_t>(codes) ^ 0x80;
 }
 
-static inline Vector<float> scaled_f32_row(const Vector<float> * const rows[4], const Vector<float> inverse[4], int row,
+inline Vector<float> scaled_f32_row(const Vector<float> * const rows[4], const Vector<float> inverse[4], int row,
                                            int k_tile) {
     return rows[row] != nullptr ? rows[row][k_tile] * inverse[row] : Vector<float>::zero();
 }
 
-static inline void quantize_four_rows_f32(const Vector<float> * const rows[4], int K, uint8_t * destination,
+inline void quantize_four_rows_f32(const Vector<float> * const rows[4], int K, uint8_t * destination,
                                           float * scales) {
     Vector<float> inverse[4];
     for (int row = 0; row < 4; row++) {
@@ -56,12 +56,12 @@ static inline void quantize_four_rows_f32(const Vector<float> * const rows[4], i
     }
 }
 
-static inline Vector<_Float16> scaled_f16_row(const Vector<_Float16> * const rows[4], const Vector<_Float16> inverse[4],
+inline Vector<_Float16> scaled_f16_row(const Vector<_Float16> * const rows[4], const Vector<_Float16> inverse[4],
                                               int row, int step) {
     return rows[row] != nullptr ? rows[row][step] * inverse[row] : Vector<_Float16>::zero();
 }
 
-static inline void store_int8_line_pair(Vector<_Float16> z0, Vector<_Float16> z1, Vector<_Float16> z2,
+inline void store_int8_line_pair(Vector<_Float16> z0, Vector<_Float16> z1, Vector<_Float16> z2,
                                         Vector<_Float16> z3, Vector<uint8_t> offset_128, uint8_t * destination,
                                         int step) {
     const Vector<uint8_t> rows_0_and_2 = reinterpret<uint8_t>(round_to_int8_interleaved(z0, z2));
@@ -73,7 +73,7 @@ static inline void store_int8_line_pair(Vector<_Float16> z0, Vector<_Float16> z1
         lines.high() ^ offset_128;
 }
 
-[[gnu::always_inline]] static inline void quantize_four_rows_f16(const Vector<_Float16> * const rows[4],
+[[gnu::always_inline]] inline void quantize_four_rows_f16(const Vector<_Float16> * const rows[4],
                                                                  const uint16_t inverse_bits[4], int K,
                                                                  uint8_t * destination) {
     const Vector<uint8_t> offset_128 = Vector<uint8_t>::splat(0x80);

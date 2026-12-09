@@ -5,7 +5,7 @@
 #include <concepts>
 #include <cstdint>
 
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention.h"
 #include "dsp/primitives/gemm_fp16.h"
@@ -245,37 +245,6 @@ template <class L, class A>
             int8::quantize_quad<L::kHidden>(quad_rows, 0, tiles + quad, quad_scales);
         }
         for (int r = 0; r < 4; r++) row_scales[64 * unit + 4 * quad + r] = quad_scales[r];
-    }
-}
-
-template <class L, class A>
-    requires RowNormLayout<L, A>
-inline void norm_tiles(const A & a, int unit, int first_quad, int end_quad, Vector<uint8_t> * tiles,
-                       Vector<_Float16> * scratch) {
-    const Vector<float> * gamma = vector::vectors(L::gamma(a));
-    const Vector<float> * beta = vector::vectors(L::beta(a));
-    const float * x = L::x(a);
-    float * row_scales = L::row_scales(a);
-    for (int quad = first_quad; quad < end_quad; quad++) {
-        const int first = 64 * unit + 4 * quad;
-        const int next = L::token(a, gemm_w8a8::next_quad_row(unit, quad, first_quad, end_quad));
-        if (next >= 0)
-            vector::prefetch_to_l2(x + static_cast<size_t>(next) * L::kHidden, L::kHidden * 4, L::kHidden * 4, 4);
-        const Vector<_Float16> * quad_rows[4];
-        Vector<_Float16> * outputs[4];
-        const Vector<float> * inputs[4];
-        int rows = 0;
-        for (int r = 0; r < 4; r++) {
-            outputs[r] = scratch + r * (L::kHidden / 64);
-            quad_rows[r] = outputs[r];
-            const int token = L::token(a, first + r);
-            inputs[r] = vector::vectors(x + static_cast<size_t>(token >= 0 ? token : 0) * L::kHidden);
-            if (token >= 0 && rows == r) rows = r + 1;
-        }
-        if (rows > 0) tile::layer_norm_quad<L::kHidden / 32>(inputs, gamma, beta, L::epsilon(a), outputs);
-        float quad_scales[4];
-        int8::quantize_quad<L::kHidden>(quad_rows, rows, tiles + quad, quad_scales);
-        for (int r = 0; r < 4; r++) row_scales[first + r] = quad_scales[r];
     }
 }
 

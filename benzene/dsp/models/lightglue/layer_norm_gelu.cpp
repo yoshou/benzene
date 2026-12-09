@@ -8,16 +8,17 @@ namespace {
 
 using vector::Vector;
 using vector::VectorPair;
+namespace mc = vector::math_constants;
 
 [[gnu::always_inline]] inline void gelu_z(const Vector<float> x[4], Vector<float> z[4]) {
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) z[k] = absolute(x[k]) * 0.70710678118654752f;
+    for (int k = 0; k < 4; k++) z[k] = absolute(x[k]) * mc::kInvSqrt2;
 }
 
 [[gnu::always_inline]] inline void gelu_r(const Vector<float> z[4], Vector<float> r[4]) {
     Vector<float> denominator[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) denominator[k] = z[k] * 0.3275911f + 1.0f;
+    for (int k = 0; k < 4; k++) denominator[k] = z[k] * mc::kGeluErfScale + 1.0f;
     vector::reciprocal_batch<4>(denominator, r);
 }
 
@@ -26,17 +27,17 @@ using vector::VectorPair;
     Vector<float> y[4];
     Vector<int32_t> n[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) y[k] = max((z[k] * z[k] * 1.4426950408889634f) ^ sign_bit, -26.0f);
+    for (int k = 0; k < 4; k++) y[k] = max((z[k] * z[k] * mc::kLog2E) ^ sign_bit, -26.0f);
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; k++) n[k] = truncate_to_int32(y[k]);
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; k++) y[k] = y[k] - to_float(n[k]);
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) power[k] = y[k] * 0.039662234485149384f + 0.23124286532402039f;
+    for (int k = 0; k < 4; k++) power[k] = y[k] * mc::kExp2Softmax[0] + mc::kExp2Softmax[1];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) power[k] = power[k] * y[k] + 0.6916316747665405f;
+    for (int k = 0; k < 4; k++) power[k] = power[k] * y[k] + mc::kExp2Softmax[2];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) power[k] = power[k] * y[k] + 1.000005841255188f;
+    for (int k = 0; k < 4; k++) power[k] = power[k] * y[k] + mc::kExp2Softmax[3];
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; k++) power[k] = reinterpret<float>(reinterpret<int32_t>(power[k]) + (n[k] << 23));
 }
@@ -52,8 +53,8 @@ using vector::VectorPair;
     const Vector<float> sign_bit = Vector<float>::splat_bits(0x80000000u);
     Vector<float> p[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) p[k] = r[k] * (0.5f * 1.061405429f) + 0.5f * -1.453152027f;
-    constexpr float kHalvedCoefficients[3] = {0.5f * 1.421413741f, 0.5f * -0.284496736f, 0.5f * 0.254829592f};
+    for (int k = 0; k < 4; k++) p[k] = r[k] * (0.5f * mc::kGeluErf[0]) + 0.5f * mc::kGeluErf[1];
+    constexpr float kHalvedCoefficients[3] = {0.5f * mc::kGeluErf[2], 0.5f * mc::kGeluErf[3], 0.5f * mc::kGeluErf[4]};
 #pragma clang loop unroll(full)
     for (int c = 0; c < 3; c++) {
 #pragma clang loop unroll(full)

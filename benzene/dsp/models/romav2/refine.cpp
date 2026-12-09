@@ -5,7 +5,7 @@
 #include <utility>
 
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/layer_weights.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
@@ -415,53 +415,22 @@ struct ResampleOf {
     }
 };
 
-struct Input {
-    using Element = uint8_t;
-};
-
-struct Output {
-    using Element = uint8_t;
-};
-
-struct RowsOutput {
-    using Element = float;
-};
-
-struct ConvolutionValues {
-    int height;
-    int width;
-    const uint8_t * weights;
-};
-
-using CodesUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<Output>>;
-using RowsUses = schedule::Placed<ConvolutionValues, Reads<Input>, Writes<RowsOutput>>;
-
-template <class S>
-struct MapLayout : S {
-    template <class U>
-    static const uint8_t * input(const U & a) {
-        return a.template read<Input>();
-    }
-    static int height(const ConvolutionValues & a) { return a.height; }
-    static int width(const ConvolutionValues & a) { return a.width; }
-    static Vector<uint8_t> padding(const ConvolutionValues &, int) { return Vector<uint8_t>::zero(); }
-    static const uint8_t * stream(const ConvolutionValues & a) { return a.weights; }
-    static uint8_t * maps(const CodesUses & a, int column_block) { return a.write<Output>() + 32 * column_block; }
-    static int map_stride(const ConvolutionValues &) { return S::kColumns; }
-    static float * out(const RowsUses & a) { return a.write<RowsOutput>(); }
-    static int out_stride(const ConvolutionValues &) { return S::kColumns; }
-    static int out_columns(const ConvolutionValues &) { return S::kColumns; }
-};
+using int8_maps::Input;
+using int8_maps::Output;
+struct ConvolutionTag {};
+using ConvolutionValues = int8_maps::Values<ConvolutionTag>;
+using CodesUses = int8_maps::CodesUses<ConvolutionValues>;
+using RowsUses = int8_maps::RowsUses<ConvolutionValues>;
 
 template <int kChannels, int kColumns>
 using LayerShape =
     convolution_int8::Shape<kChannels, 1, 1, kColumns, false, convolution_int8::kRowBlocks<kChannels, 1>>;
 
 template <int kChannels, int kColumns>
-using Codes = int8_maps::CodesEntry<CodesUses, MapLayout<LayerShape<kChannels, kColumns>>>;
+using Codes = int8_maps::CodesEntry<CodesUses, int8_maps::Layout<LayerShape<kChannels, kColumns>>>;
 
 template <int kChannels, int kColumns>
-using Rows = int8_maps::RowsSchedule<RowsUses, MapLayout<LayerShape<kChannels, kColumns>>>;
+using Rows = int8_maps::RowsSchedule<RowsUses, int8_maps::Layout<LayerShape<kChannels, kColumns>>>;
 
 template <int kIndex>
 struct ProjectionOf {

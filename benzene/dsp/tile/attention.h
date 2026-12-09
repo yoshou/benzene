@@ -102,12 +102,13 @@ BENZENE_VECTOR_FUNCTION void softmax_exp2(const Vector<_Float16> * scores, Vecto
         (vector::reinterpret<uint32_t>(masked) & Vector<uint32_t>::splat(0xFFFF0000u)));
 }
 
+alignas(128) inline constexpr int16_t kCausalLast[64] = {
+    0,  -1, 0,  0,  1,  0,  1,  1,  2,  1,  2,  2,  3,  2,  3,  3,  4,  3,  4,  4,  5,  4,
+    5,  5,  6,  5,  6,  6,  7,  6,  7,  7,  8,  7,  8,  8,  9,  8,  9,  9,  10, 9,  10, 10,
+    11, 10, 11, 11, 12, 11, 12, 12, 13, 12, 13, 13, 14, 13, 14, 14, 15, 14, 15, 15};
+
 [[gnu::always_inline]] inline Vector<_Float16> causal_line(Vector<_Float16> line, int i) {
-    alignas(128) static constexpr int16_t kLast[64] = {0,  -1, 0,  0,  1,  0,  1,  1,  2,  1,  2,  2,  3,  2,  3,  3,
-                                                       4,  3,  4,  4,  5,  4,  5,  5,  6,  5,  6,  6,  7,  6,  7,  7,
-                                                       8,  7,  8,  8,  9,  8,  9,  9,  10, 9,  10, 10, 11, 10, 11, 11,
-                                                       12, 11, 12, 12, 13, 12, 13, 13, 14, 13, 14, 14, 15, 14, 15, 15};
-    const vector::Mask masked = Vector<int16_t>::splat(static_cast<int16_t>(i)) > vector::load(kLast);
+    const vector::Mask masked = Vector<int16_t>::splat(static_cast<int16_t>(i)) > vector::load(kCausalLast);
     return select(masked, Vector<_Float16>::splat_bits(0xFBFF), line);
 }
 
@@ -117,6 +118,34 @@ struct ScoreSpan {
     int keys;
     bool causal;
 };
+
+struct SoftmaxScale {
+    Vector<int16_t> offset;
+    Vector<_Float16> low_clamp;
+    Vector<int16_t> exponent_bias;
+};
+
+[[gnu::always_inline]] inline SoftmaxScale softmax_scale(const Vector<_Float16> (&maxima)[4]) {
+    Vector<_Float16> maximum = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
+    const Vector<uint32_t> words = vector::reinterpret<uint32_t>(maximum);
+    maximum = max(maximum, vector::reinterpret<_Float16>((words >> 16) | (words << 16)));
+    const Vector<int16_t> offset = round_to_int16(maximum) + Vector<int16_t>::splat(1);
+    return {offset, to_float16(offset - Vector<int16_t>::splat(26)), offset - Vector<int16_t>::splat(12)};
+}
+
+template <bool kScaled>
+[[gnu::always_inline]] inline void softmax_finish(const Vector<float> (&sums)[4], const Vector<int16_t> & offset,
+                                                  int blocks, float scale, Vector<_Float16> * probabilities,
+                                                  Vector<float> * statistics) {
+    const Vector<float> sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    const Vector<float> inverse =
+        kScaled ? vector::reciprocal(sum) * Vector<float>::splat(scale) : vector::reciprocal(sum);
+    fp16::write_output_block(probabilities + static_cast<size_t>(blocks) * kVectors, inverse);
+    if (statistics != nullptr) {
+        statistics[0] = to_float((vector::reinterpret<int32_t>(offset) << 16) >> 16);
+        statistics[1] = sum;
+    }
+}
 
 inline void softmax_spans(const Vector<_Float16> * scores, const ScoreSpan * spans, int count, int blocks, float scale,
                           Vector<_Float16> * probabilities, Vector<float> * statistics = nullptr) {
@@ -147,31 +176,19 @@ inline void softmax_spans(const Vector<_Float16> * scores, const ScoreSpan * spa
         }
     }
 
-    Vector<_Float16> maximum = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
-    const Vector<uint32_t> words = vector::reinterpret<uint32_t>(maximum);
-    maximum = max(maximum, vector::reinterpret<_Float16>((words >> 16) | (words << 16)));
-    const Vector<int16_t> offset = round_to_int16(maximum) + Vector<int16_t>::splat(1);
-    const Vector<_Float16> low_clamp = to_float16(offset - Vector<int16_t>::splat(26));
-    const Vector<int16_t> exponent_bias = offset - Vector<int16_t>::splat(12);
-
+    const SoftmaxScale parameters = softmax_scale(maxima);
     Vector<float> sums[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
                              Vector<float>::zero()};
     for (int s = 0; s < count; s++) {
         const int full = spans[s].keys / 32 - (spans[s].causal ? 1 : 0);
         const size_t first = static_cast<size_t>(spans[s].first) * kVectors;
-        softmax_exp2(scores + first, probabilities + first, full, low_clamp, exponent_bias, sums);
+        softmax_exp2(scores + first, probabilities + first, full, parameters.low_clamp, parameters.exponent_bias, sums);
         if (spans[s].causal || spans[s].keys - 32 * full != 0) {
             Vector<_Float16> * last = probabilities + first + static_cast<size_t>(full) * kVectors;
-            softmax_exp2(last, last, 1, low_clamp, exponent_bias, sums);
+            softmax_exp2(last, last, 1, parameters.low_clamp, parameters.exponent_bias, sums);
         }
     }
-    const Vector<float> sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
-    fp16::write_output_block(probabilities + static_cast<size_t>(blocks) * kVectors,
-                             vector::reciprocal(sum) * Vector<float>::splat(scale));
-    if (statistics != nullptr) {
-        statistics[0] = to_float((vector::reinterpret<int32_t>(offset) << 16) >> 16);
-        statistics[1] = sum;
-    }
+    softmax_finish<true>(sums, parameters.offset, blocks, scale, probabilities, statistics);
 }
 
 inline void softmax(const Vector<_Float16> * scores, int keys, Vector<_Float16> * probabilities,
@@ -196,23 +213,12 @@ inline void softmax(const Vector<_Float16> * scores, int keys, Vector<_Float16> 
         }
     }
 
-    Vector<_Float16> maximum = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
-    const Vector<uint32_t> words = vector::reinterpret<uint32_t>(maximum);
-    maximum = max(maximum, vector::reinterpret<_Float16>((words >> 16) | (words << 16)));
-    const Vector<int16_t> offset = round_to_int16(maximum) + Vector<int16_t>::splat(1);
-    const Vector<_Float16> low_clamp = to_float16(offset - Vector<int16_t>::splat(26));
-    const Vector<int16_t> exponent_bias = offset - Vector<int16_t>::splat(12);
-
+    const SoftmaxScale parameters = softmax_scale(maxima);
     Vector<float> sums[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
                              Vector<float>::zero()};
-    softmax_exp2(scores, probabilities, full, low_clamp, exponent_bias, sums);
-    if (valid != 0) softmax_exp2(last, last, 1, low_clamp, exponent_bias, sums);
-    const Vector<float> sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
-    fp16::write_output_block(probabilities + static_cast<size_t>(blocks) * kVectors, vector::reciprocal(sum));
-    if (statistics != nullptr) {
-        statistics[0] = to_float((vector::reinterpret<int32_t>(offset) << 16) >> 16);
-        statistics[1] = sum;
-    }
+    softmax_exp2(scores, probabilities, full, parameters.low_clamp, parameters.exponent_bias, sums);
+    if (valid != 0) softmax_exp2(last, last, 1, parameters.low_clamp, parameters.exponent_bias, sums);
+    softmax_finish<false>(sums, parameters.offset, blocks, 1.0f, probabilities, statistics);
 }
 
 [[gnu::always_inline]] inline float power_of_two(int e) {
