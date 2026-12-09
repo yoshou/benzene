@@ -10,6 +10,7 @@
 #include "host/dpt_head.h"
 #include "host/fastrpc.h"
 #include "host/files.h"
+#include "host/math.h"
 #include "host/model_file.h"
 #include "host/timing.h"
 #include "benzene/protocol.h"
@@ -219,8 +220,9 @@ void rope_entry(const float * periods, float coordinate, bool half_precision, fl
         } else {
             angle = 6.2831855f * coordinate / periods[j];
         }
-        float cosine = cosf(angle);
-        float sine = sinf(angle);
+        const math::SineCosine sc = math::sine_cosine(static_cast<double>(angle));
+        float cosine = static_cast<float>(sc.cosine);
+        float sine = static_cast<float>(sc.sine);
         if (half_precision) {
             cosine = bf16(cosine);
             sine = bf16(sine);
@@ -258,8 +260,9 @@ std::vector<float> fourier_embedding(const float * weights, int rows, int column
             float * embedding = out.data() + (static_cast<size_t>(r) * columns + c) * rv::kMatchWidth;
             for (int k = 0; k < kFourierFrequencies; k++) {
                 const float phase = x * weights[2 * k] + y * weights[2 * k + 1];
-                embedding[k] = sinf(phase);
-                embedding[kFourierFrequencies + k] = cosf(phase);
+                const math::SineCosine sc = math::sine_cosine(static_cast<double>(phase));
+                embedding[k] = static_cast<float>(sc.sine);
+                embedding[kFourierFrequencies + k] = static_cast<float>(sc.cosine);
             }
         }
     }

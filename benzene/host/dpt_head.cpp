@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdio>
 
+#include "host/math.h"
+
 namespace benzene::host {
 namespace {
 
@@ -14,11 +16,12 @@ void uv_embedding(float * embedding, int n, double span, int channels) {
     for (int i = 0; i < n; i++) {
         const double u = n > 1 ? -span * (n - 1) / n + 2.0 * span * (n - 1) / n * i / (n - 1) : 0.0;
         for (int d = 0; d < quarter; d++) {
-            const double angle = u * (1.0 / pow(100.0, static_cast<double>(d) / quarter));
+            const double angle = u * (1.0 / math::pow(100.0, static_cast<double>(d) / quarter));
+            const math::SineCosine sc = math::sine_cosine(angle);
             embedding[static_cast<size_t>(i) * 2 * quarter + d] =
-                static_cast<float>(0.1 * static_cast<double>(static_cast<float>(sin(angle))));
+                static_cast<float>(0.1 * static_cast<double>(static_cast<float>(sc.sine)));
             embedding[static_cast<size_t>(i) * 2 * quarter + quarter + d] =
-                static_cast<float>(0.1 * static_cast<double>(static_cast<float>(cos(angle))));
+                static_cast<float>(0.1 * static_cast<double>(static_cast<float>(sc.cosine)));
         }
     }
 }

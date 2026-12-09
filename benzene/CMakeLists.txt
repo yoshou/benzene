@@ -33,6 +33,7 @@ add_executable(benzene
     ${CMAKE_CURRENT_BINARY_DIR}/benzene_stub.c)
 build_idl(benzene.idl benzene)
 set_target_properties(benzene PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(benzene PRIVATE -fno-fast-math -ffp-contract=off)
 target_include_directories(benzene PRIVATE
     ${HEXAGON_SDK_ROOT}/incs ${HEXAGON_SDK_ROOT}/incs/stddef
     ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_BINARY_DIR})

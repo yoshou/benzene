@@ -9,8 +9,8 @@ set(CMAKE_CXX_COMPILER clang++)
 set(CMAKE_C_COMPILER_TARGET aarch64-linux-gnu)
 set(CMAKE_CXX_COMPILER_TARGET aarch64-linux-gnu)
 
-# Fast floating point, keeping infinities and NaNs
-set(host_flags "-march=armv8.7-a -fvectorize -ffp-model=fast -fno-finite-math-only")
+# Strict IEEE-754 floating point (no FMA contraction or reassociation) for bit-exact host math across architectures
+set(host_flags "-march=armv8.7-a -fvectorize -fno-fast-math -ffp-contract=off")
 set(host_flags "${host_flags} -Wall -Werror -Wno-unused-command-line-argument")
 set(CMAKE_C_FLAGS_INIT "${host_flags}")
 set(CMAKE_CXX_FLAGS_INIT "${host_flags}")

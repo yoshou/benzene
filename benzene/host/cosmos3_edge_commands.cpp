@@ -14,6 +14,7 @@
 #include "host/commands.h"
 #include "host/fastrpc.h"
 #include "host/files.h"
+#include "host/math.h"
 #include "host/model_file.h"
 #include "host/timing.h"
 #include "benzene/protocol.h"
@@ -107,10 +108,11 @@ void plan_head(const TensorRecord & norm, const TensorRecord & lm_head, const Te
 
 void text_rope(float position, float * cosines, float * sines) {
     for (int i = 0; i < kRopeAngles; i++) {
-        const auto inverse_frequency = static_cast<float>(1.0 / pow(1e8, (2.0 * i) / 128.0));
+        const auto inverse_frequency = static_cast<float>(1.0 / math::pow(1e8, (2.0 * i) / 128.0));
         const float angle = position * inverse_frequency;
-        cosines[i] = cosf(angle);
-        sines[i] = sinf(angle);
+        const math::SineCosine sc = math::sine_cosine(static_cast<double>(angle));
+        cosines[i] = static_cast<float>(sc.cosine);
+        sines[i] = static_cast<float>(sc.sine);
     }
 }
 

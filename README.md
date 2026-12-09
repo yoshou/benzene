@@ -18,6 +18,10 @@ benzene/              Custom HVX / HMX / UDMA runtime on the Hexagon NPU and the
   python/             Pinned venv package lists (requirements*.txt) and the benzene Python package
     benzene/          Weight-stream packers (kernels), model file I/O, board access, quantization, and per-model
                       pipelines (models/<model>: data prep, calibration, evaluation, export, bundles, device checks)
+dsp2x86/              Bit-exact Hexagon v75 -> x86_64 AOT binary translator, HVX/HMX runtime, and host shim
+  build.sh            End-to-end x86_64 build (builds dsp2x86, translates libbenzene_skel.so, builds benzene_x86)
+  src/                LLVM-based Hexagon ELF lifter/translator (`dsp2x86`) and runtime (`libdsp2x86_rt.so`)
+  host_compat/        FastRPC / DMA-BUF compatibility headers and shim for running `benzene` natively on x86_64
 build/                Build outputs (not tracked)
 work/                 Model data: source checkouts, weights, datasets, calibration, exports, eval outputs (not tracked)
 ```
@@ -79,6 +83,18 @@ export PYTHONPATH=$PWD/benzene/python                  # from the repository roo
 PY=/opt/torch/venv-models/bin/python
 $PY -c "from benzene import board; board.push_build()"
 ```
+
+### Running on x86_64 with `dsp2x86`
+
+`dsp2x86` AOT-translates `libbenzene_skel.so` (along with the Hexagon v75 `libc.so` math routines it links) into a native x86_64 shared library (`libbenzene_skel_x86.so`) and builds a bit-exact native host runner (`benzene_x86`):
+
+```bash
+dsp2x86/build.sh                                       # builds benzene if needed, then build/dsp2x86/*
+dsp2x86/build.sh --clean                               # clean rebuild of build/dsp2x86
+build/dsp2x86/benzene_x86 <model> <hexmodel> <bundle> <out_dir>
+```
+
+`build/dsp2x86/benzene_x86` resolves `libcdsprpc.so` (`-> libbenzene_skel_x86.so`) and `libdsp2x86_rt.so` via `$ORIGIN` RPATH and runs all 11 model families bit-exact against the Hexagon v75 board without requiring board hardware.
 
 ## Supported models and Python workflow
 

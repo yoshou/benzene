@@ -11,6 +11,7 @@
 #include "host/commands.h"
 #include "host/fastrpc.h"
 #include "host/files.h"
+#include "host/math.h"
 #include "host/model_file.h"
 #include "host/timing.h"
 #include "host/vggt_network.h"
@@ -50,8 +51,8 @@ Camera decode_camera(const float * pose, int height, int width) {
                            {two_s * (i * k - j * r), two_s * (j * k + i * r), 1 - two_s * (i * i + j * j)}};
     memcpy(camera.R, R, sizeof R);
     for (int c = 0; c < 3; c++) camera.t[c] = pose[c];
-    camera.fy = (static_cast<float>(height) / 2.0f) / (tanf(pose[7] / 2.0f) + 1e-3f);
-    camera.fx = (static_cast<float>(width) / 2.0f) / (tanf(pose[8] / 2.0f) + 1e-3f);
+    camera.fy = (static_cast<float>(height) / 2.0f) / (math::tanf(pose[7] / 2.0f) + 1e-3f);
+    camera.fx = (static_cast<float>(width) / 2.0f) / (math::tanf(pose[8] / 2.0f) + 1e-3f);
     camera.cx = static_cast<float>(width) / 2.0f;
     camera.cy = static_cast<float>(height) / 2.0f;
     return camera;
@@ -143,7 +144,7 @@ void sort_by_voxel(Pixels * pixels, bool packed) {
 }
 
 float softplus(float x) {
-    return x > 20.0f ? x : log1pf(expf(x));
+    return x > 20.0f ? x : math::log1pf(math::expf(x));
 }
 
 struct Fusion {
@@ -172,7 +173,7 @@ void fuse_voxels(const Fusion * f, size_t first, size_t end) {
         }
         float total = 0.0f;
         for (uint32_t i = 0; i < pixels; i++) {
-            weights[i] = expf(weights[i] - peak);
+            weights[i] = math::expf(weights[i] - peak);
             total += weights[i];
         }
         float point[3] = {};
@@ -197,7 +198,7 @@ void fuse_voxels(const Fusion * f, size_t first, size_t end) {
         rest[0] = features[kRawOpacity];
         for (int c = 0; c < 3; c++) {
             const float scale = 0.001f * softplus(features[kRawScales + c]);
-            rest[1 + c] = logf(scale < 0.3f ? scale : 0.3f);
+            rest[1 + c] = math::logf(scale < 0.3f ? scale : 0.3f);
         }
         const float * q = features + kRawRotation;
         const float norm = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) + 1e-8f;
@@ -279,7 +280,7 @@ bool make_gaussians(const float * pose, const float * depth, const std::vector<_
     Fusion fusion{&pixels, raw.data(), frame_pixels, group_starts.data(), ply.get(), {}};
     for (int degree = 0; degree <= kShDegree; degree++) {
         for (int k = degree * degree; k < (degree + 1) * (degree + 1); k++)
-            fusion.sh_mask[k] = degree == 0 ? 1.0f : 0.1f * powf(0.25f, static_cast<float>(degree));
+            fusion.sh_mask[k] = degree == 0 ? 1.0f : 0.1f * math::powf(0.25f, static_cast<float>(degree));
     }
     {
         std::thread threads[kThreads];
