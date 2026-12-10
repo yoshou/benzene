@@ -608,9 +608,7 @@ struct CacheUnits {
     static int units(const CacheArguments & a) { return a.frames * kHeads; }
 };
 
-using CacheSchedule = schedule::Pipeline<
-    CacheArguments, schedule::Chain<schedule::Stage<CopyToCache<CacheArguments, CacheLayout>, schedule::OnWorkers<0>>>,
-    CacheUnits>;
+using CacheSchedule = schedule::WorkerPipeline<CacheArguments, CopyToCache<CacheArguments, CacheLayout>, CacheUnits>;
 
 struct Unweighted {
     template <class N, class... Edges>

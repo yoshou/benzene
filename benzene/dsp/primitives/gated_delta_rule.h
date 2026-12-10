@@ -105,8 +105,6 @@ struct HeadUnits {
     static int units(const Arguments & a) { return a.heads; }
 };
 
-using Schedule = schedule::Pipeline<
-    Arguments, schedule::Chain<schedule::Stage<Recurrence<Arguments, ArgumentsLayout>, schedule::OnWorkers<0>>>,
-    HeadUnits>;
+using Schedule = schedule::WorkerPipeline<Arguments, Recurrence<Arguments, ArgumentsLayout>, HeadUnits>;
 
 }

@@ -50,7 +50,6 @@ set(MODEL_SOURCES
     models/sam2/mask_decoder.cpp
     models/sam2/memory_attention.cpp
     models/sam2/memory_encoder.cpp
-    models/sam2/state.cpp
     models/superpoint/superpoint.cpp
     models/vggt/vggt.cpp
     models/xfeat/xfeat.cpp)

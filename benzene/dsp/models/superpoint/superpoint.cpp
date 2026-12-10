@@ -316,44 +316,25 @@ using HeadsSchedule = schedule::Pipeline<
         schedule::Stage<convolution_int8::WriteRows<HeadUses, HeadB, DetectorTiles>, schedule::OnWorkers<2>>>,
     HeadTiles>;
 
-struct CellRowUnits {
-    static int units(const GraphArguments & a) { return a.height / 8; }
-};
-
 using HeatmapUses = With<Reads<Logits>, Writes<Heatmap>>;
 
-struct HeatmapLayout {
-    static int width(const HeatmapUses & a) { return a.width; }
-    static const float * logits(const HeatmapUses & a) { return a.read<Logits>(); }
-    static float * heatmap(const HeatmapUses & a) { return a.write<Heatmap>(); }
-};
-
-template <class L, class A>
-concept CellSoftmaxLayout = requires(const A & a) {
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::logits(a) } -> std::convertible_to<const float *>;
-    { L::heatmap(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, CellSoftmaxLayout<A> L>
 struct HeatmapRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const int stride = heatmap_stride(L::width(a));
-        float * heatmap = L::heatmap(a);
-        if (stride > L::width(a)) {
+    static int units(const GraphArguments & a) { return a.height / 8; }
+    static void run(const HeatmapUses & a, schedule::Unit unit) {
+        const int stride = heatmap_stride(a.width);
+        float * heatmap = a.write<Heatmap>();
+        if (stride > a.width) {
             for (int y = 8 * unit.index; y < 8 * unit.index + 8; y++) {
                 vector::vectors(heatmap + static_cast<size_t>(y) * stride)[stride / 32 - 1] = Vector<float>::zero();
             }
         }
-        const cell_heatmap::CellHeatmapJob job{L::logits(a), heatmap, L::width(a) / 8, stride};
+        const cell_heatmap::CellHeatmapJob job{a.read<Logits>(), heatmap, a.width / 8, stride};
         cell_heatmap::softmax_cell_row(job, unit.index);
     }
 };
 
-using HeatmapSchedule = schedule::Pipeline<
-    HeatmapUses, schedule::Chain<schedule::Stage<HeatmapRows<HeatmapUses, HeatmapLayout>, schedule::OnWorkers<0>>>,
-    CellRowUnits>;
+using HeatmapSchedule = schedule::WorkerPipeline<HeatmapUses, HeatmapRows>;
 
 enum NmsPass : int { kInitialMaxima, kSuppression, kNewMaxima };
 
@@ -565,10 +546,6 @@ struct NmsRing : schedule::Staging<float> {
     }
 };
 
-struct BandUnits {
-    static int units(const GraphArguments &) { return kBands; }
-};
-
 template <class L, class A>
 concept NmsMapsLayout = requires(const A & a) {
     { L::kPass } -> std::convertible_to<NmsPass>;
@@ -586,8 +563,7 @@ struct NmsBands {
 };
 
 template <class A, class L>
-using NmsSchedule =
-    schedule::Pipeline<A, schedule::Chain<schedule::Stage<NmsBands<A, L>, schedule::OnWorkers<0>>>, BandUnits>;
+using NmsSchedule = schedule::WorkerPipeline<A, NmsBands<A, L>, schedule::FixedUnits<kBands>>;
 
 using InitialMaximaUses = With<Reads<Heatmap>, Writes<Maxima>>;
 
@@ -683,49 +659,24 @@ void collect_candidates(const CandidateJob & job, int band) {
 using CandidateUses = With<Reads<Heatmap>, Reads<Maxima>, Writes<CandidateScores>, Writes<CandidateIndices>,
                            Writes<CandidateCounts>, Writes<CandidateRows>>;
 
-struct CandidateLayout {
-    static const float * heatmap(const CandidateUses & a) { return a.read<Heatmap>(); }
-    static const float * maxima(const CandidateUses & a) { return a.read<Maxima>(); }
-    static int height(const CandidateUses & a) { return a.height; }
-    static int width(const CandidateUses & a) { return a.width; }
-    static int capacity(const CandidateUses & a) { return static_cast<int>(band_capacity(a)); }
-    static float threshold(const CandidateUses & a) { return a.threshold; }
-    static float * candidate_scores(const CandidateUses & a) { return a.write<CandidateScores>(); }
-    static int * candidate_indices(const CandidateUses & a) { return a.write<CandidateIndices>(); }
-    static int * candidate_counts(const CandidateUses & a) { return a.write<CandidateCounts>(); }
-    static float * candidate_rows(const CandidateUses & a) { return a.write<CandidateRows>(); }
-};
-
-template <class L, class A>
-concept CandidateListsLayout = requires(const A & a) {
-    { L::heatmap(a) } -> std::convertible_to<const float *>;
-    { L::maxima(a) } -> std::convertible_to<const float *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::capacity(a) } -> std::convertible_to<int>;
-    { L::threshold(a) } -> std::convertible_to<float>;
-    { L::candidate_scores(a) } -> std::convertible_to<float *>;
-    { L::candidate_indices(a) } -> std::convertible_to<int *>;
-    { L::candidate_counts(a) } -> std::convertible_to<int *>;
-    { L::candidate_rows(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, CandidateListsLayout<A> L>
 struct CandidateBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const CandidateJob job{
-            L::heatmap(a),          L::maxima(a),        L::height(a),           L::width(a),
-            L::capacity(a),         L::threshold(a),     L::candidate_scores(a), L::candidate_indices(a),
-            L::candidate_counts(a), L::candidate_rows(a)};
+    static void run(const CandidateUses & a, schedule::Unit unit) {
+        const CandidateJob job{a.read<Heatmap>(),
+                               a.read<Maxima>(),
+                               a.height,
+                               a.width,
+                               static_cast<int>(band_capacity(a)),
+                               a.threshold,
+                               a.write<CandidateScores>(),
+                               a.write<CandidateIndices>(),
+                               a.write<CandidateCounts>(),
+                               a.write<CandidateRows>()};
         collect_candidates(job, unit.index);
     }
 };
 
-using CandidateSchedule = schedule::Pipeline<
-    CandidateUses,
-    schedule::Chain<schedule::Stage<CandidateBands<CandidateUses, CandidateLayout>, schedule::OnWorkers<0>>>,
-    BandUnits>;
+using CandidateSchedule = schedule::WorkerPipeline<CandidateUses, CandidateBands, schedule::FixedUnits<kBands>>;
 
 [[gnu::noinline]] float kth_largest(float * values, int count, int k) {
     int low = 0;
@@ -812,38 +763,17 @@ struct KeypointSelection {
 
 using CornerUses = With<Reads<SelectedCounts>, Reads<Keypoints>, Writes<KeypointCorners>>;
 
-struct KeypointItemUnits {
+struct CornerItems {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static int units(const CornerUses & a) {
         return (a.read<SelectedCounts>()->keypoints + kLocateItemKeypoints - 1) / kLocateItemKeypoints;
     }
-};
-
-struct CornerLayout {
-    static const Counts * selected_counts(const CornerUses & a) { return a.read<SelectedCounts>(); }
-    static const float * keypoints(const CornerUses & a) { return a.read<Keypoints>(); }
-    static Corners * keypoint_corners(const CornerUses & a) { return a.write<KeypointCorners>(); }
-    static int height(const CornerUses & a) { return a.height; }
-    static int width(const CornerUses & a) { return a.width; }
-};
-
-template <class L, class A>
-concept KeypointCornersLayout = requires(const A & a) {
-    { L::selected_counts(a) } -> std::convertible_to<const Counts *>;
-    { L::keypoints(a) } -> std::convertible_to<const float *>;
-    { L::keypoint_corners(a) } -> std::convertible_to<Corners *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, KeypointCornersLayout<A> L>
-struct CornerItems {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const int count = L::selected_counts(a)->keypoints;
-        const float * keypoints = L::keypoints(a);
-        Corners * corners = L::keypoint_corners(a);
-        const int cell_rows = L::height(a) / 8;
-        const int cell_columns = L::width(a) / 8;
+    static void run(const CornerUses & a, schedule::Unit unit) {
+        const int count = a.read<SelectedCounts>()->keypoints;
+        const float * keypoints = a.read<Keypoints>();
+        Corners * corners = a.write<KeypointCorners>();
+        const int cell_rows = a.height / 8;
+        const int cell_columns = a.width / 8;
         const int first = kLocateItemKeypoints * unit.index;
 
         for (int i = first; i < first + kLocateItemKeypoints && i < count; i++) {
@@ -871,10 +801,7 @@ struct CornerItems {
     }
 };
 
-using CornerSchedule =
-    schedule::Pipeline<CornerUses,
-                       schedule::Chain<schedule::Stage<CornerItems<CornerUses, CornerLayout>, schedule::OnWorkers<0>>>,
-                       KeypointItemUnits>;
+using CornerSchedule = schedule::WorkerPipeline<CornerUses, CornerItems>;
 
 struct CellCompaction {
     static runtime::Status run(
@@ -902,35 +829,16 @@ struct CellCompaction {
 
 using CompactUses = With<Reads<SelectedCounts>, Reads<DescriptorMap>, Reads<RowCells>, Writes<CompactRows>>;
 
-struct CompactRowUnits {
+struct CompactRowBlocks {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static int units(const CompactUses & a) {
         return (a.read<SelectedCounts>()->cells + kCompactWidth - 1) / kCompactWidth;
     }
-};
-
-struct CompactLayout {
-    static const Counts * selected_counts(const CompactUses & a) { return a.read<SelectedCounts>(); }
-    static const uint8_t * descriptor_map(const CompactUses & a) { return a.read<DescriptorMap>(); }
-    static const int * row_cells(const CompactUses & a) { return a.read<RowCells>(); }
-    static uint8_t * compact_rows(const CompactUses & a) { return a.write<CompactRows>(); }
-};
-
-template <class L, class A>
-concept CompactRowsLayout = requires(const A & a) {
-    { L::selected_counts(a) } -> std::convertible_to<const Counts *>;
-    { L::descriptor_map(a) } -> std::convertible_to<const uint8_t *>;
-    { L::row_cells(a) } -> std::convertible_to<const int *>;
-    { L::compact_rows(a) } -> std::convertible_to<uint8_t *>;
-};
-
-template <class A, CompactRowsLayout<A> L>
-struct CompactRowBlocks {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const int compact_cells = L::selected_counts(a)->cells;
-        const uint8_t * map = L::descriptor_map(a);
-        const int * row_cells = L::row_cells(a);
-        uint8_t * rows = L::compact_rows(a);
+    static void run(const CompactUses & a, schedule::Unit unit) {
+        const int compact_cells = a.read<SelectedCounts>()->cells;
+        const uint8_t * map = a.read<DescriptorMap>();
+        const int * row_cells = a.read<RowCells>();
+        uint8_t * rows = a.write<CompactRows>();
         for (int row = kCompactWidth * unit.index; row < kCompactWidth * (unit.index + 1); row++) {
             auto * destination = vector::vectors(rows + static_cast<size_t>(row) * 256);
             if (row < compact_cells) {
@@ -945,33 +853,16 @@ struct CompactRowBlocks {
     }
 };
 
-using CompactSchedule = schedule::Pipeline<
-    CompactUses, schedule::Chain<schedule::Stage<CompactRowBlocks<CompactUses, CompactLayout>, schedule::OnWorkers<0>>>,
-    CompactRowUnits>;
+using CompactSchedule = schedule::WorkerPipeline<CompactUses, CompactRowBlocks>;
 
 using NormalizeUses = With<Reads<SelectedCounts>, Updates<CellDescriptors>>;
 
-struct CellQuadUnits {
-    static int units(const NormalizeUses & a) { return (a.read<SelectedCounts>()->cells + 3) / 4; }
-};
-
-struct NormalizeLayout {
-    static const Counts * selected_counts(const NormalizeUses & a) { return a.read<SelectedCounts>(); }
-    static float * cell_descriptors(const NormalizeUses & a) { return a.write<CellDescriptors>(); }
-};
-
-template <class L, class A>
-concept CellDescriptorsLayout = requires(const A & a) {
-    { L::selected_counts(a) } -> std::convertible_to<const Counts *>;
-    { L::cell_descriptors(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, CellDescriptorsLayout<A> L>
 struct NormalizedCells {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const int compact_cells = L::selected_counts(a)->cells;
-        float * descriptors = L::cell_descriptors(a);
+    static int units(const NormalizeUses & a) { return (a.read<SelectedCounts>()->cells + 3) / 4; }
+    static void run(const NormalizeUses & a, schedule::Unit unit) {
+        const int compact_cells = a.read<SelectedCounts>()->cells;
+        float * descriptors = a.write<CellDescriptors>();
         const int item = unit.index;
         const int count = compact_cells - 4 * item < 4 ? compact_cells - 4 * item : 4;
         Vector<float> * cells[4];
@@ -995,44 +886,20 @@ struct NormalizedCells {
     }
 };
 
-using NormalizeSchedule = schedule::Pipeline<
-    NormalizeUses,
-    schedule::Chain<schedule::Stage<NormalizedCells<NormalizeUses, NormalizeLayout>, schedule::OnWorkers<0>>>,
-    CellQuadUnits>;
+using NormalizeSchedule = schedule::WorkerPipeline<NormalizeUses, NormalizedCells>;
 
 using SampleUses =
     With<Reads<SelectedCounts>, Reads<KeypointCorners>, Reads<CellRows>, Reads<CellDescriptors>, Writes<Descriptors>>;
 
-struct KeypointPairUnits {
-    static int units(const SampleUses & a) { return (a.read<SelectedCounts>()->keypoints + 1) / 2; }
-};
-
-struct SampleLayout {
-    static const Counts * selected_counts(const SampleUses & a) { return a.read<SelectedCounts>(); }
-    static const Corners * keypoint_corners(const SampleUses & a) { return a.read<KeypointCorners>(); }
-    static const int * cell_rows(const SampleUses & a) { return a.read<CellRows>(); }
-    static const float * cell_descriptors(const SampleUses & a) { return a.read<CellDescriptors>(); }
-    static _Float16 * descriptors(const SampleUses & a) { return a.write<Descriptors>(); }
-};
-
-template <class L, class A>
-concept KeypointDescriptorsLayout = requires(const A & a) {
-    { L::selected_counts(a) } -> std::convertible_to<const Counts *>;
-    { L::keypoint_corners(a) } -> std::convertible_to<const Corners *>;
-    { L::cell_rows(a) } -> std::convertible_to<const int *>;
-    { L::cell_descriptors(a) } -> std::convertible_to<const float *>;
-    { L::descriptors(a) } -> std::convertible_to<_Float16 *>;
-};
-
-template <class A, KeypointDescriptorsLayout<A> L>
 struct DescriptorPairs {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const int keypoints = L::selected_counts(a)->keypoints;
-        const Corners * corners = L::keypoint_corners(a);
-        const int * cell_rows = L::cell_rows(a);
-        const float * cell_descriptors = L::cell_descriptors(a);
-        _Float16 * descriptors = L::descriptors(a);
+    static int units(const SampleUses & a) { return (a.read<SelectedCounts>()->keypoints + 1) / 2; }
+    static void run(const SampleUses & a, schedule::Unit unit) {
+        const int keypoints = a.read<SelectedCounts>()->keypoints;
+        const Corners * corners = a.read<KeypointCorners>();
+        const int * cell_rows = a.read<CellRows>();
+        const float * cell_descriptors = a.read<CellDescriptors>();
+        _Float16 * descriptors = a.write<Descriptors>();
         const int item = unit.index;
         const int count = keypoints - 2 * item < 2 ? keypoints - 2 * item : 2;
         Vector<float> sums_of_corners[2][8];
@@ -1073,9 +940,7 @@ struct DescriptorPairs {
     }
 };
 
-using SampleSchedule = schedule::Pipeline<
-    SampleUses, schedule::Chain<schedule::Stage<DescriptorPairs<SampleUses, SampleLayout>, schedule::OnWorkers<0>>>,
-    KeypointPairUnits>;
+using SampleSchedule = schedule::WorkerPipeline<SampleUses, DescriptorPairs>;
 
 struct DescriptorCopy {
     static runtime::Status run(runtime::Session & session, const With<Reads<SelectedCounts>, Reads<Descriptors>> & a) {

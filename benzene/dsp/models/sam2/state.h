@@ -34,9 +34,17 @@ struct Decoded {
     runtime::HeapArray<float> low_res;
 };
 
-FrameFeatures * frame_features(runtime::Session & session);
-MemoryBank * memory_bank(runtime::Session & session);
-Conditioned * conditioned_embedding(runtime::Session & session);
-Decoded * decoded_mask(runtime::Session & session);
+struct State {
+    FrameFeatures features;
+    MemoryBank memory;
+    Conditioned conditioned;
+    Decoded decoded;
+
+    void reset_frame() {
+        features.valid = false;
+        conditioned.valid = false;
+        decoded.valid = false;
+    }
+};
 
 }

@@ -324,12 +324,6 @@ struct ArgumentsLayout {
     static Codes * codes(const CodesArguments & a) { return a.codes; }
 };
 
-struct ColumnUnits {
-    static int units(const CodesArguments & a) { return Multiply<CodesArguments, ArgumentsLayout>::units(a); }
-};
-
-using Schedule = schedule::Pipeline<
-    CodesArguments, schedule::Chain<schedule::Stage<Multiply<CodesArguments, ArgumentsLayout>, schedule::OnWorkers<0>>>,
-    ColumnUnits>;
+using Schedule = schedule::WorkerPipeline<CodesArguments, Multiply<CodesArguments, ArgumentsLayout>>;
 
 }

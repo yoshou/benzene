@@ -173,9 +173,7 @@ struct PoolRows {
     static int units(const PoolValues & a) { return a.height / 2; }
 };
 
-using PoolSchedule = schedule::Pipeline<
-    PoolUses, schedule::Chain<schedule::Stage<max_pool_int8::Pool<PoolUses, PoolLayout>, schedule::OnWorkers<0>>>,
-    PoolRows>;
+using PoolSchedule = schedule::WorkerPipeline<PoolUses, max_pool_int8::Pool<PoolUses, PoolLayout>, PoolRows>;
 
 template <int kScale>
 struct PoolOf {

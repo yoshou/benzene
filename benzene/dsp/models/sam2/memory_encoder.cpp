@@ -78,48 +78,21 @@ struct StridedArguments {
     _Float16 * rows;
 };
 
-struct StridedLayout {
-    static const float * input(const StridedArguments & a) { return a.input; }
-    static int input_channels(const StridedArguments & a) { return a.input_channels; }
-    static int height(const StridedArguments & a) { return a.height; }
-    static int width(const StridedArguments & a) { return a.width; }
-    static const float * weights(const StridedArguments & a) { return a.weights; }
-    static const float * norm(const StridedArguments & a) { return a.norm; }
-    static int output_channels(const StridedArguments & a) { return a.output_channels; }
-    static float * planes(const StridedArguments & a) { return a.planes; }
-    static _Float16 * rows(const StridedArguments & a) { return a.rows; }
-};
-
-template <class L, class A>
-concept StridedRowsLayout = requires(const A & a) {
-    { L::input(a) } -> std::convertible_to<const float *>;
-    { L::input_channels(a) } -> std::convertible_to<int>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::weights(a) } -> std::convertible_to<const float *>;
-    { L::norm(a) } -> std::convertible_to<const float *>;
-    { L::output_channels(a) } -> std::convertible_to<int>;
-    { L::planes(a) } -> std::convertible_to<float *>;
-    { L::rows(a) } -> std::convertible_to<_Float16 *>;
-};
-
 constexpr int kMaximumStridedChannels = 64;
 
-template <class L, class A>
-    requires StridedRowsLayout<L, A>
-[[gnu::noinline]] void strided_group(const A & a, int index) {
-    const int input_channels = L::input_channels(a);
-    const int height = L::height(a);
-    const int width = L::width(a);
-    const float * input = L::input(a);
-    const float * weights = L::weights(a);
-    const float * norm = L::norm(a);
+[[gnu::noinline]] void strided_group(const StridedArguments & a, int index) {
+    const int input_channels = a.input_channels;
+    const int height = a.height;
+    const int width = a.width;
+    const float * input = a.input;
+    const float * weights = a.weights;
+    const float * norm = a.norm;
     const int groups = width / 32;
     const int y = index / groups;
     const int group = index % groups;
     const int input_width = 2 * width;
     const int input_height = 2 * height;
-    const int outputs = L::output_channels(a);
+    const int outputs = a.output_channels;
     const float * biases = weights + static_cast<size_t>(outputs) * input_channels * 9;
     Vector<float> sums[kMaximumStridedChannels];
     for (int o = 0; o < outputs; o++) sums[o] = Vector<float>::splat(biases[o]);
@@ -156,34 +129,27 @@ template <class L, class A>
     }
 
     const size_t first_pixel = static_cast<size_t>(y) * width + 32 * group;
-    if (L::planes(a) != nullptr) {
+    if (a.planes != nullptr) {
         for (int o = 0; o < outputs; o++) {
-            vector::store(L::planes(a) + static_cast<size_t>(o) * height * width + first_pixel, sums[o]);
+            vector::store(a.planes + static_cast<size_t>(o) * height * width + first_pixel, sums[o]);
         }
         return;
     }
     alignas(128) _Float16 values[kMaximumStridedChannels][64];
     for (int o = 0; o < outputs; o++) vector::store(values[o], to_float16(sums[o], Vector<float>::zero()));
     for (int p = 0; p < 32; p++) {
-        _Float16 * row = L::rows(a) + (first_pixel + p) * outputs;
+        _Float16 * row = a.rows + (first_pixel + p) * outputs;
         for (int o = 0; o < outputs; o++) row[o] = values[o][p];
     }
 }
 
-template <class A, StridedRowsLayout<A> L>
 struct ConvolveStrided {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) { strided_group<L>(a, unit.index); }
-};
-
-struct StridedUnits {
     static int units(const StridedArguments & a) { return a.height * (a.width / 32); }
+    static void run(const StridedArguments & a, schedule::Unit unit) { strided_group(a, unit.index); }
 };
 
-using StridedSchedule = schedule::Pipeline<
-    StridedArguments,
-    schedule::Chain<schedule::Stage<ConvolveStrided<StridedArguments, StridedLayout>, schedule::OnWorkers<0>>>,
-    StridedUnits>;
+using StridedSchedule = schedule::WorkerPipeline<StridedArguments, ConvolveStrided>;
 
 constexpr int kHiddenTiles = kHidden / 32;
 constexpr int kTapTiles = 9 * 64 / 32;
@@ -634,35 +600,15 @@ struct DepthwiseParameters : schedule::Tensor<Vector<float>> {
     static constexpr size_t kCount = static_cast<size_t>(3) * kHidden / 32;
 };
 
-struct LowResRowUnits {
-    static int units(const EncodingArguments &) { return kLowRes; }
-};
-
-struct ImageRowUnits {
-    static int units(const EncodingArguments &) { return kImageSize; }
-};
-
 using RowInterpolationUses = Encoding<Reads<LowResLogits>, Writes<InterpolatedRows>>;
 
-struct RowInterpolationLayout {
-    static const float * low_res_logits(const RowInterpolationUses & a) { return a.read<LowResLogits>(); }
-    static float * interpolated_rows(const RowInterpolationUses & a) { return a.write<InterpolatedRows>(); }
-};
-
-template <class L, class A>
-concept InterpolatedRowsLayout = requires(const A & a) {
-    { L::low_res_logits(a) } -> std::convertible_to<const float *>;
-    { L::interpolated_rows(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, InterpolatedRowsLayout<A> L>
 struct RowInterpolation {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const RowInterpolationUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const float * in = L::low_res_logits(a) + static_cast<size_t>(y) * kLowRes;
-        float * out = L::interpolated_rows(a) + static_cast<size_t>(y) * kImageSize;
+        const float * in = a.read<LowResLogits>() + static_cast<size_t>(y) * kLowRes;
+        float * out = a.write<InterpolatedRows>() + static_cast<size_t>(y) * kImageSize;
         for (int x = 0; x < kImageSize; x++) {
             const Interpolation i = interpolation(x);
             out[x] = i.first_weight * in[i.first] + i.second_weight * in[i.second];
@@ -671,37 +617,22 @@ struct RowInterpolation {
 };
 
 using RowInterpolationSchedule =
-    schedule::Pipeline<RowInterpolationUses,
-                       schedule::Chain<schedule::Stage<RowInterpolation<RowInterpolationUses, RowInterpolationLayout>,
-                                                       schedule::OnWorkers<0>>>,
-                       LowResRowUnits>;
+    schedule::WorkerPipeline<RowInterpolationUses, RowInterpolation, schedule::FixedUnits<kLowRes>>;
 
 using ColumnInterpolationUses = Encoding<Reads<InterpolatedRows>, Writes<MaskPlane>>;
 
-struct ColumnInterpolationLayout {
-    static const float * interpolated_rows(const ColumnInterpolationUses & a) { return a.read<InterpolatedRows>(); }
-    static float * mask_plane(const ColumnInterpolationUses & a) { return a.write<MaskPlane>(); }
-};
-
-template <class L, class A>
-concept MaskPlaneLayout = requires(const A & a) {
-    { L::interpolated_rows(a) } -> std::convertible_to<const float *>;
-    { L::mask_plane(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, MaskPlaneLayout<A> L>
 struct ColumnInterpolation {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const ColumnInterpolationUses & a, schedule::Unit unit) {
         const int y = unit.index;
         const Interpolation i = interpolation(y);
         const Vector<float> first_weight = Vector<float>::splat(i.first_weight);
         const Vector<float> second_weight = Vector<float>::splat(i.second_weight);
-        const float * rows = L::interpolated_rows(a);
+        const float * rows = a.read<InterpolatedRows>();
         const Vector<float> * first = vector::vectors(rows + static_cast<size_t>(i.first) * kImageSize);
         const Vector<float> * second = vector::vectors(rows + static_cast<size_t>(i.second) * kImageSize);
-        Vector<float> * out = vector::vectors(L::mask_plane(a) + static_cast<size_t>(y) * kImageSize);
+        Vector<float> * out = vector::vectors(a.write<MaskPlane>() + static_cast<size_t>(y) * kImageSize);
         const Vector<float> one = Vector<float>::splat(1.0f);
         for (int v = 0; v < kImageSize / 32; v++) {
             const Vector<float> logit = first_weight * first[v] + second_weight * second[v];
@@ -713,11 +644,8 @@ struct ColumnInterpolation {
     }
 };
 
-using ColumnInterpolationSchedule = schedule::Pipeline<
-    ColumnInterpolationUses,
-    schedule::Chain<schedule::Stage<ColumnInterpolation<ColumnInterpolationUses, ColumnInterpolationLayout>,
-                                    schedule::OnWorkers<0>>>,
-    ImageRowUnits>;
+using ColumnInterpolationSchedule =
+    schedule::WorkerPipeline<ColumnInterpolationUses, ColumnInterpolation, schedule::FixedUnits<kImageSize>>;
 
 struct FirstStridedOf {
     static StridedArguments of(const Encoding<Reads<MaskPlane>, Writes<FirstPlanes>> & a) {
@@ -864,10 +792,11 @@ using EncodingGraph = schedule::Graph<
 runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncoderArguments & a) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    FrameFeatures * features = frame_features(session);
-    Decoded * decoded = decoded_mask(session);
-    MemoryBank * bank = memory_bank(session);
-    if (features == nullptr || decoded == nullptr || bank == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    State * state = session.state<State>();
+    if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    FrameFeatures * features = &state->features;
+    Decoded * decoded = &state->decoded;
+    MemoryBank * bank = &state->memory;
     if (!features->valid || !decoded->valid || a.slot < 0 || a.slot >= bank->slots) {
         return std::unexpected(runtime::Error::kBadParameter);
     }

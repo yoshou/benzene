@@ -1308,29 +1308,13 @@ struct ImageArrival {
 
 using StripUses = Encoder<Reads<Image>, Writes<ImageStrips>>;
 
-struct StripLayout {
-    static const uint8_t * image(const StripUses & a) { return a.read<Image>(); }
-    static const _Float16 * pixel_values(const StripUses & a) {
-        return a.encoder.part<_Float16>(encoder_part::kPixelValues);
-    }
-    static _Float16 * image_strips(const StripUses & a) { return a.write<ImageStrips>(); }
-};
-
-template <class L, class A>
-concept ImageStripsLayout = requires(const A & a) {
-    { L::image(a) } -> std::convertible_to<const uint8_t *>;
-    { L::pixel_values(a) } -> std::convertible_to<const _Float16 *>;
-    { L::image_strips(a) } -> std::convertible_to<_Float16 *>;
-};
-
-template <class A, ImageStripsLayout<A> L>
 struct StripRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const StripUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const uint8_t * row = L::image(a) + static_cast<size_t>(y) * kImageSize * 3;
-        const _Float16 * pixel_values = L::pixel_values(a);
+        const uint8_t * row = a.read<Image>() + static_cast<size_t>(y) * kImageSize * 3;
+        const _Float16 * pixel_values = a.encoder.part<_Float16>(encoder_part::kPixelValues);
         alignas(128) _Float16 values[kRowLead + kImageSize * 3 + 64];
         const _Float16 zero = static_cast<_Float16>(0.0f);
         for (int j = 0; j < kRowLead; j++) values[j] = zero;
@@ -1343,7 +1327,7 @@ struct StripRows {
         const vector::Mask first = vector::Mask::first_bytes(kStripValues * 2);
         const vector::Mask second = vector::Mask::first_bytes(64 + kStripValues * 2) & !vector::Mask::first_bytes(64);
         Vector<_Float16> * strips =
-            vector::vectors(L::image_strips(a) + static_cast<size_t>(y) * kHieraPatchGrid * kHieraPatchStrip);
+            vector::vectors(a.write<ImageStrips>() + static_cast<size_t>(y) * kHieraPatchGrid * kHieraPatchStrip);
         const _Float16 * start = values + kRowLead - 3 * (kHieraPatchKernel / 2);
         for (int pair = 0; pair < kHieraPatchGrid / 2; pair++) {
             const Vector<_Float16> even = vector::load_unaligned(start + 24 * pair);
@@ -1353,12 +1337,7 @@ struct StripRows {
     }
 };
 
-struct ImageRows {
-    static int units(const EncoderArguments &) { return kImageSize; }
-};
-
-using StripSchedule = schedule::Pipeline<
-    StripUses, schedule::Chain<schedule::Stage<StripRows<StripUses, StripLayout>, schedule::OnWorkers<0>>>, ImageRows>;
+using StripSchedule = schedule::WorkerPipeline<StripUses, StripRows, schedule::FixedUnits<kImageSize>>;
 
 using StemSchedule = RowsSchedule<kHieraPatchKernel * kHieraPatchStrip, kStageChannels[0], 16, kPatchTokens,
                                   GatherStrips<RowsArguments, RowsLayout, 16>>;
@@ -1708,15 +1687,10 @@ runtime::Status run_image_encoder(runtime::Session & session, const ImageEncoder
         layer_in_model(session, arguments.references + kHieraBlocks * kHieraBlockReferences);
     if (!encoder) return std::unexpected(encoder.error());
 
-    FrameFeatures * features = frame_features(session);
-    Conditioned * conditioned = conditioned_embedding(session);
-    Decoded * decoded = decoded_mask(session);
-    if (features == nullptr || conditioned == nullptr || decoded == nullptr) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
-    features->valid = false;
-    conditioned->valid = false;
-    decoded->valid = false;
+    State * state = session.state<State>();
+    if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    state->reset_frame();
+    FrameFeatures * features = &state->features;
     runtime::Status status = allocate_features(features);
     if (!status) return status;
     status = EncoderGraph::run(

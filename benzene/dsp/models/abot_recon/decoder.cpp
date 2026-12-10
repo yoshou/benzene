@@ -325,42 +325,22 @@ struct KeepArguments {
     int tokens;
 };
 
-struct KeepLayout {
-    static const float * x(const KeepArguments & a) { return a.x; }
-    static _Float16 * output(const KeepArguments & a) { return a.output; }
-    static int tokens(const KeepArguments & a) { return a.tokens; }
-};
-
-template <class L, class A>
-concept OutputHalfLayout = requires(const A & a) {
-    { L::x(a) } -> std::convertible_to<const float *>;
-    { L::output(a) } -> std::convertible_to<_Float16 *>;
-    { L::tokens(a) } -> std::convertible_to<int>;
-};
-
-template <class A, OutputHalfLayout<A> L>
 struct KeepRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const KeepArguments & a) { return (a.tokens + kKeepItemRows - 1) / kKeepItemRows; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const KeepArguments & a, schedule::Unit unit) {
         const int first = unit.index * kKeepItemRows;
-        const int end = first + kKeepItemRows < L::tokens(a) ? first + kKeepItemRows : L::tokens(a);
+        const int end = first + kKeepItemRows < a.tokens ? first + kKeepItemRows : a.tokens;
         for (int token = first; token < end; token++) {
-            const auto * x = vector::vectors(L::x(a) + static_cast<size_t>(token) * kHidden);
-            auto * out = vector::vectors(L::output(a) + static_cast<size_t>(token) * kOutputWidth);
+            const auto * x = vector::vectors(a.x + static_cast<size_t>(token) * kHidden);
+            auto * out = vector::vectors(a.output + static_cast<size_t>(token) * kOutputWidth);
             for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(x[2 * k], x[2 * k + 1]);
         }
     }
 };
 
-struct KeepUnits {
-    static int units(const KeepArguments & a) { return (a.tokens + kKeepItemRows - 1) / kKeepItemRows; }
-};
-
-using KeepSchedule =
-    schedule::Pipeline<KeepArguments,
-                       schedule::Chain<schedule::Stage<KeepRows<KeepArguments, KeepLayout>, schedule::OnWorkers<0>>>,
-                       KeepUnits>;
+using KeepSchedule = schedule::WorkerPipeline<KeepArguments, KeepRows>;
 
 template <int kHalf>
 struct KeepOf {

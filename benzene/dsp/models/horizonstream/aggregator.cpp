@@ -300,99 +300,42 @@ using Dinov2Entries =
                    schedule::Repeat<Dinov2Blocks, schedule::With<Dinov2Block, vt::BlockEntries<Dinov2Form>>>,
                    schedule::With<Dinov2PatchNorm, vt::PatchNormEntries>>;
 
-struct InputArguments {
-    const float * dinov2;
-    float * x;
-    const float * readout;
-    const float * pose_tokens;
-    int tokens;
-    int frame_tokens;
-    int patch_tokens;
-    int dinov2_tokens;
-    int window;
-    bool first_chunk;
-};
+using InputUses = Frames<Reads<vt::Tokens<kHidden>>, Writes<AggregatorTokens>>;
 
-struct InputLayout {
-    static const float * dinov2(const InputArguments & a) { return a.dinov2; }
-    static float * x(const InputArguments & a) { return a.x; }
-    static const float * readout(const InputArguments & a) { return a.readout; }
-    static const float * pose_tokens(const InputArguments & a) { return a.pose_tokens; }
-    static int tokens(const InputArguments & a) { return a.tokens; }
-    static int frame_tokens(const InputArguments & a) { return a.frame_tokens; }
-    static int patch_tokens(const InputArguments & a) { return a.patch_tokens; }
-    static int dinov2_tokens(const InputArguments & a) { return a.dinov2_tokens; }
-    static int window(const InputArguments & a) { return a.window; }
-    static bool first_chunk(const InputArguments & a) { return a.first_chunk; }
-};
-
-template <class L, class A>
-concept InputRowsLayout = requires(const A & a) {
-    { L::dinov2(a) } -> std::convertible_to<const float *>;
-    { L::x(a) } -> std::convertible_to<float *>;
-    { L::readout(a) } -> std::convertible_to<const float *>;
-    { L::pose_tokens(a) } -> std::convertible_to<const float *>;
-    { L::tokens(a) } -> std::convertible_to<int>;
-    { L::frame_tokens(a) } -> std::convertible_to<int>;
-    { L::patch_tokens(a) } -> std::convertible_to<int>;
-    { L::dinov2_tokens(a) } -> std::convertible_to<int>;
-    { L::window(a) } -> std::convertible_to<int>;
-    { L::first_chunk(a) } -> std::convertible_to<bool>;
-};
-
-template <class A, InputRowsLayout<A> L>
 struct InputRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const FramesValues & a) { return (a.tokens + kInputItemRows - 1) / kInputItemRows; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const InputUses & a, schedule::Unit unit) {
+        const float * dinov2 = a.read<vt::Tokens<kHidden>>();
+        float * x = a.write<AggregatorTokens>();
+        const float * readout = a.tail.part<float>(tail_part::kReadoutToken);
+        const float * pose_tokens = a.tail.part<float>(tail_part::kPoseTokens);
+        const int dinov2_tokens = kDinov2Special + a.patch_rows * a.patch_columns;
         const int first = unit.index * kInputItemRows;
-        const int end = first + kInputItemRows < L::tokens(a) ? first + kInputItemRows : L::tokens(a);
+        const int end = first + kInputItemRows < a.tokens ? first + kInputItemRows : a.tokens;
         for (int token = first; token < end; token++) {
-            const int f = token / L::frame_tokens(a);
-            const int index = token % L::frame_tokens(a);
+            const int f = token / a.tokens_per_frame;
+            const int index = token % a.tokens_per_frame;
             const float * source = nullptr;
             if (index == 0) {
-                source = L::readout(a);
-            } else if (index < L::patch_tokens(a)) {
-                source =
-                    L::dinov2(a) + static_cast<size_t>(f * L::dinov2_tokens(a) + kDinov2Special + index - 1) * kHidden;
+                source = readout;
+            } else if (index < a.patch_tokens) {
+                source = dinov2 + static_cast<size_t>(f * dinov2_tokens + kDinov2Special + index - 1) * kHidden;
             } else {
-                const int pose = index - L::patch_tokens(a);
+                const int pose = index - a.patch_tokens;
                 const int slot = pose / kPoseTokens;
-                const bool own = L::first_chunk(a) ? slot == f : slot == L::window(a) - 1;
-                source =
-                    L::pose_tokens(a) + static_cast<size_t>((own ? 0 : kPoseTokens) + pose % kPoseTokens) * kHidden;
+                const bool own = a.first_chunk ? slot == f : slot == a.window - 1;
+                source = pose_tokens + static_cast<size_t>((own ? 0 : kPoseTokens) + pose % kPoseTokens) * kHidden;
             }
             const auto * in = vector::vectors(source);
-            auto * out = vector::vectors(L::x(a) + static_cast<size_t>(token) * kHidden);
+            auto * out = vector::vectors(x + static_cast<size_t>(token) * kHidden);
             for (int k = 0; k < kVectors; k++) out[k] = in[k];
         }
     }
 };
 
-struct InputUnits {
-    static int units(const InputArguments & a) { return (a.tokens + kInputItemRows - 1) / kInputItemRows; }
-};
-
-using InputSchedule =
-    schedule::Pipeline<InputArguments,
-                       schedule::Chain<schedule::Stage<InputRows<InputArguments, InputLayout>, schedule::OnWorkers<0>>>,
-                       InputUnits>;
-
-struct InputOf {
-    static InputArguments of(const Frames<Reads<vt::Tokens<kHidden>>, Writes<AggregatorTokens>> & a) {
-        return {a.read<vt::Tokens<kHidden>>(),
-                a.write<AggregatorTokens>(),
-                a.tail.part<float>(tail_part::kReadoutToken),
-                a.tail.part<float>(tail_part::kPoseTokens),
-                a.tokens,
-                a.tokens_per_frame,
-                a.patch_tokens,
-                kDinov2Special + a.patch_rows * a.patch_columns,
-                a.window,
-                a.first_chunk};
-    }
-};
+using InputSchedule = schedule::WorkerPipeline<InputUses, InputRows>;
 
 struct PairValues : FramesValues {
     int pair;
@@ -617,30 +560,13 @@ struct GateSumArguments {
     int parts;
 };
 
-struct GateSumLayout {
-    static const float * x(const GateSumArguments & a) { return a.x; }
-    static const GateSegment * segments(const GateSumArguments & a) { return a.segments; }
-    static const float * gamma(const GateSumArguments & a) { return a.gamma; }
-    static const float * beta(const GateSumArguments & a) { return a.beta; }
-    static float * sums(const GateSumArguments & a) { return a.sums; }
-};
-
-template <class L, class A>
-concept PartSumLayout = requires(const A & a) {
-    { L::x(a) } -> std::convertible_to<const float *>;
-    { L::segments(a) } -> std::convertible_to<const GateSegment *>;
-    { L::gamma(a) } -> std::convertible_to<const float *>;
-    { L::beta(a) } -> std::convertible_to<const float *>;
-    { L::sums(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, PartSumLayout<A> L>
 struct SumGateParts {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     struct NormalizedRow : schedule::Scratch<Vector<float>, kVectors> {};
+    static int units(const GateSumArguments & a) { return a.parts; }
 
-    static void run(const A & a, schedule::Unit unit, schedule::Local<NormalizedRow> scratch) {
-        const GateSegment * segments = L::segments(a);
+    static void run(const GateSumArguments & a, schedule::Unit unit, schedule::Local<NormalizedRow> scratch) {
+        const GateSegment * segments = a.segments;
         const int part = unit.index;
         int segment = 0;
         while (segments[segment].part_end <= part) segment++;
@@ -648,29 +574,22 @@ struct SumGateParts {
         const int first = s.first + (part - s.part_first) * kGatePartTokens;
         const int end_of_segment = s.first + s.count;
         const int end = first + kGatePartTokens < end_of_segment ? first + kGatePartTokens : end_of_segment;
-        const auto * gamma = vector::vectors(L::gamma(a));
-        const auto * beta = vector::vectors(L::beta(a));
+        const auto * gamma = vector::vectors(a.gamma);
+        const auto * beta = vector::vectors(a.beta);
         Vector<float> * normalized = scratch.data;
         Vector<float> sum[kVectors];
         for (int c = 0; c < kVectors; c++) sum[c] = Vector<float>::zero();
         for (int token = first; token < end; token++) {
-            tile::layer_norm_row<kVectors>(vector::vectors(L::x(a) + static_cast<size_t>(token) * kHidden), normalized,
+            tile::layer_norm_row<kVectors>(vector::vectors(a.x + static_cast<size_t>(token) * kHidden), normalized,
                                            gamma, beta, 1e-5f);
             for (int c = 0; c < kVectors; c++) sum[c] = sum[c] + normalized[c];
         }
-        auto * out = vector::vectors(L::sums(a) + static_cast<size_t>(part) * kHidden);
+        auto * out = vector::vectors(a.sums + static_cast<size_t>(part) * kHidden);
         for (int c = 0; c < kVectors; c++) out[c] = sum[c];
     }
 };
 
-struct GatePartUnits {
-    static int units(const GateSumArguments & a) { return a.parts; }
-};
-
-using GateSumSchedule = schedule::Pipeline<
-    GateSumArguments,
-    schedule::Chain<schedule::Stage<SumGateParts<GateSumArguments, GateSumLayout>, schedule::OnWorkers<0>>>,
-    GatePartUnits>;
+using GateSumSchedule = schedule::WorkerPipeline<GateSumArguments, SumGateParts>;
 
 template <bool kGlobal>
 struct GateSumOf {
@@ -695,65 +614,37 @@ struct GateScaleArguments {
     bool shared;
 };
 
-struct GateScaleLayout {
-    static const GateSegment * segments(const GateScaleArguments & a) { return a.segments; }
-    static const float * sums(const GateScaleArguments & a) { return a.sums; }
-    static const float * weights(const GateScaleArguments & a) { return a.weights; }
-    static const float * bias(const GateScaleArguments & a) { return a.bias; }
-    static float * scales(const GateScaleArguments & a) { return a.scales; }
-    static int count(const GateScaleArguments & a) { return a.count; }
-    static bool shared(const GateScaleArguments & a) { return a.shared; }
-};
-
-template <class L, class A>
-concept SegmentGateLayout = requires(const A & a) {
-    { L::segments(a) } -> std::convertible_to<const GateSegment *>;
-    { L::sums(a) } -> std::convertible_to<const float *>;
-    { L::weights(a) } -> std::convertible_to<const float *>;
-    { L::bias(a) } -> std::convertible_to<const float *>;
-    { L::scales(a) } -> std::convertible_to<float *>;
-    { L::count(a) } -> std::convertible_to<int>;
-    { L::shared(a) } -> std::convertible_to<bool>;
-};
-
-template <class A, SegmentGateLayout<A> L>
 struct FinishGates {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const GateScaleArguments & a) { return a.count; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const GateScaleArguments & a, schedule::Unit unit) {
         const int segment = unit.index;
-        const bool shared = L::shared(a);
+        const bool shared = a.shared;
         if (shared && segment > 0) return;
-        const GateSegment & s = L::segments(a)[segment];
+        const GateSegment & s = a.segments[segment];
         Vector<float> sum[kVectors];
         for (int c = 0; c < kVectors; c++) sum[c] = Vector<float>::zero();
         for (int part = s.part_first; part < s.part_end; part++) {
-            const auto * partial = vector::vectors(L::sums(a) + static_cast<size_t>(part) * kHidden);
+            const auto * partial = vector::vectors(a.sums + static_cast<size_t>(part) * kHidden);
             for (int c = 0; c < kVectors; c++) sum[c] = sum[c] + partial[c];
         }
         alignas(128) float means[kHidden];
         auto * mean_vectors = vector::vectors(means);
         for (int c = 0; c < kVectors; c++) mean_vectors[c] = sum[c] * (1.0f / s.count);
         for (int h = 0; h < kHeads; h++) {
-            const float * row = L::weights(a) + static_cast<size_t>(h) * kHidden;
-            float logit = L::bias(a)[h];
+            const float * row = a.weights + static_cast<size_t>(h) * kHidden;
+            float logit = a.bias[h];
             for (int c = 0; c < kHidden; c++) logit += row[c] * means[c];
             const float gate = 1.0f / (1.0f + expf(-logit));
-            for (int t = shared ? 0 : segment; t < (shared ? L::count(a) : segment + 1); t++) {
-                L::scales(a)[t * kHeads + h] = gate;
+            for (int t = shared ? 0 : segment; t < (shared ? a.count : segment + 1); t++) {
+                a.scales[t * kHeads + h] = gate;
             }
         }
     }
 };
 
-struct GateSegmentUnits {
-    static int units(const GateScaleArguments & a) { return a.count; }
-};
-
-using GateScaleSchedule = schedule::Pipeline<
-    GateScaleArguments,
-    schedule::Chain<schedule::Stage<FinishGates<GateScaleArguments, GateScaleLayout>, schedule::OnWorkers<0>>>,
-    GateSegmentUnits>;
+using GateScaleSchedule = schedule::WorkerPipeline<GateScaleArguments, FinishGates>;
 
 template <bool kGlobal>
 struct GateScaleOf {
@@ -789,56 +680,29 @@ struct FirstChunk {
     static bool usable(const LayerValues & a) { return a.first_chunk; }
 };
 
-struct ValueRowArguments {
-    const _Float16 * values;
-    const float * gates;
-    _Float16 * outputs;
-    int layout_rows;
-    int frame_rows;
-    int pose_row;
-    int window;
-    int frames;
-};
+using ValueRowUses = Layer<Reads<vt::ValueTiles<kHidden>>, Reads<GateScales>, Updates<vt::AttentionRows<kHidden>>>;
 
-struct ValueRowLayout {
-    static const _Float16 * values(const ValueRowArguments & a) { return a.values; }
-    static const float * gates(const ValueRowArguments & a) { return a.gates; }
-    static _Float16 * outputs(const ValueRowArguments & a) { return a.outputs; }
-    static int layout_rows(const ValueRowArguments & a) { return a.layout_rows; }
-    static int frame_rows(const ValueRowArguments & a) { return a.frame_rows; }
-    static int pose_row(const ValueRowArguments & a) { return a.pose_row; }
-    static int window(const ValueRowArguments & a) { return a.window; }
-};
-
-template <class L, class A>
-concept GatedValuesLayout = requires(const A & a) {
-    { L::values(a) } -> std::convertible_to<const _Float16 *>;
-    { L::gates(a) } -> std::convertible_to<const float *>;
-    { L::outputs(a) } -> std::convertible_to<_Float16 *>;
-    { L::layout_rows(a) } -> std::convertible_to<int>;
-    { L::frame_rows(a) } -> std::convertible_to<int>;
-    { L::pose_row(a) } -> std::convertible_to<int>;
-    { L::window(a) } -> std::convertible_to<int>;
-};
-
-template <class A, GatedValuesLayout<A> L>
 struct CopyValueRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const LayerValues & a) { return a.frames * a.window; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int f = unit.index / L::window(a);
-        const int slot = unit.index % L::window(a);
+    static void run(const ValueRowUses & a, schedule::Unit unit) {
+        const int f = unit.index / a.window;
+        const int slot = unit.index % a.window;
         if (slot <= f) return;
-        const int stride = L::layout_rows(a) / 32;
-        const int first_row = f * L::frame_rows(a) + L::pose_row(a) + slot * kPoseTokens;
+        const int stride = a.frame_layout_rows / 32;
+        const int first_row = f * a.padded_frame_tokens + a.patch_tiles * 32 + slot * kPoseTokens;
         const int tile = first_row / 32;
+        const _Float16 * all_values = a.read<vt::ValueTiles<kHidden>>();
+        const float * gates = a.read<GateScales>();
+        _Float16 * outputs = a.write<vt::AttentionRows<kHidden>>();
         for (int h = 0; h < kHeads; h++) {
-            const float gate = L::gates(a)[h];
+            const float gate = gates[h];
             for (int dt = 0; dt < 2; dt++) {
                 const _Float16 * values =
-                    L::values(a) + ((static_cast<size_t>(h) * 2 + dt) * stride + tile) * fp16::kHalfwords;
+                    all_values + ((static_cast<size_t>(h) * 2 + dt) * stride + tile) * fp16::kHalfwords;
                 for (int key = 0; key < kPoseTokens; key++) {
-                    _Float16 * out = L::outputs(a) + static_cast<size_t>(first_row + key) * kHidden + h * 64 + dt * 32;
+                    _Float16 * out = outputs + static_cast<size_t>(first_row + key) * kHidden + h * 64 + dt * 32;
                     for (int d = 0; d < 32; d++) {
                         out[d] =
                             static_cast<_Float16>(static_cast<float>(values[(d / 2) * 64 + key * 2 + d % 2]) * gate);
@@ -849,29 +713,7 @@ struct CopyValueRows {
     }
 };
 
-struct ValueRowUnits {
-    static int units(const ValueRowArguments & a) { return a.frames * a.window; }
-};
-
-using ValueRowSchedule = schedule::Pipeline<
-    ValueRowArguments,
-    schedule::Chain<schedule::Stage<CopyValueRows<ValueRowArguments, ValueRowLayout>, schedule::OnWorkers<0>>>,
-    ValueRowUnits>;
-
-struct ValueRowsOf {
-    static ValueRowArguments of(
-        const Layer<Reads<vt::ValueTiles<kHidden>>, Reads<GateScales>, Updates<vt::AttentionRows<kHidden>>> & a) {
-        const LayerValues & values = a;
-        return {a.read<vt::ValueTiles<kHidden>>(),
-                a.read<GateScales>(),
-                a.write<vt::AttentionRows<kHidden>>(),
-                values.frame_layout_rows,
-                values.padded_frame_tokens,
-                values.patch_tiles * 32,
-                values.window,
-                values.frames};
-    }
-};
+using ValueRowSchedule = schedule::WorkerPipeline<ValueRowUses, CopyValueRows>;
 
 struct LayerProjection {
     static vt::ProjectionArguments of(const Layer<Reads<vt::AttentionRows<kHidden>>, Reads<TokenRows>,
@@ -915,47 +757,24 @@ struct KeepArguments {
     int frame_tokens;
 };
 
-struct KeepLayout {
-    static const float * x(const KeepArguments & a) { return a.x; }
-    static _Float16 * kept(const KeepArguments & a) { return a.kept; }
-    static int rows(const KeepArguments & a) { return a.rows; }
-    static int patch_tokens(const KeepArguments & a) { return a.patch_tokens; }
-    static int frame_tokens(const KeepArguments & a) { return a.frame_tokens; }
-};
-
-template <class L, class A>
-concept KeptPatchLayout = requires(const A & a) {
-    { L::x(a) } -> std::convertible_to<const float *>;
-    { L::kept(a) } -> std::convertible_to<_Float16 *>;
-    { L::rows(a) } -> std::convertible_to<int>;
-    { L::patch_tokens(a) } -> std::convertible_to<int>;
-    { L::frame_tokens(a) } -> std::convertible_to<int>;
-};
-
-template <class A, KeptPatchLayout<A> L>
 struct KeepPatchRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const KeepArguments & a) { return (a.rows + kKeepItemRows - 1) / kKeepItemRows; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const KeepArguments & a, schedule::Unit unit) {
         const int first = unit.index * kKeepItemRows;
-        const int end = first + kKeepItemRows < L::rows(a) ? first + kKeepItemRows : L::rows(a);
+        const int end = first + kKeepItemRows < a.rows ? first + kKeepItemRows : a.rows;
         for (int row = first; row < end; row++) {
-            const int f = row / L::patch_tokens(a);
-            const int token = row % L::patch_tokens(a);
-            const auto * in = vector::vectors(L::x(a) + static_cast<size_t>(f * L::frame_tokens(a) + token) * kHidden);
-            auto * out = vector::vectors(L::kept(a) + static_cast<size_t>(row) * kKeptWidth);
+            const int f = row / a.patch_tokens;
+            const int token = row % a.patch_tokens;
+            const auto * in = vector::vectors(a.x + static_cast<size_t>(f * a.frame_tokens + token) * kHidden);
+            auto * out = vector::vectors(a.kept + static_cast<size_t>(row) * kKeptWidth);
             for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(in[2 * k], in[2 * k + 1]);
         }
     }
 };
 
-struct KeepUnits {
-    static int units(const KeepArguments & a) { return (a.rows + kKeepItemRows - 1) / kKeepItemRows; }
-};
-
-using KeepSchedule = schedule::Pipeline<
-    KeepArguments, schedule::Chain<schedule::Stage<KeepPatchRows<KeepArguments, KeepLayout>, schedule::OnWorkers<0>>>,
-    KeepUnits>;
+using KeepSchedule = schedule::WorkerPipeline<KeepArguments, KeepPatchRows>;
 
 template <int kHalf>
 struct KeepOf {
@@ -976,44 +795,21 @@ struct PoseArguments {
     int frame_tokens;
 };
 
-struct PoseLayout {
-    static const float * x(const PoseArguments & a) { return a.x; }
-    static float * pose(const PoseArguments & a) { return a.pose; }
-    static int window(const PoseArguments & a) { return a.window; }
-    static int patch_tokens(const PoseArguments & a) { return a.patch_tokens; }
-    static int frame_tokens(const PoseArguments & a) { return a.frame_tokens; }
-};
-
-template <class L, class A>
-concept KeptPoseLayout = requires(const A & a) {
-    { L::x(a) } -> std::convertible_to<const float *>;
-    { L::pose(a) } -> std::convertible_to<float *>;
-    { L::window(a) } -> std::convertible_to<int>;
-    { L::patch_tokens(a) } -> std::convertible_to<int>;
-    { L::frame_tokens(a) } -> std::convertible_to<int>;
-};
-
-template <class A, KeptPoseLayout<A> L>
 struct KeepPoseRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const PoseArguments & a) { return a.rows; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int f = unit.index / L::window(a);
-        const int slot = unit.index % L::window(a);
-        const int token = f * L::frame_tokens(a) + L::patch_tokens(a) + slot * kPoseTokens;
-        const auto * in = vector::vectors(L::x(a) + static_cast<size_t>(token) * kHidden);
-        auto * out = vector::vectors(L::pose(a) + static_cast<size_t>(unit.index) * kKeptWidth);
+    static void run(const PoseArguments & a, schedule::Unit unit) {
+        const int f = unit.index / a.window;
+        const int slot = unit.index % a.window;
+        const int token = f * a.frame_tokens + a.patch_tokens + slot * kPoseTokens;
+        const auto * in = vector::vectors(a.x + static_cast<size_t>(token) * kHidden);
+        auto * out = vector::vectors(a.pose + static_cast<size_t>(unit.index) * kKeptWidth);
         for (int k = 0; k < kVectors; k++) out[k] = in[k];
     }
 };
 
-struct PoseUnits {
-    static int units(const PoseArguments & a) { return a.rows; }
-};
-
-using PoseSchedule = schedule::Pipeline<
-    PoseArguments, schedule::Chain<schedule::Stage<KeepPoseRows<PoseArguments, PoseLayout>, schedule::OnWorkers<0>>>,
-    PoseUnits>;
+using PoseSchedule = schedule::WorkerPipeline<PoseArguments, KeepPoseRows>;
 
 template <int kHalf>
 struct PoseOf {
@@ -1051,9 +847,8 @@ using SegmentEntries = schedule::Sequence<
     schedule::Serial<GateTables<kGlobal>>, schedule::Bound<GateSumSchedule, GateSumOf<kGlobal>>,
     schedule::Bound<GateScaleSchedule, GateScaleOf<kGlobal>>,
     schedule::With<segment_attention::PlanOf<Segments<kGlobal>>, segment_attention::Entries<Segments<kGlobal>>>,
-    std::conditional_t<
-        kGlobal, schedule::Either<FirstChunk, schedule::Bound<ValueRowSchedule, ValueRowsOf>, schedule::Sequence<>>,
-        schedule::Sequence<>>>;
+    std::conditional_t<kGlobal, schedule::Either<FirstChunk, ValueRowSchedule, schedule::Sequence<>>,
+                       schedule::Sequence<>>>;
 
 template <int kHalf>
 using LayerEntries = schedule::With<LayerOf<kHalf>, schedule::Bound<vt::QkvSchedule<3, kHidden, false>, LayerQkv>,
@@ -1096,7 +891,7 @@ struct KeptCopy {
 
 using FramesGraph = schedule::Graph<
     FramesValues, FramesLayout,
-    schedule::Sequence<schedule::Serial<LayoutTables>, Dinov2Entries, schedule::Bound<InputSchedule, InputOf>,
+    schedule::Sequence<schedule::Serial<LayoutTables>, Dinov2Entries, InputSchedule,
                        schedule::Repeat<Pairs, PairEntries>, schedule::Serial<KeptCopy>>>;
 
 template <bool kGlobal>

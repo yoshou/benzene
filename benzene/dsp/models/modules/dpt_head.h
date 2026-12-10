@@ -185,9 +185,6 @@ fp16_maps::ConvolutionArguments<W> convolution_arguments(const TrunkValues & a, 
             out};
 }
 
-template <class S>
-using WorkerChain = schedule::Chain<schedule::Stage<S, schedule::OnWorkers<0>>>;
-
 struct TokenNormArguments {
     const _Float16 * tokens;
     const float * gamma;
@@ -233,8 +230,7 @@ struct TokenUnits {
 
 template <int kWidth>
 using TokenNormSchedule =
-    schedule::Pipeline<TokenNormArguments, WorkerChain<TokenNorm<TokenNormArguments, TokenNormLayout<kWidth>>>,
-                       TokenUnits>;
+    schedule::WorkerPipeline<TokenNormArguments, TokenNorm<TokenNormArguments, TokenNormLayout<kWidth>>, TokenUnits>;
 
 template <int kOutput, int kWidth>
 struct TokenNormOf {
@@ -484,8 +480,8 @@ struct OutputRowUnits {
 
 template <int kChannels>
 using ResampleSchedule =
-    schedule::Pipeline<ResampleArguments, WorkerChain<ResampleRows<ResampleArguments, ResampleLayout<kChannels>>>,
-                       OutputRowUnits>;
+    schedule::WorkerPipeline<ResampleArguments, ResampleRows<ResampleArguments, ResampleLayout<kChannels>>,
+                             OutputRowUnits>;
 
 struct ColumnSourceTable {
     static runtime::Status run(const ResampleArguments & a) {
@@ -701,8 +697,8 @@ struct PixelBlockUnits {
 };
 
 using LastConvolutionSchedule =
-    schedule::Pipeline<LastConvolutionArguments,
-                       WorkerChain<LastConvolution<LastConvolutionArguments, LastConvolutionLayout>>, PixelBlockUnits>;
+    schedule::WorkerPipeline<LastConvolutionArguments, LastConvolution<LastConvolutionArguments, LastConvolutionLayout>,
+                             PixelBlockUnits>;
 
 struct HiddenOf {
     static fp16_maps::ConvolutionArguments<conv::ToF32Relu> of(

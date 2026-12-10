@@ -74,9 +74,6 @@ struct InputShape {
     static_assert(kRadius == 0 || grid_rows_in_vectors(kSide, kWindow));
 };
 
-template <class A, class S, class U>
-using Rowwise = schedule::Pipeline<A, schedule::Chain<schedule::Stage<S, schedule::OnWorkers<0>>>, U>;
-
 struct Refiner {
     const uint8_t * proj;
     depthwise_int8::Filter depthwise[rv::kRefinerBlocks];
@@ -217,37 +214,17 @@ struct FilterPacking : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
     }
 };
 
-struct CoarseArguments {
-    const float * coarse;
-    float * states;
-    int height;
-    int width;
-};
+using CoarseUses = Refine<Reads<Coarse>, Writes<States<0>>>;
 
-struct CoarseLayout {
-    static const float * coarse(const CoarseArguments & a) { return a.coarse; }
-    static float * states(const CoarseArguments & a) { return a.states; }
-    static int height(const CoarseArguments & a) { return a.height; }
-    static int width(const CoarseArguments & a) { return a.width; }
-};
-
-template <class L, class A>
-concept CoarseStatesLayout = requires(const A & a) {
-    { L::coarse(a) } -> std::convertible_to<const float *>;
-    { L::states(a) } -> std::convertible_to<float *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, CoarseStatesLayout<A> L>
 struct CoarseRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const RefineValues & a) { return a.height / kScales[0]; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const CoarseUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const int width = L::width(a);
-        const float * coarse = L::coarse(a);
-        float * states = L::states(a);
+        const int width = a.width / kScales[0];
+        const float * coarse = a.read<Coarse>();
+        float * states = a.write<States<0>>();
         for (int x = 0; x < width; x++) {
             const size_t pixel = static_cast<size_t>(y) * width + x;
             const float * in = coarse + pixel * rv::kCoarseChannels;
@@ -260,21 +237,7 @@ struct CoarseRows {
     }
 };
 
-template <class L>
-struct HeightUnits {
-    template <class A>
-    static int units(const A & a) {
-        return L::height(a);
-    }
-};
-
-using CoarseSchedule = Rowwise<CoarseArguments, CoarseRows<CoarseArguments, CoarseLayout>, HeightUnits<CoarseLayout>>;
-
-struct CoarseOf {
-    static CoarseArguments of(const Refine<Reads<Coarse>, Writes<States<0>>> & a) {
-        return {a.read<Coarse>(), a.write<States<0>>(), a.height / kScales[0], a.width / kScales[0]};
-    }
-};
+using CoarseSchedule = schedule::WorkerPipeline<CoarseUses, CoarseRows>;
 
 bool doubled_columns(const BilinearTap * taps, int inputs, int outputs) {
     if (outputs != 2 * inputs || outputs < 8 || outputs % 4 != 0) return false;
@@ -313,29 +276,6 @@ struct ResampleArguments {
     const int * doubled;
 };
 
-struct ResampleLayout {
-    static const float * input(const ResampleArguments & a) { return a.input; }
-    static int input_width(const ResampleArguments & a) { return a.input_width; }
-    static float * output(const ResampleArguments & a) { return a.output; }
-    static int height(const ResampleArguments & a) { return a.height; }
-    static int width(const ResampleArguments & a) { return a.width; }
-    static const BilinearTap * columns(const ResampleArguments & a) { return a.taps; }
-    static const BilinearTap * rows(const ResampleArguments & a) { return a.taps + a.width; }
-    static bool doubled(const ResampleArguments & a) { return *a.doubled != 0; }
-};
-
-template <class L, class A>
-concept StateResampleLayout = requires(const A & a) {
-    { L::input(a) } -> std::convertible_to<const float *>;
-    { L::input_width(a) } -> std::convertible_to<int>;
-    { L::output(a) } -> std::convertible_to<float *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::columns(a) } -> std::convertible_to<const BilinearTap *>;
-    { L::rows(a) } -> std::convertible_to<const BilinearTap *>;
-    { L::doubled(a) } -> std::convertible_to<bool>;
-};
-
 void resample_pixels(const BilinearTap * columns, BilinearTap row, const float * top, const float * bottom, float * out,
                      int first, int end) {
     for (int x = first; x < end; x++) {
@@ -366,19 +306,19 @@ alignas(128) constexpr float kDoubledSecond[32] = {
     return vector::select(Mask::first_bytes(64), four, vector::rotate_right_bytes(four, 96));
 }
 
-template <class A, StateResampleLayout<A> L>
 struct ResampleRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const ResampleArguments & a) { return a.height; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const ResampleArguments & a, schedule::Unit unit) {
         const int y = unit.index;
-        const int width = L::width(a);
-        const BilinearTap * columns = L::columns(a);
-        const BilinearTap row = L::rows(a)[y];
-        float * out = L::output(a) + static_cast<size_t>(y) * width * kStateValues;
-        const float * top = L::input(a) + static_cast<size_t>(row.i0) * L::input_width(a) * kStateValues;
-        const float * bottom = L::input(a) + static_cast<size_t>(row.i1) * L::input_width(a) * kStateValues;
-        if (!L::doubled(a)) {
+        const int width = a.width;
+        const BilinearTap * columns = a.taps;
+        const BilinearTap row = a.taps[width + y];
+        float * out = a.output + static_cast<size_t>(y) * width * kStateValues;
+        const float * top = a.input + static_cast<size_t>(row.i0) * a.input_width * kStateValues;
+        const float * bottom = a.input + static_cast<size_t>(row.i1) * a.input_width * kStateValues;
+        if (*a.doubled == 0) {
             resample_pixels(columns, row, top, bottom, out, 0, width);
             return;
         }
@@ -398,8 +338,7 @@ struct ResampleRows {
     }
 };
 
-using ResampleSchedule =
-    Rowwise<ResampleArguments, ResampleRows<ResampleArguments, ResampleLayout>, HeightUnits<ResampleLayout>>;
+using ResampleSchedule = schedule::WorkerPipeline<ResampleArguments, ResampleRows>;
 
 template <int kIndex>
 struct ResampleOf {
@@ -480,7 +419,7 @@ struct DepthwiseBands {
 };
 
 template <int kChannels>
-using DepthwiseSchedule = Rowwise<DepthwiseUses, DepthwiseConvolution<kChannels>, DepthwiseBands<kChannels>>;
+using DepthwiseSchedule = schedule::WorkerPipeline<DepthwiseUses, DepthwiseConvolution<kChannels>, DepthwiseBands<kChannels>>;
 
 template <int kIndex, int kBlock>
 struct DepthwiseOf {
@@ -555,38 +494,6 @@ struct InputArguments {
     uint8_t * codes;
 };
 
-template <int kIndex>
-struct InputLayout : InputShape<kIndex> {
-    static const float * states(const InputArguments & a) { return a.states; }
-    static const float * projected_a(const InputArguments & a) { return a.projected_a; }
-    static const float * projected_b(const InputArguments & a) { return a.projected_b; }
-    static int height(const InputArguments & a) { return a.height; }
-    static int width(const InputArguments & a) { return a.width; }
-    static float scale_x(const InputArguments & a) { return a.scale_x; }
-    static float scale_y(const InputArguments & a) { return a.scale_y; }
-    static float inverse(const InputArguments & a) { return a.inverse; }
-    static const float * tables(const InputArguments & a) { return a.tables; }
-    static const float * reciprocal_scales(const InputArguments & a) { return a.reciprocal_scales; }
-    static const float * offsets(const InputArguments & a) { return a.offsets; }
-    static uint8_t * codes(const InputArguments & a) { return a.codes; }
-};
-
-template <class L, class A>
-concept InputCodesLayout = requires(const A & a) {
-    { L::states(a) } -> std::convertible_to<const float *>;
-    { L::projected_a(a) } -> std::convertible_to<const float *>;
-    { L::projected_b(a) } -> std::convertible_to<const float *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::scale_x(a) } -> std::convertible_to<float>;
-    { L::scale_y(a) } -> std::convertible_to<float>;
-    { L::inverse(a) } -> std::convertible_to<float>;
-    { L::tables(a) } -> std::convertible_to<const float *>;
-    { L::reciprocal_scales(a) } -> std::convertible_to<const float *>;
-    { L::offsets(a) } -> std::convertible_to<const float *>;
-    { L::codes(a) } -> std::convertible_to<uint8_t *>;
-};
-
 struct Warped {
     int x0;
     int y0;
@@ -604,14 +511,13 @@ struct Warped {
     return v < static_cast<float>(t) ? t - 1 : t;
 }
 
-template <class L, class A>
-[[gnu::always_inline]] inline Warped warped(const A & a, const float * state, float grid_x, float grid_y) {
+[[gnu::always_inline]] inline Warped warped(const InputArguments & a, const float * state, float grid_x, float grid_y) {
     float ix = state[0] + 1.0f;
-    ix = ix * static_cast<float>(L::width(a));
+    ix = ix * static_cast<float>(a.width);
     ix = ix - 1.0f;
     ix = ix / 2.0f;
     float iy = state[1] + 1.0f;
-    iy = iy * static_cast<float>(L::height(a));
+    iy = iy * static_cast<float>(a.height);
     iy = iy - 1.0f;
     iy = iy / 2.0f;
     Warped w;
@@ -626,9 +532,9 @@ template <class L, class A>
     w.w10 = wy1 * wx0;
     w.w11 = wy1 * wx1;
     const float dx = state[0] - grid_x;
-    w.dx = dx * L::scale_x(a);
+    w.dx = dx * a.scale_x;
     const float dy = state[1] - grid_y;
-    w.dy = dy * L::scale_y(a);
+    w.dy = dy * a.scale_y;
     return w;
 }
 
@@ -693,10 +599,10 @@ template <int kFirst, int kCount, int kValid, class Product>
     }
 }
 
-template <class L, int kGroup, class A>
-[[gnu::always_inline]] inline Vector<int32_t> group_codes(Vector<float> v, const A & a) {
-    Vector<float> q = v * vector::load(L::reciprocal_scales(a) + 32 * kGroup);
-    q = q + vector::load(L::offsets(a) + 32 * kGroup);
+template <int kGroup>
+[[gnu::always_inline]] inline Vector<int32_t> group_codes(Vector<float> v, const InputArguments & a) {
+    Vector<float> q = v * vector::load(a.reciprocal_scales + 32 * kGroup);
+    q = q + vector::load(a.offsets + 32 * kGroup);
     q = min(max(q, Vector<float>::zero()), 255.5f);
     return truncate_to_int32(q);
 }
@@ -706,12 +612,13 @@ template <class L, int kGroup, class A>
                                             vector::pack_to_int16_saturating(words[1], words[0]));
 }
 
-template <class L, bool kInside, class A, class Emit>
-[[gnu::always_inline]] inline void pixel_codes(const A & a, const Warped & w, const float * a_row, Emit && emit) {
-    const int width = L::width(a);
-    const int height = L::height(a);
-    const float * projected_b = L::projected_b(a);
-    const float * tables = L::tables(a);
+template <class L, bool kInside, class Emit>
+[[gnu::always_inline]] inline void pixel_codes(const InputArguments & a, const Warped & w, const float * a_row,
+                                               Emit && emit) {
+    const int width = a.width;
+    const int height = a.height;
+    const float * projected_b = a.projected_b;
+    const float * tables = a.tables;
     const auto row_of = [&](int xx, int yy) -> const Vector<float> * {
         if constexpr (!kInside) {
             if (xx < 0 || xx >= width || yy < 0 || yy >= height) return nullptr;
@@ -766,7 +673,7 @@ template <class L, bool kInside, class A, class Emit>
         const Vector<float> w01 = Vector<float>::splat(w.w01);
         const Vector<float> w10 = Vector<float>::splat(w.w10);
         const Vector<float> w11 = Vector<float>::splat(w.w11);
-        const Vector<float> inverse = Vector<float>::splat(L::inverse(a));
+        const Vector<float> inverse = Vector<float>::splat(a.inverse);
         constexpr int kGridVectors = (L::kNeighbours + 31) / 32;
 #pragma clang loop unroll(full)
         for (int v = 0; v < kGridVectors; v++) {
@@ -794,34 +701,33 @@ template <class L, bool kInside, class A, class Emit>
         return v;
     };
     [&]<int... G>(std::integer_sequence<int, G...>) {
-        (emit.template operator()<G>(group_codes<L, G>(values.template operator()<G>(), a)), ...);
+        (emit.template operator()<G>(group_codes<G>(values.template operator()<G>(), a)), ...);
     }(std::make_integer_sequence<int, L::kCodeGroups>{});
 }
 
-template <class L, class A>
-[[gnu::always_inline]] inline bool grid_inside(const A & a, const Warped & w) {
+template <class L>
+[[gnu::always_inline]] inline bool grid_inside(const InputArguments & a, const Warped & w) {
     constexpr int r = L::kRadius;
-    return w.x0 - r >= 0 && w.x0 + r + 1 < L::width(a) && w.y0 - r >= 0 && w.y0 + r + 1 < L::height(a);
+    return w.x0 - r >= 0 && w.x0 + r + 1 < a.width && w.y0 - r >= 0 && w.y0 + r + 1 < a.height;
 }
 
-template <class L, class A>
-    requires InputCodesLayout<L, A>
-[[gnu::noinline]] void input_code_row(const A & a, int y) {
-    const int width = L::width(a);
+template <class L>
+[[gnu::noinline]] void input_code_row(const InputArguments & a, int y) {
+    const int width = a.width;
     const size_t row = static_cast<size_t>(y) * width;
-    const float * a_rows = L::projected_a(a) + row * L::kColumns;
+    const float * a_rows = a.projected_a + row * L::kColumns;
     vector::prefetch_to_l2(a_rows, 4096, 4096, (static_cast<uint32_t>(width) * L::kColumns * 4 + 4095) / 4096);
-    const float * grid_x = L::tables(a) + 3 * kTableChannels;
+    const float * grid_x = a.tables + 3 * kTableChannels;
     const float grid_y = grid_x[width + y];
-    const float * states = L::states(a) + row * kStateValues;
-    uint8_t * codes = L::codes(a) + row * L::kHidden;
+    const float * states = a.states + row * kStateValues;
+    uint8_t * codes = a.codes + row * L::kHidden;
     if constexpr (L::kCodeGroups == 1) {
         for (int x = 0; x < width; x += 4) {
             if (x + 16 < width) vector::prefetch_to_l1(states + (x + 16) * kStateValues);
             Vector<int32_t> words[4];
 #pragma clang loop unroll(full)
             for (int q = 0; q < 4; q++) {
-                const Warped w = warped<L>(a, states + (x + q) * kStateValues, grid_x[x + q], grid_y);
+                const Warped w = warped(a, states + (x + q) * kStateValues, grid_x[x + q], grid_y);
                 const auto emit = [&]<int G>(Vector<int32_t> c) { words[q] = c; };
                 if (grid_inside<L>(a, w)) {
                     pixel_codes<L, true>(a, w, a_rows + (x + q) * L::kColumns, emit);
@@ -834,7 +740,7 @@ template <class L, class A>
     } else {
         for (int x = 0; x < width; x++) {
             if (x % 2 == 0 && x + 16 < width) vector::prefetch_to_l1(states + (x + 16) * kStateValues);
-            const Warped w = warped<L>(a, states + x * kStateValues, grid_x[x], grid_y);
+            const Warped w = warped(a, states + x * kStateValues, grid_x[x], grid_y);
             uint8_t * out = codes + x * L::kHidden;
             Vector<int32_t> words[4];
             const auto emit = [&]<int G>(Vector<int32_t> c) {
@@ -850,15 +756,15 @@ template <class L, class A>
     }
 }
 
-template <class A, InputCodesLayout<A> L>
+template <int kIndex>
 struct InputCodes {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) { input_code_row<L>(a, unit.index); }
+    static int units(const InputArguments & a) { return a.height; }
+    static void run(const InputArguments & a, schedule::Unit unit) { input_code_row<InputShape<kIndex>>(a, unit.index); }
 };
 
 template <int kIndex>
-using InputSchedule =
-    Rowwise<InputArguments, InputCodes<InputArguments, InputLayout<kIndex>>, HeightUnits<InputLayout<kIndex>>>;
+using InputSchedule = schedule::WorkerPipeline<InputArguments, InputCodes<kIndex>>;
 
 template <int kIndex>
 struct InputOf {
@@ -890,25 +796,6 @@ struct UpdateArguments {
     float factor_y;
 };
 
-struct UpdateLayout {
-    static const float * head(const UpdateArguments & a) { return a.head; }
-    static float * states(const UpdateArguments & a) { return a.states; }
-    static int height(const UpdateArguments & a) { return a.height; }
-    static int width(const UpdateArguments & a) { return a.width; }
-    static float factor_x(const UpdateArguments & a) { return a.factor_x; }
-    static float factor_y(const UpdateArguments & a) { return a.factor_y; }
-};
-
-template <class L, class A>
-concept StateUpdateLayout = requires(const A & a) {
-    { L::head(a) } -> std::convertible_to<const float *>;
-    { L::states(a) } -> std::convertible_to<float *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::factor_x(a) } -> std::convertible_to<float>;
-    { L::factor_y(a) } -> std::convertible_to<float>;
-};
-
 alignas(128) constexpr int32_t kStateLanes[32] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
                                                   0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
 
@@ -917,15 +804,15 @@ alignas(128) constexpr int32_t kStateLanes[32] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 
     return max(x, Vector<float>::zero()) + vector::log1p_unit(t);
 }
 
-template <class A, StateUpdateLayout<A> L>
 struct UpdateStates {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const UpdateArguments & a) { return a.height; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int width = L::width(a);
+    static void run(const UpdateArguments & a, schedule::Unit unit) {
+        const int width = a.width;
         const size_t row = static_cast<size_t>(unit.index) * width;
-        const float * head = L::head(a) + row * rv::kHeadColumns;
-        float * states = L::states(a) + row * kStateValues;
+        const float * head = a.head + row * rv::kHeadColumns;
+        float * states = a.states + row * kStateValues;
         vector::prefetch_to_l2(head, 4096, 4096, (static_cast<uint32_t>(width) * rv::kHeadColumns * 4 + 4095) / 4096);
         const Vector<int32_t> lane = vector::load(kStateLanes);
         const Mask warp_x = lane == Vector<int32_t>::splat(0);
@@ -935,8 +822,8 @@ struct UpdateStates {
         const Mask squares_sum = lane == Vector<int32_t>::splat(5);
         const Mask unused = lane > Vector<int32_t>::splat(5);
         const Vector<float> factors =
-            vector::select(warp_x, Vector<float>::splat(L::factor_x(a)),
-                           vector::select(warp_y, Vector<float>::splat(L::factor_y(a)), Vector<float>::splat(1.0f)));
+            vector::select(warp_x, Vector<float>::splat(a.factor_x),
+                           vector::select(warp_y, Vector<float>::splat(a.factor_y), Vector<float>::splat(1.0f)));
         for (int x = 0; x < width; x += 4) {
             const Vector<float> * h = vector::vectors(head + static_cast<size_t>(x) * rv::kHeadColumns);
             const VectorPair<float> h01 = vector::interleave_chunks<32>(h[1], h[0]);
@@ -957,7 +844,7 @@ struct UpdateStates {
     }
 };
 
-using UpdateSchedule = Rowwise<UpdateArguments, UpdateStates<UpdateArguments, UpdateLayout>, HeightUnits<UpdateLayout>>;
+using UpdateSchedule = schedule::WorkerPipeline<UpdateArguments, UpdateStates>;
 
 template <int kIndex>
 struct UpdateOf {
@@ -973,40 +860,17 @@ struct UpdateOf {
     }
 };
 
-struct OutputArguments {
-    const float * states;
-    float * warp;
-    float * confidence;
-    int height;
-    int width;
-};
+using OutputUses = Refine<Reads<States<rv::kRefinerScales - 1>>>;
 
-struct OutputLayout {
-    static const float * states(const OutputArguments & a) { return a.states; }
-    static float * warp(const OutputArguments & a) { return a.warp; }
-    static float * confidence(const OutputArguments & a) { return a.confidence; }
-    static int height(const OutputArguments & a) { return a.height; }
-    static int width(const OutputArguments & a) { return a.width; }
-};
-
-template <class L, class A>
-concept WarpOutputLayout = requires(const A & a) {
-    { L::states(a) } -> std::convertible_to<const float *>;
-    { L::warp(a) } -> std::convertible_to<float *>;
-    { L::confidence(a) } -> std::convertible_to<float *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, WarpOutputLayout<A> L>
 struct WarpRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const RefineValues & a) { return a.height; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int width = L::width(a);
-        const float * states = L::states(a);
-        float * warp = L::warp(a);
-        float * confidence = L::confidence(a);
+    static void run(const OutputUses & a, schedule::Unit unit) {
+        const int width = a.width;
+        const float * states = a.read<States<rv::kRefinerScales - 1>>();
+        float * warp = a.warp;
+        float * confidence = a.confidence;
         for (int x = 0; x < width; x++) {
             const size_t pixel = static_cast<size_t>(unit.index) * width + x;
             const float * s = states + pixel * kStateValues;
@@ -1017,13 +881,7 @@ struct WarpRows {
     }
 };
 
-using OutputSchedule = Rowwise<OutputArguments, WarpRows<OutputArguments, OutputLayout>, HeightUnits<OutputLayout>>;
-
-struct OutputOf {
-    static OutputArguments of(const Refine<Reads<States<rv::kRefinerScales - 1>>> & a) {
-        return {a.read<States<rv::kRefinerScales - 1>>(), a.warp, a.confidence, a.height, a.width};
-    }
-};
+using OutputSchedule = schedule::WorkerPipeline<OutputUses, WarpRows>;
 
 template <int kIndex, int kBlock>
 struct HiddenBlock {
@@ -1064,8 +922,8 @@ using ResampleEntries =
     schedule::Sequence<schedule::Serial<ResampleSetup<kIndex>>, schedule::Bound<ResampleSchedule, ResampleOf<kIndex>>>;
 
 using RefineEntries =
-    schedule::Sequence<schedule::Bound<CoarseSchedule, CoarseOf>, ScaleEntries<0>, ResampleEntries<1>, ScaleEntries<1>,
-                       ResampleEntries<2>, ScaleEntries<2>, schedule::Bound<OutputSchedule, OutputOf>>;
+    schedule::Sequence<CoarseSchedule, ScaleEntries<0>, ResampleEntries<1>, ScaleEntries<1>, ResampleEntries<2>,
+                       ScaleEntries<2>, OutputSchedule>;
 
 using RefineGraph = schedule::Graph<RefineValues, RefineLayout, RefineEntries>;
 

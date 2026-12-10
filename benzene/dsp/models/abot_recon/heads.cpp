@@ -121,55 +121,26 @@ struct HeadOutputRows : schedule::Tensor<_Float16> {
     }
 };
 
-struct HalfArguments {
-    const float * x;
-    _Float16 * rows;
-    int tokens;
-};
+using HalfUses = Head<Reads<vt::Tokens<kHidden>>, Writes<HeadRows>>;
 
-struct HalfLayout {
-    static const float * x(const HalfArguments & a) { return a.x; }
-    static _Float16 * rows(const HalfArguments & a) { return a.rows; }
-    static int tokens(const HalfArguments & a) { return a.tokens; }
-};
-
-template <class L, class A>
-concept HalfRowsLayout = requires(const A & a) {
-    { L::x(a) } -> std::convertible_to<const float *>;
-    { L::rows(a) } -> std::convertible_to<_Float16 *>;
-    { L::tokens(a) } -> std::convertible_to<int>;
-};
-
-template <class A, HalfRowsLayout<A> L>
 struct HalfRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const HeadValues & a) { return (a.tokens + kRowItemTokens - 1) / kRowItemTokens; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const HalfUses & a, schedule::Unit unit) {
         const int first = unit.index * kRowItemTokens;
-        const int end = first + kRowItemTokens < L::tokens(a) ? first + kRowItemTokens : L::tokens(a);
+        const int end = first + kRowItemTokens < a.tokens ? first + kRowItemTokens : a.tokens;
+        const float * in = a.read<vt::Tokens<kHidden>>();
+        _Float16 * rows = a.write<HeadRows>();
         for (int token = first; token < end; token++) {
-            const auto * x = vector::vectors(L::x(a) + static_cast<size_t>(token) * kHidden);
-            auto * row = vector::vectors(L::rows(a) + static_cast<size_t>(token) * kHidden);
+            const auto * x = vector::vectors(in + static_cast<size_t>(token) * kHidden);
+            auto * row = vector::vectors(rows + static_cast<size_t>(token) * kHidden);
             for (int k = 0; k < kHidden / 64; k++) row[k] = to_float16(x[2 * k], x[2 * k + 1]);
         }
     }
 };
 
-struct HalfUnits {
-    static int units(const HalfArguments & a) { return (a.tokens + kRowItemTokens - 1) / kRowItemTokens; }
-};
-
-using HalfSchedule =
-    schedule::Pipeline<HalfArguments,
-                       schedule::Chain<schedule::Stage<HalfRows<HalfArguments, HalfLayout>, schedule::OnWorkers<0>>>,
-                       HalfUnits>;
-
-struct HalfOf {
-    static HalfArguments of(const Head<Reads<vt::Tokens<kHidden>>, Writes<HeadRows>> & a) {
-        const HeadValues & values = a;
-        return {a.read<vt::Tokens<kHidden>>(), a.write<HeadRows>(), values.tokens};
-    }
-};
+using HalfSchedule = schedule::WorkerPipeline<HalfUses, HalfRows>;
 
 template <int kWidth>
 struct OutputOf {
@@ -189,8 +160,7 @@ struct OutputOf {
 template <int kWidth>
 using HeadDecoderEntries =
     schedule::Sequence<schedule::Bound<vt::ProjectionSchedule<kOutputWidth, kHidden, false>, InputProjection>,
-                       schedule::Repeat<HeadBlocks, schedule::With<HeadBlock, HeadBlockEntries>>,
-                       schedule::Bound<HalfSchedule, HalfOf>,
+                       schedule::Repeat<HeadBlocks, schedule::With<HeadBlock, HeadBlockEntries>>, HalfSchedule,
                        fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, kWidth, 4, false, true>,
                                                      conv::ToRows<kWidth>, OutputOf<kWidth>>>;
 
@@ -221,37 +191,22 @@ struct PredictionOf {
     }
 };
 
-struct PixelArguments {
-    const float * prediction;
-    float * out;
-    int patch_rows;
-    int patch_columns;
-};
+template <int kChannels>
+using PixelUses = schedule::Placed<PredictionValues, Reads<PredictionRows<kChannels>>>;
 
-struct PixelLayout {
-    static const float * prediction(const PixelArguments & a) { return a.prediction; }
-    static float * out(const PixelArguments & a) { return a.out; }
-    static int patch_columns(const PixelArguments & a) { return a.patch_columns; }
-};
-
-template <class L, class A>
-concept PixelRowsLayout = requires(const A & a) {
-    { L::prediction(a) } -> std::convertible_to<const float *>;
-    { L::out(a) } -> std::convertible_to<float *>;
-    { L::patch_columns(a) } -> std::convertible_to<int>;
-};
-
-template <class A, PixelRowsLayout<A> L, int kChannels>
+template <int kChannels>
 struct WritePixels {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const PredictionValues & a) { return a.patch_rows; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const PixelUses<kChannels> & a, schedule::Unit unit) {
         const int patch_row = unit.index;
-        const int patch_columns = L::patch_columns(a);
+        const int patch_columns = a.patch_columns;
         const int width = patch_columns * kPatchSize;
+        const float * prediction = a.template read<PredictionRows<kChannels>>();
         constexpr int kColumns = padded_columns(kChannels);
         for (int j = 0; j < patch_columns; j++) {
-            const float * patch = L::prediction(a) + static_cast<size_t>(patch_row * patch_columns + j) * kColumns;
+            const float * patch = prediction + static_cast<size_t>(patch_row * patch_columns + j) * kColumns;
             for (int ky = 0; ky < kPatchSize; ky++) {
                 const size_t first = static_cast<size_t>(patch_row * kPatchSize + ky) * width + j * kPatchSize;
                 for (int kx = 0; kx < kPatchSize; kx++) {
@@ -259,12 +214,12 @@ struct WritePixels {
                     if constexpr (kChannels == kPointChannels) {
                         const float log_depth = patch[2 * kPixels + pixel];
                         const float z = expf(log_depth < 10.0f ? log_depth : 10.0f);
-                        float * point = L::out(a) + (first + kx) * kPointChannels;
+                        float * point = a.out + (first + kx) * kPointChannels;
                         point[0] = patch[pixel] * z;
                         point[1] = patch[kPixels + pixel] * z;
                         point[2] = z;
                     } else {
-                        L::out(a)[first + kx] = 1.0f / (1.0f + expf(-patch[pixel]));
+                        a.out[first + kx] = 1.0f / (1.0f + expf(-patch[pixel]));
                     }
                 }
             }
@@ -272,23 +227,8 @@ struct WritePixels {
     }
 };
 
-struct PixelUnits {
-    static int units(const PixelArguments & a) { return a.patch_rows; }
-};
-
 template <int kChannels>
-using PixelSchedule = schedule::Pipeline<
-    PixelArguments,
-    schedule::Chain<schedule::Stage<WritePixels<PixelArguments, PixelLayout, kChannels>, schedule::OnWorkers<0>>>,
-    PixelUnits>;
-
-template <int kChannels>
-struct PixelsOf {
-    static PixelArguments of(const schedule::Placed<PredictionValues, Reads<PredictionRows<kChannels>>> & a) {
-        const PredictionValues & values = a;
-        return {a.template read<PredictionRows<kChannels>>(), values.out, values.patch_rows, values.patch_columns};
-    }
-};
+using PixelSchedule = schedule::WorkerPipeline<PixelUses<kChannels>, WritePixels<kChannels>>;
 
 struct PointValues : vt::Geometry {
     const LayerWeights * blocks[2];
@@ -317,7 +257,7 @@ using PointHeadEntries = schedule::With<
     PointHeadOf<kHead>, HeadDecoderEntries<kHidden>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, padded_columns(kChannels), 4, false, true>,
                                   conv::ToF32Rows<padded_columns(kChannels)>, PredictionOf<kChannels>>,
-    schedule::Bound<PixelSchedule<kChannels>, PixelsOf<kChannels>>>;
+    PixelSchedule<kChannels>>;
 
 using PointGraph =
     schedule::Graph<PointValues, PointLayout,
@@ -418,56 +358,27 @@ struct Residual : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t kCount = 3;
 };
 
-struct FloatArguments {
-    const _Float16 * rows;
-    float * out;
-    int tokens;
-};
+using FloatUses = Camera<Reads<HeadOutputRows<kCameraWidth>>, Writes<CameraTokens>>;
 
-struct FloatLayout {
-    static const _Float16 * rows(const FloatArguments & a) { return a.rows; }
-    static float * out(const FloatArguments & a) { return a.out; }
-    static int tokens(const FloatArguments & a) { return a.tokens; }
-};
-
-template <class L, class A>
-concept FloatRowsLayout = requires(const A & a) {
-    { L::rows(a) } -> std::convertible_to<const _Float16 *>;
-    { L::out(a) } -> std::convertible_to<float *>;
-    { L::tokens(a) } -> std::convertible_to<int>;
-};
-
-template <class A, FloatRowsLayout<A> L>
 struct FloatRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const CameraValues & a) { return (a.tokens + kRowItemTokens - 1) / kRowItemTokens; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const FloatUses & a, schedule::Unit unit) {
         const int first = unit.index * kRowItemTokens;
-        const int end = first + kRowItemTokens < L::tokens(a) ? first + kRowItemTokens : L::tokens(a);
+        const int end = first + kRowItemTokens < a.tokens ? first + kRowItemTokens : a.tokens;
+        const _Float16 * rows = a.read<HeadOutputRows<kCameraWidth>>();
+        float * out = a.write<CameraTokens>();
         for (size_t i = static_cast<size_t>(first) * kCameraWidth; i < static_cast<size_t>(end) * kCameraWidth;
              i += 64) {
-            const vector::VectorPair<float> values = to_float32(vector::load(L::rows(a) + i));
-            vector::store(L::out(a) + i, values.low());
-            vector::store(L::out(a) + i + 32, values.high());
+            const vector::VectorPair<float> values = to_float32(vector::load(rows + i));
+            vector::store(out + i, values.low());
+            vector::store(out + i + 32, values.high());
         }
     }
 };
 
-struct FloatUnits {
-    static int units(const FloatArguments & a) { return (a.tokens + kRowItemTokens - 1) / kRowItemTokens; }
-};
-
-using FloatSchedule =
-    schedule::Pipeline<FloatArguments,
-                       schedule::Chain<schedule::Stage<FloatRows<FloatArguments, FloatLayout>, schedule::OnWorkers<0>>>,
-                       FloatUnits>;
-
-struct CameraTokensOf {
-    static FloatArguments of(const Camera<Reads<HeadOutputRows<kCameraWidth>>, Writes<CameraTokens>> & a) {
-        const CameraValues & values = a;
-        return {a.read<HeadOutputRows<kCameraWidth>>(), a.write<CameraTokens>(), values.tokens};
-    }
-};
+using FloatSchedule = schedule::WorkerPipeline<FloatUses, FloatRows>;
 
 struct DenseArguments {
     const float * weights;
@@ -479,37 +390,16 @@ struct DenseArguments {
     bool relu;
 };
 
-struct DenseLayout {
-    static const float * weights(const DenseArguments & a) { return a.weights; }
-    static const float * bias(const DenseArguments & a) { return a.bias; }
-    static const float * x(const DenseArguments & a) { return a.x; }
-    static float * y(const DenseArguments & a) { return a.y; }
-    static int in(const DenseArguments & a) { return a.in; }
-    static int out(const DenseArguments & a) { return a.out; }
-    static bool relu(const DenseArguments & a) { return a.relu; }
-};
-
-template <class L, class A>
-concept DenseRowsLayout = requires(const A & a) {
-    { L::weights(a) } -> std::convertible_to<const float *>;
-    { L::bias(a) } -> std::convertible_to<const float *>;
-    { L::x(a) } -> std::convertible_to<const float *>;
-    { L::y(a) } -> std::convertible_to<float *>;
-    { L::in(a) } -> std::convertible_to<int>;
-    { L::out(a) } -> std::convertible_to<int>;
-    { L::relu(a) } -> std::convertible_to<bool>;
-};
-
-template <class A, DenseRowsLayout<A> L>
 struct DenseRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const DenseArguments & a) { return (a.out + kDenseItemRows - 1) / kDenseItemRows; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const auto * x = vector::vectors(L::x(a));
-        const int vectors = L::in(a) / 32;
-        const int end = (unit.index + 1) * kDenseItemRows < L::out(a) ? (unit.index + 1) * kDenseItemRows : L::out(a);
+    static void run(const DenseArguments & a, schedule::Unit unit) {
+        const auto * x = vector::vectors(a.x);
+        const int vectors = a.in / 32;
+        const int end = (unit.index + 1) * kDenseItemRows < a.out ? (unit.index + 1) * kDenseItemRows : a.out;
         for (int o = unit.index * kDenseItemRows; o < end; o++) {
-            const auto * row = vector::vectors(L::weights(a) + static_cast<size_t>(o) * L::in(a));
+            const auto * row = vector::vectors(a.weights + static_cast<size_t>(o) * a.in);
             Vector<float> first = Vector<float>::zero();
             Vector<float> second = Vector<float>::zero();
             for (int k = 0; k + 1 < vectors; k += 2) {
@@ -517,20 +407,13 @@ struct DenseRows {
                 second = second + row[k + 1] * x[k + 1];
             }
             if (vectors % 2 != 0) first = first + row[vectors - 1] * x[vectors - 1];
-            const float sum = vector::horizontal_sum(first + second) + L::bias(a)[o];
-            L::y(a)[o] = L::relu(a) && sum < 0.0f ? 0.0f : sum;
+            const float sum = vector::horizontal_sum(first + second) + a.bias[o];
+            a.y[o] = a.relu && sum < 0.0f ? 0.0f : sum;
         }
     }
 };
 
-struct DenseUnits {
-    static int units(const DenseArguments & a) { return (a.out + kDenseItemRows - 1) / kDenseItemRows; }
-};
-
-using DenseSchedule =
-    schedule::Pipeline<DenseArguments,
-                       schedule::Chain<schedule::Stage<DenseRows<DenseArguments, DenseLayout>, schedule::OnWorkers<0>>>,
-                       DenseUnits>;
+using DenseSchedule = schedule::WorkerPipeline<DenseArguments, DenseRows>;
 
 struct CameraWeights {
     static const LayerWeights & layer(const CameraValues & a) { return a.camera; }
@@ -628,60 +511,28 @@ struct AverageDescriptor {
     }
 };
 
-struct MeanArguments {
-    const float * tokens;
-    int patches;
-    float * mean;
-};
+using MeanUses = Camera<Reads<CameraTokens>, Writes<TokenMean>>;
 
-struct MeanLayout {
-    static const float * tokens(const MeanArguments & a) { return a.tokens; }
-    static int patches(const MeanArguments & a) { return a.patches; }
-    static float * mean(const MeanArguments & a) { return a.mean; }
-};
-
-template <class L, class A>
-concept ColumnMeanLayout = requires(const A & a) {
-    { L::tokens(a) } -> std::convertible_to<const float *>;
-    { L::patches(a) } -> std::convertible_to<int>;
-    { L::mean(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, ColumnMeanLayout<A> L>
 struct ColumnMeans {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int patches = L::patches(a);
+    static void run(const MeanUses & a, schedule::Unit unit) {
+        const int patches = a.patch_rows * a.patch_columns;
         Vector<float> first = Vector<float>::zero();
         Vector<float> second = Vector<float>::zero();
-        const float * column = L::tokens(a) + 32 * unit.index;
+        const float * column =
+            a.read<CameraTokens>() + static_cast<size_t>(kRegisterTokens) * kCameraWidth + 32 * unit.index;
         int j = 0;
         for (; j + 1 < patches; j += 2) {
             first = first + vector::load(column + static_cast<size_t>(j) * kCameraWidth);
             second = second + vector::load(column + static_cast<size_t>(j + 1) * kCameraWidth);
         }
         if (j < patches) first = first + vector::load(column + static_cast<size_t>(j) * kCameraWidth);
-        vector::store(L::mean(a) + 32 * unit.index, (first + second) * (1.0f / static_cast<float>(patches)));
+        vector::store(a.write<TokenMean>() + 32 * unit.index, (first + second) * (1.0f / static_cast<float>(patches)));
     }
 };
 
-struct MeanUnits {
-    static int units(const MeanArguments &) { return kCameraWidth / 32; }
-};
-
-using MeanSchedule =
-    schedule::Pipeline<MeanArguments,
-                       schedule::Chain<schedule::Stage<ColumnMeans<MeanArguments, MeanLayout>, schedule::OnWorkers<0>>>,
-                       MeanUnits>;
-
-struct MeanOf {
-    static MeanArguments of(const Camera<Reads<CameraTokens>, Writes<TokenMean>> & a) {
-        const CameraValues & values = a;
-        return {a.read<CameraTokens>() + static_cast<size_t>(kRegisterTokens) * kCameraWidth,
-                values.patch_rows * values.patch_columns, a.write<TokenMean>()};
-    }
-};
+using MeanSchedule = schedule::WorkerPipeline<MeanUses, ColumnMeans, schedule::FixedUnits<kCameraWidth / 32>>;
 
 void pair_features(const float * a, const float * b, int n, float * out) {
     for (int i = 0; i < n; i++) {
@@ -749,107 +600,59 @@ struct KeyQueryRows {
     }
 };
 
-struct ScoreArguments {
-    const float * previous_tokens;
-    const float * current_tokens;
-    int patches;
-    const float * key_queries;
-    const float * constants;
-    float * scores;
-};
+using ScoreUses = Camera<Reads<CameraTokens>, Reads<KeyQueries>, Reads<ScoreConstants>, Writes<Scores>>;
 
-struct ScoreLayout {
-    static const float * tokens(const ScoreArguments & a, int role) {
-        return role == 0 ? a.previous_tokens : a.current_tokens;
-    }
-    static int patches(const ScoreArguments & a) { return a.patches; }
-    static const float * key_queries(const ScoreArguments & a) { return a.key_queries; }
-    static const float * constants(const ScoreArguments & a) { return a.constants; }
-    static float * scores(const ScoreArguments & a) { return a.scores; }
-};
-
-template <class L, class A>
-concept TokenScoresLayout = requires(const A & a, int role) {
-    { L::tokens(a, role) } -> std::convertible_to<const float *>;
-    { L::patches(a) } -> std::convertible_to<int>;
-    { L::key_queries(a) } -> std::convertible_to<const float *>;
-    { L::constants(a) } -> std::convertible_to<const float *>;
-    { L::scores(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, TokenScoresLayout<A> L>
 struct TokenScores {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const CameraValues & a) {
+        return (2 * a.patch_rows * a.patch_columns + kScoreItemTokens - 1) / kScoreItemTokens;
+    }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int patches = L::patches(a);
+    static void run(const ScoreUses & a, schedule::Unit unit) {
+        const int patches = a.patch_rows * a.patch_columns;
         const int tokens = 2 * patches;
+        const float * role_tokens[2] = {a.state->previous_tokens.get(),
+                                        a.read<CameraTokens>() + static_cast<size_t>(kRegisterTokens) * kCameraWidth};
+        const float * key_queries = a.read<KeyQueries>();
+        const float * constants = a.read<ScoreConstants>();
+        float * scores = a.write<Scores>();
         const int end = (unit.index + 1) * kScoreItemTokens < tokens ? (unit.index + 1) * kScoreItemTokens : tokens;
         for (int j = unit.index * kScoreItemTokens; j < end; j++) {
             const int role = j < patches ? 0 : 1;
-            const auto * t =
-                vector::vectors(L::tokens(a, role) + static_cast<size_t>(j - role * patches) * kDescriptor);
+            const auto * t = vector::vectors(role_tokens[role] + static_cast<size_t>(j - role * patches) * kDescriptor);
             for (int h = 0; h < kRefinerHeads; h++) {
-                const auto * u = vector::vectors(L::key_queries(a) + h * kDescriptor);
+                const auto * u = vector::vectors(key_queries + h * kDescriptor);
                 Vector<float> first = Vector<float>::zero();
                 Vector<float> second = Vector<float>::zero();
                 for (int k = 0; k < kDescriptor / 32; k += 2) {
                     first = first + u[k] * t[k];
                     second = second + u[k + 1] * t[k + 1];
                 }
-                L::scores(a)[h * tokens + j] =
-                    (vector::horizontal_sum(first + second) + L::constants(a)[2 * h + role]) * 0.125f;
+                scores[h * tokens + j] =
+                    (vector::horizontal_sum(first + second) + constants[2 * h + role]) * 0.125f;
             }
         }
     }
 };
 
-struct ScoreUnits {
-    static int units(const ScoreArguments & a) { return (2 * a.patches + kScoreItemTokens - 1) / kScoreItemTokens; }
-};
+using ScoreSchedule = schedule::WorkerPipeline<ScoreUses, TokenScores>;
 
-using ScoreSchedule = schedule::Pipeline<
-    ScoreArguments, schedule::Chain<schedule::Stage<TokenScores<ScoreArguments, ScoreLayout>, schedule::OnWorkers<0>>>,
-    ScoreUnits>;
+using SumUses = Camera<Reads<CameraTokens>, Reads<Scores>, Writes<WeightedSums>>;
 
-struct SumArguments {
-    const float * previous_tokens;
-    const float * current_tokens;
-    int patches;
-    const float * scores;
-    float * sums;
-};
-
-struct SumLayout {
-    static const float * tokens(const SumArguments & a, int role) {
-        return role == 0 ? a.previous_tokens : a.current_tokens;
-    }
-    static int patches(const SumArguments & a) { return a.patches; }
-    static const float * scores(const SumArguments & a) { return a.scores; }
-    static float * sums(const SumArguments & a) { return a.sums; }
-};
-
-template <class L, class A>
-concept WeightedSumsLayout = requires(const A & a, int role) {
-    { L::tokens(a, role) } -> std::convertible_to<const float *>;
-    { L::patches(a) } -> std::convertible_to<int>;
-    { L::scores(a) } -> std::convertible_to<const float *>;
-    { L::sums(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, WeightedSumsLayout<A> L>
 struct WeightedTokens {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const SumUses & a, schedule::Unit unit) {
         const int h = unit.index / (kDescriptor / 32);
         const int v = unit.index % (kDescriptor / 32);
-        const int patches = L::patches(a);
-        const float * p = L::scores(a) + h * 2 * patches;
+        const int patches = a.patch_rows * a.patch_columns;
+        const float * role_tokens[2] = {a.state->previous_tokens.get(),
+                                        a.read<CameraTokens>() + static_cast<size_t>(kRegisterTokens) * kCameraWidth};
+        const float * p = a.read<Scores>() + h * 2 * patches;
         Vector<float> first = Vector<float>::zero();
         Vector<float> second = Vector<float>::zero();
         for (int role = 0; role < 2; role++) {
-            const float * t = L::tokens(a, role) + 32 * v;
+            const float * t = role_tokens[role] + 32 * v;
             const float * weights = p + role * patches;
             int j = 0;
             for (; j + 1 < patches; j += 2) {
@@ -858,39 +661,12 @@ struct WeightedTokens {
             }
             if (j < patches) first = first + vector::load(t + static_cast<size_t>(j) * kDescriptor) * weights[j];
         }
-        vector::store(L::sums(a) + h * kDescriptor + 32 * v, first + second);
+        vector::store(a.write<WeightedSums>() + h * kDescriptor + 32 * v, first + second);
     }
 };
 
-struct SumUnits {
-    static int units(const SumArguments &) { return kRefinerHeads * (kDescriptor / 32); }
-};
-
-using SumSchedule = schedule::Pipeline<
-    SumArguments, schedule::Chain<schedule::Stage<WeightedTokens<SumArguments, SumLayout>, schedule::OnWorkers<0>>>,
-    SumUnits>;
-
-struct ScoresOf {
-    static ScoreArguments of(
-        const Camera<Reads<CameraTokens>, Reads<KeyQueries>, Reads<ScoreConstants>, Writes<Scores>> & a) {
-        const CameraValues & values = a;
-        return {values.state->previous_tokens.get(),
-                a.read<CameraTokens>() + static_cast<size_t>(kRegisterTokens) * kCameraWidth,
-                values.patch_rows * values.patch_columns,
-                a.read<KeyQueries>(),
-                a.read<ScoreConstants>(),
-                a.write<Scores>()};
-    }
-};
-
-struct SumsOf {
-    static SumArguments of(const Camera<Reads<CameraTokens>, Reads<Scores>, Writes<WeightedSums>> & a) {
-        const CameraValues & values = a;
-        return {values.state->previous_tokens.get(),
-                a.read<CameraTokens>() + static_cast<size_t>(kRegisterTokens) * kCameraWidth,
-                values.patch_rows * values.patch_columns, a.read<Scores>(), a.write<WeightedSums>()};
-    }
-};
+using SumSchedule =
+    schedule::WorkerPipeline<SumUses, WeightedTokens, schedule::FixedUnits<kRefinerHeads * (kDescriptor / 32)>>;
 
 struct ScoreSoftmax {
     static runtime::Status run(const Camera<Updates<Scores>, Writes<RoleWeights>> & a) {
@@ -1092,8 +868,8 @@ using RefinerEntries = schedule::Sequence<
     schedule::Bound<DenseSchedule,
                     DenseOf<RefinerWeights, refiner_part::kAttentionQueryWeights, refiner_part::kAttentionQueryBias,
                             Query, QueryProjection, kDescriptor, kDescriptor, false>>,
-    schedule::Serial<KeyQueryRows>, schedule::Bound<ScoreSchedule, ScoresOf>, schedule::Serial<ScoreSoftmax>,
-    schedule::Bound<SumSchedule, SumsOf>, schedule::Serial<HeadValueRows>,
+    schedule::Serial<KeyQueryRows>, ScoreSchedule, schedule::Serial<ScoreSoftmax>, SumSchedule,
+    schedule::Serial<HeadValueRows>,
     schedule::Bound<DenseSchedule,
                     DenseOf<RefinerWeights, refiner_part::kAttentionOutputWeights, refiner_part::kAttentionOutputBias,
                             HeadOutputs, Attended, kDescriptor, kDescriptor, false>>,
@@ -1113,12 +889,12 @@ using CameraGraph = schedule::Graph<
     CameraValues, CameraLayout,
     schedule::Sequence<
         schedule::Serial<vt::FrameRowTables>, schedule::Serial<FramePositionTable>, HeadDecoderEntries<kCameraWidth>,
-        schedule::Bound<FloatSchedule, CameraTokensOf>, schedule::Serial<ClearDescriptor>,
+        FloatSchedule, schedule::Serial<ClearDescriptor>,
         schedule::Repeat<Registers, schedule::With<RegisterOf, schedule::Serial<NormalizeRegister>,
                                                    MlpRows<CameraWeights, camera_part::kDescriptorNormGamma, Described,
                                                            kCameraWidth>,
                                                    schedule::Serial<AddDescribed>>>,
-        schedule::Serial<AverageDescriptor>, schedule::Bound<MeanSchedule, MeanOf>,
+        schedule::Serial<AverageDescriptor>, MeanSchedule,
         schedule::Either<Seen, PoseEntries, schedule::Serial<IdentityPose>>, schedule::Serial<FinishCamera>>>;
 
 runtime::Status head_layers(runtime::Session & session, const int32_t * references, LayerWeights * blocks,

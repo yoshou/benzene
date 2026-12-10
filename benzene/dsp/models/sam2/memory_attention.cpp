@@ -667,45 +667,22 @@ struct PassStatistics : schedule::Tensor<float, schedule::Memory::kDdr> {
 
 using NoMemoryUses = Conditioning<Reads<Embedding>, Writes<ConditionedRows>>;
 
-struct NoMemoryLayout {
-    static const float * no_memory_embedding(const NoMemoryUses & a) {
-        return a.own.part<float>(attention_part::kNoMemoryEmbedding);
-    }
-    static const float * embedding(const NoMemoryUses & a) { return a.read<Embedding>(); }
-    static float * conditioned_rows(const NoMemoryUses & a) { return a.write<ConditionedRows>(); }
-};
-
-template <class L, class A>
-concept NoMemoryRowsLayout = requires(const A & a) {
-    { L::no_memory_embedding(a) } -> std::convertible_to<const float *>;
-    { L::embedding(a) } -> std::convertible_to<const float *>;
-    { L::conditioned_rows(a) } -> std::convertible_to<float *>;
-};
-
-template <class L, class A>
-    requires NoMemoryRowsLayout<L, A>
-[[gnu::noinline]] void no_memory_row_block(const A & a, int block) {
-    const Vector<float> * added = vector::vectors(L::no_memory_embedding(a));
+[[gnu::noinline]] void no_memory_row_block(const NoMemoryUses & a, int block) {
+    const Vector<float> * added = vector::vectors(a.own.part<float>(attention_part::kNoMemoryEmbedding));
     for (int row = block * kRowsPerItem; row < (block + 1) * kRowsPerItem; row++) {
-        const Vector<float> * x = vector::vectors(L::embedding(a) + static_cast<size_t>(row) * kHidden);
-        Vector<float> * out = vector::vectors(L::conditioned_rows(a) + static_cast<size_t>(row) * kHidden);
+        const Vector<float> * x = vector::vectors(a.read<Embedding>() + static_cast<size_t>(row) * kHidden);
+        Vector<float> * out = vector::vectors(a.write<ConditionedRows>() + static_cast<size_t>(row) * kHidden);
         for (int i = 0; i < kHidden / 32; i++) out[i] = x[i] + added[i];
     }
 }
 
-template <class A, NoMemoryRowsLayout<A> L>
 struct NoMemoryRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) { no_memory_row_block<L>(a, unit.index); }
+    static void run(const NoMemoryUses & a, schedule::Unit unit) { no_memory_row_block(a, unit.index); }
 };
 
-struct TokenItemUnits {
-    static int units(const ConditioningArguments &) { return kTokens / kRowsPerItem; }
-};
-
-using NoMemorySchedule = schedule::Pipeline<
-    NoMemoryUses, schedule::Chain<schedule::Stage<NoMemoryRows<NoMemoryUses, NoMemoryLayout>, schedule::OnWorkers<0>>>,
-    TokenItemUnits>;
+using NoMemorySchedule =
+    schedule::WorkerPipeline<NoMemoryUses, NoMemoryRows, schedule::FixedUnits<kTokens / kRowsPerItem>>;
 
 struct WithoutMemories {
     static bool usable(const ConditioningArguments & a) { return a.memories == 0; }
@@ -731,49 +708,16 @@ struct PointerSetup {
 
 using MemoryInputUses = Conditioning<Reads<Bank>, Reads<PointerPositions>, Writes<KeyInputs>, Writes<ValueRows>>;
 
-struct MemoryInputLayout {
-    static int memory_tokens(const MemoryInputUses & a) { return sam2::memory_tokens(a); }
-    static int memories(const MemoryInputUses & a) { return a.memories; }
-    static const float * memory_position(const MemoryInputUses & a) {
-        return a.own.part<float>(attention_part::kMemoryPosition);
-    }
-    static const float * temporal_encodings(const MemoryInputUses & a) {
-        return a.own.part<float>(attention_part::kTemporalEncodings);
-    }
-    static const int32_t * memory_times(const MemoryInputUses & a) { return a.memory_times; }
-    static const int32_t * memory_slots(const MemoryInputUses & a) { return a.memory_slots; }
-    static int bank_slots(const MemoryInputUses & a) { return a.bank->slots; }
-    static const _Float16 * bank(const MemoryInputUses & a) { return a.read<Bank>(); }
-    static const float * pointer_positions(const MemoryInputUses & a) { return a.read<PointerPositions>(); }
-    static _Float16 * key_inputs(const MemoryInputUses & a) { return a.write<KeyInputs>(); }
-    static int * value_rows(const MemoryInputUses & a) { return a.write<ValueRows>(); }
-};
-
-template <class L, class A>
-concept MemoryInputRowsLayout = requires(const A & a) {
-    { L::memory_tokens(a) } -> std::convertible_to<int>;
-    { L::memories(a) } -> std::convertible_to<int>;
-    { L::memory_position(a) } -> std::convertible_to<const float *>;
-    { L::temporal_encodings(a) } -> std::convertible_to<const float *>;
-    { L::memory_times(a) } -> std::convertible_to<const int32_t *>;
-    { L::memory_slots(a) } -> std::convertible_to<const int32_t *>;
-    { L::bank_slots(a) } -> std::convertible_to<int>;
-    { L::bank(a) } -> std::convertible_to<const _Float16 *>;
-    { L::pointer_positions(a) } -> std::convertible_to<const float *>;
-    { L::key_inputs(a) } -> std::convertible_to<_Float16 *>;
-    { L::value_rows(a) } -> std::convertible_to<int *>;
-};
-
-template <class A, MemoryInputRowsLayout<A> L>
 struct MemoryInputRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const ConditioningArguments & a) { return (memory_tokens(a) + kRowsPerItem - 1) / kRowsPerItem; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int count = L::memory_tokens(a);
-        const int spatial = L::memories(a) * kTokens;
+    static void run(const MemoryInputUses & a, schedule::Unit unit) {
+        const int count = sam2::memory_tokens(a);
+        const int spatial = a.memories * kTokens;
         const int end = (unit.index + 1) * kRowsPerItem < count ? (unit.index + 1) * kRowsPerItem : count;
-        const float * memory_position = L::memory_position(a);
-        const float * temporal_encodings = L::temporal_encodings(a);
+        const float * memory_position = a.own.part<float>(attention_part::kMemoryPosition);
+        const float * temporal_encodings = a.own.part<float>(attention_part::kTemporalEncodings);
         for (int row = unit.index * kRowsPerItem; row < end; row++) {
             const Vector<float> * position;
             Vector<float> addend[2];
@@ -782,36 +726,29 @@ struct MemoryInputRows {
                 const int memory = row / kTokens;
                 const int token = row % kTokens;
                 const Vector<float> * time = vector::vectors(
-                    temporal_encodings + (kMemoryFrames - 1 - L::memory_times(a)[memory]) * kMemoryDimensions);
+                    temporal_encodings + (kMemoryFrames - 1 - a.memory_times[memory]) * kMemoryDimensions);
                 position = vector::vectors(memory_position + static_cast<size_t>(token) * kMemoryDimensions);
                 addend[0] = position[0] + time[0];
                 addend[1] = position[1] + time[1];
-                bank_row = L::memory_slots(a)[memory] * kTokens + token;
+                bank_row = a.memory_slots[memory] * kTokens + token;
             } else {
                 const int pointer_token = row - spatial;
                 position =
-                    vector::vectors(L::pointer_positions(a) + (pointer_token / kPointerTokens) * kMemoryDimensions);
+                    vector::vectors(a.read<PointerPositions>() + (pointer_token / kPointerTokens) * kMemoryDimensions);
                 addend[0] = position[0];
                 addend[1] = position[1];
-                bank_row = L::bank_slots(a) * kTokens + pointer_token;
+                bank_row = a.bank->slots * kTokens + pointer_token;
             }
             const VectorPair<float> memory =
-                to_float32(vector::vectors(L::bank(a) + static_cast<size_t>(bank_row) * 64)[0]);
-            vector::vectors(L::key_inputs(a) + static_cast<size_t>(row) * kMemoryDimensions)[0] =
+                to_float32(vector::vectors(a.read<Bank>() + static_cast<size_t>(bank_row) * 64)[0]);
+            vector::vectors(a.write<KeyInputs>() + static_cast<size_t>(row) * kMemoryDimensions)[0] =
                 to_float16(memory.low() + addend[0], memory.high() + addend[1]);
-            L::value_rows(a)[row] = bank_row;
+            a.write<ValueRows>()[row] = bank_row;
         }
     }
 };
 
-struct MemoryInputUnits {
-    static int units(const ConditioningArguments & a) { return (memory_tokens(a) + kRowsPerItem - 1) / kRowsPerItem; }
-};
-
-using MemoryInputSchedule = schedule::Pipeline<
-    MemoryInputUses,
-    schedule::Chain<schedule::Stage<MemoryInputRows<MemoryInputUses, MemoryInputLayout>, schedule::OnWorkers<0>>>,
-    MemoryInputUnits>;
+using MemoryInputSchedule = schedule::WorkerPipeline<MemoryInputUses, MemoryInputRows>;
 
 LayerArguments norm_arguments(const ConditioningArguments & a, const LayerWeights & layer, int gamma, int beta,
                               int weights) {
@@ -979,8 +916,9 @@ using ConditioningGraph = schedule::Graph<
 runtime::Status allocate_memory_bank(runtime::Session & session, int slots) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    MemoryBank * bank = memory_bank(session);
-    if (bank == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    State * state = session.state<State>();
+    if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    MemoryBank * bank = &state->memory;
     if (slots < 0 || slots > 4096) return std::unexpected(runtime::Error::kBadParameter);
     bank->features.reset();
     bank->slots = 0;
@@ -997,13 +935,12 @@ runtime::Status allocate_memory_bank(runtime::Session & session, int slots) {
 runtime::Status run_memory_attention(runtime::Session & session, const MemoryAttentionArguments & a) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    FrameFeatures * features = frame_features(session);
-    MemoryBank * bank = memory_bank(session);
-    Conditioned * conditioned = conditioned_embedding(session);
-    Decoded * decoded = decoded_mask(session);
-    if (features == nullptr || bank == nullptr || conditioned == nullptr || decoded == nullptr) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
+    State * state = session.state<State>();
+    if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    FrameFeatures * features = &state->features;
+    MemoryBank * bank = &state->memory;
+    Conditioned * conditioned = &state->conditioned;
+    Decoded * decoded = &state->decoded;
     if (!features->valid || a.memories < 0 || a.memories > kMaximumMemories || a.pointer_count < 0 ||
         a.pointer_count > kMaximumPointers || (a.memories == 0 && a.pointer_count != 0) || a.distance_scale < 1 ||
         (a.memories > 0 && (a.memory_slots == nullptr || a.memory_times == nullptr)) ||

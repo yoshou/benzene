@@ -1154,20 +1154,8 @@ void zero_row(uint8_t * row, size_t bytes) {
     for (size_t v = 0; v < bytes / kVectorBytes; v++) vector::vectors(row)[v] = Vector<uint8_t>::zero();
 }
 
-struct BandUnits {
-    static int units(const GraphArguments &) { return kBands; }
-};
-
-struct ImageRowUnits {
-    static int units(const GraphArguments & a) { return a.height; }
-};
-
 struct HalfRowUnits {
     static int units(const GraphArguments & a) { return a.height / 2; }
-};
-
-struct QuarterRowUnits {
-    static int units(const GraphArguments & a) { return a.height / 4; }
 };
 
 struct CellRowUnits {
@@ -1183,63 +1171,28 @@ struct ImageArrival {
 
 using ImageUses = With<Writes<Image>>;
 
-struct ImageLayout {
-    static const uint8_t * image(const ImageUses & a) { return a.image; }
-    static int height(const ImageUses & a) { return a.height; }
-    static int width(const ImageUses & a) { return a.width; }
-    static uint8_t * image_rows(const ImageUses & a) { return a.write<Image>(); }
-};
-
-template <class L, class A>
-concept ImageCopyLayout = requires(const A & a) {
-    { L::image(a) } -> std::convertible_to<const uint8_t *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::image_rows(a) } -> std::convertible_to<uint8_t *>;
-};
-
-template <class A, ImageCopyLayout<A> L>
 struct ImageBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const size_t row_bytes = padded_image_row_bytes(L::width(a));
-        const ImageCopyJob job{L::image(a), L::image_rows(a) + row_bytes, row_bytes, L::height(a), L::width(a)};
+    static void run(const ImageUses & a, schedule::Unit unit) {
+        const size_t row_bytes = padded_image_row_bytes(a.width);
+        const ImageCopyJob job{a.image, a.write<Image>() + row_bytes, row_bytes, a.height, a.width};
         copy_image_band(job, unit.index);
     }
 };
 
-using ImageSchedule = schedule::Pipeline<
-    ImageUses, schedule::Chain<schedule::Stage<ImageBands<ImageUses, ImageLayout>, schedule::OnWorkers<0>>>, BandUnits>;
+using ImageSchedule = schedule::WorkerPipeline<ImageUses, ImageBands, schedule::FixedUnits<kBands>>;
 
 using SumUses = With<Reads<Image>, Writes<BandSums>>;
 
-struct SumLayout {
-    static const uint8_t * image_rows(const SumUses & a) { return a.read<Image>(); }
-    static int height(const SumUses & a) { return a.height; }
-    static int width(const SumUses & a) { return a.width; }
-    static ImageSums * band_sums(const SumUses & a) { return a.write<BandSums>(); }
-};
-
-template <class L, class A>
-concept BandSumsLayout = requires(const A & a) {
-    { L::image_rows(a) } -> std::convertible_to<const uint8_t *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::band_sums(a) } -> std::convertible_to<ImageSums *>;
-};
-
-template <class A, BandSumsLayout<A> L>
 struct SumBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const size_t row_bytes = padded_image_row_bytes(L::width(a));
-        sum_band(L::image_rows(a) + row_bytes, static_cast<int>(row_bytes), L::height(a), unit.index, L::band_sums(a));
+    static void run(const SumUses & a, schedule::Unit unit) {
+        const size_t row_bytes = padded_image_row_bytes(a.width);
+        sum_band(a.read<Image>() + row_bytes, static_cast<int>(row_bytes), a.height, unit.index, a.write<BandSums>());
     }
 };
 
-using SumSchedule =
-    schedule::Pipeline<SumUses, schedule::Chain<schedule::Stage<SumBands<SumUses, SumLayout>, schedule::OnWorkers<0>>>,
-                       BandUnits>;
+using SumSchedule = schedule::WorkerPipeline<SumUses, SumBands, schedule::FixedUnits<kBands>>;
 
 ImageNormalization image_normalization(const ImageSums & sums, int height, int width) {
     uint64_t s1 = 0;
@@ -1321,210 +1274,95 @@ struct ScalingSetup {
 
 using Layer0Uses = With<Reads<Image>, Reads<Scaling>, Writes<Block1First>>;
 
-struct Layer0Layout {
-    static const uint8_t * image_rows(const Layer0Uses & a) { return a.read<Image>(); }
-    static const ImageScaling * scaling(const Layer0Uses & a) { return a.read<Scaling>(); }
-    static uint8_t * block1_first(const Layer0Uses & a) { return a.write<Block1First>(); }
-    static int height(const Layer0Uses & a) { return a.height; }
-    static int width(const Layer0Uses & a) { return a.width; }
-};
-
-template <class L, class A>
-concept Block1FirstLayout = requires(const A & a) {
-    { L::image_rows(a) } -> std::convertible_to<const uint8_t *>;
-    { L::scaling(a) } -> std::convertible_to<const ImageScaling *>;
-    { L::block1_first(a) } -> std::convertible_to<uint8_t *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, Block1FirstLayout<A> L>
 struct Layer0Rows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const size_t row_bytes = padded_image_row_bytes(L::width(a));
-        const size_t map_row = static_cast<size_t>(L::width(a)) * 4;
-        uint8_t * map = L::block1_first(a) + map_row;
+    static int units(const GraphArguments & a) { return a.height; }
+    static void run(const Layer0Uses & a, schedule::Unit unit) {
+        const size_t row_bytes = padded_image_row_bytes(a.width);
+        const size_t map_row = static_cast<size_t>(a.width) * 4;
+        uint8_t * map = a.write<Block1First>() + map_row;
         if (unit.index == 0) zero_row(map - map_row, map_row);
-        if (unit.index == L::height(a) - 1) zero_row(map + L::height(a) * map_row, map_row);
-        const Layer0Job job{L::image_rows(a) + row_bytes, static_cast<int>(row_bytes), L::height(a), L::width(a), map,
-                            &L::scaling(a)->layer0};
+        if (unit.index == a.height - 1) zero_row(map + a.height * map_row, map_row);
+        const Layer0Job job{a.read<Image>() + row_bytes, static_cast<int>(row_bytes), a.height, a.width, map,
+                            &a.read<Scaling>()->layer0};
         layer0_row(&job, unit.index);
     }
 };
 
-using Layer0Schedule =
-    schedule::Pipeline<Layer0Uses,
-                       schedule::Chain<schedule::Stage<Layer0Rows<Layer0Uses, Layer0Layout>, schedule::OnWorkers<0>>>,
-                       ImageRowUnits>;
+using Layer0Schedule = schedule::WorkerPipeline<Layer0Uses, Layer0Rows>;
 
 using Layer1Uses = With<Reads<Block1First>, Reads<Scaling>, Writes<Block1Second>>;
 
-struct Layer1Layout {
-    static const uint8_t * block1_first(const Layer1Uses & a) { return a.read<Block1First>(); }
-    static const ImageScaling * scaling(const Layer1Uses & a) { return a.read<Scaling>(); }
-    static uint8_t * block1_second(const Layer1Uses & a) { return a.write<Block1Second>(); }
-    static const int32_t * weights(const Layer1Uses & a) {
-        return layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer1), 72).weights;
-    }
-    static int height(const Layer1Uses & a) { return a.height; }
-    static int width(const Layer1Uses & a) { return a.width; }
-};
-
-template <class L, class A>
-concept Block1SecondLayout = requires(const A & a) {
-    { L::block1_first(a) } -> std::convertible_to<const uint8_t *>;
-    { L::scaling(a) } -> std::convertible_to<const ImageScaling *>;
-    { L::block1_second(a) } -> std::convertible_to<uint8_t *>;
-    { L::weights(a) } -> std::convertible_to<const int32_t *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, Block1SecondLayout<A> L>
 struct Layer1Rows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const size_t input_row = static_cast<size_t>(L::width(a)) * 4;
-        const size_t output_row = static_cast<size_t>(L::width(a) / 2) * 8;
-        uint8_t * output = L::block1_second(a) + output_row;
+    static void run(const Layer1Uses & a, schedule::Unit unit) {
+        const size_t input_row = static_cast<size_t>(a.width) * 4;
+        const size_t output_row = static_cast<size_t>(a.width / 2) * 8;
+        uint8_t * output = a.write<Block1Second>() + output_row;
         if (unit.index == 0) zero_row(output - output_row, output_row);
-        if (unit.index == L::height(a) / 2 - 1) zero_row(output + (L::height(a) / 2) * output_row, output_row);
-        const EightChannelJob job{L::block1_first(a) + input_row, L::width(a), output, L::width(a) / 2, L::weights(a),
-                                  &L::scaling(a)->layer1};
+        if (unit.index == a.height / 2 - 1) zero_row(output + (a.height / 2) * output_row, output_row);
+        const EightChannelJob job{a.read<Block1First>() + input_row,
+                                  a.width,
+                                  output,
+                                  a.width / 2,
+                                  layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer1), 72).weights,
+                                  &a.read<Scaling>()->layer1};
         layer1_row(&job, unit.index);
     }
 };
 
-using Layer1Schedule =
-    schedule::Pipeline<Layer1Uses,
-                       schedule::Chain<schedule::Stage<Layer1Rows<Layer1Uses, Layer1Layout>, schedule::OnWorkers<0>>>,
-                       HalfRowUnits>;
+using Layer1Schedule = schedule::WorkerPipeline<Layer1Uses, Layer1Rows, HalfRowUnits>;
 
 using Layer2Uses = With<Reads<Block1Second>, Reads<Scaling>, Writes<Block1Third>>;
 
-struct Layer2Layout {
-    static const uint8_t * block1_second(const Layer2Uses & a) { return a.read<Block1Second>(); }
-    static const ImageScaling * scaling(const Layer2Uses & a) { return a.read<Scaling>(); }
-    static uint8_t * block1_third(const Layer2Uses & a) { return a.write<Block1Third>(); }
-    static const int32_t * weights(const Layer2Uses & a) {
-        return layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer2), 144).weights;
-    }
-    static int height(const Layer2Uses & a) { return a.height; }
-    static int width(const Layer2Uses & a) { return a.width; }
-};
-
-template <class L, class A>
-concept Block1ThirdLayout = requires(const A & a) {
-    { L::block1_second(a) } -> std::convertible_to<const uint8_t *>;
-    { L::scaling(a) } -> std::convertible_to<const ImageScaling *>;
-    { L::block1_third(a) } -> std::convertible_to<uint8_t *>;
-    { L::weights(a) } -> std::convertible_to<const int32_t *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, Block1ThirdLayout<A> L>
 struct Layer2Rows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const size_t map_row = static_cast<size_t>(L::width(a) / 2) * 8;
-        uint8_t * output = L::block1_third(a) + map_row;
+    static void run(const Layer2Uses & a, schedule::Unit unit) {
+        const size_t map_row = static_cast<size_t>(a.width / 2) * 8;
+        uint8_t * output = a.write<Block1Third>() + map_row;
         if (unit.index == 0) zero_row(output - map_row, map_row);
-        if (unit.index == L::height(a) / 2 - 1) zero_row(output + (L::height(a) / 2) * map_row, map_row);
-        const EightChannelJob job{
-            L::block1_second(a) + map_row, L::width(a) / 2, output, L::width(a) / 2, L::weights(a),
-            &L::scaling(a)->layer2};
+        if (unit.index == a.height / 2 - 1) zero_row(output + (a.height / 2) * map_row, map_row);
+        const EightChannelJob job{a.read<Block1Second>() + map_row,
+                                  a.width / 2,
+                                  output,
+                                  a.width / 2,
+                                  layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer2), 144).weights,
+                                  &a.read<Scaling>()->layer2};
         layer2_row(&job, unit.index);
     }
 };
 
-using Layer2Schedule =
-    schedule::Pipeline<Layer2Uses,
-                       schedule::Chain<schedule::Stage<Layer2Rows<Layer2Uses, Layer2Layout>, schedule::OnWorkers<0>>>,
-                       HalfRowUnits>;
+using Layer2Schedule = schedule::WorkerPipeline<Layer2Uses, Layer2Rows, HalfRowUnits>;
 
 using Layer3Uses = With<Reads<Block1Third>, Reads<Image>, Reads<Scaling>, Writes<Block2Input>>;
 
-struct Layer3Layout {
-    static const uint8_t * block1_third(const Layer3Uses & a) { return a.read<Block1Third>(); }
-    static const uint8_t * image_rows(const Layer3Uses & a) { return a.read<Image>(); }
-    static const ImageScaling * scaling(const Layer3Uses & a) { return a.read<Scaling>(); }
-    static uint8_t * block2_input(const Layer3Uses & a) { return a.write<Block2Input>(); }
-    static const int32_t * weights(const Layer3Uses & a) {
-        return layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer3), 432).weights;
-    }
-    static int width(const Layer3Uses & a) { return a.width; }
-};
-
-template <class L, class A>
-concept Block2InputLayout = requires(const A & a) {
-    { L::block1_third(a) } -> std::convertible_to<const uint8_t *>;
-    { L::image_rows(a) } -> std::convertible_to<const uint8_t *>;
-    { L::scaling(a) } -> std::convertible_to<const ImageScaling *>;
-    { L::block2_input(a) } -> std::convertible_to<uint8_t *>;
-    { L::weights(a) } -> std::convertible_to<const int32_t *>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, Block2InputLayout<A> L>
 struct Layer3Rows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const size_t map_row = static_cast<size_t>(L::width(a) / 2) * 8;
-        const size_t row_bytes = padded_image_row_bytes(L::width(a));
-        const Layer3Job job{L::block1_third(a) + map_row,
-                            L::width(a) / 2,
-                            L::image_rows(a) + row_bytes,
+    static int units(const GraphArguments & a) { return a.height / 4; }
+    static void run(const Layer3Uses & a, schedule::Unit unit) {
+        const size_t map_row = static_cast<size_t>(a.width / 2) * 8;
+        const size_t row_bytes = padded_image_row_bytes(a.width);
+        const Layer3Job job{a.read<Block1Third>() + map_row,
+                            a.width / 2,
+                            a.read<Image>() + row_bytes,
                             static_cast<int>(row_bytes),
-                            L::block2_input(a),
-                            L::width(a) / 4,
-                            L::weights(a),
-                            &L::scaling(a)->layer3};
+                            a.write<Block2Input>(),
+                            a.width / 4,
+                            layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer3), 432).weights,
+                            &a.read<Scaling>()->layer3};
         layer3_row(&job, unit.index);
     }
 };
 
-using Layer3Schedule =
-    schedule::Pipeline<Layer3Uses,
-                       schedule::Chain<schedule::Stage<Layer3Rows<Layer3Uses, Layer3Layout>, schedule::OnWorkers<0>>>,
-                       QuarterRowUnits>;
-
-struct HeatmapInputItemUnits {
-    static int units(const GraphArguments & a) {
-        return (static_cast<int>(cell_count(a)) + kHeatmapInputItemCells - 1) / kHeatmapInputItemCells;
-    }
-};
+using Layer3Schedule = schedule::WorkerPipeline<Layer3Uses, Layer3Rows>;
 
 using FusionUses = With<Reads<X3>, Reads<X4>, Reads<X5>, Writes<FusionInput>>;
 
-struct FusionLayout {
-    static const float * fusion_scales(const FusionUses & a) { return a.model.part<float>(tensor::kFusionScales); }
-    static const uint8_t * x3(const FusionUses & a) { return a.read<X3>(); }
-    static const uint8_t * x4(const FusionUses & a) { return a.read<X4>(); }
-    static const uint8_t * x5(const FusionUses & a) { return a.read<X5>(); }
-    static uint8_t * fusion_input(const FusionUses & a) { return a.write<FusionInput>(); }
-    static int height(const FusionUses & a) { return a.height; }
-    static int width(const FusionUses & a) { return a.width; }
-};
-
-template <class L, class A>
-concept FusionInputLayout = requires(const A & a) {
-    { L::fusion_scales(a) } -> std::convertible_to<const float *>;
-    { L::x3(a) } -> std::convertible_to<const uint8_t *>;
-    { L::x4(a) } -> std::convertible_to<const uint8_t *>;
-    { L::x5(a) } -> std::convertible_to<const uint8_t *>;
-    { L::fusion_input(a) } -> std::convertible_to<uint8_t *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, FusionInputLayout<A> L>
 struct FusionRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const auto * fusion_scales = L::fusion_scales(a);
-        FusionJob job{L::x3(a), L::x4(a), L::x5(a), L::fusion_input(a), L::height(a) / 8, L::width(a) / 8, {}};
+    static void run(const FusionUses & a, schedule::Unit unit) {
+        const auto * fusion_scales = a.model.part<float>(tensor::kFusionScales);
+        FusionJob job{a.read<X3>(), a.read<X4>(), a.read<X5>(), a.write<FusionInput>(), a.height / 8, a.width / 8, {}};
         for (int s = 0; s < 3; s++) {
             for (int k = 0; k < 2; k++) job.scales[s][k] = vector::load_unaligned(fusion_scales + 64 * s + 32 * k);
         }
@@ -1532,138 +1370,65 @@ struct FusionRows {
     }
 };
 
-using FusionSchedule =
-    schedule::Pipeline<FusionUses,
-                       schedule::Chain<schedule::Stage<FusionRows<FusionUses, FusionLayout>, schedule::OnWorkers<0>>>,
-                       CellRowUnits>;
+using FusionSchedule = schedule::WorkerPipeline<FusionUses, FusionRows, CellRowUnits>;
 
 using HeatmapInputUses = With<Reads<DescriptorMap>, Writes<HeatmapInput>>;
 
-struct HeatmapInputLayout {
-    static const float * fusion_scales(const HeatmapInputUses & a) {
-        return a.model.part<float>(tensor::kFusionScales);
-    }
-    static const float * descriptor_map(const HeatmapInputUses & a) { return a.read<DescriptorMap>(); }
-    static uint8_t * heatmap_input(const HeatmapInputUses & a) { return a.write<HeatmapInput>(); }
-    static int cells(const HeatmapInputUses & a) { return static_cast<int>(cell_count(a)); }
-};
-
-template <class L, class A>
-concept QuantizedHeatmapInputLayout = requires(const A & a) {
-    { L::fusion_scales(a) } -> std::convertible_to<const float *>;
-    { L::descriptor_map(a) } -> std::convertible_to<const float *>;
-    { L::heatmap_input(a) } -> std::convertible_to<uint8_t *>;
-    { L::cells(a) } -> std::convertible_to<int>;
-};
-
-template <class A, QuantizedHeatmapInputLayout<A> L>
 struct HeatmapInputCells {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const auto * fusion_scales = L::fusion_scales(a);
-        HeatmapInputJob job{L::descriptor_map(a), L::heatmap_input(a), L::cells(a), {}};
+    static int units(const GraphArguments & a) {
+        return (static_cast<int>(cell_count(a)) + kHeatmapInputItemCells - 1) / kHeatmapInputItemCells;
+    }
+    static void run(const HeatmapInputUses & a, schedule::Unit unit) {
+        const auto * fusion_scales = a.model.part<float>(tensor::kFusionScales);
+        HeatmapInputJob job{a.read<DescriptorMap>(), a.write<HeatmapInput>(), static_cast<int>(cell_count(a)), {}};
         for (int k = 0; k < 2; k++) job.inverse_scales[k] = vector::load_unaligned(fusion_scales + 192 + 32 * k);
         quantize_heatmap_input(&job, unit.index);
     }
 };
 
-using HeatmapInputSchedule = schedule::Pipeline<
-    HeatmapInputUses,
-    schedule::Chain<schedule::Stage<HeatmapInputCells<HeatmapInputUses, HeatmapInputLayout>, schedule::OnWorkers<0>>>,
-    HeatmapInputItemUnits>;
+using HeatmapInputSchedule = schedule::WorkerPipeline<HeatmapInputUses, HeatmapInputCells>;
 
 using SpaceToDepthUses = With<Reads<Image>, Writes<KeypointInput>>;
 
-struct SpaceToDepthLayout {
-    static const uint8_t * image_rows(const SpaceToDepthUses & a) { return a.read<Image>(); }
-    static uint8_t * keypoint_input(const SpaceToDepthUses & a) { return a.write<KeypointInput>(); }
-    static int width(const SpaceToDepthUses & a) { return a.width; }
-};
-
-template <class L, class A>
-concept KeypointInputLayout = requires(const A & a) {
-    { L::image_rows(a) } -> std::convertible_to<const uint8_t *>;
-    { L::keypoint_input(a) } -> std::convertible_to<uint8_t *>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, KeypointInputLayout<A> L>
 struct SpaceToDepthRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const size_t row_bytes = padded_image_row_bytes(L::width(a));
-        const SpaceToDepthJob job{L::image_rows(a) + row_bytes, row_bytes, L::width(a) / 8, L::keypoint_input(a)};
+    static void run(const SpaceToDepthUses & a, schedule::Unit unit) {
+        const size_t row_bytes = padded_image_row_bytes(a.width);
+        const SpaceToDepthJob job{a.read<Image>() + row_bytes, row_bytes, a.width / 8, a.write<KeypointInput>()};
         space_to_depth_row(&job, unit.index);
     }
 };
 
-using SpaceToDepthSchedule = schedule::Pipeline<
-    SpaceToDepthUses,
-    schedule::Chain<schedule::Stage<SpaceToDepthRows<SpaceToDepthUses, SpaceToDepthLayout>, schedule::OnWorkers<0>>>,
-    CellRowUnits>;
+using SpaceToDepthSchedule = schedule::WorkerPipeline<SpaceToDepthUses, SpaceToDepthRows, CellRowUnits>;
 
 using HeatmapUses = With<Reads<Logits>, Writes<Heatmap>>;
 
-struct HeatmapLayout {
-    static const float * logits(const HeatmapUses & a) { return a.read<Logits>(); }
-    static float * heatmap(const HeatmapUses & a) { return a.write<Heatmap>(); }
-    static int width(const HeatmapUses & a) { return a.width; }
-};
-
-template <class L, class A>
-concept CellSoftmaxLayout = requires(const A & a) {
-    { L::logits(a) } -> std::convertible_to<const float *>;
-    { L::heatmap(a) } -> std::convertible_to<float *>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, CellSoftmaxLayout<A> L>
 struct HeatmapRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const cell_heatmap::CellHeatmapJob job{L::logits(a), L::heatmap(a), L::width(a) / 8, heatmap_stride(L::width(a))};
+    static void run(const HeatmapUses & a, schedule::Unit unit) {
+        const cell_heatmap::CellHeatmapJob job{a.read<Logits>(), a.write<Heatmap>(), a.width / 8,
+                                               heatmap_stride(a.width)};
         cell_heatmap::softmax_cell_row(job, unit.index);
     }
 };
 
-using HeatmapSchedule = schedule::Pipeline<
-    HeatmapUses, schedule::Chain<schedule::Stage<HeatmapRows<HeatmapUses, HeatmapLayout>, schedule::OnWorkers<0>>>,
-    CellRowUnits>;
-
-struct ReliabilityItemUnits {
-    static int units(const GraphArguments & a) {
-        return (static_cast<int>(cell_count(a)) + kReliabilityItemCells - 1) / kReliabilityItemCells;
-    }
-};
+using HeatmapSchedule = schedule::WorkerPipeline<HeatmapUses, HeatmapRows, CellRowUnits>;
 
 using ReliabilityUses = With<Reads<ReliabilityRows>, Writes<Reliability>>;
 
-struct ReliabilityLayout {
-    static const float * reliability_rows(const ReliabilityUses & a) { return a.read<ReliabilityRows>(); }
-    static float * reliability(const ReliabilityUses & a) { return a.write<Reliability>(); }
-    static int cells(const ReliabilityUses & a) { return static_cast<int>(cell_count(a)); }
-};
-
-template <class L, class A>
-concept CellReliabilityLayout = requires(const A & a) {
-    { L::reliability_rows(a) } -> std::convertible_to<const float *>;
-    { L::reliability(a) } -> std::convertible_to<float *>;
-    { L::cells(a) } -> std::convertible_to<int>;
-};
-
-template <class A, CellReliabilityLayout<A> L>
 struct ReliabilityItems {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const ReliabilityJob job{L::reliability_rows(a), L::reliability(a), L::cells(a)};
+    static int units(const GraphArguments & a) {
+        return (static_cast<int>(cell_count(a)) + kReliabilityItemCells - 1) / kReliabilityItemCells;
+    }
+    static void run(const ReliabilityUses & a, schedule::Unit unit) {
+        const ReliabilityJob job{a.read<ReliabilityRows>(), a.write<Reliability>(), static_cast<int>(cell_count(a))};
         compute_reliability(&job, unit.index);
     }
 };
 
-using ReliabilitySchedule = schedule::Pipeline<
-    ReliabilityUses,
-    schedule::Chain<schedule::Stage<ReliabilityItems<ReliabilityUses, ReliabilityLayout>, schedule::OnWorkers<0>>>,
-    ReliabilityItemUnits>;
+using ReliabilitySchedule = schedule::WorkerPipeline<ReliabilityUses, ReliabilityItems>;
 
 void fill_taps(SampleTaps * taps, int first, int end, int size) {
     for (int k = first; k < end; k++) taps[k] = sample_taps(k, size);
@@ -1671,34 +1436,16 @@ void fill_taps(SampleTaps * taps, int first, int end, int size) {
 
 using TapUses = With<Writes<ColumnTaps>, Writes<RowTaps>>;
 
-struct TapLayout {
-    static SampleTaps * column_taps(const TapUses & a) { return a.write<ColumnTaps>(); }
-    static SampleTaps * row_taps(const TapUses & a) { return a.write<RowTaps>(); }
-    static int height(const TapUses & a) { return a.height; }
-    static int width(const TapUses & a) { return a.width; }
-};
-
-template <class L, class A>
-concept SampleTapsLayout = requires(const A & a) {
-    { L::column_taps(a) } -> std::convertible_to<SampleTaps *>;
-    { L::row_taps(a) } -> std::convertible_to<SampleTaps *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, SampleTapsLayout<A> L>
 struct TapBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const TapUses & a, schedule::Unit unit) {
         const int band = unit.index;
-        fill_taps(L::column_taps(a), L::width(a) * band / kBands, L::width(a) * (band + 1) / kBands, L::width(a));
-        fill_taps(L::row_taps(a), L::height(a) * band / kBands, L::height(a) * (band + 1) / kBands, L::height(a));
+        fill_taps(a.write<ColumnTaps>(), a.width * band / kBands, a.width * (band + 1) / kBands, a.width);
+        fill_taps(a.write<RowTaps>(), a.height * band / kBands, a.height * (band + 1) / kBands, a.height);
     }
 };
 
-using TapSchedule =
-    schedule::Pipeline<TapUses, schedule::Chain<schedule::Stage<TapBands<TapUses, TapLayout>, schedule::OnWorkers<0>>>,
-                       BandUnits>;
+using TapSchedule = schedule::WorkerPipeline<TapUses, TapBands, schedule::FixedUnits<kBands>>;
 
 struct CandidateRing : schedule::Staging<float> {
     static size_t count(const GraphArguments & a) { return static_cast<size_t>(5) * heatmap_stride(a.width); }
@@ -1707,100 +1454,46 @@ struct CandidateRing : schedule::Staging<float> {
 using CandidateUses = With<Reads<Heatmap>, Reads<Reliability>, Reads<ColumnTaps>, Reads<RowTaps>, Writes<RowValues>,
                            Writes<CandidateScores>, Writes<CandidatePositions>, Writes<CandidateCounts>>;
 
-struct CandidateLayout {
-    static const float * heatmap(const CandidateUses & a) { return a.read<Heatmap>(); }
-    static int height(const CandidateUses & a) { return a.height; }
-    static int width(const CandidateUses & a) { return a.width; }
-    static float threshold(const CandidateUses & a) { return a.threshold; }
-    static const float * reliability(const CandidateUses & a) { return a.read<Reliability>(); }
-    static const SampleTaps * column_taps(const CandidateUses & a) { return a.read<ColumnTaps>(); }
-    static const SampleTaps * row_taps(const CandidateUses & a) { return a.read<RowTaps>(); }
-    static float * row_values(const CandidateUses & a) { return a.write<RowValues>(); }
-    static float * candidate_scores(const CandidateUses & a) { return a.write<CandidateScores>(); }
-    static int32_t * candidate_positions(const CandidateUses & a) { return a.write<CandidatePositions>(); }
-    static int * candidate_counts(const CandidateUses & a) { return a.write<CandidateCounts>(); }
-    static int capacity(const CandidateUses & a) { return static_cast<int>(band_capacity(a)); }
-};
-
-template <class L, class A>
-concept CandidateListsLayout = requires(const A & a) {
-    { L::heatmap(a) } -> std::convertible_to<const float *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::threshold(a) } -> std::convertible_to<float>;
-    { L::reliability(a) } -> std::convertible_to<const float *>;
-    { L::column_taps(a) } -> std::convertible_to<const SampleTaps *>;
-    { L::row_taps(a) } -> std::convertible_to<const SampleTaps *>;
-    { L::row_values(a) } -> std::convertible_to<float *>;
-    { L::candidate_scores(a) } -> std::convertible_to<float *>;
-    { L::candidate_positions(a) } -> std::convertible_to<int32_t *>;
-    { L::candidate_counts(a) } -> std::convertible_to<int *>;
-    { L::capacity(a) } -> std::convertible_to<int>;
-};
-
-template <class A, CandidateListsLayout<A> L>
 struct CandidateBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit, schedule::Local<CandidateRing> ring) {
-        const CandidateJob job{L::heatmap(a),
-                               L::height(a),
-                               L::width(a),
-                               heatmap_stride(L::width(a)),
-                               L::threshold(a),
-                               L::reliability(a),
-                               L::column_taps(a),
-                               L::row_taps(a),
-                               L::row_values(a),
-                               L::candidate_scores(a),
-                               L::candidate_positions(a),
-                               L::candidate_counts(a),
-                               L::capacity(a)};
+    static void run(const CandidateUses & a, schedule::Unit unit, schedule::Local<CandidateRing> ring) {
+        const CandidateJob job{a.read<Heatmap>(),
+                               a.height,
+                               a.width,
+                               heatmap_stride(a.width),
+                               a.threshold,
+                               a.read<Reliability>(),
+                               a.read<ColumnTaps>(),
+                               a.read<RowTaps>(),
+                               a.write<RowValues>(),
+                               a.write<CandidateScores>(),
+                               a.write<CandidatePositions>(),
+                               a.write<CandidateCounts>(),
+                               static_cast<int>(band_capacity(a))};
         collect_candidates(&job, unit.index, ring.data);
     }
 };
 
-using CandidateSchedule = schedule::Pipeline<
-    CandidateUses,
-    schedule::Chain<schedule::Stage<CandidateBands<CandidateUses, CandidateLayout>, schedule::OnWorkers<0>>>,
-    BandUnits>;
+using CandidateSchedule = schedule::WorkerPipeline<CandidateUses, CandidateBands, schedule::FixedUnits<kBands>>;
 
 using SortUses = With<Updates<CandidateScores>, Updates<CandidatePositions>, Reads<CandidateCounts>,
                       Writes<ScratchScores>, Writes<ScratchPositions>, Writes<SortedBands>>;
 
-struct SortLayout {
-    static float * candidate_scores(const SortUses & a) { return a.write<CandidateScores>(); }
-    static int32_t * candidate_positions(const SortUses & a) { return a.write<CandidatePositions>(); }
-    static float * scratch_scores(const SortUses & a) { return a.write<ScratchScores>(); }
-    static int32_t * scratch_positions(const SortUses & a) { return a.write<ScratchPositions>(); }
-    static const int * candidate_counts(const SortUses & a) { return a.read<CandidateCounts>(); }
-    static int capacity(const SortUses & a) { return static_cast<int>(band_capacity(a)); }
-    static SortedBand * sorted_bands(const SortUses & a) { return a.write<SortedBands>(); }
-};
-
-template <class L, class A>
-concept SortedBandsLayout = requires(const A & a) {
-    { L::candidate_scores(a) } -> std::convertible_to<float *>;
-    { L::candidate_positions(a) } -> std::convertible_to<int32_t *>;
-    { L::scratch_scores(a) } -> std::convertible_to<float *>;
-    { L::scratch_positions(a) } -> std::convertible_to<int32_t *>;
-    { L::candidate_counts(a) } -> std::convertible_to<const int *>;
-    { L::capacity(a) } -> std::convertible_to<int>;
-    { L::sorted_bands(a) } -> std::convertible_to<SortedBand *>;
-};
-
-template <class A, SortedBandsLayout<A> L>
 struct SortBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const SortJob job{L::candidate_scores(a),  L::candidate_positions(a), L::scratch_scores(a),
-                          L::scratch_positions(a), L::candidate_counts(a),    L::capacity(a),
-                          L::sorted_bands(a)};
+    static void run(const SortUses & a, schedule::Unit unit) {
+        const SortJob job{a.write<CandidateScores>(),
+                          a.write<CandidatePositions>(),
+                          a.write<ScratchScores>(),
+                          a.write<ScratchPositions>(),
+                          a.read<CandidateCounts>(),
+                          static_cast<int>(band_capacity(a)),
+                          a.write<SortedBands>()};
         sort_band(&job, unit.index);
     }
 };
 
-using SortSchedule = schedule::Pipeline<
-    SortUses, schedule::Chain<schedule::Stage<SortBands<SortUses, SortLayout>, schedule::OnWorkers<0>>>, BandUnits>;
+using SortSchedule = schedule::WorkerPipeline<SortUses, SortBands, schedule::FixedUnits<kBands>>;
 
 struct KeypointMerge {
     static runtime::Status run(
@@ -1842,81 +1535,34 @@ struct KeypointMerge {
     }
 };
 
-struct CellItemUnits {
-    static int units(const GraphArguments & a) { return (static_cast<int>(cell_count(a)) + 31) / 32; }
-};
-
 using NormalizeUses = With<Updates<DescriptorMap>>;
 
-struct NormalizeLayout {
-    static float * descriptor_map(const NormalizeUses & a) { return a.write<DescriptorMap>(); }
-    static int cells(const NormalizeUses & a) { return static_cast<int>(cell_count(a)); }
-};
-
-template <class L, class A>
-concept CellNormsLayout = requires(const A & a) {
-    { L::descriptor_map(a) } -> std::convertible_to<float *>;
-    { L::cells(a) } -> std::convertible_to<int>;
-};
-
-template <class A, CellNormsLayout<A> L>
 struct NormalizedCells {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        normalize_cells(L::descriptor_map(a), L::cells(a), unit.index);
+    static int units(const GraphArguments & a) { return (static_cast<int>(cell_count(a)) + 31) / 32; }
+    static void run(const NormalizeUses & a, schedule::Unit unit) {
+        normalize_cells(a.write<DescriptorMap>(), static_cast<int>(cell_count(a)), unit.index);
     }
 };
 
-using NormalizeSchedule = schedule::Pipeline<
-    NormalizeUses,
-    schedule::Chain<schedule::Stage<NormalizedCells<NormalizeUses, NormalizeLayout>, schedule::OnWorkers<0>>>,
-    CellItemUnits>;
+using NormalizeSchedule = schedule::WorkerPipeline<NormalizeUses, NormalizedCells>;
 
 using SampleUses = With<Reads<SelectedCount>, Reads<DescriptorMap>, Reads<Keypoints>, Reads<ColumnTaps>, Reads<RowTaps>,
                         Writes<Descriptors>>;
 
-struct KeypointItemUnits {
+struct SampledDescriptors {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static int units(const SampleUses & a) {
         return (*a.read<SelectedCount>() + kSampleItemKeypoints - 1) / kSampleItemKeypoints;
     }
-};
-
-struct SampleLayout {
-    static const float * descriptor_map(const SampleUses & a) { return a.read<DescriptorMap>(); }
-    static int height(const SampleUses & a) { return a.height; }
-    static int width(const SampleUses & a) { return a.width; }
-    static const float * keypoints(const SampleUses & a) { return a.read<Keypoints>(); }
-    static const int * selected_count(const SampleUses & a) { return a.read<SelectedCount>(); }
-    static _Float16 * descriptors(const SampleUses & a) { return a.write<Descriptors>(); }
-    static const SampleTaps * column_taps(const SampleUses & a) { return a.read<ColumnTaps>(); }
-    static const SampleTaps * row_taps(const SampleUses & a) { return a.read<RowTaps>(); }
-};
-
-template <class L, class A>
-concept KeypointDescriptorsLayout = requires(const A & a) {
-    { L::descriptor_map(a) } -> std::convertible_to<const float *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-    { L::keypoints(a) } -> std::convertible_to<const float *>;
-    { L::selected_count(a) } -> std::convertible_to<const int *>;
-    { L::descriptors(a) } -> std::convertible_to<_Float16 *>;
-    { L::column_taps(a) } -> std::convertible_to<const SampleTaps *>;
-    { L::row_taps(a) } -> std::convertible_to<const SampleTaps *>;
-};
-
-template <class A, KeypointDescriptorsLayout<A> L>
-struct SampledDescriptors {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) {
-        const SampleJob job{L::descriptor_map(a),  L::width(a) / 8,   L::height(a) / 8,  L::keypoints(a),
-                            *L::selected_count(a), L::descriptors(a), L::column_taps(a), L::row_taps(a)};
+    static void run(const SampleUses & a, schedule::Unit unit) {
+        const SampleJob job{a.read<DescriptorMap>(), a.width / 8,   a.height / 8,         a.read<Keypoints>(),
+                            *a.read<SelectedCount>(), a.write<Descriptors>(), a.read<ColumnTaps>(), a.read<RowTaps>()};
         sample_descriptors(&job, unit.index);
     }
 };
 
-using SampleSchedule = schedule::Pipeline<
-    SampleUses, schedule::Chain<schedule::Stage<SampledDescriptors<SampleUses, SampleLayout>, schedule::OnWorkers<0>>>,
-    KeypointItemUnits>;
+using SampleSchedule = schedule::WorkerPipeline<SampleUses, SampledDescriptors>;
 
 struct DescriptorCopy {
     static runtime::Status run(runtime::Session & session, const With<Reads<SelectedCount>, Reads<Descriptors>> & a) {

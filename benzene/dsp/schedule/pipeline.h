@@ -1406,4 +1406,15 @@ struct PipelineOf<Arguments, Chain<Stages...>, U> {
 template <class Arguments, class StageChain, class... Units>
 using Pipeline = typename detail::PipelineOf<Arguments, StageChain, Units...>::Type;
 
+template <int kCount>
+struct FixedUnits {
+    template <class A>
+    static constexpr int units(const A &) {
+        return kCount;
+    }
+};
+
+template <class Arguments, class Primitive, class Units = Primitive>
+using WorkerPipeline = Pipeline<Arguments, Chain<Stage<Primitive, OnWorkers<0>>>, Units>;
+
 }

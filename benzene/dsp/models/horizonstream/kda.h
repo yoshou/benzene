@@ -117,37 +117,22 @@ struct GatedRows : schedule::Tensor<_Float16> {
     static constexpr size_t bytes(const vt::Geometry & g) { return chunk_rows(g) * kHidden * sizeof(_Float16); }
 };
 
-struct NormArguments {
-    const float * x;
-    int rows;
-    const float * gamma;
-    const float * beta;
-    _Float16 * out;
+template <class X>
+struct NormUsesOf {
+    using Type = schedule::Placed<ChunkValues, Reads<X>, Writes<NormalizedRows>>;
 };
 
-struct NormLayout {
-    static const float * x(const NormArguments & a) { return a.x; }
-    static int rows(const NormArguments & a) { return a.rows; }
-    static const float * gamma(const NormArguments & a) { return a.gamma; }
-    static const float * beta(const NormArguments & a) { return a.beta; }
-    static _Float16 * out(const NormArguments & a) { return a.out; }
-};
-
-template <class L, class A>
-concept NormRowsLayout = requires(const A & a) {
-    { L::x(a) } -> std::convertible_to<const float *>;
-    { L::rows(a) } -> std::convertible_to<int>;
-    { L::gamma(a) } -> std::convertible_to<const float *>;
-    { L::beta(a) } -> std::convertible_to<const float *>;
-    { L::out(a) } -> std::convertible_to<_Float16 *>;
-};
-
-template <class A, NormRowsLayout<A> L>
+template <class X>
 struct NormalizeQuads {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const ChunkValues & a) { return (a.rows + 63) / 64; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int rows = L::rows(a);
+    static void run(const typename NormUsesOf<X>::Type & a, schedule::Unit unit) {
+        const float * x = a.template read<X>() + static_cast<size_t>(a.first) * kHidden;
+        const float * gamma = a.layer.template part<float>(kda_part::kNorm1Gamma);
+        const float * beta = a.layer.template part<float>(kda_part::kNorm1Beta);
+        _Float16 * out = a.template write<NormalizedRows>();
+        const int rows = a.rows;
         const int quads = (rows + 3) / 4;
         const int end = quads < 16 * (unit.index + 1) ? quads : 16 * (unit.index + 1);
         for (int quad = 16 * unit.index; quad < end; quad++) {
@@ -155,32 +140,16 @@ struct NormalizeQuads {
             Vector<_Float16> * outputs[4];
             for (int r = 0; r < 4; r++) {
                 const int row = 4 * quad + r < rows ? 4 * quad + r : rows - 1;
-                inputs[r] = vector::vectors(L::x(a) + static_cast<size_t>(row) * kHidden);
-                outputs[r] = vector::vectors(L::out(a) + static_cast<size_t>(row) * kHidden);
+                inputs[r] = vector::vectors(x + static_cast<size_t>(row) * kHidden);
+                outputs[r] = vector::vectors(out + static_cast<size_t>(row) * kHidden);
             }
-            tile::layer_norm_quad<kVectors>(inputs, vector::vectors(L::gamma(a)), vector::vectors(L::beta(a)), 1e-5f,
-                                            outputs);
+            tile::layer_norm_quad<kVectors>(inputs, vector::vectors(gamma), vector::vectors(beta), 1e-5f, outputs);
         }
     }
 };
 
-struct QuadBlockUnits {
-    static int units(const NormArguments & a) { return (a.rows + 63) / 64; }
-};
-
-using NormSchedule = schedule::Pipeline<
-    NormArguments, schedule::Chain<schedule::Stage<NormalizeQuads<NormArguments, NormLayout>, schedule::OnWorkers<0>>>,
-    QuadBlockUnits>;
-
 template <class X>
-struct NormOf {
-    static NormArguments of(const schedule::Placed<ChunkValues, Reads<X>, Writes<NormalizedRows>> & a) {
-        const ChunkValues & values = a;
-        return {a.template read<X>() + static_cast<size_t>(values.first) * kHidden, values.rows,
-                values.layer.part<float>(kda_part::kNorm1Gamma), values.layer.part<float>(kda_part::kNorm1Beta),
-                a.template write<NormalizedRows>()};
-    }
-};
+using NormSchedule = schedule::WorkerPipeline<typename NormUsesOf<X>::Type, NormalizeQuads<X>>;
 
 struct ProjectionOf {
     static vt::ProjectionArguments
@@ -212,115 +181,51 @@ template <int kK, int kColumns, int kPart, class In, class Out>
 using RowsGemmEntries = fp16_maps::ConvolutionEntries<conv::Shape<kK, 1, 1, 1, kColumns, 4, false, true>,
                                                       conv::ToF32Rows<kColumns>, RowsGemmOf<kColumns, kPart, In, Out>>;
 
-struct SplitArguments {
-    const float * low_rank;
-    int rows;
-    _Float16 * decay_rank;
-    _Float16 * gate_rank;
-};
+using SplitUses = schedule::Placed<ChunkValues, Reads<LowRankRows>, Writes<DecayRankRows>, Writes<GateRankRows>>;
 
-struct SplitLayout {
-    static const float * low_rank(const SplitArguments & a) { return a.low_rank; }
-    static int rows(const SplitArguments & a) { return a.rows; }
-    static _Float16 * decay_rank(const SplitArguments & a) { return a.decay_rank; }
-    static _Float16 * gate_rank(const SplitArguments & a) { return a.gate_rank; }
-};
-
-template <class L, class A>
-concept LowRankLayout = requires(const A & a) {
-    { L::low_rank(a) } -> std::convertible_to<const float *>;
-    { L::rows(a) } -> std::convertible_to<int>;
-    { L::decay_rank(a) } -> std::convertible_to<_Float16 *>;
-    { L::gate_rank(a) } -> std::convertible_to<_Float16 *>;
-};
-
-template <class A, LowRankLayout<A> L>
 struct SplitLowRank {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const ChunkValues & a) { return (a.rows + 31) / 32; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int end = L::rows(a) < 32 * (unit.index + 1) ? L::rows(a) : 32 * (unit.index + 1);
+    static void run(const SplitUses & a, schedule::Unit unit) {
+        const float * low_rank = a.read<LowRankRows>();
+        _Float16 * decay_rank = a.write<DecayRankRows>();
+        _Float16 * gate_rank = a.write<GateRankRows>();
+        const int end = a.rows < 32 * (unit.index + 1) ? a.rows : 32 * (unit.index + 1);
         for (int t = 32 * unit.index; t < end; t++) {
-            const auto * row = vector::vectors(L::low_rank(a) + static_cast<size_t>(t) * kLowRankColumns);
-            vector::vectors(L::decay_rank(a) + static_cast<size_t>(t) * kLowRank)[0] = to_float16(row[0], row[1]);
-            vector::vectors(L::gate_rank(a) + static_cast<size_t>(t) * kLowRank)[0] = to_float16(row[2], row[3]);
+            const auto * row = vector::vectors(low_rank + static_cast<size_t>(t) * kLowRankColumns);
+            vector::vectors(decay_rank + static_cast<size_t>(t) * kLowRank)[0] = to_float16(row[0], row[1]);
+            vector::vectors(gate_rank + static_cast<size_t>(t) * kLowRank)[0] = to_float16(row[2], row[3]);
         }
     }
 };
 
-struct SplitUnits {
-    static int units(const SplitArguments & a) { return (a.rows + 31) / 32; }
-};
+using SplitSchedule = schedule::WorkerPipeline<SplitUses, SplitLowRank>;
 
-using SplitSchedule = schedule::Pipeline<
-    SplitArguments, schedule::Chain<schedule::Stage<SplitLowRank<SplitArguments, SplitLayout>, schedule::OnWorkers<0>>>,
-    SplitUnits>;
+using PrepareUses =
+    schedule::Placed<ChunkValues, Reads<ProjectionRows>, Reads<LowRankRows>, Writes<QueryRows>, Writes<KeyRows>,
+                     Writes<ValueRows>, Updates<DecayRows>, Writes<BetaRows>>;
 
-struct SplitOf {
-    static SplitArguments of(
-        const schedule::Placed<ChunkValues, Reads<LowRankRows>, Writes<DecayRankRows>, Writes<GateRankRows>> & a) {
-        const ChunkValues & values = a;
-        return {a.template read<LowRankRows>(), values.rows, a.template write<DecayRankRows>(),
-                a.template write<GateRankRows>()};
-    }
-};
-
-struct PrepareArguments {
-    const float * projections;
-    const float * convolutions;
-    const float * decay_rates;
-    const float * decay_bias;
-    const float * low_rank;
-    float * queries;
-    float * keys;
-    float * values;
-    float * decay;
-    float * beta;
-    int rows;
-};
-
-struct PrepareLayout {
-    static const float * projections(const PrepareArguments & a) { return a.projections; }
-    static const float * convolutions(const PrepareArguments & a) { return a.convolutions; }
-    static const float * decay_rates(const PrepareArguments & a) { return a.decay_rates; }
-    static const float * decay_bias(const PrepareArguments & a) { return a.decay_bias; }
-    static const float * low_rank(const PrepareArguments & a) { return a.low_rank; }
-    static float * queries(const PrepareArguments & a) { return a.queries; }
-    static float * keys(const PrepareArguments & a) { return a.keys; }
-    static float * values(const PrepareArguments & a) { return a.values; }
-    static float * decay(const PrepareArguments & a) { return a.decay; }
-    static float * beta(const PrepareArguments & a) { return a.beta; }
-};
-
-template <class L, class A>
-concept TokenInputsLayout = requires(const A & a) {
-    { L::projections(a) } -> std::convertible_to<const float *>;
-    { L::convolutions(a) } -> std::convertible_to<const float *>;
-    { L::decay_rates(a) } -> std::convertible_to<const float *>;
-    { L::decay_bias(a) } -> std::convertible_to<const float *>;
-    { L::low_rank(a) } -> std::convertible_to<const float *>;
-    { L::queries(a) } -> std::convertible_to<float *>;
-    { L::keys(a) } -> std::convertible_to<float *>;
-    { L::values(a) } -> std::convertible_to<float *>;
-    { L::decay(a) } -> std::convertible_to<float *>;
-    { L::beta(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, TokenInputsLayout<A> L>
 struct PrepareTokens {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const ChunkValues & a) { return a.rows; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const PrepareUses & a, schedule::Unit unit) {
         const int t = unit.index;
-        float * outputs[3] = {L::queries(a), L::keys(a), L::values(a)};
+        const float * projections = a.read<ProjectionRows>();
+        const float * convolutions = a.layer.part<float>(kda_part::kConvolutions);
+        const float * decay_rates = a.layer.part<float>(kda_part::kDecayRates);
+        const float * decay_bias = a.layer.part<float>(kda_part::kDecayBias);
+        const float * low_rank = a.read<LowRankRows>();
+        float * outputs[3] = {a.write<QueryRows>(), a.write<KeyRows>(), a.write<ValueRows>()};
         for (int p = 0; p < 3; p++) {
             const Vector<float> * rows[kKdaConvolutionTaps];
             for (int tap = 0; tap < kKdaConvolutionTaps; tap++) {
                 rows[tap] =
-                    vector::vectors(L::projections(a) + static_cast<size_t>(t + tap) * kKdaProjections + p * kHidden);
+                    vector::vectors(projections + static_cast<size_t>(t + tap) * kKdaProjections + p * kHidden);
             }
             const auto * weights =
-                vector::vectors(L::convolutions(a) + static_cast<size_t>(p) * kKdaConvolutionTaps * kHidden);
+                vector::vectors(convolutions + static_cast<size_t>(p) * kKdaConvolutionTaps * kHidden);
             auto * out = vector::vectors(outputs[p] + static_cast<size_t>(t) * kHidden);
             for (int c = 0; c < kVectors; c++) {
                 Vector<float> y = weights[c] * rows[0][c];
@@ -342,15 +247,15 @@ struct PrepareTokens {
             }
         }
 
-        auto * decay = vector::vectors(L::decay(a) + static_cast<size_t>(t) * kHidden);
-        const auto * bias = vector::vectors(L::decay_bias(a));
+        auto * decay = vector::vectors(a.write<DecayRows>() + static_cast<size_t>(t) * kHidden);
+        const auto * bias = vector::vectors(decay_bias);
         for (int c = 0; c < kVectors; c++) {
-            const float rate = L::decay_rates(a)[c / 2];
+            const float rate = decay_rates[c / 2];
             decay[c] = vector::exponential(softplus(decay[c] + bias[c]) * -rate);
         }
 
-        const float * logits = L::low_rank(a) + static_cast<size_t>(t) * kLowRankColumns + kBetaColumn;
-        float * beta = L::beta(a) + static_cast<size_t>(t) * kHeads;
+        const float * logits = low_rank + static_cast<size_t>(t) * kLowRankColumns + kBetaColumn;
+        float * beta = a.write<BetaRows>() + static_cast<size_t>(t) * kHeads;
         for (int h = 0; h < kHeads; h++) beta[h] = 1.0f / (1.0f + expf(-logits[h]));
     }
 
@@ -359,33 +264,7 @@ struct PrepareTokens {
     }
 };
 
-struct PrepareUnits {
-    static int units(const PrepareArguments & a) { return a.rows; }
-};
-
-using PrepareSchedule = schedule::Pipeline<
-    PrepareArguments,
-    schedule::Chain<schedule::Stage<PrepareTokens<PrepareArguments, PrepareLayout>, schedule::OnWorkers<0>>>,
-    PrepareUnits>;
-
-struct PrepareOf {
-    static PrepareArguments of(
-        const schedule::Placed<ChunkValues, Reads<ProjectionRows>, Reads<LowRankRows>, Writes<QueryRows>,
-                               Writes<KeyRows>, Writes<ValueRows>, Updates<DecayRows>, Writes<BetaRows>> & a) {
-        const ChunkValues & values = a;
-        return {a.template read<ProjectionRows>(),
-                values.layer.part<float>(kda_part::kConvolutions),
-                values.layer.part<float>(kda_part::kDecayRates),
-                values.layer.part<float>(kda_part::kDecayBias),
-                a.template read<LowRankRows>(),
-                a.template write<QueryRows>(),
-                a.template write<KeyRows>(),
-                a.template write<ValueRows>(),
-                a.template write<DecayRows>(),
-                a.template write<BetaRows>(),
-                values.rows};
-    }
-};
+using PrepareSchedule = schedule::WorkerPipeline<PrepareUses, PrepareTokens>;
 
 struct RecurrenceOf {
     static primitives::gated_delta_rule::Arguments of(
@@ -405,39 +284,18 @@ struct RecurrenceOf {
     }
 };
 
-struct GatingArguments {
-    const float * recurrent;
-    const float * gate;
-    const float * gamma;
-    _Float16 * out;
-    int rows;
-};
+using GatingUses = schedule::Placed<ChunkValues, Reads<RecurrentRows>, Reads<GateRows>, Writes<GatedRows>>;
 
-struct GatingLayout {
-    static const float * recurrent(const GatingArguments & a) { return a.recurrent; }
-    static const float * gate(const GatingArguments & a) { return a.gate; }
-    static const float * gamma(const GatingArguments & a) { return a.gamma; }
-    static _Float16 * out(const GatingArguments & a) { return a.out; }
-};
-
-template <class L, class A>
-concept GatedOutputLayout = requires(const A & a) {
-    { L::recurrent(a) } -> std::convertible_to<const float *>;
-    { L::gate(a) } -> std::convertible_to<const float *>;
-    { L::gamma(a) } -> std::convertible_to<const float *>;
-    { L::out(a) } -> std::convertible_to<_Float16 *>;
-};
-
-template <class A, GatedOutputLayout<A> L>
 struct GateOutputs {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const ChunkValues & a) { return a.rows; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const GatingUses & a, schedule::Unit unit) {
         const int t = unit.index;
-        const auto * o = vector::vectors(L::recurrent(a) + static_cast<size_t>(t) * kHidden);
-        const auto * gate = vector::vectors(L::gate(a) + static_cast<size_t>(t) * kHidden);
-        const auto * gamma = vector::vectors(L::gamma(a));
-        auto * out = vector::vectors(L::out(a) + static_cast<size_t>(t) * kHidden);
+        const auto * o = vector::vectors(a.read<RecurrentRows>() + static_cast<size_t>(t) * kHidden);
+        const auto * gate = vector::vectors(a.read<GateRows>() + static_cast<size_t>(t) * kHidden);
+        const auto * gamma = vector::vectors(a.layer.part<float>(kda_part::kOutputNormGamma));
+        auto * out = vector::vectors(a.write<GatedRows>() + static_cast<size_t>(t) * kHidden);
         for (int h = 0; h < kHeads; h++) {
             Vector<float> y[2];
             tile::rms_norm_row<2>(o + 2 * h, y, gamma, 1e-5f);
@@ -446,22 +304,7 @@ struct GateOutputs {
     }
 };
 
-struct GatingUnits {
-    static int units(const GatingArguments & a) { return a.rows; }
-};
-
-using GatingSchedule = schedule::Pipeline<
-    GatingArguments,
-    schedule::Chain<schedule::Stage<GateOutputs<GatingArguments, GatingLayout>, schedule::OnWorkers<0>>>, GatingUnits>;
-
-struct GatingOf {
-    static GatingArguments of(
-        const schedule::Placed<ChunkValues, Reads<RecurrentRows>, Reads<GateRows>, Writes<GatedRows>> & a) {
-        const ChunkValues & values = a;
-        return {a.template read<RecurrentRows>(), a.template read<GateRows>(),
-                values.layer.part<float>(kda_part::kOutputNormGamma), a.template write<GatedRows>(), values.rows};
-    }
-};
+using GatingSchedule = schedule::WorkerPipeline<GatingUses, GateOutputs>;
 
 template <class X>
 struct OutputProjectionOf {
@@ -525,15 +368,15 @@ using Entries = schedule::Sequence<
     schedule::Serial<LoadCarried>,
     schedule::Repeat<
         Chunks, schedule::With<
-                    ChunkOf, schedule::Bound<NormSchedule, NormOf<X>>,
+                    ChunkOf, NormSchedule<X>,
                     schedule::Bound<vt::ProjectionSchedule<kHidden, kKdaProjections, false>, ProjectionOf>,
                     RowsGemmEntries<kHidden, kLowRankColumns, kda_part::kLowRankWeights, NormalizedRows, LowRankRows>,
-                    schedule::Bound<SplitSchedule, SplitOf>,
+                    SplitSchedule,
                     RowsGemmEntries<kLowRank, kHidden, kda_part::kDecayWeights, DecayRankRows, DecayRows>,
                     RowsGemmEntries<kLowRank, kHidden, kda_part::kOutputGateWeights, GateRankRows, GateRows>,
-                    schedule::Bound<PrepareSchedule, PrepareOf>,
+                    PrepareSchedule,
                     schedule::Bound<primitives::gated_delta_rule::Schedule, RecurrenceOf>,
-                    schedule::Bound<GatingSchedule, GatingOf>,
+                    GatingSchedule,
                     schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, OutputProjectionOf<X>>,
                     schedule::Serial<CarryProjections>>>,
     schedule::Serial<StoreCarried>, schedule::Serial<vt::MlpTables<kHidden, LayerMlpParts>>,

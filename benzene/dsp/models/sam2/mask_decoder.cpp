@@ -723,61 +723,34 @@ struct MatrixArguments {
     bool relu;
 };
 
-struct MatrixLayout {
-    static const float * x(const MatrixArguments & a) { return a.x; }
-    static const float * matrix(const MatrixArguments & a) { return a.matrix; }
-    static int inputs(const MatrixArguments & a) { return a.inputs; }
-    static int outputs(const MatrixArguments & a) { return a.outputs; }
-    static float * y(const MatrixArguments & a) { return a.y; }
-    static bool accumulate(const MatrixArguments & a) { return a.accumulate; }
-    static bool relu(const MatrixArguments & a) { return a.relu; }
-};
-
-template <class L, class A>
-concept MatrixRowsLayout = requires(const A & a) {
-    { L::x(a) } -> std::convertible_to<const float *>;
-    { L::matrix(a) } -> std::convertible_to<const float *>;
-    { L::inputs(a) } -> std::convertible_to<int>;
-    { L::outputs(a) } -> std::convertible_to<int>;
-    { L::y(a) } -> std::convertible_to<float *>;
-    { L::accumulate(a) } -> std::convertible_to<bool>;
-    { L::relu(a) } -> std::convertible_to<bool>;
-};
-
-template <class A, MatrixRowsLayout<A> L>
 struct MultiplyRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const MatrixArguments & a) { return a.rows * (a.outputs / 32); }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const int inputs = L::inputs(a);
-        const int outputs = L::outputs(a);
+    static void run(const MatrixArguments & a, schedule::Unit unit) {
+        const int inputs = a.inputs;
+        const int outputs = a.outputs;
         const int groups = outputs / 32;
         const int row = unit.index / groups;
         const int column = unit.index % groups * 32;
-        const float * x = L::x(a) + static_cast<size_t>(row) * inputs;
-        const float * weights = L::matrix(a) + column;
+        const float * x = a.x + static_cast<size_t>(row) * inputs;
+        const float * weights = a.matrix + column;
         if (unit.index + runtime::kHvxThreads < groups) {
             const int next = (unit.index + runtime::kHvxThreads) * 32;
-            vector::prefetch_to_l2(L::matrix(a) + next, 128, static_cast<uint32_t>(outputs) * 4,
+            vector::prefetch_to_l2(a.matrix + next, 128, static_cast<uint32_t>(outputs) * 4,
                                    static_cast<uint32_t>(inputs + 1));
         }
-        Vector<float> sum = vector::load(L::matrix(a) + static_cast<size_t>(inputs) * outputs + column);
+        Vector<float> sum = vector::load(a.matrix + static_cast<size_t>(inputs) * outputs + column);
         for (int i = 0; i < inputs; i++) {
             sum = sum + Vector<float>::splat(x[i]) * vector::load(weights + static_cast<size_t>(i) * outputs);
         }
-        if (L::relu(a)) sum = max(sum, Vector<float>::zero());
-        Vector<float> & y = vector::vector_at<float>(L::y(a) + static_cast<size_t>(row) * outputs + column);
-        y = L::accumulate(a) ? y + sum : sum;
+        if (a.relu) sum = max(sum, Vector<float>::zero());
+        Vector<float> & y = vector::vector_at<float>(a.y + static_cast<size_t>(row) * outputs + column);
+        y = a.accumulate ? y + sum : sum;
     }
 };
 
-struct MatrixUnits {
-    static int units(const MatrixArguments & a) { return a.rows * (a.outputs / 32); }
-};
-
-using MatrixSchedule = schedule::Pipeline<
-    MatrixArguments,
-    schedule::Chain<schedule::Stage<MultiplyRows<MatrixArguments, MatrixLayout>, schedule::OnWorkers<0>>>, MatrixUnits>;
+using MatrixSchedule = schedule::WorkerPipeline<MatrixArguments, MultiplyRows>;
 
 void normalize_tokens(float * queries, int count, const float * gamma, const float * beta) {
     for (int r = 0; r < count; r++) {
@@ -1000,56 +973,16 @@ struct ChoiceRecord : schedule::Tensor<Choice, schedule::Memory::kDdr> {
     static constexpr size_t kCount = 1;
 };
 
-struct LowResRowUnits {
-    static int units(const DecoderArguments &) { return kLowRes; }
-};
-
-struct ScaledRowUnits {
-    static int units(const DecoderArguments &) { return kLowRes / 2; }
-};
-
-struct GridRowUnits {
-    static int units(const DecoderArguments &) { return kGrid; }
-};
-
-struct ImageRowUnits {
-    static int units(const DecoderArguments &) { return kImageSize; }
-};
-
-struct SourceItemUnits {
-    static int units(const DecoderArguments &) { return kTokens / kRowsPerItem; }
-};
-
-struct PixelGroupUnits {
-    static int units(const DecoderArguments &) { return kLowResPixels / 128; }
-};
-
 using DownsampleUses = Decoder<Reads<PromptMask>, Writes<DownsampledMask>>;
 
-struct DownsampleLayout {
-    static const float * weights(const DownsampleUses & a) {
-        return a.decoder.part<float>(decoder_part::kMaskDownsample);
-    }
-    static const uint8_t * prompt_mask(const DownsampleUses & a) { return a.read<PromptMask>(); }
-    static float * downsampled_mask(const DownsampleUses & a) { return a.write<DownsampledMask>(); }
-};
-
-template <class L, class A>
-concept DownsampledMaskLayout = requires(const A & a) {
-    { L::weights(a) } -> std::convertible_to<const float *>;
-    { L::prompt_mask(a) } -> std::convertible_to<const uint8_t *>;
-    { L::downsampled_mask(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, DownsampledMaskLayout<A> L>
 struct DownsampleRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const DownsampleUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const float * w = L::weights(a);
-        const uint8_t * mask = L::prompt_mask(a);
-        float * downsampled = L::downsampled_mask(a);
+        const float * w = a.decoder.part<float>(decoder_part::kMaskDownsample);
+        const uint8_t * mask = a.read<PromptMask>();
+        float * downsampled = a.write<DownsampledMask>();
         for (int x = 0; x < kLowRes; x++) {
             float sum = w[16];
             for (int ky = 0; ky < 4; ky++) {
@@ -1061,42 +994,19 @@ struct DownsampleRows {
     }
 };
 
-using DownsampleSchedule = schedule::Pipeline<
-    DownsampleUses,
-    schedule::Chain<schedule::Stage<DownsampleRows<DownsampleUses, DownsampleLayout>, schedule::OnWorkers<0>>>,
-    LowResRowUnits>;
+using DownsampleSchedule = schedule::WorkerPipeline<DownsampleUses, DownsampleRows, schedule::FixedUnits<kLowRes>>;
 
 using FirstScalingUses = Decoder<Reads<DownsampledMask>, Writes<FirstScaledMask>>;
 
-struct FirstScalingLayout {
-    static const float * weights(const FirstScalingUses & a) {
-        return a.decoder.part<float>(decoder_part::kMaskScaling1);
-    }
-    static const float * norm(const FirstScalingUses & a) {
-        return a.decoder.part<float>(decoder_part::kMaskScaling1Norm);
-    }
-    static const float * downsampled_mask(const FirstScalingUses & a) { return a.read<DownsampledMask>(); }
-    static float * first_scaled_mask(const FirstScalingUses & a) { return a.write<FirstScaledMask>(); }
-};
-
-template <class L, class A>
-concept FirstScaledMaskLayout = requires(const A & a) {
-    { L::weights(a) } -> std::convertible_to<const float *>;
-    { L::norm(a) } -> std::convertible_to<const float *>;
-    { L::downsampled_mask(a) } -> std::convertible_to<const float *>;
-    { L::first_scaled_mask(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, FirstScaledMaskLayout<A> L>
 struct FirstScalingRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const FirstScalingUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const float * w = L::weights(a);
-        const float * norm = L::norm(a);
-        const float * downsampled = L::downsampled_mask(a);
-        float * scaled = L::first_scaled_mask(a);
+        const float * w = a.decoder.part<float>(decoder_part::kMaskScaling1);
+        const float * norm = a.decoder.part<float>(decoder_part::kMaskScaling1Norm);
+        const float * downsampled = a.read<DownsampledMask>();
+        float * scaled = a.write<FirstScaledMask>();
         constexpr int kOut = kLowRes / 2;
         for (int x = 0; x < kOut; x += 32) {
             Vector<float> taps[4];
@@ -1112,41 +1022,19 @@ struct FirstScalingRows {
     }
 };
 
-using FirstScalingSchedule = schedule::Pipeline<
-    FirstScalingUses,
-    schedule::Chain<schedule::Stage<FirstScalingRows<FirstScalingUses, FirstScalingLayout>, schedule::OnWorkers<0>>>,
-    ScaledRowUnits>;
+using FirstScalingSchedule =
+    schedule::WorkerPipeline<FirstScalingUses, FirstScalingRows, schedule::FixedUnits<kLowRes / 2>>;
 
 using SecondScalingUses = Decoder<Reads<FirstScaledMask>, Writes<SecondScaledMask>>;
 
-struct SecondScalingLayout {
-    static const float * weights(const SecondScalingUses & a) {
-        return a.decoder.part<float>(decoder_part::kMaskScaling2);
-    }
-    static const float * norm(const SecondScalingUses & a) {
-        return a.decoder.part<float>(decoder_part::kMaskScaling2Norm);
-    }
-    static const float * first_scaled_mask(const SecondScalingUses & a) { return a.read<FirstScaledMask>(); }
-    static float * second_scaled_mask(const SecondScalingUses & a) { return a.write<SecondScaledMask>(); }
-};
-
-template <class L, class A>
-concept SecondScaledMaskLayout = requires(const A & a) {
-    { L::weights(a) } -> std::convertible_to<const float *>;
-    { L::norm(a) } -> std::convertible_to<const float *>;
-    { L::first_scaled_mask(a) } -> std::convertible_to<const float *>;
-    { L::second_scaled_mask(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, SecondScaledMaskLayout<A> L>
 struct SecondScalingRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const SecondScalingUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const float * w = L::weights(a);
-        const float * norm = L::norm(a);
-        const float * scaled = L::first_scaled_mask(a);
+        const float * w = a.decoder.part<float>(decoder_part::kMaskScaling2);
+        const float * norm = a.decoder.part<float>(decoder_part::kMaskScaling2Norm);
+        const float * scaled = a.read<FirstScaledMask>();
         constexpr int kIn = kLowRes / 2;
         for (int x = 0; x < kGrid; x += 32) {
             Vector<float> taps[4][4];
@@ -1172,41 +1060,24 @@ struct SecondScalingRows {
                 for (int v = 0; v < 16; v++) out[v] = shuffled[v];
             }
             Vector<float> * rows =
-                vector::vectors(L::second_scaled_mask(a) + (static_cast<size_t>(y) * kGrid + x) * 16);
+                vector::vectors(a.write<SecondScaledMask>() + (static_cast<size_t>(y) * kGrid + x) * 16);
             for (int v = 0; v < 16; v++) rows[v] = out[v];
         }
     }
 };
 
-using SecondScalingSchedule = schedule::Pipeline<
-    SecondScalingUses,
-    schedule::Chain<schedule::Stage<SecondScalingRows<SecondScalingUses, SecondScalingLayout>, schedule::OnWorkers<0>>>,
-    GridRowUnits>;
+using SecondScalingSchedule = schedule::WorkerPipeline<SecondScalingUses, SecondScalingRows, schedule::FixedUnits<kGrid>>;
 
 using AntialiasRowsUses = Decoder<Reads<PromptMask>, Reads<AntialiasTable>, Writes<AntialiasRows>>;
 
-struct AntialiasRowsLayout {
-    static const AntialiasTaps * antialias_table(const AntialiasRowsUses & a) { return a.read<AntialiasTable>(); }
-    static const uint8_t * prompt_mask(const AntialiasRowsUses & a) { return a.read<PromptMask>(); }
-    static float * antialias_rows(const AntialiasRowsUses & a) { return a.write<AntialiasRows>(); }
-};
-
-template <class L, class A>
-concept PromptRowSumsLayout = requires(const A & a) {
-    { L::antialias_table(a) } -> std::convertible_to<const AntialiasTaps *>;
-    { L::prompt_mask(a) } -> std::convertible_to<const uint8_t *>;
-    { L::antialias_rows(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, PromptRowSumsLayout<A> L>
 struct AntialiasRowSums {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const AntialiasRowsUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const AntialiasTaps & taps = *L::antialias_table(a);
-        const uint8_t * row = L::prompt_mask(a) + static_cast<size_t>(y) * kImageSize;
-        float * rows = L::antialias_rows(a);
+        const AntialiasTaps & taps = *a.read<AntialiasTable>();
+        const uint8_t * row = a.read<PromptMask>() + static_cast<size_t>(y) * kImageSize;
+        float * rows = a.write<AntialiasRows>();
         for (int x = 0; x < kLowRes; x++) {
             float sum = 0.0f;
             for (int j = 0; j < taps.taps[x]; j++) {
@@ -1217,35 +1088,19 @@ struct AntialiasRowSums {
     }
 };
 
-using AntialiasRowsSchedule = schedule::Pipeline<
-    AntialiasRowsUses,
-    schedule::Chain<schedule::Stage<AntialiasRowSums<AntialiasRowsUses, AntialiasRowsLayout>, schedule::OnWorkers<0>>>,
-    ImageRowUnits>;
+using AntialiasRowsSchedule =
+    schedule::WorkerPipeline<AntialiasRowsUses, AntialiasRowSums, schedule::FixedUnits<kImageSize>>;
 
 using AntialiasColumnsUses = Decoder<Reads<AntialiasRows>, Reads<AntialiasTable>, Writes<LowResLogits>>;
 
-struct AntialiasColumnsLayout {
-    static const AntialiasTaps * antialias_table(const AntialiasColumnsUses & a) { return a.read<AntialiasTable>(); }
-    static const float * antialias_rows(const AntialiasColumnsUses & a) { return a.read<AntialiasRows>(); }
-    static float * low_res_logits(const AntialiasColumnsUses & a) { return a.write<LowResLogits>(); }
-};
-
-template <class L, class A>
-concept LogitColumnSumsLayout = requires(const A & a) {
-    { L::antialias_table(a) } -> std::convertible_to<const AntialiasTaps *>;
-    { L::antialias_rows(a) } -> std::convertible_to<const float *>;
-    { L::low_res_logits(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, LogitColumnSumsLayout<A> L>
 struct AntialiasColumnSums {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const AntialiasColumnsUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const AntialiasTaps & taps = *L::antialias_table(a);
-        const float * rows = L::antialias_rows(a);
-        float * out = L::low_res_logits(a);
+        const AntialiasTaps & taps = *a.read<AntialiasTable>();
+        const float * rows = a.read<AntialiasRows>();
+        float * out = a.write<LowResLogits>();
         for (int x = 0; x < kLowRes; x++) {
             float sum = 0.0f;
             for (int j = 0; j < taps.taps[y]; j++) {
@@ -1257,10 +1112,7 @@ struct AntialiasColumnSums {
 };
 
 using AntialiasColumnsSchedule =
-    schedule::Pipeline<AntialiasColumnsUses,
-                       schedule::Chain<schedule::Stage<
-                           AntialiasColumnSums<AntialiasColumnsUses, AntialiasColumnsLayout>, schedule::OnWorkers<0>>>,
-                       LowResRowUnits>;
+    schedule::WorkerPipeline<AntialiasColumnsUses, AntialiasColumnSums, schedule::FixedUnits<kLowRes>>;
 
 template <class L, class A>
 concept KeySourceLayout = requires(const A & a) {
@@ -1314,10 +1166,8 @@ struct MaskSourceLayout {
     static _Float16 * positioned_key_halves(const MaskSourceUses & a) { return a.write<PositionedKeyHalves>(); }
 };
 
-using MaskSourceSchedule = schedule::Pipeline<
-    MaskSourceUses,
-    schedule::Chain<schedule::Stage<SourceRows<MaskSourceUses, MaskSourceLayout>, schedule::OnWorkers<0>>>,
-    SourceItemUnits>;
+using MaskSourceSchedule = schedule::WorkerPipeline<MaskSourceUses, SourceRows<MaskSourceUses, MaskSourceLayout>,
+                                                    schedule::FixedUnits<kTokens / kRowsPerItem>>;
 
 using PointSourceUses = Decoder<Reads<ImageEmbedding>, Writes<KeyRows>, Writes<KeyHalves>, Writes<PositionedKeyHalves>>;
 
@@ -1335,42 +1185,24 @@ struct PointSourceLayout {
     static _Float16 * positioned_key_halves(const PointSourceUses & a) { return a.write<PositionedKeyHalves>(); }
 };
 
-using PointSourceSchedule = schedule::Pipeline<
-    PointSourceUses,
-    schedule::Chain<schedule::Stage<SourceRows<PointSourceUses, PointSourceLayout>, schedule::OnWorkers<0>>>,
-    SourceItemUnits>;
+using PointSourceSchedule = schedule::WorkerPipeline<PointSourceUses, SourceRows<PointSourceUses, PointSourceLayout>,
+                                                     schedule::FixedUnits<kTokens / kRowsPerItem>>;
 
 using MaskLogitsUses = Decoder<Reads<Upscaled>, Reads<HyperRow>, Reads<ChoiceRecord>, Writes<LowResLogits>>;
 
-struct MaskLogitsLayout {
-    static const _Float16 * upscaled(const MaskLogitsUses & a) { return a.read<Upscaled>(); }
-    static const float * hyper_row(const MaskLogitsUses & a) { return a.read<HyperRow>(); }
-    static const Choice * choice(const MaskLogitsUses & a) { return a.read<ChoiceRecord>(); }
-    static float * low_res_logits(const MaskLogitsUses & a) { return a.write<LowResLogits>(); }
-};
-
-template <class L, class A>
-concept HyperLogitsLayout = requires(const A & a) {
-    { L::upscaled(a) } -> std::convertible_to<const _Float16 *>;
-    { L::hyper_row(a) } -> std::convertible_to<const float *>;
-    { L::choice(a) } -> std::convertible_to<const Choice *>;
-    { L::low_res_logits(a) } -> std::convertible_to<float *>;
-};
-
-template <class A, HyperLogitsLayout<A> L>
 struct MaskLogits {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const MaskLogitsUses & a, schedule::Unit unit) {
         const int item = unit.index;
-        const _Float16 * upscaled = L::upscaled(a);
-        float * out = L::low_res_logits(a);
+        const _Float16 * upscaled = a.read<Upscaled>();
+        float * out = a.write<LowResLogits>();
         if (item + runtime::kHvxThreads < kLowResPixels / 128) {
             vector::prefetch_to_l2(vector::vectors(upscaled) + static_cast<size_t>(item + runtime::kHvxThreads) * 64,
                                    8192, 8192, 1);
         }
-        const Vector<float> hyper = vector::load(L::hyper_row(a));
-        const bool absent = !(L::choice(a)->object_score > 0.0f);
+        const Vector<float> hyper = vector::load(a.read<HyperRow>());
+        const bool absent = !(a.read<ChoiceRecord>()->object_score > 0.0f);
         const Mask last_lane = Mask::first_bytes(124);
         alignas(128) float values[32];
         for (int group = item * 4; group < (item + 1) * 4; group++) {
@@ -1390,10 +1222,8 @@ struct MaskLogits {
     }
 };
 
-using MaskLogitsSchedule = schedule::Pipeline<
-    MaskLogitsUses,
-    schedule::Chain<schedule::Stage<MaskLogits<MaskLogitsUses, MaskLogitsLayout>, schedule::OnWorkers<0>>>,
-    PixelGroupUnits>;
+using MaskLogitsSchedule =
+    schedule::WorkerPipeline<MaskLogitsUses, MaskLogits, schedule::FixedUnits<kLowResPixels / 128>>;
 
 using SelfAttentionSchedule = TokenSchedule<kHidden / kHeads, kHidden, TokenKeys, TokenValues>;
 using TokenToImageSchedule = TokenSchedule<kHeadDimensions, kInternal, ImageKeys, ImageValues>;
@@ -1761,12 +1591,11 @@ using DecoderGraph = schedule::Graph<
 runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderArguments & a) {
     const schedule::GraphUse use(session);
     if (const runtime::Status taken = use.status(); !taken) return taken;
-    FrameFeatures * features = frame_features(session);
-    Conditioned * conditioned = conditioned_embedding(session);
-    Decoded * decoded = decoded_mask(session);
-    if (features == nullptr || conditioned == nullptr || decoded == nullptr) {
-        return std::unexpected(runtime::Error::kNoMemory);
-    }
+    State * state = session.state<State>();
+    if (state == nullptr) return std::unexpected(runtime::Error::kNoMemory);
+    FrameFeatures * features = &state->features;
+    Conditioned * conditioned = &state->conditioned;
+    Decoded * decoded = &state->decoded;
     const bool mask_prompt = a.prompt == DecoderPrompt::kMask;
     if ((!mask_prompt && a.prompt != DecoderPrompt::kPoints) || !features->valid ||
         (mask_prompt ? a.mask == nullptr : !conditioned->valid) || a.point_count < 0 ||

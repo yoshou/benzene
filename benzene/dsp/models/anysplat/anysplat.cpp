@@ -79,43 +79,20 @@ struct PixelValueTable {
     }
 };
 
-struct StripArguments {
-    const uint8_t * image;
-    const _Float16 * pixel_values;
-    _Float16 * strips;
-    int height;
-    int width;
-};
+using StripUses = Gaussian<Reads<PixelValues>, Writes<Strips>>;
 
-struct StripLayout {
-    static const uint8_t * image(const StripArguments & a) { return a.image; }
-    static const _Float16 * pixel_values(const StripArguments & a) { return a.pixel_values; }
-    static _Float16 * strips(const StripArguments & a) { return a.strips; }
-    static int height(const StripArguments & a) { return a.height; }
-    static int width(const StripArguments & a) { return a.width; }
-};
-
-template <class L, class A>
-concept ImageStripsLayout = requires(const A & a) {
-    { L::image(a) } -> std::convertible_to<const uint8_t *>;
-    { L::pixel_values(a) } -> std::convertible_to<const _Float16 *>;
-    { L::strips(a) } -> std::convertible_to<_Float16 *>;
-    { L::height(a) } -> std::convertible_to<int>;
-    { L::width(a) } -> std::convertible_to<int>;
-};
-
-template <class A, ImageStripsLayout<A> L>
 struct StripRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const GaussianValues & a) { return a.height; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const StripUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const int height = L::height(a);
-        const int width = L::width(a);
-        const uint8_t * image = L::image(a);
-        const _Float16 * pixel_values = L::pixel_values(a);
+        const int height = a.height;
+        const int width = a.width;
+        const uint8_t * image = a.image;
+        const _Float16 * pixel_values = a.read<PixelValues>();
         const _Float16 zero = static_cast<_Float16>(0.0f);
-        _Float16 * strip = L::strips(a) + static_cast<size_t>(y) * width * kMergerStrip;
+        _Float16 * strip = a.write<Strips>() + static_cast<size_t>(y) * width * kMergerStrip;
         for (int x = 0; x < width; x++, strip += kMergerStrip) {
             vector::store(strip, vector::Vector<_Float16>::zero());
             for (int c = 0; c < 3; c++) {
@@ -134,18 +111,7 @@ struct StripRows {
     }
 };
 
-struct ImageRowUnits {
-    static int units(const StripArguments & a) { return a.height; }
-};
-
-using StripSchedule =
-    schedule::Pipeline<StripArguments, dpt_head::WorkerChain<StripRows<StripArguments, StripLayout>>, ImageRowUnits>;
-
-struct StripsOf {
-    static StripArguments of(const Gaussian<Reads<PixelValues>, Writes<Strips>> & a) {
-        return {a.image, a.read<PixelValues>(), a.write<Strips>(), a.height, a.width};
-    }
-};
+using StripSchedule = schedule::WorkerPipeline<StripUses, StripRows>;
 
 using FeatureRows = conv::ToRows<kHeadFeatures, false, true>;
 using GaussianRows = conv::ToRows<kGaussianOutputChannels>;
@@ -179,7 +145,7 @@ struct GaussianOutputOf {
 
 using GaussianEntries = schedule::Sequence<
     dpt_head::TrunkEntries<kKeptOutputWidth>, schedule::Serial<HostImage>, schedule::Serial<PixelValueTable>,
-    schedule::Bound<StripSchedule, StripsOf>,
+    StripSchedule,
     fp16_maps::ConvolutionEntries<conv::Shape<kMergerStrip, kMergerKernel, 1, 1, kHeadFeatures, 8>, FeatureRows,
                                   MergerOf>,
     dpt_head::ResampleEntries<kHeadFeatures, dpt_head::ImageSumOf>,

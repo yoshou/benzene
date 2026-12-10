@@ -1433,10 +1433,8 @@ struct InputTokenUnits {
     static int units(const InputTokenArguments & a) { return a.tokens; }
 };
 
-using InputTokenSchedule = schedule::Pipeline<
-    InputTokenArguments,
-    schedule::Chain<schedule::Stage<InputTokens<InputTokenArguments, InputTokenLayout>, schedule::OnWorkers<0>>>,
-    InputTokenUnits>;
+using InputTokenSchedule =
+    schedule::WorkerPipeline<InputTokenArguments, InputTokens<InputTokenArguments, InputTokenLayout>, InputTokenUnits>;
 
 struct InputTokenValues {
     static InputTokenArguments of(const Embedding<schedule::Updates<Tokens<kHidden>>> & a) {
@@ -1815,10 +1813,8 @@ struct PatchNormUnits {
     static int units(const PatchNormArguments & a) { return a.tokens; }
 };
 
-using PatchNormSchedule = schedule::Pipeline<
-    PatchNormArguments,
-    schedule::Chain<schedule::Stage<PatchNorm<PatchNormArguments, PatchNormLayout>, schedule::OnWorkers<0>>>,
-    PatchNormUnits>;
+using PatchNormSchedule =
+    schedule::WorkerPipeline<PatchNormArguments, PatchNorm<PatchNormArguments, PatchNormLayout>, PatchNormUnits>;
 
 struct PatchNormOf {
     static PatchNormArguments of(const schedule::Placed<PatchNormValues, schedule::Updates<Tokens<kHidden>>> & a) {

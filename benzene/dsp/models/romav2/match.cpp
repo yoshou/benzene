@@ -47,17 +47,6 @@ constexpr int kStatisticValues = 128;
 constexpr int kCoarseScale = 4;
 constexpr int kMatcherPairs = rv::kMatcherBlocks / 2;
 
-template <class A, class S, class U>
-using Rowwise = schedule::Pipeline<A, schedule::Chain<schedule::Stage<S, schedule::OnWorkers<0>>>, U>;
-
-template <class L>
-struct CountUnits {
-    template <class A>
-    static int units(const A & a) {
-        return L::count(a);
-    }
-};
-
 struct MatchValues : vision_transformer::Geometry, dpt_head::Geometry {
     LayerWeights matcher;
     const LayerWeights * blocks;
@@ -185,54 +174,25 @@ struct GlobalForm {
 
 using WithinForm = TableRopeForm<kNarrowWidth, kMatcherEpsilon>;
 
-struct FinalNormArguments {
-    const float * tokens;
-    const float * gamma;
-    const float * beta;
-    _Float16 * rows;
-    int count;
-};
+using FinalNormUses = Match<Reads<Tokens<kNarrowWidth>>, Writes<MatcherRows>>;
 
-struct FinalNormLayout {
-    static const float * tokens(const FinalNormArguments & a) { return a.tokens; }
-    static const float * gamma(const FinalNormArguments & a) { return a.gamma; }
-    static const float * beta(const FinalNormArguments & a) { return a.beta; }
-    static _Float16 * rows(const FinalNormArguments & a) { return a.rows; }
-    static int count(const FinalNormArguments & a) { return a.count; }
-};
-
-template <class L, class A>
-concept NormalizedRowsLayout = requires(const A & a) {
-    { L::tokens(a) } -> std::convertible_to<const float *>;
-    { L::gamma(a) } -> std::convertible_to<const float *>;
-    { L::beta(a) } -> std::convertible_to<const float *>;
-    { L::rows(a) } -> std::convertible_to<_Float16 *>;
-};
-
-template <class A, NormalizedRowsLayout<A> L>
 struct FinalNorm {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const MatchValues & a) { return a.tokens; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const auto * x = vector::vectors(L::tokens(a) + static_cast<size_t>(unit.index) * kNarrowWidth);
+    static void run(const FinalNormUses & a, schedule::Unit unit) {
+        const auto * x = vector::vectors(a.read<Tokens<kNarrowWidth>>() + static_cast<size_t>(unit.index) * kNarrowWidth);
         vector::prefetch_to_l2(x + kNarrowWidth / 32, kNarrowWidth * 4, kNarrowWidth * 4, 1);
         Vector<float> y[kNarrowWidth / 32];
-        tile::layer_norm_row<kNarrowWidth / 32>(x, y, vector::vectors(L::gamma(a)), vector::vectors(L::beta(a)),
+        tile::layer_norm_row<kNarrowWidth / 32>(x, y, vector::vectors(a.matcher.part<float>(matcher_part::kNormGamma)),
+                                                vector::vectors(a.matcher.part<float>(matcher_part::kNormBeta)),
                                                 kMatcherEpsilon);
-        auto * out = vector::vectors(L::rows(a) + static_cast<size_t>(unit.index) * kNarrowWidth);
+        auto * out = vector::vectors(a.write<MatcherRows>() + static_cast<size_t>(unit.index) * kNarrowWidth);
         for (int k = 0; k < kNarrowWidth / 64; k++) out[k] = to_float16(y[2 * k], y[2 * k + 1]);
     }
 };
 
-using FinalNormSchedule =
-    Rowwise<FinalNormArguments, FinalNorm<FinalNormArguments, FinalNormLayout>, CountUnits<FinalNormLayout>>;
-
-struct FinalNormOf {
-    static FinalNormArguments of(const Match<Reads<Tokens<kNarrowWidth>>, Writes<MatcherRows>> & a) {
-        return {a.read<Tokens<kNarrowWidth>>(), a.matcher.part<float>(matcher_part::kNormGamma),
-                a.matcher.part<float>(matcher_part::kNormBeta), a.write<MatcherRows>(), a.tokens};
-    }
-};
+using FinalNormSchedule = schedule::WorkerPipeline<FinalNormUses, FinalNorm>;
 
 struct MatchedOf {
     static vision_transformer::ProjectionArguments of(
@@ -258,45 +218,26 @@ struct TileArguments {
     _Float16 * tiles;
 };
 
-template <TileKind kKindValue, bool kNormalizedValue>
-struct TileLayout {
-    static constexpr TileKind kKind = kKindValue;
-    static constexpr bool kNormalized = kNormalizedValue;
-    static const float * rows(const TileArguments & a) { return a.rows; }
-    static int count(const TileArguments & a) { return a.count; }
-    static int blocks(const TileArguments & a) { return a.blocks; }
-    static _Float16 * tiles(const TileArguments & a) { return a.tiles; }
-};
-
-template <class L, class A>
-concept RowTilesLayout = requires(const A & a) {
-    { L::kKind } -> std::convertible_to<TileKind>;
-    { L::kNormalized } -> std::convertible_to<bool>;
-    { L::rows(a) } -> std::convertible_to<const float *>;
-    { L::count(a) } -> std::convertible_to<int>;
-    { L::blocks(a) } -> std::convertible_to<int>;
-    { L::tiles(a) } -> std::convertible_to<_Float16 *>;
-};
-
 struct TileRows : schedule::Staging<Vector<_Float16>, 32 * rv::kMatchWidth / 64> {};
 
-template <class A, RowTilesLayout<A> L>
+template <TileKind kKind, bool kNormalized>
 struct BlockTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const TileArguments & a) { return a.blocks; }
 
-    static void run(const A & a, schedule::Unit unit, schedule::Local<TileRows> scratch) {
+    static void run(const TileArguments & a, schedule::Unit unit, schedule::Local<TileRows> scratch) {
         const int block = unit.index;
         auto * rows = reinterpret_cast<_Float16 *>(scratch.data);
         for (int r = 0; r < 32; r++) {
             const int row = 32 * block + r;
             auto * out = vector::vectors(rows + static_cast<size_t>(r) * rv::kMatchWidth);
-            if (row >= L::count(a)) {
+            if (row >= a.count) {
                 for (int k = 0; k < rv::kMatchWidth / 64; k++) out[k] = Vector<_Float16>::zero();
                 continue;
             }
-            const auto * in = vector::vectors(L::rows(a) + static_cast<size_t>(row) * rv::kMatchWidth);
+            const auto * in = vector::vectors(a.rows + static_cast<size_t>(row) * rv::kMatchWidth);
             Vector<float> scale = Vector<float>::splat(1.0f);
-            if constexpr (L::kNormalized) {
+            if constexpr (kNormalized) {
                 Vector<float> squares = Vector<float>::zero();
                 for (int k = 0; k < rv::kMatchWidth / 32; k++) squares = squares + in[k] * in[k];
                 scale = scale * vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(squares));
@@ -307,9 +248,9 @@ struct BlockTiles {
         }
         for (int chunk = 0; chunk < rv::kMatchWidth / 64; chunk++) {
             const _Float16 * chunk_rows = rows + 64 * chunk;
-            if constexpr (L::kKind == TileKind::kKeys) {
-                auto * tiles = vector::vectors(L::tiles(a) + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) *
-                                                                 fp16::kHalfwords);
+            if constexpr (kKind == TileKind::kKeys) {
+                auto * tiles =
+                    vector::vectors(a.tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
                 for (int line = 0; line < 16; line++) {
                     const VectorPair<_Float16> lines = fp16::lines_of_rows(
                         vector::vectors(chunk_rows + static_cast<size_t>(2 * line) * rv::kMatchWidth)[0],
@@ -317,31 +258,22 @@ struct BlockTiles {
                     tiles[line] = lines.low();
                     tiles[fp16::kVectors + line] = lines.high();
                 }
-            } else if constexpr (L::kKind == TileKind::kQueries) {
-                auto * first = vector::vectors(L::tiles(a) + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) *
-                                                                 fp16::kHalfwords);
+            } else if constexpr (kKind == TileKind::kQueries) {
+                auto * first =
+                    vector::vectors(a.tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
                 fp16::transpose_row_block(chunk_rows, rv::kMatchWidth, first, first + fp16::kVectors);
             } else {
-                auto * first = vector::vectors(L::tiles(a) + (static_cast<size_t>(2 * chunk) * L::blocks(a) + block) *
-                                                                 fp16::kHalfwords);
+                auto * first =
+                    vector::vectors(a.tiles + (static_cast<size_t>(2 * chunk) * a.blocks + block) * fp16::kHalfwords);
                 fp16::transpose_row_block(chunk_rows, rv::kMatchWidth, first,
-                                          first + static_cast<size_t>(L::blocks(a)) * fp16::kVectors);
+                                          first + static_cast<size_t>(a.blocks) * fp16::kVectors);
             }
         }
     }
 };
 
-template <class L>
-struct BlockUnits {
-    template <class A>
-    static int units(const A & a) {
-        return L::blocks(a);
-    }
-};
-
 template <TileKind kKind, bool kNormalized>
-using TileSchedule = Rowwise<TileArguments, BlockTiles<TileArguments, TileLayout<kKind, kNormalized>>,
-                             BlockUnits<TileLayout<kKind, kNormalized>>>;
+using TileSchedule = schedule::WorkerPipeline<TileArguments, BlockTiles<kKind, kNormalized>>;
 
 struct QueryTilesOf {
     static TileArguments of(const Match<Reads<MatchedRows>, Writes<MatchQueryTiles>> & a) {
@@ -581,39 +513,15 @@ struct MatchPass {
 using MatchAttentionEntries = schedule::With<MatchAttention, schedule::Start<MatchKeyValues, MatchKeyValueFeed>,
                                              schedule::Repeat<MatchPasses, schedule::Bound<MatchSchedule, MatchPass>>>;
 
-struct DptTokenArguments {
-    const _Float16 * features;
-    const float * matched;
-    const float * embedding;
-    _Float16 * tokens;
-    int count;
-};
+using DptTokenUses = Match<Reads<PairFeatures>, Reads<MatchedRows>, Reads<MatchEmbedding>, Writes<DptTokens>>;
 
-struct DptTokenLayout {
-    static const _Float16 * features(const DptTokenArguments & a) { return a.features; }
-    static const float * matched(const DptTokenArguments & a) { return a.matched; }
-    static const float * embedding(const DptTokenArguments & a) { return a.embedding; }
-    static _Float16 * tokens(const DptTokenArguments & a) { return a.tokens; }
-    static int count(const DptTokenArguments & a) { return a.count; }
-};
-
-template <class L, class A>
-concept TokenPairLayout = requires(const A & a) {
-    { L::features(a) } -> std::convertible_to<const _Float16 *>;
-    { L::matched(a) } -> std::convertible_to<const float *>;
-    { L::embedding(a) } -> std::convertible_to<const float *>;
-    { L::tokens(a) } -> std::convertible_to<_Float16 *>;
-    { L::count(a) } -> std::convertible_to<int>;
-};
-
-template <class L, class A>
-    requires TokenPairLayout<L, A>
-[[gnu::noinline]] void dpt_token_patch(const A & a, int patch) {
-    const auto * features = vector::vectors(L::features(a) + static_cast<size_t>(patch) * rv::kFeatureWidth);
-    const auto * m = vector::vectors(L::matched(a) + static_cast<size_t>(patch) * rv::kMatchWidth);
-    const auto * e = vector::vectors(L::embedding(a) + static_cast<size_t>(patch) * rv::kMatchWidth);
-    auto * first = vector::vectors(L::tokens(a) + static_cast<size_t>(patch) * rv::kDinov3Hidden);
-    auto * second = vector::vectors(L::tokens(a) + static_cast<size_t>(L::count(a) + patch) * rv::kDinov3Hidden);
+[[gnu::noinline]] void dpt_token_patch(const DptTokenUses & a, int patch) {
+    const auto * features = vector::vectors(a.read<PairFeatures>() + static_cast<size_t>(patch) * rv::kFeatureWidth);
+    const auto * m = vector::vectors(a.read<MatchedRows>() + static_cast<size_t>(patch) * rv::kMatchWidth);
+    const auto * e = vector::vectors(a.read<MatchEmbedding>() + static_cast<size_t>(patch) * rv::kMatchWidth);
+    auto * first = vector::vectors(a.write<DptTokens>() + static_cast<size_t>(patch) * rv::kDinov3Hidden);
+    auto * second =
+        vector::vectors(a.write<DptTokens>() + static_cast<size_t>(a.tokens_per_frame + patch) * rv::kDinov3Hidden);
     for (int k = 0; k < rv::kDinov3Hidden / 64; k++) {
         first[k] = features[k];
         const VectorPair<float> f = to_float32(features[rv::kDinov3Hidden / 64 + k]);
@@ -621,22 +529,13 @@ template <class L, class A>
     }
 }
 
-template <class A, TokenPairLayout<A> L>
 struct DptTokenRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) { dpt_token_patch<L>(a, unit.index); }
+    static int units(const MatchValues & a) { return a.tokens_per_frame; }
+    static void run(const DptTokenUses & a, schedule::Unit unit) { dpt_token_patch(a, unit.index); }
 };
 
-using DptTokenSchedule =
-    Rowwise<DptTokenArguments, DptTokenRows<DptTokenArguments, DptTokenLayout>, CountUnits<DptTokenLayout>>;
-
-struct DptTokensOf {
-    static DptTokenArguments of(
-        const Match<Reads<PairFeatures>, Reads<MatchedRows>, Reads<MatchEmbedding>, Writes<DptTokens>> & a) {
-        return {a.read<PairFeatures>(), a.read<MatchedRows>(), a.read<MatchEmbedding>(), a.write<DptTokens>(),
-                a.tokens_per_frame};
-    }
-};
+using DptTokenSchedule = schedule::WorkerPipeline<DptTokenUses, DptTokenRows>;
 
 struct TrunkOf {
     static dpt_head::TrunkValues of(const Match<Reads<DptTokens>> & a) {
@@ -675,72 +574,36 @@ struct CoarseImageOf {
     }
 };
 
-struct CoarseArguments {
-    const float * hidden_rows;
-    const float * weights;
-    const float * bias;
-    float * coarse;
-    int pixels;
-};
+using CoarseUses = dpt_head::Trunk<Reads<dpt_head::HiddenRows>, Writes<CoarseMaps>>;
 
-struct CoarseLayout {
-    static const float * hidden_rows(const CoarseArguments & a) { return a.hidden_rows; }
-    static const float * weights(const CoarseArguments & a) { return a.weights; }
-    static const float * bias(const CoarseArguments & a) { return a.bias; }
-    static float * coarse(const CoarseArguments & a) { return a.coarse; }
-    static int pixels(const CoarseArguments & a) { return a.pixels; }
-};
-
-template <class L, class A>
-concept CoarsePixelsLayout = requires(const A & a) {
-    { L::hidden_rows(a) } -> std::convertible_to<const float *>;
-    { L::weights(a) } -> std::convertible_to<const float *>;
-    { L::bias(a) } -> std::convertible_to<const float *>;
-    { L::coarse(a) } -> std::convertible_to<float *>;
-    { L::pixels(a) } -> std::convertible_to<int>;
-};
-
-template <class A, CoarsePixelsLayout<A> L>
 struct CoarsePixels {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const dpt_head::TrunkValues & a) { return (a.height * a.width + 31) / 32; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const CoarseUses & a, schedule::Unit unit) {
+        const LayerWeights & misc = a.head->parts[convolution::kCount];
+        const float * weights = misc.part<float>(prediction_part::kLastConvWeights);
+        const float * bias = misc.part<float>(prediction_part::kLastConvBias);
+        const int total = a.height * a.width;
         const int first = 32 * unit.index;
-        const int pixels = L::pixels(a) - first < 32 ? L::pixels(a) - first : 32;
-        const auto * hidden = vector::vectors(L::hidden_rows(a) + static_cast<size_t>(first) * 32);
+        const int pixels = total - first < 32 ? total - first : 32;
+        const auto * hidden = vector::vectors(a.read<dpt_head::HiddenRows>() + static_cast<size_t>(first) * 32);
         alignas(128) float values[rv::kCoarseChannels][32];
         for (int o = 0; o < rv::kCoarseChannels; o++) {
-            const Vector<float> weights = vector::load(L::weights(a) + 32 * o);
+            const Vector<float> w = vector::load(weights + 32 * o);
             Vector<float> products[32];
 #pragma clang loop unroll(full)
-            for (int p = 0; p < 32; p++) products[p] = hidden[p < pixels ? p : 0] * weights;
-            vector::store(values[o], dpt_head::lane_sums(products) + L::bias(a)[o]);
+            for (int p = 0; p < 32; p++) products[p] = hidden[p < pixels ? p : 0] * w;
+            vector::store(values[o], dpt_head::lane_sums(products) + bias[o]);
         }
-        float * out = L::coarse(a) + static_cast<size_t>(first) * rv::kCoarseChannels;
+        float * out = a.write<CoarseMaps>() + static_cast<size_t>(first) * rv::kCoarseChannels;
         for (int p = 0; p < pixels; p++) {
             for (int o = 0; o < rv::kCoarseChannels; o++) out[p * rv::kCoarseChannels + o] = values[o][p];
         }
     }
 };
 
-template <class L>
-struct PixelBlockUnits {
-    template <class A>
-    static int units(const A & a) {
-        return (L::pixels(a) + 31) / 32;
-    }
-};
-
-using CoarseSchedule =
-    Rowwise<CoarseArguments, CoarsePixels<CoarseArguments, CoarseLayout>, PixelBlockUnits<CoarseLayout>>;
-
-struct CoarseOf {
-    static CoarseArguments of(const dpt_head::Trunk<Reads<dpt_head::HiddenRows>, Writes<CoarseMaps>> & a) {
-        const LayerWeights & misc = a.head->parts[convolution::kCount];
-        return {a.read<dpt_head::HiddenRows>(), misc.part<float>(prediction_part::kLastConvWeights),
-                misc.part<float>(prediction_part::kLastConvBias), a.write<CoarseMaps>(), a.height * a.width};
-    }
-};
+using CoarseSchedule = schedule::WorkerPipeline<CoarseUses, CoarsePixels>;
 
 struct HostCoarse {
     static runtime::Status run(runtime::Session & session, const Match<Reads<CoarseMaps>> & a) {
@@ -750,45 +613,23 @@ struct HostCoarse {
     }
 };
 
-struct HalfRowArguments {
-    const float * rows;
-    _Float16 * halves;
-    int count;
-};
+using HalfRowUses = Match<Reads<MatchedRows>>;
 
-struct HalfRowLayout {
-    static const float * rows(const HalfRowArguments & a) { return a.rows; }
-    static _Float16 * halves(const HalfRowArguments & a) { return a.halves; }
-    static int count(const HalfRowArguments & a) { return a.count; }
-};
-
-template <class L, class A>
-concept HalfRowsLayout = requires(const A & a) {
-    { L::rows(a) } -> std::convertible_to<const float *>;
-    { L::halves(a) } -> std::convertible_to<_Float16 *>;
-};
-
-template <class A, HalfRowsLayout<A> L>
 struct HalfRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const MatchValues & a) { return a.tokens; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const auto * in = vector::vectors(L::rows(a) + static_cast<size_t>(unit.index) * rv::kMatchWidth);
-        auto * out = vector::vectors(L::halves(a) + static_cast<size_t>(unit.index) * rv::kMatchWidth);
+    static void run(const HalfRowUses & a, schedule::Unit unit) {
+        const auto * in = vector::vectors(a.read<MatchedRows>() + static_cast<size_t>(unit.index) * rv::kMatchWidth);
+        auto * out = vector::vectors(a.host_matched + static_cast<size_t>(unit.index) * rv::kMatchWidth);
         for (int k = 0; k < rv::kMatchWidth / 64; k++) out[k] = to_float16(in[2 * k], in[2 * k + 1]);
     }
 };
 
-using HalfRowSchedule = Rowwise<HalfRowArguments, HalfRows<HalfRowArguments, HalfRowLayout>, CountUnits<HalfRowLayout>>;
+using HalfRowSchedule = schedule::WorkerPipeline<HalfRowUses, HalfRows>;
 
 struct HostMatching {
     static bool usable(const MatchValues & a) { return a.host_matched != nullptr; }
-};
-
-struct HostMatchedOf {
-    static HalfRowArguments of(const Match<Reads<MatchedRows>> & a) {
-        return {a.read<MatchedRows>(), a.host_matched, a.tokens};
-    }
 };
 
 using MatchEntries = schedule::Sequence<
@@ -797,20 +638,18 @@ using MatchEntries = schedule::Sequence<
     schedule::Bound<vision_transformer::ProjectionSchedule<rv::kFeatureWidth, kNarrowWidth, false>, ProjectorOf>,
     schedule::Repeat<MatcherPairs, schedule::With<PairBlock<0>, vision_transformer::BlockEntries<GlobalForm>>,
                      schedule::With<PairBlock<1>, vision_transformer::BlockEntries<WithinForm>>>,
-    schedule::Bound<FinalNormSchedule, FinalNormOf>,
+    FinalNormSchedule,
     schedule::Bound<vision_transformer::ProjectionSchedule<kNarrowWidth, rv::kMatchWidth, false>, MatchedOf>,
     schedule::Bound<TileSchedule<TileKind::kQueries, true>, QueryTilesOf>,
     schedule::Bound<TileSchedule<TileKind::kKeys, true>, KeyTilesOf>,
-    schedule::Bound<TileSchedule<TileKind::kValues, false>, ValueTilesOf>, MatchAttentionEntries,
-    schedule::Bound<DptTokenSchedule, DptTokensOf>,
+    schedule::Bound<TileSchedule<TileKind::kValues, false>, ValueTilesOf>, MatchAttentionEntries, DptTokenSchedule,
     schedule::With<
         TrunkOf, dpt_head::TrunkEntries<rv::kDinov3Hidden>,
         dpt_head::ResampleEntries<dpt_head::kHeadFeatures, CoarseImageOf>,
         fp16_maps::ConvolutionEntries<conv::Shape<dpt_head::kHeadFeatures, 3, 3, 1, dpt_head::kHiddenFeatures, 8>,
                                       conv::ToF32Relu, dpt_head::HiddenOf>,
-        schedule::Bound<CoarseSchedule, CoarseOf>>,
-    schedule::Serial<HostCoarse>,
-    schedule::Either<HostMatching, schedule::Bound<HalfRowSchedule, HostMatchedOf>, schedule::Sequence<>>>;
+        CoarseSchedule>,
+    schedule::Serial<HostCoarse>, schedule::Either<HostMatching, HalfRowSchedule, schedule::Sequence<>>>;
 
 using MatchGraph = schedule::Graph<MatchValues, MatchLayout, MatchEntries>;
 

@@ -105,49 +105,26 @@ struct Dinov2PatchNorm {
 
 using SpecialTokenUses = Aggregator<Updates<vision_transformer::Tokens<kHidden>>>;
 
-struct SpecialTokenLayout {
-    static float * x(const SpecialTokenUses & a) { return a.write<vision_transformer::Tokens<kHidden>>(); }
-    static int tokens_per_frame(const SpecialTokenUses & a) { return a.tokens_per_frame; }
-    static const float * camera_tokens(const SpecialTokenUses & a) {
-        return a.tail.part<float>(tail_part::kCameraTokens);
-    }
-    static const float * register_tokens(const SpecialTokenUses & a) {
-        return a.tail.part<float>(tail_part::kRegisterTokens);
-    }
-};
-
-template <class L, class A>
-concept SpecialTokenRowsLayout = requires(const A & a) {
-    { L::x(a) } -> std::convertible_to<float *>;
-    { L::tokens_per_frame(a) } -> std::convertible_to<int>;
-    { L::camera_tokens(a) } -> std::convertible_to<const float *>;
-    { L::register_tokens(a) } -> std::convertible_to<const float *>;
-};
-
-template <class A, SpecialTokenRowsLayout<A> L>
 struct SpecialTokens {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const AggregatorArguments & a) { return a.frames * kSpecialTokens; }
 
-    static void run(const A & a, schedule::Unit unit) {
+    static void run(const SpecialTokenUses & a, schedule::Unit unit) {
         const int frame = unit.index / kSpecialTokens;
         const int index = unit.index % kSpecialTokens;
         const int set = frame > 0;
-        auto * x = vector::vectors(L::x(a) + static_cast<size_t>(frame * L::tokens_per_frame(a) + index) * kHidden);
+        auto * x = vector::vectors(a.write<vision_transformer::Tokens<kHidden>>() +
+                                   static_cast<size_t>(frame * a.tokens_per_frame + index) * kHidden);
+        const float * camera = a.tail.part<float>(tail_part::kCameraTokens);
+        const float * registers = a.tail.part<float>(tail_part::kRegisterTokens);
         const auto * source =
-            vector::vectors(index == 0 ? L::camera_tokens(a) + static_cast<size_t>(set) * kHidden
-                                       : L::register_tokens(a) + (static_cast<size_t>(set) * 4 + index - 1) * kHidden);
+            vector::vectors(index == 0 ? camera + static_cast<size_t>(set) * kHidden
+                                       : registers + (static_cast<size_t>(set) * 4 + index - 1) * kHidden);
         for (int k = 0; k < kHidden / 32; k++) x[k] = source[k];
     }
 };
 
-struct SpecialTokenUnits {
-    static int units(const AggregatorArguments & a) { return a.frames * kSpecialTokens; }
-};
-
-using SpecialTokenSchedule = schedule::Pipeline<
-    SpecialTokenUses,
-    schedule::Chain<schedule::Stage<SpecialTokens<SpecialTokenUses, SpecialTokenLayout>, schedule::OnWorkers<0>>>,
-    SpecialTokenUnits>;
+using SpecialTokenSchedule = schedule::WorkerPipeline<SpecialTokenUses, SpecialTokens>;
 
 struct AggregatorPairs {
     static constexpr int count(const AggregatorArguments &) { return kAggregatorPairs; }
@@ -172,28 +149,16 @@ struct Keeping {
 
 using KeepUses = schedule::Placed<PairBlockValues, Reads<vision_transformer::Tokens<kHidden>>>;
 
-struct KeepLayout {
-    static const float * x(const KeepUses & a) { return a.read<vision_transformer::Tokens<kHidden>>(); }
-    static _Float16 * kept_rows(const KeepUses & a) { return a.kept_rows; }
-    static int tokens(const KeepUses & a) { return a.tokens; }
-};
-
-template <class L, class A>
-concept KeptRowsLayout = requires(const A & a) {
-    { L::x(a) } -> std::convertible_to<const float *>;
-    { L::kept_rows(a) } -> std::convertible_to<_Float16 *>;
-    { L::tokens(a) } -> std::convertible_to<int>;
-};
-
-template <class A, KeptRowsLayout<A> L, int kHalf>
+template <int kHalf>
 struct KeepRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static int units(const PairBlockValues & a) { return (a.tokens + kKeepItemRows - 1) / kKeepItemRows; }
 
-    static void run(const A & a, schedule::Unit unit) {
-        const float * x = L::x(a);
-        _Float16 * kept = L::kept_rows(a) + static_cast<size_t>(kHalf) * kHidden;
+    static void run(const KeepUses & a, schedule::Unit unit) {
+        const float * x = a.read<vision_transformer::Tokens<kHidden>>();
+        _Float16 * kept = a.kept_rows + static_cast<size_t>(kHalf) * kHidden;
         const int first = unit.index * kKeepItemRows;
-        for (int row = first; row < first + kKeepItemRows && row < L::tokens(a); row++) {
+        for (int row = first; row < first + kKeepItemRows && row < a.tokens; row++) {
             const auto * in = vector::vectors(x + static_cast<size_t>(row) * kHidden);
             auto * out = vector::vectors(kept + static_cast<size_t>(row) * kKeptOutputWidth);
             for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(in[2 * k], in[2 * k + 1]);
@@ -201,15 +166,8 @@ struct KeepRows {
     }
 };
 
-struct KeepUnits {
-    static int units(const PairBlockValues & a) { return (a.tokens + kKeepItemRows - 1) / kKeepItemRows; }
-};
-
 template <int kHalf>
-using KeepSchedule =
-    schedule::Pipeline<KeepUses,
-                       schedule::Chain<schedule::Stage<KeepRows<KeepUses, KeepLayout, kHalf>, schedule::OnWorkers<0>>>,
-                       KeepUnits>;
+using KeepSchedule = schedule::WorkerPipeline<KeepUses, KeepRows<kHalf>>;
 
 template <int kHalf>
 using PairEntries =
