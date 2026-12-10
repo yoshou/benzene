@@ -192,13 +192,6 @@ struct CacheFlush {
     }
 };
 
-struct GeluStart {
-    static runtime::Status run(const Head<Writes<activations::GeluTable>> & a) {
-        vector::place_gelu_table(a.write<activations::GeluTable>());
-        return {};
-    }
-};
-
 struct AttentionUnitTable {
     static runtime::Status run(const Head<Writes<AttentionUnits>> & a) {
         AttentionUnit * units = a.write<AttentionUnits>();
@@ -877,7 +870,8 @@ using IterationEntries =
 
 using HeadGraph =
     schedule::Graph<HeadValues, HeadLayout,
-                    schedule::Sequence<schedule::Serial<GeluStart>, schedule::Serial<AttentionUnitTable>,
+                    schedule::Sequence<schedule::Serial<activations::FillGeluTable<HeadValues>>,
+                                       schedule::Serial<AttentionUnitTable>,
                                        schedule::Serial<PoseStart>, TokenNormSchedule,
                                        schedule::Repeat<Iterations, schedule::With<Iteration, IterationEntries>>>>;
 

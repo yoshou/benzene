@@ -158,6 +158,27 @@ template <int kK>
 }
 
 template <int kK>
+[[gnu::always_inline]] inline void finish_quantize_quad(Vector<int16_t> (&maxima)[4], int count,
+                                                        Vector<_Float16> * const (&out)[4], Vector<uint8_t> * line,
+                                                        float * row_scales) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; r++) {
+        if (r >= count) maxima[r] = Vector<int16_t>::zero();
+    }
+    uint16_t bits[4];
+    vector::max_f16_magnitude_bits_of_four(maxima[0], maxima[1], maxima[2], maxima[3], bits);
+    uint16_t inverse[4];
+    const Vector<_Float16> * present[4];
+    for (int r = 0; r < 4; r++) {
+        const vector::Int8Scale s = r < count ? vector::kInt8Scales[bits[r]] : vector::Int8Scale{0.0f, 0, 0};
+        inverse[r] = s.inverse_bits;
+        row_scales[r] = s.scale;
+        present[r] = r < count ? out[r] : nullptr;
+    }
+    vector::quantize_four_rows_f16(present, inverse, kK, reinterpret_cast<uint8_t *>(line));
+}
+
+template <int kK>
 [[gnu::always_inline]] inline void normalize_and_quantize_quad(Vector<float> * const (&rows)[4], int count,
                                                                const Vector<float> * gamma, const Vector<float> * beta,
                                                                float epsilon, Vector<_Float16> * const (&out)[4],
@@ -209,21 +230,46 @@ template <int kK>
             maxima[r] = max(maxima[r], vector::reinterpret<int16_t>(v) & magnitude);
         }
     }
+    finish_quantize_quad<kK>(maxima, count, out, line, row_scales);
+}
+
+template <int kK>
+[[gnu::always_inline]] inline void rms_normalize_and_quantize_quad(Vector<float> * const (&rows)[4], int count,
+                                                                   const Vector<float> * gamma, float epsilon,
+                                                                   Vector<_Float16> * const (&out)[4],
+                                                                   Vector<uint8_t> * line, float * row_scales) {
+    constexpr int kVectors = kK / 32;
+    constexpr float kInverseCount = 1.0f / static_cast<float>(kK);
+    const Vector<float> * __restrict x[4] = {rows[0], rows[1], rows[2], rows[3]};
+    Vector<_Float16> * __restrict y[4] = {out[0], out[1], out[2], out[3]};
+    const Vector<float> * __restrict g = gamma;
+    const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
+    Vector<float> scale[4];
+    Vector<int16_t> maxima[4];
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; r++) {
-        if (r >= count) maxima[r] = Vector<int16_t>::zero();
+        scale[r] = Vector<float>::zero();
+        maxima[r] = Vector<int16_t>::zero();
     }
-    uint16_t bits[4];
-    vector::max_f16_magnitude_bits_of_four(maxima[0], maxima[1], maxima[2], maxima[3], bits);
-    uint16_t inverse[4];
-    const Vector<_Float16> * present[4];
+    for (int i = 0; i < kVectors; i++) {
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 4; r++) scale[r] = scale[r] + x[r][i] * x[r][i];
+    }
+#pragma clang loop unroll(full)
     for (int r = 0; r < 4; r++) {
-        const vector::Int8Scale s = r < count ? vector::kInt8Scales[bits[r]] : vector::Int8Scale{0.0f, 0, 0};
-        inverse[r] = s.inverse_bits;
-        row_scales[r] = s.scale;
-        present[r] = r < count ? out[r] : nullptr;
+        scale[r] = vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(scale[r]) * kInverseCount + epsilon);
     }
-    vector::quantize_four_rows_f16(present, inverse, kK, reinterpret_cast<uint8_t *>(line));
+    for (int i = 0; i < kVectors / 2; i++) {
+        const Vector<float> g0 = g[2 * i];
+        const Vector<float> g1 = g[2 * i + 1];
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 4; r++) {
+            const Vector<_Float16> v = to_float16(x[r][2 * i] * scale[r] * g0, x[r][2 * i + 1] * scale[r] * g1);
+            y[r][i] = v;
+            maxima[r] = max(maxima[r], vector::reinterpret<int16_t>(v) & magnitude);
+        }
+    }
+    finish_quantize_quad<kK>(maxima, count, out, line, row_scales);
 }
 
 template <int kBlocks>

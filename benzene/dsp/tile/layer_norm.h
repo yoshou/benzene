@@ -182,29 +182,22 @@ inline void rms_norm_row(const Vector<float> * x, Vector<float> * out, const Vec
 }
 
 template <int kVectors>
-[[gnu::always_inline]] inline void rms_norm_quad(const Vector<float> * const (&rows)[4], const Vector<float> * gamma,
-                                                 float epsilon, Vector<_Float16> * const (&out)[4]) {
-    static_assert(kVectors % 2 == 0);
-    constexpr float kInverseCount = 1.0f / static_cast<float>(32 * kVectors);
-    const Vector<float> * __restrict x[4] = {rows[0], rows[1], rows[2], rows[3]};
-    Vector<_Float16> * __restrict y[4] = {out[0], out[1], out[2], out[3]};
-    const Vector<float> * __restrict g = gamma;
-    Vector<float> scale[4];
+[[gnu::always_inline]] inline void l2_normalize_batch(Vector<float> * vectors, int count) {
+    if (count <= 0) return;
+    Vector<float> sums = Vector<float>::zero();
+    for (int i = 0; i < count; i++) {
+        Vector<float> lanes = vectors[kVectors * i] * vectors[kVectors * i];
 #pragma clang loop unroll(full)
-    for (int r = 0; r < 4; r++) scale[r] = Vector<float>::zero();
-    for (int i = 0; i < kVectors; i++) {
-#pragma clang loop unroll(full)
-        for (int r = 0; r < 4; r++) scale[r] = scale[r] + x[r][i] * x[r][i];
+        for (int k = 1; k < kVectors; k++) lanes = lanes + vectors[kVectors * i + k] * vectors[kVectors * i + k];
+        sums = slide_down(vector::sum_to_all_lanes(lanes), sums, 4);
     }
+    if (count < 32) sums = slide_down(Vector<float>::zero(), sums, 4 * (32 - count));
+    alignas(128) float scales[32];
+    vector::store(scales, vector::l2_normalization_scale(sums));
+    for (int i = 0; i < count; i++) {
+        const Vector<float> scale = Vector<float>::splat(scales[i]);
 #pragma clang loop unroll(full)
-    for (int r = 0; r < 4; r++) {
-        scale[r] = vector::precise_reciprocal_square_root(vector::sum_to_all_lanes(scale[r]) * kInverseCount + epsilon);
-    }
-    for (int i = 0; i < kVectors / 2; i++) {
-        const Vector<float> g0 = g[2 * i];
-        const Vector<float> g1 = g[2 * i + 1];
-#pragma clang loop unroll(full)
-        for (int r = 0; r < 4; r++) y[r][i] = to_float16(x[r][2 * i] * scale[r] * g0, x[r][2 * i + 1] * scale[r] * g1);
+        for (int k = 0; k < kVectors; k++) vectors[kVectors * i + k] = vectors[kVectors * i + k] * scale;
     }
 }
 

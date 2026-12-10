@@ -15,7 +15,7 @@ using benzene::rpc::session_from_handle;
 using benzene::runtime::aee_code;
 using benzene::runtime::Session;
 
-template <class Arguments, benzene::runtime::Status (*kRun)(Session &, const Arguments &), int kReferences,
+template <benzene::runtime::Status (*kRun)(Session &, const benzene::models::ExtractorArguments &), int kReferences,
           int kDescriptorDimensions>
 AEEResult extract(remote_handle64 handle, const int32_t * references, int references_length, const uint8_t * image,
                   int image_length, uint32_t height, uint32_t width, uint32_t max_keypoints, float threshold,
@@ -32,17 +32,17 @@ AEEResult extract(remote_handle64 handle, const int32_t * references, int refere
     }
 
     *count = 0;
-    const Arguments arguments{.references = references,
-                              .image = image,
-                              .height = static_cast<int>(height),
-                              .width = static_cast<int>(width),
-                              .max_keypoints = static_cast<int>(max_keypoints),
-                              .threshold = threshold,
-                              .slot = static_cast<int>(feature_slot),
-                              .keypoints = keypoints,
-                              .scores = scores,
-                              .descriptors = reinterpret_cast<_Float16 *>(descriptors),
-                              .count = count};
+    const benzene::models::ExtractorArguments arguments{.references = references,
+                                                        .image = image,
+                                                        .height = static_cast<int>(height),
+                                                        .width = static_cast<int>(width),
+                                                        .max_keypoints = static_cast<int>(max_keypoints),
+                                                        .threshold = threshold,
+                                                        .slot = static_cast<int>(feature_slot),
+                                                        .keypoints = keypoints,
+                                                        .scores = scores,
+                                                        .descriptors = reinterpret_cast<_Float16 *>(descriptors),
+                                                        .count = count};
     return aee_code(kRun(*session, arguments));
 }
 
@@ -56,7 +56,7 @@ AEEResult benzene_superpoint(remote_handle64 handle, const int32_t * references,
                              uint32_t max_keypoints, float threshold, uint32_t feature_slot, float * keypoints,
                              int keypoints_length, float * scores, int scores_length, uint16_t * descriptors,
                              int descriptors_length, uint32_t * count) {
-    return extract<models::superpoint::Arguments, models::superpoint::run, protocol::superpoint::kReferences,
+    return extract<models::superpoint::run, protocol::superpoint::kReferences,
                    protocol::superpoint::kDescriptorDimensions>(
         handle, references, references_length, image, image_length, height, width, max_keypoints, threshold,
         feature_slot, keypoints, keypoints_length, scores, scores_length, descriptors, descriptors_length, count);
@@ -67,8 +67,7 @@ AEEResult benzene_xfeat(remote_handle64 handle, const int32_t * references, int 
                         uint32_t max_keypoints, float threshold, uint32_t feature_slot, float * keypoints,
                         int keypoints_length, float * scores, int scores_length, uint16_t * descriptors,
                         int descriptors_length, uint32_t * count) {
-    return extract<models::xfeat::Arguments, models::xfeat::run, protocol::xfeat::kReferences,
-                   protocol::xfeat::kDescriptorDimensions>(
+    return extract<models::xfeat::run, protocol::xfeat::kReferences, protocol::xfeat::kDescriptorDimensions>(
         handle, references, references_length, image, image_length, height, width, max_keypoints, threshold,
         feature_slot, keypoints, keypoints_length, scores, scores_length, descriptors, descriptors_length, count);
 }
@@ -78,8 +77,7 @@ AEEResult benzene_aliked(remote_handle64 handle, const int32_t * references, int
                          uint32_t max_keypoints, float threshold, uint32_t feature_slot, float * keypoints,
                          int keypoints_length, float * scores, int scores_length, uint16_t * descriptors,
                          int descriptors_length, uint32_t * count) {
-    return extract<models::aliked::Arguments, models::aliked::run, protocol::aliked::kReferences,
-                   protocol::aliked::kDescriptorDimensions>(
+    return extract<models::aliked::run, protocol::aliked::kReferences, protocol::aliked::kDescriptorDimensions>(
         handle, references, references_length, image, image_length, height, width, max_keypoints, threshold,
         feature_slot, keypoints, keypoints_length, scores, scores_length, descriptors, descriptors_length, count);
 }

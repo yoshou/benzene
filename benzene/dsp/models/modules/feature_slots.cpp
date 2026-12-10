@@ -1,5 +1,8 @@
 #include "dsp/models/modules/feature_slots.h"
 
+#include <cstddef>
+
+#include "dsp/runtime/thread_pool.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models {
@@ -18,6 +21,7 @@ Features * feature_slot(runtime::Session & session, int slot) {
 }
 
 runtime::Status reserve_features(Features * features, int keypoints, int dimensions) {
+    features->count = 0;
     features->dimensions = dimensions;
     const int halfwords = keypoints * dimensions;
     if (features->capacity >= keypoints && features->descriptor_capacity >= halfwords) return {};
@@ -30,6 +34,23 @@ runtime::Status reserve_features(Features * features, int keypoints, int dimensi
     features->capacity = allocated ? keypoints : 0;
     features->descriptor_capacity = allocated ? halfwords : 0;
     if (!allocated) return std::unexpected(runtime::Error::kNoMemory);
+    return {};
+}
+
+runtime::Status prepare_features(Features * features, int keypoints, int dimensions, int height, int width) {
+    const runtime::Status status = reserve_features(features, keypoints, dimensions);
+    if (!status) return status;
+    features->height = height;
+    features->width = width;
+    return {};
+}
+
+runtime::Status copy_descriptors(runtime::Session & session, Features * features, _Float16 * destination,
+                                 const _Float16 * source, int count, int dimensions) {
+    const runtime::Status status =
+        runtime::copy_memory_parallel(session, destination, source, static_cast<size_t>(count) * dimensions * 2);
+    if (!status) return status;
+    features->count = count;
     return {};
 }
 

@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "dsp/models/modules/layer_weights.h"
+#include "dsp/models/sam2/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
 #include "dsp/primitives/attention.h"
@@ -267,10 +268,9 @@ struct ArrangeImage {
                 fp16::transpose_tile(kq.data + (kInternal / 32 + pair) * kVectors, transposed);
                 for (int which = 0; which < 2; which++) {
                     const int head = 2 * pair + which;
-                    Vector<_Float16> * queries = vector::vectors(L::queries(a)) +
-                                                 (static_cast<size_t>(head) * kKeyBlocks + block) * 2 * kVectors;
+                    Vector<_Float16> * queries =
+                        vector::vectors(L::queries(a)) + (static_cast<size_t>(head) * kKeyBlocks + block) * kVectors;
                     head_rows(transposed, which, queries);
-                    tile::attention::write_score_block(queries + kVectors, kHeadDimensions);
                 }
             }
         }
@@ -445,8 +445,10 @@ struct CopyHeadQueries {
     static void run(const A & a, schedule::Unit unit, schedule::Out<HeadQueries> queries) {
         for (int head = 0; head < kHeads; head++) {
             const Vector<_Float16> * source =
-                vector::vectors(L::queries(a)) + (static_cast<size_t>(head) * kKeyBlocks + unit.index) * 2 * kVectors;
-            for (int i = 0; i < 2 * kVectors; i++) queries.data[head * 2 * kVectors + i] = source[i];
+                vector::vectors(L::queries(a)) + (static_cast<size_t>(head) * kKeyBlocks + unit.index) * kVectors;
+            Vector<_Float16> * out = queries.data + head * 2 * kVectors;
+            for (int i = 0; i < kVectors; i++) out[i] = source[i];
+            tile::attention::write_score_block(out + kVectors, kHeadDimensions);
         }
     }
 };
@@ -595,27 +597,6 @@ struct UpscalingWeights : gemm_fp16::Weights<kInputChannels / 32, 4 * kOutputCha
 };
 
 template <class L, class A>
-concept InputLayout = requires(const A & a) {
-    { L::input(a) } -> std::convertible_to<const _Float16 *>;
-};
-
-template <class A, InputLayout<A> L, int kChannels, int kRowBlocks>
-struct GatherUpscaling {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const A & a, schedule::Unit unit, schedule::Out<UpscalingInput<kChannels, kRowBlocks>> tiles) {
-        for (int block = 0; block < kRowBlocks; block++) {
-            const size_t first = (static_cast<size_t>(unit.index) * kRowBlocks + block) * 32;
-            for (int line = 0; line < 16; line++) {
-                rows::pair_to_tiles<kChannels>(
-                    L::input(a) + (first + 2 * line) * kChannels, L::input(a) + (first + 2 * line + 1) * kChannels,
-                    tiles.data + static_cast<size_t>(block) * (kChannels / 32) * kVectors, line);
-            }
-        }
-    }
-};
-
-template <class L, class A>
 concept UpscaledLayout = requires(const A & a) {
     { L::features(a) } -> std::convertible_to<const _Float16 *>;
     { L::output(a) } -> std::convertible_to<_Float16 *>;
@@ -699,18 +680,14 @@ struct WriteUpscaled {
 };
 
 template <int kInputChannels, int kOutputChannels, int kGridSide, int kRowBlocks, bool kNormalized>
-using UpscalingSchedule = schedule::Pipeline<
+using UpscalingSchedule = ProjectionPipeline<
     UpscalingArguments,
-    schedule::Chain<schedule::Stage<GatherUpscaling<UpscalingArguments, UpscalingLayout, kInputChannels, kRowBlocks>,
-                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Multiply<UpscalingInput<kInputChannels, kRowBlocks>,
-                                                        UpscalingWeights<kInputChannels, kOutputChannels, kRowBlocks>,
-                                                        UpscalingOutput<4 * kOutputChannels, kRowBlocks>, kRowBlocks>,
-                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<WriteUpscaled<UpscalingArguments, UpscalingLayout, kOutputChannels, kGridSide,
-                                                  kRowBlocks, kNormalized>,
-                                    schedule::OnWorkers<1>>>,
-    GridBlockUnits<kGridSide, kRowBlocks>>;
+    GatherRows<UpscalingArguments, UpscalingLayout, UpscalingInput<kInputChannels, kRowBlocks>, kInputChannels,
+               kRowBlocks>,
+    UpscalingInput<kInputChannels, kRowBlocks>, UpscalingWeights<kInputChannels, kOutputChannels, kRowBlocks>,
+    UpscalingOutput<4 * kOutputChannels, kRowBlocks>,
+    WriteUpscaled<UpscalingArguments, UpscalingLayout, kOutputChannels, kGridSide, kRowBlocks, kNormalized>,
+    GridBlockUnits<kGridSide, kRowBlocks>, kRowBlocks>;
 
 struct MatrixArguments {
     const float * x;
@@ -856,7 +833,7 @@ struct PositionedKeyHalves : schedule::Tensor<_Float16> {
 };
 
 struct ImageQueries : schedule::Tensor<_Float16> {
-    static constexpr size_t kCount = kImageKeyTiles * 2 * 1024;
+    static constexpr size_t kCount = kImageKeyTiles * 1024;
 };
 
 struct FirstUpscaled : schedule::Tensor<_Float16, schedule::Memory::kDdr> {

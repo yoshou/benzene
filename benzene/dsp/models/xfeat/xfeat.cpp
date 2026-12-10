@@ -22,6 +22,7 @@
 #include "dsp/scalar/round.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tile/layer_norm.h"
 #include "dsp/vector/dot_products.h"
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/math.h"
@@ -791,51 +792,9 @@ void collect_candidates(const CandidateJob * job, int band, float * ring) {
     job->candidate_counts[band] = count;
 }
 
-struct SortedBand {
-    const float * scores;
-    const int32_t * positions;
-};
-
-struct SortJob {
-    float * scores;
-    int32_t * positions;
-    float * other_scores;
-    int32_t * other_positions;
-    const int * counts;
-    int capacity;
-    SortedBand * sorted;
-};
-
-void sort_band(const SortJob * job, int band) {
-    const size_t offset = static_cast<size_t>(band) * job->capacity;
-    float * sorted_scores;
-    int32_t * sorted_positions;
-    score_sort::sort_descending(job->scores + offset, job->positions + offset, job->other_scores + offset,
-                    job->other_positions + offset, job->counts[band], &sorted_scores, &sorted_positions);
-    job->sorted[band] = {sorted_scores, sorted_positions};
-}
-
 void normalize_cells(float * descriptor_map, int cells, int item) {
     const int count = cells - 32 * item < 32 ? cells - 32 * item : 32;
-    auto * rows = vector::vectors(descriptor_map + static_cast<size_t>(32 * item) * 64);
-
-    Vector<float> sums = Vector<float>::zero();
-    for (int c = 0; c < 32; c++) {
-        const int cell = c < count ? c : 0;
-        const Vector<float> sum =
-            vector::sum_to_all_lanes(rows[2 * cell] * rows[2 * cell] + rows[2 * cell + 1] * rows[2 * cell + 1]);
-        sums = slide_down(sum, sums, 4);
-    }
-
-    const Vector<float> reciprocal = vector::l2_normalization_scale(sums);
-    alignas(128) float scales[32];
-    store(scales, reciprocal);
-
-    for (int c = 0; c < count; c++) {
-        const Vector<float> scale = Vector<float>::splat(scales[c]);
-        rows[2 * c] = rows[2 * c] * scale;
-        rows[2 * c + 1] = rows[2 * c + 1] * scale;
-    }
+    tile::l2_normalize_batch<2>(vector::vectors(descriptor_map + static_cast<size_t>(32 * item) * 64), count);
 }
 
 inline void cubic_coefficients(float t, float coefficients[4]) {
@@ -861,8 +820,12 @@ struct SampleJob {
 
 void sample_descriptors(const SampleJob * job, int item) {
     const int first = kSampleItemKeypoints * item;
+    const int count =
+        job->keypoint_count - first < kSampleItemKeypoints ? job->keypoint_count - first : kSampleItemKeypoints;
+    Vector<float> samples[kSampleItemKeypoints * 2];
 
-    for (int k = first; k < first + kSampleItemKeypoints && k < job->keypoint_count; k++) {
+    for (int i = 0; i < count; i++) {
+        const int k = first + i;
         const SampleTaps & column = job->column_taps[static_cast<int>(job->keypoints[2 * k])];
         const SampleTaps & row = job->row_taps[static_cast<int>(job->keypoints[2 * k + 1])];
         float column_weights[4];
@@ -889,12 +852,14 @@ void sample_descriptors(const SampleJob * job, int item) {
             sample[0] = sample[0] + row_sum[0] * weight;
             sample[1] = sample[1] + row_sum[1] * weight;
         }
+        samples[2 * i] = sample[0];
+        samples[2 * i + 1] = sample[1];
+    }
 
-        const Vector<float> scale =
-            vector::l2_normalization_scale(vector::sum_to_all_lanes(sample[0] * sample[0] + sample[1] * sample[1]));
-        const VectorPair<float> dealt = deinterleave(sample[1] * scale, sample[0] * scale);
-        store_unaligned(job->descriptors + static_cast<size_t>(k) * 64,
-                        to_float16_interleaved(dealt.low(), dealt.high()));
+    tile::l2_normalize_batch<2>(samples, count);
+    for (int i = 0; i < count; i++) {
+        store_unaligned(job->descriptors + static_cast<size_t>(first + i) * 64,
+                        to_float16(samples[2 * i], samples[2 * i + 1]));
     }
 }
 
@@ -920,10 +885,6 @@ struct GraphLayout {
 
 constexpr size_t cell_count(const GraphArguments & a) {
     return static_cast<size_t>(a.height / 8) * (a.width / 8);
-}
-
-constexpr int heatmap_stride(int width) {
-    return (width + 31) / 32 * 32;
 }
 
 constexpr size_t band_capacity(const GraphArguments & a) {
@@ -988,7 +949,7 @@ struct Logits : schedule::Tensor<float> {
 
 struct Heatmap : schedule::Tensor<float> {
     static constexpr size_t bytes(const GraphArguments & a) {
-        return static_cast<size_t>(a.height) * heatmap_stride(a.width) * sizeof(float);
+        return static_cast<size_t>(a.height) * cell_heatmap::stride(a.width) * sizeof(float);
     }
 };
 
@@ -1010,7 +971,7 @@ struct RowTaps : schedule::Tensor<SampleTaps, schedule::Memory::kDdr> {
 
 struct RowValues : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t bytes(const GraphArguments & a) {
-        return static_cast<size_t>(kBands) * heatmap_stride(a.width) * sizeof(float);
+        return static_cast<size_t>(kBands) * cell_heatmap::stride(a.width) * sizeof(float);
     }
 };
 
@@ -1031,7 +992,7 @@ struct CandidateCounts : schedule::Tensor<int, schedule::Memory::kDdr> {
     static constexpr size_t kCount = kBands;
 };
 
-struct SortedBands : schedule::Tensor<SortedBand, schedule::Memory::kDdr> {
+struct SortedBands : schedule::Tensor<score_sort::SortedBand, schedule::Memory::kDdr> {
     static constexpr size_t kCount = kBands;
 };
 
@@ -1402,18 +1363,9 @@ struct SpaceToDepthRows {
 
 using SpaceToDepthSchedule = schedule::WorkerPipeline<SpaceToDepthUses, SpaceToDepthRows, CellRowUnits>;
 
-using HeatmapUses = With<Reads<Logits>, Writes<Heatmap>>;
-
-struct HeatmapRows {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const HeatmapUses & a, schedule::Unit unit) {
-        const cell_heatmap::CellHeatmapJob job{a.read<Logits>(), a.write<Heatmap>(), a.width / 8,
-                                               heatmap_stride(a.width)};
-        cell_heatmap::softmax_cell_row(job, unit.index);
-    }
+struct HeatmapOf {
+    static cell_heatmap::Values of(const GraphArguments & a) { return {a.height, a.width}; }
 };
-
-using HeatmapSchedule = schedule::WorkerPipeline<HeatmapUses, HeatmapRows, CellRowUnits>;
 
 using ReliabilityUses = With<Reads<ReliabilityRows>, Writes<Reliability>>;
 
@@ -1448,7 +1400,7 @@ struct TapBands {
 using TapSchedule = schedule::WorkerPipeline<TapUses, TapBands, schedule::FixedUnits<kBands>>;
 
 struct CandidateRing : schedule::Staging<float> {
-    static size_t count(const GraphArguments & a) { return static_cast<size_t>(5) * heatmap_stride(a.width); }
+    static size_t count(const GraphArguments & a) { return static_cast<size_t>(5) * cell_heatmap::stride(a.width); }
 };
 
 using CandidateUses = With<Reads<Heatmap>, Reads<Reliability>, Reads<ColumnTaps>, Reads<RowTaps>, Writes<RowValues>,
@@ -1460,7 +1412,7 @@ struct CandidateBands {
         const CandidateJob job{a.read<Heatmap>(),
                                a.height,
                                a.width,
-                               heatmap_stride(a.width),
+                               cell_heatmap::stride(a.width),
                                a.threshold,
                                a.read<Reliability>(),
                                a.read<ColumnTaps>(),
@@ -1476,58 +1428,32 @@ struct CandidateBands {
 
 using CandidateSchedule = schedule::WorkerPipeline<CandidateUses, CandidateBands, schedule::FixedUnits<kBands>>;
 
-using SortUses = With<Updates<CandidateScores>, Updates<CandidatePositions>, Reads<CandidateCounts>,
-                      Writes<ScratchScores>, Writes<ScratchPositions>, Writes<SortedBands>>;
-
-struct SortBands {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const SortUses & a, schedule::Unit unit) {
-        const SortJob job{a.write<CandidateScores>(),
-                          a.write<CandidatePositions>(),
-                          a.write<ScratchScores>(),
-                          a.write<ScratchPositions>(),
-                          a.read<CandidateCounts>(),
-                          static_cast<int>(band_capacity(a)),
-                          a.write<SortedBands>()};
-        sort_band(&job, unit.index);
+struct SortOf {
+    static score_sort::SortJob of(
+        const With<Updates<CandidateScores>, Updates<CandidatePositions>, Reads<CandidateCounts>,
+                   Writes<ScratchScores>, Writes<ScratchPositions>, Writes<SortedBands>> & a) {
+        return {a.write<CandidateScores>(),
+                a.write<CandidatePositions>(),
+                a.write<ScratchScores>(),
+                a.write<ScratchPositions>(),
+                a.read<CandidateCounts>(),
+                static_cast<int>(band_capacity(a)),
+                a.write<SortedBands>()};
     }
 };
-
-using SortSchedule = schedule::WorkerPipeline<SortUses, SortBands, schedule::FixedUnits<kBands>>;
 
 struct KeypointMerge {
     static runtime::Status run(
         const With<Reads<CandidateCounts>, Reads<SortedBands>, Reads<CandidateScores>, Reads<CandidatePositions>,
                    Reads<ScratchScores>, Reads<ScratchPositions>, Writes<SelectedCount>, Writes<Keypoints>> & a) {
-        const int * counts = a.read<CandidateCounts>();
-        const SortedBand * sorted = a.read<SortedBands>();
-        const float * band_scores[kBands];
-        const int32_t * band_positions[kBands];
-        int band_left[kBands];
-        float heads[kBands];
-        for (int band = 0; band < kBands; band++) {
-            band_scores[band] = sorted[band].scores;
-            band_positions[band] = sorted[band].positions;
-            band_left[band] = counts[band];
-            heads[band] = band_left[band] > 0 ? band_scores[band][0] : 0.0f;
-        }
         float * keypoints = a.write<Keypoints>();
-        int count = 0;
-        while (count < a.max_keypoints) {
-            int best = -1;
-            for (int band = 0; band < kBands; band++) {
-                if (band_left[band] > 0 && (best < 0 || heads[band] > heads[best])) best = band;
-            }
-            if (best < 0) break;
-
-            const float best_score = heads[best];
-            const int32_t position = *band_positions[best]++;
-            band_scores[best]++;
-            if (--band_left[best] > 0) heads[best] = *band_scores[best];
-            keypoints[2 * count] = static_cast<float>(position & 0xffff);
-            keypoints[2 * count + 1] = static_cast<float>(position >> 16);
-            a.scores[count++] = best_score;
-        }
+        const int count = score_sort::merge_bands<kBands>(
+            a.read<SortedBands>(), a.read<CandidateCounts>(), a.max_keypoints,
+            [&](int index, float score, int32_t position) {
+                keypoints[2 * index] = static_cast<float>(position & 0xffff);
+                keypoints[2 * index + 1] = static_cast<float>(position >> 16);
+                a.scores[index] = score;
+            });
         memcpy(a.keypoints, keypoints, static_cast<size_t>(count) * 8);
         *a.count = static_cast<uint32_t>(count);
         *a.write<SelectedCount>() = count;
@@ -1566,13 +1492,8 @@ using SampleSchedule = schedule::WorkerPipeline<SampleUses, SampledDescriptors>;
 
 struct DescriptorCopy {
     static runtime::Status run(runtime::Session & session, const With<Reads<SelectedCount>, Reads<Descriptors>> & a) {
-        const int count = *a.read<SelectedCount>();
-        const runtime::Status status =
-            runtime::copy_memory_parallel(session, a.descriptors, a.read<Descriptors>(),
-                                          static_cast<size_t>(count) * protocol::xfeat::kDescriptorDimensions * 2);
-        if (!status) return status;
-        a.features->count = count;
-        return {};
+        return copy_descriptors(session, a.features, a.descriptors, a.read<Descriptors>(), *a.read<SelectedCount>(),
+                                protocol::xfeat::kDescriptorDimensions);
     }
 };
 
@@ -1601,8 +1522,9 @@ using XfeatGraph = schedule::Graph<
         Rows<Shape<64, 1, 1, kReliabilityColumns, 1>, tensor::kHeatmapLayer2, HeatmapSecond, ReliabilityRows>,
         KeypointLayer0, Codes<PointwiseShape, tensor::kKeypointLayer1, 8, KeypointFirst, KeypointSecond>,
         Codes<PointwiseShape, tensor::kKeypointLayer2, 8, KeypointSecond, KeypointThird>,
-        Rows<Shape<64, 1, 1, kLogitColumns, 1>, tensor::kKeypointLayer3, KeypointThird, Logits>, HeatmapSchedule,
-        ReliabilitySchedule, TapSchedule, CandidateSchedule, SortSchedule, schedule::Serial<KeypointMerge>,
+        Rows<Shape<64, 1, 1, kLogitColumns, 1>, tensor::kKeypointLayer3, KeypointThird, Logits>,
+        schedule::Bound<cell_heatmap::Schedule, HeatmapOf, Logits, Heatmap>, ReliabilitySchedule, TapSchedule,
+        CandidateSchedule, schedule::Bound<score_sort::SortSchedule<kBands>, SortOf>, schedule::Serial<KeypointMerge>,
         NormalizeSchedule, SampleSchedule, schedule::Serial<DescriptorCopy>>>;
 
 }
@@ -1622,11 +1544,9 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
         parts_in_model(session, arguments.references, protocol::xfeat::kReferences);
     if (!model) return std::unexpected(model.error());
 
-    const runtime::Status status = reserve_features(features, max_keypoints, protocol::xfeat::kDescriptorDimensions);
+    const runtime::Status status =
+        prepare_features(features, max_keypoints, protocol::xfeat::kDescriptorDimensions, height, width);
     if (!status) return status;
-    features->count = 0;
-    features->height = height;
-    features->width = width;
     const GraphArguments graph_arguments{*model,
                                          height,
                                          width,

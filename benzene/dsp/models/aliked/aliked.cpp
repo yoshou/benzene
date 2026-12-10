@@ -22,6 +22,7 @@
 #include "dsp/scalar/round.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tile/layer_norm.h"
 #include "dsp/vector/dot_products.h"
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/math.h"
@@ -1004,66 +1005,104 @@ void horizontal_max_row(const float * input, float * output, int width) {
     }
 }
 
-inline Vector<float> vertical_max(const float * map, int width, int height, int y, int v) {
-    Vector<float> m = Vector<float>::zero();
-    for (int dy = -kRadius; dy <= kRadius; dy++) {
-        if (y + dy < 0 || y + dy >= height) continue;
-        m = max(m, vector::vectors(map + static_cast<size_t>(y + dy) * width)[v]);
-    }
-    return m;
-}
+constexpr int kNmsRingRows = 6;
+constexpr int kInitialMask = 0;
+constexpr int kSuppression = 1;
+constexpr int kMaskUpdate = 2;
 
-constexpr int kHorizontalMax = 0;
-constexpr int kInitialMask = 1;
-constexpr int kSuppression = 2;
-constexpr int kMaskUpdate = 3;
-
-struct RowPass {
+struct NmsPass {
     const float * scores;
-    const float * horizontal_input;
-    float * maps[4];
+    float * mask;
+    float * suppressed;
+    float * supp;
     int height;
     int width;
 };
 
 template <int kKind>
-void row_pass(const RowPass & a, int y) {
-    const int W = a.width;
-    const size_t offset = static_cast<size_t>(y) * W;
-    if constexpr (kKind == kHorizontalMax) {
-        horizontal_max_row(a.horizontal_input + offset, a.maps[0] + offset, W);
-    } else if constexpr (kKind == kInitialMask) {
-        const auto * scores = vector::vectors(a.scores + offset);
-        auto * mask = vector::vectors(a.maps[1] + offset);
-        const Vector<float> one = Vector<float>::splat(1.0f);
-        const Vector<float> zero = Vector<float>::zero();
-        for (int v = 0; v < W / 32; v++) {
-            const Vector<float> m = vertical_max(a.maps[0], W, a.height, y, v);
-            mask[v] = select(reinterpret<int32_t>(scores[v]) == reinterpret<int32_t>(m), one, zero);
+void nms_band(const NmsPass & a, int band, float * ring) {
+    const int height = a.height;
+    const int width = a.width;
+    const int vectors = width / 32;
+    const int ring_row_stride = width + 32;
+    const int first_y = height * band / kBands;
+    const int end_y = height * (band + 1) / kBands;
+    const Vector<float> zero = Vector<float>::zero();
+    const Vector<float> one = Vector<float>::splat(1.0f);
+    const float * source = kKind == kInitialMask ? a.scores : kKind == kSuppression ? a.mask : a.suppressed;
+    auto * zero_row = vector::vectors(ring + static_cast<size_t>(kNmsRingRows) * ring_row_stride);
+    for (int v = 0; v < ring_row_stride / 32; v++) zero_row[v] = zero;
+    int next = first_y - kRadius > 0 ? first_y - kRadius : 0;
+
+    for (int y = first_y; y < end_y; y += 2) {
+        const int needed = y + kRadius + 1 < height - 1 ? y + kRadius + 1 : height - 1;
+        while (next <= needed) {
+            horizontal_max_row(source + static_cast<size_t>(next) * width,
+                               ring + static_cast<size_t>(next % kNmsRingRows) * ring_row_stride, width);
+            next++;
         }
-    } else if constexpr (kKind == kSuppression) {
-        const auto * scores = vector::vectors(a.scores + offset);
-        auto * suppressed = vector::vectors(a.maps[2] + offset);
-        auto * supp = vector::vectors(a.maps[3] + offset);
-        const Vector<float> one = Vector<float>::splat(1.0f);
-        const Vector<float> zero = Vector<float>::zero();
-        for (int v = 0; v < W / 32; v++) {
-            const Vector<float> m = vertical_max(a.maps[0], W, a.height, y, v);
-            const Mask s = m > zero;
-            supp[v] = select(s, one, zero);
-            suppressed[v] = select(s, zero, scores[v]);
+
+        const Vector<float> * window[kNmsRingRows];
+        for (int r = 0; r < kNmsRingRows; r++) {
+            const int ry = y - kRadius + r;
+            window[r] = ry >= 0 && ry < height
+                            ? vector::vectors(ring + static_cast<size_t>(ry % kNmsRingRows) * ring_row_stride)
+                            : zero_row;
         }
-    } else {
-        auto * mask = vector::vectors(a.maps[1] + offset);
-        const auto * suppressed = vector::vectors(a.maps[2] + offset);
-        const auto * supp = vector::vectors(a.maps[3] + offset);
-        const Vector<float> one = Vector<float>::splat(1.0f);
-        const Vector<float> zero = Vector<float>::zero();
-        for (int v = 0; v < W / 32; v++) {
-            const Vector<float> m = vertical_max(a.maps[0], W, a.height, y, v);
-            const Mask is_new = reinterpret<int32_t>(suppressed[v]) == reinterpret<int32_t>(m);
-            const Mask not_supp = reinterpret<int32_t>(supp[v]) == reinterpret<int32_t>(zero);
-            mask[v] = select(is_new & not_supp, one, mask[v]);
+
+        const int two = y + 1 < end_y;
+        const size_t offset0 = static_cast<size_t>(y) * width;
+        const size_t offset1 = two != 0 ? offset0 + width : offset0;
+        const Vector<float> * last_row = two != 0 ? window[5] : window[0];
+
+        if constexpr (kKind == kInitialMask) {
+            const auto * scores0 = vector::vectors(a.scores + offset0);
+            const auto * scores1 = vector::vectors(a.scores + offset1);
+            auto * mask0 = vector::vectors(a.mask + offset0);
+            auto * mask1 = vector::vectors(a.mask + offset1);
+            for (int v = 0; v < vectors; v++) {
+                const Vector<float> shared = max(max(window[1][v], window[2][v]), max(window[3][v], window[4][v]));
+                const Vector<float> max0 = max(shared, window[0][v]);
+                const Vector<float> max1 = two != 0 ? max(shared, last_row[v]) : max0;
+                mask0[v] = select(reinterpret<int32_t>(scores0[v]) == reinterpret<int32_t>(max0), one, zero);
+                mask1[v] = select(reinterpret<int32_t>(scores1[v]) == reinterpret<int32_t>(max1), one, zero);
+            }
+        } else if constexpr (kKind == kSuppression) {
+            const auto * scores0 = vector::vectors(a.scores + offset0);
+            const auto * scores1 = vector::vectors(a.scores + offset1);
+            auto * suppressed0 = vector::vectors(a.suppressed + offset0);
+            auto * suppressed1 = vector::vectors(a.suppressed + offset1);
+            auto * supp0 = vector::vectors(a.supp + offset0);
+            auto * supp1 = vector::vectors(a.supp + offset1);
+            for (int v = 0; v < vectors; v++) {
+                const Vector<float> shared = max(max(window[1][v], window[2][v]), max(window[3][v], window[4][v]));
+                const Vector<float> max0 = max(shared, window[0][v]);
+                const Vector<float> max1 = two != 0 ? max(shared, last_row[v]) : max0;
+                const Mask s0 = max0 > zero;
+                const Mask s1 = max1 > zero;
+                supp0[v] = select(s0, one, zero);
+                suppressed0[v] = select(s0, zero, scores0[v]);
+                supp1[v] = select(s1, one, zero);
+                suppressed1[v] = select(s1, zero, scores1[v]);
+            }
+        } else {
+            auto * mask0 = vector::vectors(a.mask + offset0);
+            auto * mask1 = vector::vectors(a.mask + offset1);
+            const auto * suppressed0 = vector::vectors(a.suppressed + offset0);
+            const auto * suppressed1 = vector::vectors(a.suppressed + offset1);
+            const auto * supp0 = vector::vectors(a.supp + offset0);
+            const auto * supp1 = vector::vectors(a.supp + offset1);
+            for (int v = 0; v < vectors; v++) {
+                const Vector<float> shared = max(max(window[1][v], window[2][v]), max(window[3][v], window[4][v]));
+                const Vector<float> max0 = max(shared, window[0][v]);
+                const Vector<float> max1 = two != 0 ? max(shared, last_row[v]) : max0;
+                const Mask is_new0 = reinterpret<int32_t>(suppressed0[v]) == reinterpret<int32_t>(max0);
+                const Mask not_supp0 = reinterpret<int32_t>(supp0[v]) == reinterpret<int32_t>(zero);
+                mask0[v] = select(is_new0 & not_supp0, one, mask0[v]);
+                const Mask is_new1 = reinterpret<int32_t>(suppressed1[v]) == reinterpret<int32_t>(max1);
+                const Mask not_supp1 = reinterpret<int32_t>(supp1[v]) == reinterpret<int32_t>(zero);
+                mask1[v] = select(is_new1 & not_supp1, one, mask1[v]);
+            }
         }
     }
 }
@@ -1372,29 +1411,8 @@ inline void corner_feature_vectors(const FeatureMaps & maps, int y, int x, Vecto
     for (int corner = 0; corner < 4; corner++) out[4 * corner] = agg1[corner];
 }
 
-inline Vector<float> squares_tree(const Vector<float> v[4]) {
-    Vector<float> lanes = v[0] * v[0] + v[1] * v[1];
-    lanes = lanes + v[2] * v[2];
-    lanes = lanes + v[3] * v[3];
-    return vector::sum_to_all_lanes(lanes);
-}
-
-void normalize_batch(Vector<float> * vectors, int count) {
-    Vector<float> sums = Vector<float>::zero();
-    for (int i = 0; i < count; i++) {
-        const Vector<float> lanes = squares_tree(vectors + 4 * i);
-        sums = slide_down(lanes, sums, 4);
-    }
-    if (count < 32) sums = slide_down(Vector<float>::zero(), sums, 4 * (32 - count));
-
-    const Vector<float> reciprocal = vector::l2_normalization_scale(sums);
-    alignas(128) float scales[32];
-    store(scales, reciprocal);
-
-    for (int i = 0; i < count; i++) {
-        const Vector<float> scale = Vector<float>::splat(scales[i]);
-        for (int k = 0; k < 4; k++) vectors[4 * i + k] = vectors[4 * i + k] * scale;
-    }
+inline void normalize_batch(Vector<float> * vectors, int count) {
+    tile::l2_normalize_batch<4>(vectors, count);
 }
 
 inline Vector<uint8_t> quantize(const Vector<float> v[4], const float * r, const float * z) {
@@ -1660,8 +1678,7 @@ void normalize_descriptors(const NormalizeJob & a, int item, Vector<float> * v) 
     for (int i = 0; i < count; i++) {
         _Float16 * out = a.descriptors + static_cast<size_t>(first + i) * 128;
         for (int half = 0; half < 2; half++) {
-            const VectorPair<float> dealt = deinterleave(v[4 * i + 2 * half + 1], v[4 * i + 2 * half]);
-            store_unaligned(out + 64 * half, to_float16_interleaved(dealt.low(), dealt.high()));
+            store_unaligned(out + 64 * half, to_float16(v[4 * i + 2 * half], v[4 * i + 2 * half + 1]));
         }
     }
 }
@@ -1835,9 +1852,16 @@ struct SortPositions : schedule::Tensor<int32_t, schedule::Memory::kDdr> {
     static constexpr size_t bytes(const GraphArguments & a) { return kBands * candidate_capacity(a) * sizeof(int32_t); }
 };
 
+struct SortedBands : schedule::Tensor<score_sort::SortedBand, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = kBands;
+};
+
+struct SelectedPositions : schedule::Tensor<int32_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const GraphArguments & a) { return keypoint_capacity(a) * sizeof(int32_t); }
+};
+
 struct Selection {
     int count;
-    const int32_t * positions;
 };
 
 struct SelectedKeypoints : schedule::Tensor<Selection, schedule::Memory::kDdr> {
@@ -2361,80 +2385,56 @@ const float * nms_scores(const GraphArguments & g, const float * copied, const f
     return in_vtcm(g, copied) ? copied : score_map;
 }
 
+struct NmsRing : schedule::Staging<float> {
+    static size_t count(const NmsPass & a) { return static_cast<size_t>(kNmsRingRows + 1) * (a.width + 32); }
+};
+
 template <int kKind>
-struct PassRows {
+struct PassBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const RowPass & a) { return a.height; }
-    static void run(const RowPass & a, schedule::Unit unit) { row_pass<kKind>(a, unit.index); }
+    static void run(const NmsPass & a, schedule::Unit unit, schedule::Local<NmsRing> ring) {
+        nms_band<kKind>(a, unit.index, ring.data);
+    }
 };
 
 template <int kKind>
-using PassSchedule = schedule::WorkerPipeline<RowPass, PassRows<kKind>>;
-
-RowPass row_pass_of(const GraphArguments & g) {
-    RowPass pass{};
-    pass.height = g.height;
-    pass.width = g.width;
-    return pass;
-}
-
-struct ScoreMaxOf {
-    static RowPass of(const With<Reads<NmsScores>, Reads<ScoreMap>, Writes<DetectionMap<0>>> & g) {
-        RowPass pass = row_pass_of(g);
-        pass.horizontal_input = nms_scores(g, g.read<NmsScores>(), g.read<ScoreMap>());
-        pass.maps[0] = g.write<DetectionMap<0>>();
-        return pass;
-    }
-};
-
-template <int kMap>
-struct MapMaxOf {
-    static RowPass of(const With<Reads<DetectionMap<kMap>>, Writes<DetectionMap<0>>> & g) {
-        RowPass pass = row_pass_of(g);
-        pass.horizontal_input = g.template read<DetectionMap<kMap>>();
-        pass.maps[0] = g.template write<DetectionMap<0>>();
-        return pass;
-    }
-};
+using PassSchedule = schedule::WorkerPipeline<NmsPass, PassBands<kKind>, schedule::FixedUnits<kBands>>;
 
 struct InitialMaskOf {
-    static RowPass of(
-        const With<Reads<NmsScores>, Reads<ScoreMap>, Reads<DetectionMap<0>>, Writes<DetectionMap<1>>> & g) {
-        RowPass pass = row_pass_of(g);
-        pass.scores = nms_scores(g, g.read<NmsScores>(), g.read<ScoreMap>());
-        pass.maps[0] = const_cast<float *>(g.read<DetectionMap<0>>());
-        pass.maps[1] = g.write<DetectionMap<1>>();
-        return pass;
+    static NmsPass of(const With<Reads<NmsScores>, Reads<ScoreMap>, Writes<DetectionMap<1>>> & g) {
+        return {nms_scores(g, g.read<NmsScores>(), g.read<ScoreMap>()),
+                g.write<DetectionMap<1>>(),
+                nullptr,
+                nullptr,
+                g.height,
+                g.width};
     }
 };
 
 struct SuppressionOf {
-    static RowPass of(const With<Reads<NmsScores>, Reads<ScoreMap>, Reads<DetectionMap<0>>, Writes<DetectionMap<2>>,
+    static NmsPass of(const With<Reads<NmsScores>, Reads<ScoreMap>, Reads<DetectionMap<1>>, Writes<DetectionMap<2>>,
                                  Writes<DetectionMap<3>>> & g) {
-        RowPass pass = row_pass_of(g);
-        pass.scores = nms_scores(g, g.read<NmsScores>(), g.read<ScoreMap>());
-        pass.maps[0] = const_cast<float *>(g.read<DetectionMap<0>>());
-        pass.maps[2] = g.write<DetectionMap<2>>();
-        pass.maps[3] = g.write<DetectionMap<3>>();
-        return pass;
+        return {nms_scores(g, g.read<NmsScores>(), g.read<ScoreMap>()),
+                const_cast<float *>(g.read<DetectionMap<1>>()),
+                g.write<DetectionMap<2>>(),
+                g.write<DetectionMap<3>>(),
+                g.height,
+                g.width};
     }
 };
 
 struct MaskUpdateOf {
-    static RowPass of(const With<Reads<DetectionMap<0>>, Updates<DetectionMap<1>>, Reads<DetectionMap<2>>,
-                                 Reads<DetectionMap<3>>> & g) {
-        RowPass pass = row_pass_of(g);
-        pass.maps[0] = const_cast<float *>(g.read<DetectionMap<0>>());
-        pass.maps[1] = g.write<DetectionMap<1>>();
-        pass.maps[2] = const_cast<float *>(g.read<DetectionMap<2>>());
-        pass.maps[3] = const_cast<float *>(g.read<DetectionMap<3>>());
-        return pass;
+    static NmsPass of(const With<Updates<DetectionMap<1>>, Reads<DetectionMap<2>>, Reads<DetectionMap<3>>> & g) {
+        return {nullptr,
+                g.write<DetectionMap<1>>(),
+                const_cast<float *>(g.read<DetectionMap<2>>()),
+                const_cast<float *>(g.read<DetectionMap<3>>()),
+                g.height,
+                g.width};
     }
 };
 
-using SuppressionRound = schedule::Sequence<schedule::Bound<PassSchedule<kHorizontalMax>, MapMaxOf<1>>,
-                                            schedule::Bound<PassSchedule<kSuppression>, SuppressionOf>,
-                                            schedule::Bound<PassSchedule<kHorizontalMax>, MapMaxOf<2>>,
+using SuppressionRound = schedule::Sequence<schedule::Bound<PassSchedule<kSuppression>, SuppressionOf>,
                                             schedule::Bound<PassSchedule<kMaskUpdate>, MaskUpdateOf>>;
 
 struct CandidateBands {
@@ -2494,32 +2494,29 @@ struct MeanThreshold {
     }
 };
 
-struct KeypointSort {
-    static runtime::Status run(const With<Reads<CandidateCounts>, Updates<CandidateScores>, Updates<CandidatePositions>,
-                                          Writes<SortScores>, Writes<SortPositions>, Writes<SelectedKeypoints>> & a) {
-        const int * counts = a.read<CandidateCounts>();
-        const size_t capacity = candidate_capacity(a);
+struct SortOf {
+    static score_sort::SortJob of(
+        const With<Updates<CandidateScores>, Updates<CandidatePositions>, Reads<CandidateCounts>, Writes<SortScores>,
+                   Writes<SortPositions>, Writes<SortedBands>> & g) {
+        return {g.write<CandidateScores>(),
+                g.write<CandidatePositions>(),
+                g.write<SortScores>(),
+                g.write<SortPositions>(),
+                g.read<CandidateCounts>(),
+                static_cast<int>(candidate_capacity(g)),
+                g.write<SortedBands>()};
+    }
+};
 
-        float * candidate_scores = a.write<CandidateScores>();
-        int32_t * candidate_positions = a.write<CandidatePositions>();
-        float * scores = a.write<SortScores>();
-        int32_t * positions = a.write<SortPositions>();
-        int count = 0;
-        for (int band = 0; band < kBands; band++) {
-            memmove(scores + count, candidate_scores + static_cast<size_t>(band) * capacity,
-                    static_cast<size_t>(counts[band]) * 4);
-            memmove(positions + count, candidate_positions + static_cast<size_t>(band) * capacity,
-                    static_cast<size_t>(counts[band]) * 4);
-            count += counts[band];
-        }
-        float * sorted_scores;
-        int32_t * sorted_positions;
-        score_sort::sort_descending(scores, positions, candidate_scores, candidate_positions, count, &sorted_scores,
-                        &sorted_positions);
-
-        Selection & selection = *a.write<SelectedKeypoints>();
-        selection.count = count < a.max_keypoints ? count : a.max_keypoints;
-        selection.positions = sorted_positions;
+struct KeypointMerge {
+    static runtime::Status run(
+        const With<Reads<CandidateCounts>, Reads<SortedBands>, Reads<CandidateScores>, Reads<CandidatePositions>,
+                   Reads<SortScores>, Reads<SortPositions>, Writes<SelectedPositions>, Writes<SelectedKeypoints>> & a) {
+        int32_t * out = a.write<SelectedPositions>();
+        const int count = score_sort::merge_bands<kBands>(
+            a.read<SortedBands>(), a.read<CandidateCounts>(), a.max_keypoints,
+            [&](int index, float, int32_t position) { out[index] = position; });
+        *a.write<SelectedKeypoints>() = Selection{count};
         return {};
     }
 };
@@ -2531,15 +2528,13 @@ struct RefinedKeypoints {
 };
 
 struct RefinementOf {
-    static RefinementJob of(
-        const With<Reads<ScoreMap>, Reads<SelectedKeypoints>, Reads<SortPositions>, Reads<CandidatePositions>,
-                   Writes<Keypoints>, Writes<Normalized>, Writes<KeypointScores>> & g) {
-        const Selection & selection = *g.read<SelectedKeypoints>();
+    static RefinementJob of(const With<Reads<ScoreMap>, Reads<SelectedKeypoints>, Reads<SelectedPositions>,
+                                       Writes<Keypoints>, Writes<Normalized>, Writes<KeypointScores>> & g) {
         return {g.read<ScoreMap>(),
                 g.height,
                 g.width,
-                selection.positions,
-                selection.count,
+                g.read<SelectedPositions>(),
+                g.read<SelectedKeypoints>()->count,
                 g.write<Keypoints>(),
                 g.write<Normalized>(),
                 g.write<KeypointScores>()};
@@ -2756,16 +2751,8 @@ using NormalizeSchedule = schedule::WorkerPipeline<NormalizeJob, NormalizedItems
 struct DescriptorCopy {
     static runtime::Status run(runtime::Session & session,
                                const With<Reads<SelectedKeypoints>, Reads<Descriptors>> & a) {
-        return runtime::copy_memory_parallel(
-            session, a.descriptors, a.read<Descriptors>(),
-            static_cast<size_t>(a.read<SelectedKeypoints>()->count) * protocol::aliked::kDescriptorDimensions * 2);
-    }
-};
-
-struct FeatureCount {
-    static runtime::Status run(const With<Reads<SelectedKeypoints>> & a) {
-        a.features->count = a.read<SelectedKeypoints>()->count;
-        return {};
+        return copy_descriptors(session, a.features, a.descriptors, a.read<Descriptors>(),
+                                a.read<SelectedKeypoints>()->count, protocol::aliked::kDescriptorDimensions);
     }
 };
 
@@ -2811,16 +2798,15 @@ using AlikedGraph = schedule::Graph<
         SeluLayer<Shape<128, 1, 32, 1>, tensor::kConv4, 32, X4, Aggregation<3>>, PartRows<3, 1>,
         schedule::Bound<TapSchedule, TapOf>, schedule::Serial<ScoreConstantsSetup>,
         schedule::Bound<ScoreSchedule, ScoreOf>, schedule::Serial<NmsCopy>,
-        schedule::Bound<PassSchedule<kHorizontalMax>, ScoreMaxOf>,
         schedule::Bound<PassSchedule<kInitialMask>, InitialMaskOf>, SuppressionRound, SuppressionRound,
         schedule::Bound<CandidateSchedule, FirstCandidatesOf>,
         schedule::Either<
             NoCandidates,
             schedule::Sequence<schedule::Serial<MeanThreshold>, schedule::Bound<CandidateSchedule, MeanCandidatesOf>>,
             schedule::Sequence<>>,
-        schedule::Serial<KeypointSort>, schedule::Bound<RefinementSchedule, RefinementOf>,
-        schedule::Serial<KeypointOutputs>, schedule::Either<HasKeypoints, DescriptorEntries, schedule::Sequence<>>,
-        schedule::Serial<FeatureCount>>>;
+        schedule::Bound<score_sort::SortSchedule<kBands>, SortOf>, schedule::Serial<KeypointMerge>,
+        schedule::Bound<RefinementSchedule, RefinementOf>, schedule::Serial<KeypointOutputs>,
+        schedule::Either<HasKeypoints, DescriptorEntries, schedule::Sequence<>>>>;
 
 }
 
@@ -2839,11 +2825,8 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     if (!model) return std::unexpected(model.error());
 
     const runtime::Status status =
-        reserve_features(features, arguments.max_keypoints, protocol::aliked::kDescriptorDimensions);
+        prepare_features(features, arguments.max_keypoints, protocol::aliked::kDescriptorDimensions, height, width);
     if (!status) return status;
-    features->count = 0;
-    features->height = height;
-    features->width = width;
     const GraphArguments graph_arguments{*model,
                                          height,
                                          width,

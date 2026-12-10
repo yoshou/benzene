@@ -63,8 +63,9 @@ concept Layout = Shaped<L> && requires(const A & a, const Position & position, V
 };
 
 template <class W>
-concept Writer = requires(const typename W::Arguments & out, const Position & position, Vector<_Float16> row) {
-    W::write(out, position, 0, row, 64);
+concept Writer = requires(typename W::Output * out, const typename W::Arguments & a, const Position & position,
+                          Vector<_Float16> row) {
+    W::write(out, a, position, 0, row, 64);
 };
 
 template <class L, class A>
@@ -343,14 +344,14 @@ struct Write {
 
 template <int kColumns, bool kReluResidual = false, bool kRelu = false>
 struct ToRows {
+    using Output = _Float16;
     struct Arguments {
-        _Float16 * out;
-        const _Float16 * residual;
-        const _Float16 * second;
+        const _Float16 * residual = nullptr;
+        const _Float16 * second = nullptr;
     };
     static constexpr bool kAligned = kColumns % 64 == 0;
 
-    [[gnu::always_inline]] static void write(const Arguments & a, const Position & position, int column,
+    [[gnu::always_inline]] static void write(_Float16 * out, const Arguments & a, const Position & position, int column,
                                              Vector<_Float16> row, int columns) {
         const size_t at = static_cast<size_t>(position.pixel) * kColumns + column;
         if (a.residual != nullptr) {
@@ -360,11 +361,11 @@ struct ToRows {
         if (a.second != nullptr) row = row + load(a.second + at);
         if constexpr (kRelu) row = max(row, Vector<_Float16>::zero());
         if constexpr (kAligned) {
-            vector::store(a.out + at, row);
+            vector::store(out + at, row);
         } else if (columns == 64) {
-            vector::store_unaligned(a.out + at, row);
+            vector::store_unaligned(out + at, row);
         } else {
-            vector::store_first_bytes(a.out + at, row, 2 * columns);
+            vector::store_first_bytes(out + at, row, 2 * columns);
         }
     }
 
@@ -375,44 +376,42 @@ struct ToRows {
 
 template <int kKernel, int kChannels>
 struct ToTransposed {
+    using Output = _Float16;
     struct Arguments {
-        _Float16 * out;
         int input_width;
     };
 
-    [[gnu::always_inline]] static void write(const Arguments & a, const Position & position, int column,
+    [[gnu::always_inline]] static void write(_Float16 * out, const Arguments & a, const Position & position, int column,
                                              Vector<_Float16> row, int) {
         const int tap = column / kChannels;
         const int y = position.y * kKernel + tap / kKernel;
         const int x = position.x * kKernel + tap % kKernel;
-        vector::store(a.out + (static_cast<size_t>(y) * a.input_width * kKernel + x) * kChannels + column % kChannels,
+        vector::store(out + (static_cast<size_t>(y) * a.input_width * kKernel + x) * kChannels + column % kChannels,
                       row);
     }
 };
 
 template <int kColumns>
 struct ToF32Rows {
-    struct Arguments {
-        float * out;
-    };
+    using Output = float;
+    struct Arguments {};
 
-    [[gnu::always_inline]] static void write(const Arguments & a, const Position & position, int column,
+    [[gnu::always_inline]] static void write(float * out, const Arguments &, const Position & position, int column,
                                              Vector<_Float16> row, int columns) {
         const VectorPair<float> values = to_float32(row);
-        float * out = a.out + static_cast<size_t>(position.pixel) * kColumns + column;
-        vector::store(out, values.low());
-        if (columns == 64) vector::store(out + 32, values.high());
+        float * target = out + static_cast<size_t>(position.pixel) * kColumns + column;
+        vector::store(target, values.low());
+        if (columns == 64) vector::store(target + 32, values.high());
     }
 };
 
 struct ToF32Relu {
-    struct Arguments {
-        float * out;
-    };
+    using Output = float;
+    struct Arguments {};
 
-    [[gnu::always_inline]] static void write(const Arguments & a, const Position & position, int, Vector<_Float16> row,
-                                             int) {
-        vector::store(a.out + static_cast<size_t>(position.pixel) * 32,
+    [[gnu::always_inline]] static void write(float * out, const Arguments &, const Position & position, int,
+                                             Vector<_Float16> row, int) {
+        vector::store(out + static_cast<size_t>(position.pixel) * 32,
                       max(to_float32(row).low(), Vector<float>::zero()));
     }
 };

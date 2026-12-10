@@ -167,19 +167,16 @@ struct ProjectionOf {
     }
 };
 
-template <int kColumns, int kPart, class In, class Out>
+template <int kColumns, int kPart>
 struct RowsGemmOf {
-    static fp16_maps::ConvolutionArguments<conv::ToF32Rows<kColumns>> of(
-        const schedule::Placed<ChunkValues, Reads<In>, Writes<Out>> & a) {
-        const ChunkValues & values = a;
-        return {a.template read<In>(),    1, values.rows, 1, values.rows, values.layer.part<uint8_t>(kPart),
-                {a.template write<Out>()}};
+    static fp16_maps::Values<conv::ToF32Rows<kColumns>> of(const ChunkValues & a) {
+        return {1, a.rows, 1, a.rows, a.layer.part<uint8_t>(kPart)};
     }
 };
 
 template <int kK, int kColumns, int kPart, class In, class Out>
 using RowsGemmEntries = fp16_maps::ConvolutionEntries<conv::Shape<kK, 1, 1, 1, kColumns, 4, false, true>,
-                                                      conv::ToF32Rows<kColumns>, RowsGemmOf<kColumns, kPart, In, Out>>;
+                                                      conv::ToF32Rows<kColumns>, RowsGemmOf<kColumns, kPart>, In, Out>;
 
 using SplitUses = schedule::Placed<ChunkValues, Reads<LowRankRows>, Writes<DecayRankRows>, Writes<GateRankRows>>;
 
@@ -379,10 +376,6 @@ using Entries = schedule::Sequence<
                     GatingSchedule,
                     schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, OutputProjectionOf<X>>,
                     schedule::Serial<CarryProjections>>>,
-    schedule::Serial<StoreCarried>, schedule::Serial<vt::MlpTables<kHidden, LayerMlpParts>>,
-    schedule::Repeat<
-        vt::MlpChunks,
-        schedule::Bound<vt::Fc1Schedule<kHidden, kMlpHidden>, vt::MlpFc1<kHidden, 1e-5f, X, LayerMlpParts>>,
-        schedule::Bound<vt::Fc2Schedule<kHidden, kMlpHidden>, vt::MlpFc2<kHidden, X, LayerMlpParts>>>>;
+    schedule::Serial<StoreCarried>, vt::MlpEntries<kHidden, 1e-5f, X, LayerMlpParts>>;
 
 }

@@ -107,7 +107,7 @@ struct KeepPatches {
         Vector<float> normalized[kHidden / 32];
         tile::layer_norm_row<kHidden / 32>(x, normalized, vector::vectors(a.gamma), vector::vectors(a.beta), kEpsilon);
         auto * out = vector::vectors(a.write<SlotFeatures>() + static_cast<size_t>(patch) * rv::kFeatureWidth + a.column);
-        for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(normalized[2 * k], normalized[2 * k + 1]);
+        vision_transformer::to_float16_row<kHidden>(normalized, out);
     }
 };
 

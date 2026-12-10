@@ -6,7 +6,6 @@
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/state.h"
-#include "dsp/primitives/max_pool_int8.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph.h"
@@ -21,7 +20,6 @@ namespace rv = protocol::romav2;
 namespace convolution_part = protocol::romav2::convolution_part;
 namespace image_part = protocol::romav2::image_part;
 namespace convolution_int8 = kernels::convolution_int8;
-namespace max_pool_int8 = primitives::max_pool_int8;
 using convolution_int8::kSlack;
 using schedule::Reads;
 using schedule::Writes;
@@ -153,32 +151,10 @@ struct ConvolutionOf {
     }
 };
 
-struct PoolValues {
-    int height;
-    int width;
-    int channels;
-};
-
-using PoolUses = schedule::Placed<PoolValues, Reads<Input>, Writes<Output>>;
-
-struct PoolLayout {
-    static const uint8_t * input(const PoolUses & a) { return a.read<Input>(); }
-    static int width(const PoolValues & a) { return a.width; }
-    static int channels(const PoolValues & a) { return a.channels; }
-    static int input_stride(const PoolValues & a) { return a.channels; }
-    static uint8_t * out(const PoolUses & a) { return a.write<Output>(); }
-};
-
-struct PoolRows {
-    static int units(const PoolValues & a) { return a.height / 2; }
-};
-
-using PoolSchedule = schedule::WorkerPipeline<PoolUses, max_pool_int8::Pool<PoolUses, PoolLayout>, PoolRows>;
-
 template <int kScale>
 struct PoolOf {
-    static PoolValues of(const FineValues & a) {
-        return {a.height >> kScale, a.width >> kScale, rv::kFineChannels[kScale]};
+    static int8_maps::PoolValues of(const FineValues & a) {
+        return {a.height >> kScale, a.width >> kScale, rv::kFineChannels[kScale], rv::kFineChannels[kScale]};
     }
 };
 
@@ -201,10 +177,10 @@ struct HostMaps {
 using FineEntries =
     schedule::Sequence<schedule::Bound<ImageCodesEntry, ImageConvolutionOf, ImageCodes, FirstCodes>,
                        schedule::Bound<Codes<64, 64>, ConvolutionOf<1, 1>, FirstCodes, FineMap<0>>,
-                       schedule::Bound<PoolSchedule, PoolOf<0>, FineMap<0>, PooledCodes<0>>,
+                       schedule::Bound<int8_maps::PoolSchedule, PoolOf<0>, FineMap<0>, PooledCodes<0>>,
                        schedule::Bound<Codes<64, 128>, ConvolutionOf<2, 2>, PooledCodes<0>, HalfCodes>,
                        schedule::Bound<Codes<128, 128>, ConvolutionOf<3, 2>, HalfCodes, FineMap<1>>,
-                       schedule::Bound<PoolSchedule, PoolOf<1>, FineMap<1>, PooledCodes<1>>,
+                       schedule::Bound<int8_maps::PoolSchedule, PoolOf<1>, FineMap<1>, PooledCodes<1>>,
                        schedule::Bound<Codes<128, 256>, ConvolutionOf<4, 4>, PooledCodes<1>, QuarterCodes<0>>,
                        schedule::Bound<Codes<256, 256>, ConvolutionOf<5, 4>, QuarterCodes<0>, QuarterCodes<1>>,
                        schedule::Bound<Codes<256, 256>, ConvolutionOf<6, 4>, QuarterCodes<1>, QuarterCodes<2>>,

@@ -35,11 +35,11 @@ struct Runs : L {
     }();
     static_assert(kRunBlocks > 0);
     template <class A>
-    static int first_block(const RunArguments<A> & a) {
+    static int first_block(const A & a) {
         return a.first_block;
     }
     template <class A>
-    static int blocks(const RunArguments<A> & a) {
+    static int blocks(const A & a) {
         return a.blocks;
     }
 };
@@ -47,27 +47,26 @@ struct Runs : L {
 template <Shaped L>
 struct RunUnits {
     template <class A>
-    static int units(const RunArguments<A> & a) {
+    static int units(const A & a) {
         return primitives::convolution_fp16::units<L>(a);
     }
 };
 
 template <class A, Layout<A> L>
 using Schedule = schedule::Pipeline<
-    RunArguments<A>,
+    A,
     schedule::Chain<
-        schedule::Stage<primitives::convolution_fp16::Im2col<RunArguments<A>, Runs<L>>, schedule::OnWorkers<0>,
-                        schedule::Split<4>, schedule::Ring<kRing>>,
-        schedule::Stage<primitives::convolution_fp16::Multiply<RunArguments<A>, Runs<L>>, schedule::OnDriver<0>,
+        schedule::Stage<primitives::convolution_fp16::Im2col<A, Runs<L>>, schedule::OnWorkers<0>, schedule::Split<4>,
                         schedule::Ring<kRing>>,
-        schedule::Stage<primitives::convolution_fp16::Write<RunArguments<A>, Runs<L>>, schedule::OnWorkers<1>>>,
+        schedule::Stage<primitives::convolution_fp16::Multiply<A, Runs<L>>, schedule::OnDriver<0>,
+                        schedule::Ring<kRing>>,
+        schedule::Stage<primitives::convolution_fp16::Write<A, Runs<L>>, schedule::OnWorkers<1>>>,
     RunUnits<L>>;
 
 template <Shaped L>
 constexpr int kRuns = (L::kColumns / 32 + Runs<L>::kRunBlocks - 1) / Runs<L>::kRunBlocks;
 
-template <class L, class A>
-    requires Layout<L, A>
+template <Shaped L, class A>
 RunArguments<A> run_arguments(const A & a, int run) {
     constexpr int kRunBlocks = Runs<L>::kRunBlocks;
     const int first = run * kRunBlocks;

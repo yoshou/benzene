@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "dsp/models/modules/layer_weights.h"
+#include "dsp/models/sam2/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
 #include "dsp/primitives/activations.h"
@@ -241,7 +242,6 @@ inline void write_queries(const Vector<_Float16> * q, const float * rotations, i
         }
         fp16::transpose_rows(rotated, queries + (2 * group) * kVectors, queries + (2 * group + 1) * kVectors);
     }
-    tile::attention::write_score_block(queries + kHiddenTiles * kVectors, kHidden);
 }
 
 inline void write_keys(const Vector<_Float16> * k, const Vector<_Float16> * v, const float * rotations, int position,
@@ -286,7 +286,7 @@ struct SelfArrange {
     static void run(const A & a, schedule::Unit unit, schedule::In<QkvTiles> qkv, schedule::HeldOut<KeyTileRegion> keys,
                     schedule::HeldOut<ValueTileRegion> values) {
         write_queries(qkv.data, L::rotations(a), unit.index,
-                      vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors);
+                      vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * kHiddenTiles * kVectors);
         write_keys(qkv.data + kHiddenTiles * kVectors, qkv.data + 2 * kHiddenTiles * kVectors, L::rotations(a),
                    32 * unit.index, true, unit.index, keys.data, values.data);
     }
@@ -298,7 +298,7 @@ struct QueryArrange {
 
     static void run(const A & a, schedule::Unit unit, schedule::In<QueryOutputTiles> q) {
         write_queries(q.data, L::rotations(a), unit.index,
-                      vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors);
+                      vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * kHiddenTiles * kVectors);
     }
 };
 
@@ -336,8 +336,9 @@ struct CopyQueries {
 
     static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Queries> queries) {
         const Vector<_Float16> * source =
-            vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * (kHiddenTiles + 1) * kVectors;
-        for (int i = 0; i < (kHiddenTiles + 1) * kVectors; i++) queries.data[i] = source[i];
+            vector::vectors(L::queries(a)) + static_cast<size_t>(unit.index) * kHiddenTiles * kVectors;
+        for (int i = 0; i < kHiddenTiles * kVectors; i++) queries.data[i] = source[i];
+        tile::attention::write_score_block(queries.data + kHiddenTiles * kVectors, kHidden);
     }
 };
 
@@ -530,13 +531,9 @@ struct StateTiles {
     }
 };
 
-using CrossProjectionSchedule = schedule::Pipeline<
-    LayerArguments,
-    schedule::Chain<schedule::Stage<StateTiles<LayerArguments, LayerLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>,
-                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<AccumulateProjection<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
-    BlockUnits>;
+using CrossProjectionSchedule =
+    ProjectionPipeline<LayerArguments, StateTiles<LayerArguments, LayerLayout>, ProjectionInput, SquareWeights,
+                       ProjectionOutput, AccumulateProjection<LayerArguments, LayerLayout>, BlockUnits>;
 
 template <class L, class A>
 concept ConditionedLayout = requires(const A & a) {
@@ -654,7 +651,7 @@ struct TokenRows : schedule::Tensor<float> {
 };
 
 struct QueryTiles : schedule::Tensor<_Float16> {
-    static constexpr size_t kCount = static_cast<size_t>(kBlocks) * (kHiddenTiles + 1) * 1024;
+    static constexpr size_t kCount = static_cast<size_t>(kBlocks) * kHiddenTiles * 1024;
 };
 
 struct StateRows : schedule::Tensor<float> {

@@ -64,6 +64,11 @@ struct Strips : dpt_head::Map<ImageGrid, kMergerStrip, _Float16, schedule::Memor
 
 struct GaussianHidden : dpt_head::Map<ImageGrid, kHeadFeatures> {};
 
+struct GaussianOutput {
+    using Element = _Float16;
+    static _Float16 * address(const GaussianValues & a) { return a.out; }
+};
+
 struct HostImage {
     static runtime::Status run(const GaussianValues & a) {
         runtime::invalidate_host_input(a.image, static_cast<size_t>(3) * a.height * a.width);
@@ -117,29 +122,20 @@ using FeatureRows = conv::ToRows<kHeadFeatures, false, true>;
 using GaussianRows = conv::ToRows<kGaussianOutputChannels>;
 
 struct MergerOf {
-    static fp16_maps::ConvolutionArguments<FeatureRows> of(const Gaussian<Reads<Strips>, Writes<ImageFeatures>> & a) {
-        return {a.read<Strips>(),
-                a.height,
-                a.width,
-                a.height,
-                a.width,
-                a.merger_weights,
-                {a.write<ImageFeatures>(), nullptr, nullptr}};
+    static fp16_maps::Values<FeatureRows> of(const GaussianValues & a) {
+        return {a.height, a.width, a.height, a.width, a.merger_weights};
     }
 };
 
 struct GaussianHiddenOf {
-    static fp16_maps::ConvolutionArguments<FeatureRows> of(
-        const Gaussian<Reads<ImageFeatures>, Writes<GaussianHidden>> & a) {
-        return dpt_head::convolution_arguments<FeatureRows, ImageGrid, ImageGrid>(
-            a, convolution::kOutputConv2, a.read<ImageFeatures>(), {a.write<GaussianHidden>(), nullptr, nullptr});
+    static fp16_maps::Values<FeatureRows> of(const GaussianValues & a) {
+        return dpt_head::convolution_values<FeatureRows, ImageGrid, ImageGrid>(a, convolution::kOutputConv2);
     }
 };
 
 struct GaussianOutputOf {
-    static fp16_maps::ConvolutionArguments<GaussianRows> of(const Gaussian<Reads<GaussianHidden>> & a) {
-        return {a.read<GaussianHidden>(), a.height, a.width, a.height, a.width, a.output_weights,
-                {a.out, nullptr, nullptr}};
+    static fp16_maps::Values<GaussianRows> of(const GaussianValues & a) {
+        return {a.height, a.width, a.height, a.width, a.output_weights};
     }
 };
 
@@ -147,11 +143,12 @@ using GaussianEntries = schedule::Sequence<
     dpt_head::TrunkEntries<kKeptOutputWidth>, schedule::Serial<HostImage>, schedule::Serial<PixelValueTable>,
     StripSchedule,
     fp16_maps::ConvolutionEntries<conv::Shape<kMergerStrip, kMergerKernel, 1, 1, kHeadFeatures, 8>, FeatureRows,
-                                  MergerOf>,
+                                  MergerOf, Strips, ImageFeatures>,
     dpt_head::ResampleEntries<kHeadFeatures, dpt_head::ImageSumOf>,
-    fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 3, 3, 1, kHeadFeatures, 8>, FeatureRows, GaussianHiddenOf>,
+    fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 3, 3, 1, kHeadFeatures, 8>, FeatureRows, GaussianHiddenOf,
+                                  ImageFeatures, GaussianHidden>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 1, 1, 1, kGaussianOutputChannels, 4, false, true>,
-                                  GaussianRows, GaussianOutputOf>>;
+                                  GaussianRows, GaussianOutputOf, GaussianHidden, GaussianOutput>>;
 
 using GaussianGraph = schedule::Graph<GaussianValues, GaussianLayout, GaussianEntries>;
 

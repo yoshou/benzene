@@ -121,48 +121,26 @@ struct HeadOutputRows : schedule::Tensor<_Float16> {
     }
 };
 
-using HalfUses = Head<Reads<vt::Tokens<kHidden>>, Writes<HeadRows>>;
-
-struct HalfRows {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const HeadValues & a) { return (a.tokens + kRowItemTokens - 1) / kRowItemTokens; }
-
-    static void run(const HalfUses & a, schedule::Unit unit) {
-        const int first = unit.index * kRowItemTokens;
-        const int end = first + kRowItemTokens < a.tokens ? first + kRowItemTokens : a.tokens;
-        const float * in = a.read<vt::Tokens<kHidden>>();
-        _Float16 * rows = a.write<HeadRows>();
-        for (int token = first; token < end; token++) {
-            const auto * x = vector::vectors(in + static_cast<size_t>(token) * kHidden);
-            auto * row = vector::vectors(rows + static_cast<size_t>(token) * kHidden);
-            for (int k = 0; k < kHidden / 64; k++) row[k] = to_float16(x[2 * k], x[2 * k + 1]);
-        }
+struct HalfOf {
+    static vt::HalfRowsArguments of(const Head<Reads<vt::Tokens<kHidden>>, Writes<HeadRows>> & a) {
+        return {a.read<vt::Tokens<kHidden>>(), a.write<HeadRows>(), a.tokens, kHidden};
     }
 };
-
-using HalfSchedule = schedule::WorkerPipeline<HalfUses, HalfRows>;
 
 template <int kWidth>
 struct OutputOf {
-    static fp16_maps::ConvolutionArguments<conv::ToRows<kWidth>> of(
-        const Head<Reads<HeadRows>, Writes<HeadOutputRows<kWidth>>> & a) {
-        const HeadValues & values = a;
-        return {a.template read<HeadRows>(),
-                1,
-                values.tokens,
-                1,
-                values.tokens,
-                values.head.part<uint8_t>(head_part::kOutputWeights),
-                {a.template write<HeadOutputRows<kWidth>>(), nullptr, nullptr}};
+    static fp16_maps::Values<conv::ToRows<kWidth>> of(const HeadValues & a) {
+        return {1, a.tokens, 1, a.tokens, a.head.part<uint8_t>(head_part::kOutputWeights)};
     }
 };
 
 template <int kWidth>
-using HeadDecoderEntries =
-    schedule::Sequence<schedule::Bound<vt::ProjectionSchedule<kOutputWidth, kHidden, false>, InputProjection>,
-                       schedule::Repeat<HeadBlocks, schedule::With<HeadBlock, HeadBlockEntries>>, HalfSchedule,
-                       fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, kWidth, 4, false, true>,
-                                                     conv::ToRows<kWidth>, OutputOf<kWidth>>>;
+using HeadDecoderEntries = schedule::Sequence<
+    schedule::Bound<vt::ProjectionSchedule<kOutputWidth, kHidden, false>, InputProjection>,
+    schedule::Repeat<HeadBlocks, schedule::With<HeadBlock, HeadBlockEntries>>,
+    schedule::Bound<vt::HalfRowsSchedule<kHidden, kRowItemTokens>, HalfOf>,
+    fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, kWidth, 4, false, true>, conv::ToRows<kWidth>,
+                                  OutputOf<kWidth>, HeadRows, HeadOutputRows<kWidth>>>;
 
 struct PredictionValues : HeadValues {
     float * out;
@@ -177,17 +155,10 @@ struct PredictionRows : schedule::Tensor<float, schedule::Memory::kDdr> {
 
 template <int kChannels>
 struct PredictionOf {
-    static fp16_maps::ConvolutionArguments<conv::ToF32Rows<padded_columns(kChannels)>> of(
-        const Head<Reads<HeadOutputRows<kHidden>>, Writes<PredictionRows<kChannels>>> & a) {
-        const HeadValues & values = a;
-        const int patches = values.patch_rows * values.patch_columns;
-        return {a.template read<HeadOutputRows<kHidden>>() + static_cast<size_t>(kRegisterTokens) * kHidden,
-                1,
-                patches,
-                1,
-                patches,
-                values.head.part<uint8_t>(head_part::kPredictionWeights),
-                {a.template write<PredictionRows<kChannels>>()}};
+    static fp16_maps::Values<conv::ToF32Rows<padded_columns(kChannels)>> of(const HeadValues & a) {
+        const int patches = a.patch_rows * a.patch_columns;
+        return {1, patches, 1, patches, a.head.part<uint8_t>(head_part::kPredictionWeights), {},
+                static_cast<size_t>(kRegisterTokens) * kHidden};
     }
 };
 
@@ -256,12 +227,13 @@ template <int kHead, int kChannels>
 using PointHeadEntries = schedule::With<
     PointHeadOf<kHead>, HeadDecoderEntries<kHidden>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, padded_columns(kChannels), 4, false, true>,
-                                  conv::ToF32Rows<padded_columns(kChannels)>, PredictionOf<kChannels>>,
+                                  conv::ToF32Rows<padded_columns(kChannels)>, PredictionOf<kChannels>,
+                                  HeadOutputRows<kHidden>, PredictionRows<kChannels>>,
     PixelSchedule<kChannels>>;
 
 using PointGraph =
     schedule::Graph<PointValues, PointLayout,
-                    schedule::Sequence<schedule::Serial<vt::FrameRowTables>, schedule::Serial<FramePositionTable>,
+                    schedule::Sequence<schedule::Serial<vt::FrameRowTables>, schedule::Serial<vt::FramePositionTable>,
                                        PointHeadEntries<0, kPointChannels>, PointHeadEntries<1, 1>>>;
 
 struct CameraValues : HeadValues {
@@ -888,7 +860,7 @@ using PoseEntries = schedule::Sequence<
 using CameraGraph = schedule::Graph<
     CameraValues, CameraLayout,
     schedule::Sequence<
-        schedule::Serial<vt::FrameRowTables>, schedule::Serial<FramePositionTable>, HeadDecoderEntries<kCameraWidth>,
+        schedule::Serial<vt::FrameRowTables>, schedule::Serial<vt::FramePositionTable>, HeadDecoderEntries<kCameraWidth>,
         FloatSchedule, schedule::Serial<ClearDescriptor>,
         schedule::Repeat<Registers, schedule::With<RegisterOf, schedule::Serial<NormalizeRegister>,
                                                    MlpRows<CameraWeights, camera_part::kDescriptorNormGamma, Described,

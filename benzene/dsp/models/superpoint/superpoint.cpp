@@ -15,6 +15,7 @@
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/int8.h"
+#include "dsp/tile/layer_norm.h"
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/math.h"
 #include "dsp/vector/reductions.h"
@@ -65,10 +66,6 @@ constexpr size_t cell_count(const GraphArguments & a) {
     return pixel_count(a) / 64;
 }
 
-constexpr int heatmap_stride(int width) {
-    return (width + 31) / 32 * 32;
-}
-
 constexpr int ring_stride(int stride) {
     return stride + 32;
 }
@@ -104,7 +101,7 @@ struct Logits : schedule::Tensor<float> {
 
 struct PixelMap : schedule::Tensor<float> {
     static constexpr size_t bytes(const GraphArguments & a) {
-        return static_cast<size_t>(a.height) * heatmap_stride(a.width) * sizeof(float);
+        return static_cast<size_t>(a.height) * cell_heatmap::stride(a.width) * sizeof(float);
     }
 };
 
@@ -127,7 +124,7 @@ struct CandidateCounts : schedule::Tensor<int, schedule::Memory::kDdr> {
 
 struct CandidateRows : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t bytes(const GraphArguments & a) {
-        return static_cast<size_t>(kBands) * heatmap_stride(a.width) * sizeof(float);
+        return static_cast<size_t>(kBands) * cell_heatmap::stride(a.width) * sizeof(float);
     }
 };
 
@@ -316,25 +313,9 @@ using HeadsSchedule = schedule::Pipeline<
         schedule::Stage<convolution_int8::WriteRows<HeadUses, HeadB, DetectorTiles>, schedule::OnWorkers<2>>>,
     HeadTiles>;
 
-using HeatmapUses = With<Reads<Logits>, Writes<Heatmap>>;
-
-struct HeatmapRows {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const GraphArguments & a) { return a.height / 8; }
-    static void run(const HeatmapUses & a, schedule::Unit unit) {
-        const int stride = heatmap_stride(a.width);
-        float * heatmap = a.write<Heatmap>();
-        if (stride > a.width) {
-            for (int y = 8 * unit.index; y < 8 * unit.index + 8; y++) {
-                vector::vectors(heatmap + static_cast<size_t>(y) * stride)[stride / 32 - 1] = Vector<float>::zero();
-            }
-        }
-        const cell_heatmap::CellHeatmapJob job{a.read<Logits>(), heatmap, a.width / 8, stride};
-        cell_heatmap::softmax_cell_row(job, unit.index);
-    }
+struct HeatmapOf {
+    static cell_heatmap::Values of(const GraphArguments & a) { return {a.height, a.width}; }
 };
-
-using HeatmapSchedule = schedule::WorkerPipeline<HeatmapUses, HeatmapRows>;
 
 enum NmsPass : int { kInitialMaxima, kSuppression, kNewMaxima };
 
@@ -542,7 +523,7 @@ void nms_band(const NmsMaps<kPass> & maps, int height, int stride, int band, flo
 
 struct NmsRing : schedule::Staging<float> {
     static size_t count(const GraphArguments & a) {
-        return static_cast<size_t>(kRingRows + 2) * ring_stride(heatmap_stride(a.width));
+        return static_cast<size_t>(kRingRows + 2) * ring_stride(cell_heatmap::stride(a.width));
     }
 };
 
@@ -558,7 +539,7 @@ template <class A, NmsMapsLayout<A> L>
 struct NmsBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static void run(const A & a, schedule::Unit unit, schedule::Local<NmsRing> ring) {
-        nms_band(L::maps(a), L::height(a), heatmap_stride(L::width(a)), unit.index, ring.data);
+        nms_band(L::maps(a), L::height(a), cell_heatmap::stride(L::width(a)), unit.index, ring.data);
     }
 };
 
@@ -613,7 +594,7 @@ void collect_candidates(const CandidateJob & job, int band) {
     const int first_y = job.height * band / kBands;
     const int end_y = job.height * (band + 1) / kBands;
     const int width = job.width;
-    const int stride = heatmap_stride(width);
+    const int stride = cell_heatmap::stride(width);
     const int vectors = stride / 32;
     const int capacity = job.capacity;
     const float threshold = job.threshold;
@@ -859,30 +840,13 @@ using NormalizeUses = With<Reads<SelectedCounts>, Updates<CellDescriptors>>;
 
 struct NormalizedCells {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const NormalizeUses & a) { return (a.read<SelectedCounts>()->cells + 3) / 4; }
+    static int units(const NormalizeUses & a) { return (a.read<SelectedCounts>()->cells + 7) / 8; }
     static void run(const NormalizeUses & a, schedule::Unit unit) {
         const int compact_cells = a.read<SelectedCounts>()->cells;
-        float * descriptors = a.write<CellDescriptors>();
-        const int item = unit.index;
-        const int count = compact_cells - 4 * item < 4 ? compact_cells - 4 * item : 4;
-        Vector<float> * cells[4];
-        Vector<float> sums[4];
-        Vector<float> reciprocals[4];
-        for (int c = 0; c < 4; c++) {
-            cells[c] = vector::vectors(descriptors + static_cast<size_t>(4 * item + (c < count ? c : 0)) * 256);
-            sums[c] = Vector<float>::zero();
-        }
-
-        for (int k = 0; k < 8; k++) {
-            for (int c = 0; c < 4; c++) sums[c] = sums[c] + cells[c][k] * cells[c][k];
-        }
-        for (int c = 0; c < count; c++) {
-            reciprocals[c] = vector::l2_normalization_scale(vector::sum_to_all_lanes(sums[c]));
-        }
-
-        for (int c = 0; c < count; c++) {
-            for (int k = 0; k < 8; k++) cells[c][k] = cells[c][k] * reciprocals[c];
-        }
+        const int first = 8 * unit.index;
+        const int count = compact_cells - first < 8 ? compact_cells - first : 8;
+        tile::l2_normalize_batch<8>(vector::vectors(a.write<CellDescriptors>() + static_cast<size_t>(first) * 256),
+                                    count);
     }
 };
 
@@ -902,39 +866,25 @@ struct DescriptorPairs {
         _Float16 * descriptors = a.write<Descriptors>();
         const int item = unit.index;
         const int count = keypoints - 2 * item < 2 ? keypoints - 2 * item : 2;
-        Vector<float> sums_of_corners[2][8];
-        Vector<float> sums[2];
-        Vector<float> reciprocals[2];
+        Vector<float> sums_of_corners[2 * 8];
 
-        for (int p = 0; p < 2; p++) {
-            for (int k = 0; k < 8; k++) sums_of_corners[p][k] = Vector<float>::zero();
-        }
         for (int p = 0; p < count; p++) {
+            for (int k = 0; k < 8; k++) sums_of_corners[8 * p + k] = Vector<float>::zero();
             const Corners * entry = &corners[2 * item + p];
             for (int corner = 0; corner < 4; corner++) {
                 if (entry->cells[corner] < 0) continue;
                 const auto * cell =
                     vector::vectors(cell_descriptors + static_cast<size_t>(cell_rows[entry->cells[corner]]) * 256);
                 const Vector<float> weight = Vector<float>::splat(entry->weights[corner]);
-                for (int k = 0; k < 8; k++) sums_of_corners[p][k] = sums_of_corners[p][k] + cell[k] * weight;
+                for (int k = 0; k < 8; k++) sums_of_corners[8 * p + k] = sums_of_corners[8 * p + k] + cell[k] * weight;
             }
         }
-
-        sums[0] = Vector<float>::zero();
-        sums[1] = Vector<float>::zero();
-        for (int k = 0; k < 8; k++) {
-            for (int p = 0; p < 2; p++) sums[p] = sums[p] + sums_of_corners[p][k] * sums_of_corners[p][k];
-        }
-        for (int p = 0; p < count; p++) {
-            reciprocals[p] = vector::l2_normalization_scale(vector::sum_to_all_lanes(sums[p]));
-        }
+        tile::l2_normalize_batch<8>(sums_of_corners, count);
 
         for (int p = 0; p < count; p++) {
             auto * out = vector::vectors(descriptors + static_cast<size_t>(2 * item + p) * 256);
             for (int k = 0; k < 4; k++) {
-                const VectorPair<float> dealt = deinterleave(sums_of_corners[p][2 * k + 1] * reciprocals[p],
-                                                             sums_of_corners[p][2 * k] * reciprocals[p]);
-                out[k] = to_float16_interleaved(dealt.low(), dealt.high());
+                out[k] = to_float16(sums_of_corners[8 * p + 2 * k], sums_of_corners[8 * p + 2 * k + 1]);
             }
         }
     }
@@ -944,12 +894,8 @@ using SampleSchedule = schedule::WorkerPipeline<SampleUses, DescriptorPairs>;
 
 struct DescriptorCopy {
     static runtime::Status run(runtime::Session & session, const With<Reads<SelectedCounts>, Reads<Descriptors>> & a) {
-        const int count = a.read<SelectedCounts>()->keypoints;
-        const runtime::Status status = runtime::copy_memory_parallel(session, a.descriptors, a.read<Descriptors>(),
-                                                                     static_cast<size_t>(count) * 512);
-        if (!status) return status;
-        a.features->count = count;
-        return {};
+        return copy_descriptors(session, a.features, a.descriptors, a.read<Descriptors>(),
+                                a.read<SelectedCounts>()->keypoints, protocol::superpoint::kDescriptorDimensions);
     }
 };
 
@@ -963,7 +909,8 @@ using SuperpointGraph = schedule::Graph<
         Codes<Shape<64, 9, 128, false, 4>, convolution::kConv3a, 4, Map2b, Map3a>,
         Codes<Shape<128, 9, 128, true, 4>, convolution::kConv3b, 4, Map3a, Map3b>,
         Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4a, 8, Map3b, Map4a>,
-        Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>, HeadsSchedule, HeatmapSchedule,
+        Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>, HeadsSchedule,
+        schedule::Bound<cell_heatmap::Schedule, HeatmapOf, Logits, Heatmap>,
         NmsSchedule<InitialMaximaUses, InitialMaximaLayout>, NmsSchedule<SuppressionUses, SuppressionLayout>,
         NmsSchedule<NewMaximaUses, NewMaximaLayout>, NmsSchedule<SuppressionUses, SuppressionLayout>,
         NmsSchedule<NewMaximaUses, NewMaximaLayout>, CandidateSchedule, schedule::Serial<KeypointSelection>,
@@ -987,11 +934,8 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     if (!model) return std::unexpected(model.error());
 
     const runtime::Status status =
-        reserve_features(features, max_keypoints, protocol::superpoint::kDescriptorDimensions);
+        prepare_features(features, max_keypoints, protocol::superpoint::kDescriptorDimensions, height, width);
     if (!status) return status;
-    features->count = 0;
-    features->height = height;
-    features->width = width;
     const GraphArguments graph_arguments{*model,
                                          height,
                                          width,

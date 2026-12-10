@@ -174,10 +174,8 @@ constexpr size_t position_offset(const Geometry & g, int output) {
 }
 
 template <class W, class InputGrid, class OutputGrid>
-fp16_maps::ConvolutionArguments<W> convolution_arguments(const TrunkValues & a, int which, const _Float16 * input,
-                                                         const typename W::Arguments & out) {
-    return {input,
-            InputGrid::rows(a),
+fp16_maps::Values<W> convolution_values(const TrunkValues & a, int which, const typename W::Arguments & out = {}) {
+    return {InputGrid::rows(a),
             InputGrid::columns(a),
             OutputGrid::rows(a),
             OutputGrid::columns(a),
@@ -244,15 +242,15 @@ struct TokenNormOf {
 
 template <int kChannels>
 struct ToPositionedRows {
+    using Output = _Float16;
     struct Arguments {
-        _Float16 * out;
         const float * columns;
         const float * rows;
     };
     static_assert(kChannels % 128 == 0);
 
-    [[gnu::always_inline]] static void write(const Arguments & a, const conv::Position & position, int column,
-                                             Vector<_Float16> row, int) {
+    [[gnu::always_inline]] static void write(_Float16 * out, const Arguments & a, const conv::Position & position,
+                                             int column, Vector<_Float16> row, int) {
         if (a.columns != nullptr) {
             const float * table =
                 column < kChannels / 2
@@ -260,24 +258,19 @@ struct ToPositionedRows {
                     : a.rows + static_cast<size_t>(position.y) * (kChannels / 2) + (column - kChannels / 2);
             row = row + to_float16(vector::load_unaligned(table), vector::load_unaligned(table + 32));
         }
-        vector::store(a.out + static_cast<size_t>(position.pixel) * kChannels + column, row);
+        vector::store(out + static_cast<size_t>(position.pixel) * kChannels + column, row);
     }
 };
 
-template <int kOutput, int kWidth>
+template <int kOutput>
 struct ProjectionOf {
     using W = ToPositionedRows<kProjectChannels[kOutput]>;
-    static fp16_maps::ConvolutionArguments<W> of(
-        const Trunk<Reads<NormalizedTokens<kWidth>>, Writes<ProjectedMap<kOutput>>> & a) {
-        const TrunkValues & values = a;
-        const float * columns =
-            values.positions != nullptr ? values.positions + position_offset(values, kOutput) : nullptr;
-        const float * rows = columns != nullptr
-                                 ? columns + static_cast<size_t>(values.patch_columns) * kProjectChannels[kOutput] / 2
-                                 : nullptr;
-        return convolution_arguments<W, PatchGrid, PatchGrid>(
-            values, convolution::kProject0 + kOutput, a.template read<NormalizedTokens<kWidth>>(),
-            {a.template write<ProjectedMap<kOutput>>(), columns, rows});
+    static fp16_maps::Values<W> of(const TrunkValues & a) {
+        const float * columns = a.positions != nullptr ? a.positions + position_offset(a, kOutput) : nullptr;
+        const float * rows =
+            columns != nullptr ? columns + static_cast<size_t>(a.patch_columns) * kProjectChannels[kOutput] / 2
+                               : nullptr;
+        return convolution_values<W, PatchGrid, PatchGrid>(a, convolution::kProject0 + kOutput, {columns, rows});
     }
 };
 
@@ -285,70 +278,59 @@ template <int kWidth, int kOutput>
 using ProjectionEntries = schedule::Sequence<
     schedule::Bound<TokenNormSchedule<kWidth>, TokenNormOf<kOutput, kWidth>>,
     fp16_maps::ConvolutionEntries<conv::Shape<kWidth, 1, 1, 1, kProjectChannels[kOutput], 1, false, true>,
-                                  ToPositionedRows<kProjectChannels[kOutput]>, ProjectionOf<kOutput, kWidth>>>;
+                                  ToPositionedRows<kProjectChannels[kOutput]>, ProjectionOf<kOutput>,
+                                  NormalizedTokens<kWidth>, ProjectedMap<kOutput>>>;
 
-template <int kConvolution, int kKernel, int kOutput, int kLayer>
+template <int kConvolution, int kKernel, int kOutput>
 struct TransposedOf {
     using W = conv::ToTransposed<kKernel, kProjectChannels[kOutput]>;
-    static fp16_maps::ConvolutionArguments<W> of(
-        const Trunk<Reads<ProjectedMap<kOutput>>, Writes<ResizedMap<kLayer>>> & a) {
-        const TrunkValues & values = a;
-        return convolution_arguments<W, PatchGrid, PatchGrid>(
-            values, kConvolution, a.template read<ProjectedMap<kOutput>>(),
-            {a.template write<ResizedMap<kLayer>>(), values.patch_columns});
+    static fp16_maps::Values<W> of(const TrunkValues & a) {
+        return convolution_values<W, PatchGrid, PatchGrid>(a, kConvolution, {a.patch_columns});
     }
 };
 
-template <int kConvolution, class In, class InputGrid, class Out, class OutputGrid, class W>
+template <int kConvolution, class InputGrid, class OutputGrid, class W>
 struct RowsOf {
-    static fp16_maps::ConvolutionArguments<W> of(const Trunk<Reads<In>, Writes<Out>> & a) {
-        const TrunkValues & values = a;
-        return convolution_arguments<W, InputGrid, OutputGrid>(values, kConvolution, a.template read<In>(),
-                                                               {a.template write<Out>(), nullptr, nullptr});
-    }
-};
-
-template <int kConvolution, int kLayer, class X, class Out>
-struct ResidualOf {
-    using W = conv::ToRows<kFeatures, true>;
-    static fp16_maps::ConvolutionArguments<W> of(
-        const Trunk<Reads<ResidualHidden<kLayer>>, Reads<X>, Writes<Out>> & a) {
-        const TrunkValues & values = a;
-        return convolution_arguments<W, LayerGrid<kLayer>, LayerGrid<kLayer>>(
-            values, kConvolution, a.template read<ResidualHidden<kLayer>>(),
-            {a.template write<Out>(), a.template read<X>(), nullptr});
-    }
-};
-
-template <int kConvolution, int kLayer, class X, class Skip, class Out>
-struct FusedResidualOf {
-    using W = conv::ToRows<kFeatures, true>;
-    static fp16_maps::ConvolutionArguments<W> of(
-        const Trunk<Reads<ResidualHidden<kLayer>>, Reads<X>, Reads<Skip>, Writes<Out>> & a) {
-        const TrunkValues & values = a;
-        return convolution_arguments<W, LayerGrid<kLayer>, LayerGrid<kLayer>>(
-            values, kConvolution, a.template read<ResidualHidden<kLayer>>(),
-            {a.template write<Out>(), a.template read<X>(), a.template read<Skip>()});
+    static fp16_maps::Values<W> of(const TrunkValues & a) {
+        return convolution_values<W, InputGrid, OutputGrid>(a, kConvolution);
     }
 };
 
 template <int kConvolution, int kLayer, class X>
-using ResidualHiddenEntries =
-    fp16_maps::ConvolutionEntries<Features<3, 4, true>, conv::ToRows<kFeatures, false, true>,
-                                  RowsOf<kConvolution, X, LayerGrid<kLayer>, ResidualHidden<kLayer>, LayerGrid<kLayer>,
-                                         conv::ToRows<kFeatures, false, true>>>;
+struct ResidualOf {
+    using W = conv::ToRows<kFeatures, true>;
+    static fp16_maps::Values<W> of(const Trunk<Reads<X>> & a) {
+        return convolution_values<W, LayerGrid<kLayer>, LayerGrid<kLayer>>(a, kConvolution,
+                                                                           {a.template read<X>(), nullptr});
+    }
+};
+
+template <int kConvolution, int kLayer, class X, class Skip>
+struct FusedResidualOf {
+    using W = conv::ToRows<kFeatures, true>;
+    static fp16_maps::Values<W> of(const Trunk<Reads<X>, Reads<Skip>> & a) {
+        return convolution_values<W, LayerGrid<kLayer>, LayerGrid<kLayer>>(
+            a, kConvolution, {a.template read<X>(), a.template read<Skip>()});
+    }
+};
+
+template <int kConvolution, int kLayer, class X>
+using ResidualHiddenEntries = fp16_maps::ConvolutionEntries<
+    Features<3, 4, true>, conv::ToRows<kFeatures, false, true>,
+    RowsOf<kConvolution, LayerGrid<kLayer>, LayerGrid<kLayer>, conv::ToRows<kFeatures, false, true>>, X,
+    ResidualHidden<kLayer>>;
 
 template <int kConvolution, int kLayer, class X, class Out>
-using ResidualUnitEntries =
-    schedule::Sequence<ResidualHiddenEntries<kConvolution, kLayer, X>,
-                       fp16_maps::ConvolutionEntries<Features<3, 4>, conv::ToRows<kFeatures, true>,
-                                                     ResidualOf<kConvolution + 1, kLayer, X, Out>>>;
+using ResidualUnitEntries = schedule::Sequence<
+    ResidualHiddenEntries<kConvolution, kLayer, X>,
+    fp16_maps::ConvolutionEntries<Features<3, 4>, conv::ToRows<kFeatures, true>,
+                                  ResidualOf<kConvolution + 1, kLayer, X>, ResidualHidden<kLayer>, Out>>;
 
 template <int kConvolution, int kLayer, class X, class Skip, class Out>
-using FusedResidualUnitEntries =
-    schedule::Sequence<ResidualHiddenEntries<kConvolution, kLayer, X>,
-                       fp16_maps::ConvolutionEntries<Features<3, 4>, conv::ToRows<kFeatures, true>,
-                                                     FusedResidualOf<kConvolution + 1, kLayer, X, Skip, Out>>>;
+using FusedResidualUnitEntries = schedule::Sequence<
+    ResidualHiddenEntries<kConvolution, kLayer, X>,
+    fp16_maps::ConvolutionEntries<Features<3, 4>, conv::ToRows<kFeatures, true>,
+                                  FusedResidualOf<kConvolution + 1, kLayer, X, Skip>, ResidualHidden<kLayer>, Out>>;
 
 struct ResampleArguments {
     const _Float16 * source;
@@ -520,7 +502,7 @@ struct UpsampleOf {
 template <int kLayer, int kOutput>
 using PathEntries = fp16_maps::ConvolutionEntries<
     Features<1, 4>, conv::ToRows<kFeatures>,
-    RowsOf<kOutput, Upsampled<kLayer>, PathGrid<kLayer>, Path<kLayer>, PathGrid<kLayer>, conv::ToRows<kFeatures>>>;
+    RowsOf<kOutput, PathGrid<kLayer>, PathGrid<kLayer>, conv::ToRows<kFeatures>>, Upsampled<kLayer>, Path<kLayer>>;
 
 using Refine4Entries =
     schedule::Sequence<ResidualUnitEntries<convolution::kRefine4Unit2Conv1, 4, LayerFeatures<4>, Refined<4>>,
@@ -535,19 +517,19 @@ using RefineEntries =
 template <int kChannels, int kRows, int kConvolution, class In, int kLayer>
 using LayerRnEntries = fp16_maps::ConvolutionEntries<
     conv::Shape<kChannels, 3, 3, 1, kFeatures, kRows, false, true>, conv::ToRows<kFeatures>,
-    RowsOf<kConvolution, In, LayerGrid<kLayer>, LayerFeatures<kLayer>, LayerGrid<kLayer>, conv::ToRows<kFeatures>>>;
+    RowsOf<kConvolution, LayerGrid<kLayer>, LayerGrid<kLayer>, conv::ToRows<kFeatures>>, In, LayerFeatures<kLayer>>;
 
 template <int kWidth>
 using TrunkEntries = schedule::Sequence<
     ProjectionEntries<kWidth, 0>, ProjectionEntries<kWidth, 1>, ProjectionEntries<kWidth, 2>,
     ProjectionEntries<kWidth, 3>,
     fp16_maps::ConvolutionEntries<conv::Shape<256, 1, 1, 1, 16 * 256, 1, false, true>, conv::ToTransposed<4, 256>,
-                                  TransposedOf<convolution::kResize0, 4, 0, 1>>,
+                                  TransposedOf<convolution::kResize0, 4, 0>, ProjectedMap<0>, ResizedMap<1>>,
     fp16_maps::ConvolutionEntries<conv::Shape<512, 1, 1, 1, 4 * 512, 1, false, true>, conv::ToTransposed<2, 512>,
-                                  TransposedOf<convolution::kResize1, 2, 1, 2>>,
-    fp16_maps::ConvolutionEntries<
-        conv::Shape<1024, 3, 3, 2, 1024, 1, false, true>, conv::ToRows<1024>,
-        RowsOf<convolution::kResize3, ProjectedMap<3>, PatchGrid, ResizedMap<4>, LayerGrid<4>, conv::ToRows<1024>>>,
+                                  TransposedOf<convolution::kResize1, 2, 1>, ProjectedMap<1>, ResizedMap<2>>,
+    fp16_maps::ConvolutionEntries<conv::Shape<1024, 3, 3, 2, 1024, 1, false, true>, conv::ToRows<1024>,
+                                  RowsOf<convolution::kResize3, PatchGrid, LayerGrid<4>, conv::ToRows<1024>>,
+                                  ProjectedMap<3>, ResizedMap<4>>,
     LayerRnEntries<256, 4, convolution::kLayer1Rn, ResizedMap<1>, 1>,
     LayerRnEntries<512, 2, convolution::kLayer2Rn, ResizedMap<2>, 2>,
     LayerRnEntries<1024, 1, convolution::kLayer3Rn, ProjectedMap<2>, 3>,
@@ -555,8 +537,9 @@ using TrunkEntries = schedule::Sequence<
     RefineEntries<3, convolution::kRefine3Unit1Conv1>, RefineEntries<2, convolution::kRefine2Unit1Conv1>,
     RefineEntries<1, convolution::kRefine1Unit1Conv1>,
     fp16_maps::ConvolutionEntries<conv::Shape<kFeatures, 3, 3, 1, kHeadFeatures, 8>, conv::ToRows<kHeadFeatures>,
-                                  RowsOf<convolution::kOutputConv1, Path<1>, PathGrid<1>, HeadFeatures, PathGrid<1>,
-                                         conv::ToRows<kHeadFeatures>>>>;
+                                  RowsOf<convolution::kOutputConv1, PathGrid<1>, PathGrid<1>,
+                                         conv::ToRows<kHeadFeatures>>,
+                                  Path<1>, HeadFeatures>>;
 
 inline ResampleArguments image_resample(const TrunkValues & a, const _Float16 * source, _Float16 * destination,
                                         ColumnSource * columns, bool accumulate) {
@@ -632,13 +615,9 @@ template <int kBytes = 4, int kCount = 32>
     }
 }
 
-template <class L, class A>
+template <class L, class A, bool kActivate = true>
     requires PredictionOutputLayout<L, A>
 [[gnu::noinline]] void last_convolution_block(const A & a, int block) {
-    const Vector<float> log2e = Vector<float>::splat(1.4426950408889634f);
-    const Vector<float> one = Vector<float>::splat(1.0f);
-    const Vector<float> sign_bit = Vector<float>::splat_bits(0x80000000u);
-    const Vector<float> magnitude_mask = Vector<float>::splat_bits(0x7fffffffu);
     const int channels = L::channels(a);
     const int first_pixel = block * 32;
     const int pixels = L::pixels(a) - first_pixel < 32 ? L::pixels(a) - first_pixel : 32;
@@ -652,18 +631,24 @@ template <class L, class A>
 #pragma clang loop unroll(full)
         for (int p = 0; p < 32; p++) products[p] = hidden[p < pixels ? p : 0] * weights;
         Vector<float> y = lane_sums(products) + L::bias(a)[o];
-        if (o == channels - 1 || channels == 2) {
-            const Vector<float> e = vector::exp2(y * log2e);
-            y = o == channels - 1 ? e + one : e;
-        } else {
-            const Vector<float> e = vector::exp2((y & magnitude_mask) * log2e) - one;
-            y = e | (y & sign_bit);
+        if constexpr (kActivate) {
+            const Vector<float> log2e = Vector<float>::splat(1.4426950408889634f);
+            const Vector<float> one = Vector<float>::splat(1.0f);
+            const Vector<float> sign_bit = Vector<float>::splat_bits(0x80000000u);
+            const Vector<float> magnitude_mask = Vector<float>::splat_bits(0x7fffffffu);
+            if (o == channels - 1 || channels == 2) {
+                const Vector<float> e = vector::exp2(y * log2e);
+                y = o == channels - 1 ? e + one : e;
+            } else {
+                const Vector<float> e = vector::exp2((y & magnitude_mask) * log2e) - one;
+                y = e | (y & sign_bit);
+            }
         }
         results[o] = y;
     }
 
     float * out = L::out(a) + static_cast<size_t>(first_pixel) * channels;
-    if (pixels == 32) {
+    if (pixels == 32 && (channels == 2 || channels == 4)) {
         const VectorPair<float> low = vector::interleave(results[1], results[0]);
         if (channels == 2) {
             vector::store_unaligned(out, low.low());
@@ -686,27 +671,30 @@ template <class L, class A>
     }
 }
 
-template <class A, PredictionOutputLayout<A> L>
+template <class A, PredictionOutputLayout<A> L, bool kActivate = true>
 struct LastConvolution {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const A & a, schedule::Unit unit) { last_convolution_block<L>(a, unit.index); }
+    static void run(const A & a, schedule::Unit unit) { last_convolution_block<L, A, kActivate>(a, unit.index); }
 };
 
 struct PixelBlockUnits {
     static int units(const LastConvolutionArguments & a) { return (a.pixels + 31) / 32; }
 };
 
-using LastConvolutionSchedule =
-    schedule::WorkerPipeline<LastConvolutionArguments, LastConvolution<LastConvolutionArguments, LastConvolutionLayout>,
-                             PixelBlockUnits>;
+template <bool kActivate = true>
+using LastConvolutionSchedule = schedule::WorkerPipeline<
+    LastConvolutionArguments, LastConvolution<LastConvolutionArguments, LastConvolutionLayout, kActivate>,
+    PixelBlockUnits>;
 
 struct HiddenOf {
-    static fp16_maps::ConvolutionArguments<conv::ToF32Relu> of(
-        const Trunk<Reads<ImageFeatures>, Writes<HiddenRows>> & a) {
-        return convolution_arguments<conv::ToF32Relu, ImageGrid, ImageGrid>(
-            a, convolution::kOutputConv2, a.read<ImageFeatures>(), {a.write<HiddenRows>()});
+    static fp16_maps::Values<conv::ToF32Relu> of(const TrunkValues & a) {
+        return convolution_values<conv::ToF32Relu, ImageGrid, ImageGrid>(a, convolution::kOutputConv2);
     }
 };
+
+using HiddenEntries =
+    fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 3, 3, 1, kHiddenFeatures, 8>, conv::ToF32Relu, HiddenOf,
+                                  ImageFeatures, HiddenRows>;
 
 struct LastConvolutionOf {
     static LastConvolutionArguments of(const schedule::Placed<PredictionValues, Reads<HiddenRows>> & a) {
@@ -721,10 +709,9 @@ struct LastConvolutionOf {
 };
 
 template <int kWidth>
-using PredictionEntries = schedule::Sequence<
-    TrunkEntries<kWidth>, ResampleEntries<kHeadFeatures, ImageOf>,
-    fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 3, 3, 1, kHiddenFeatures, 8>, conv::ToF32Relu, HiddenOf>,
-    schedule::Bound<LastConvolutionSchedule, LastConvolutionOf>>;
+using PredictionEntries =
+    schedule::Sequence<TrunkEntries<kWidth>, ResampleEntries<kHeadFeatures, ImageOf>, HiddenEntries,
+                       schedule::Bound<LastConvolutionSchedule<>, LastConvolutionOf>>;
 
 struct PredictionArguments {
     const int32_t * references = nullptr;

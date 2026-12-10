@@ -1,14 +1,22 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #include "dsp/kernels/convolution_int8.h"
+#include "dsp/models/modules/layer_weights.h"
+#include "dsp/primitives/depthwise_int8.h"
+#include "dsp/primitives/max_pool_int8.h"
 #include "dsp/schedule/graph.h"
+#include "dsp/schedule/pipeline.h"
 #include "dsp/vector/vector.h"
 
 namespace benzene::models::int8_maps {
 
 namespace convolution_int8 = kernels::convolution_int8;
+namespace depthwise_int8 = primitives::depthwise_int8;
+namespace max_pool_int8 = primitives::max_pool_int8;
 
 struct Input {
     using Element = uint8_t;
@@ -102,5 +110,88 @@ template <class A, class L>
 using RowsSchedule = convolution_int8::Schedule<
     A, L, primitives::convolution_int8::RasterTiles<L>,
     primitives::convolution_int8::WriteRows<A, L, primitives::convolution_int8::RasterTiles<L>>>;
+
+struct PoolValues {
+    int height;
+    int width;
+    int channels;
+    int stride;
+};
+
+using PoolUses = schedule::Placed<PoolValues, schedule::Reads<Input>, schedule::Writes<Output>>;
+
+struct PoolLayout {
+    static const uint8_t * input(const PoolUses & a) { return a.read<Input>(); }
+    static int width(const PoolValues & a) { return a.width; }
+    static int channels(const PoolValues & a) { return a.channels; }
+    static int input_stride(const PoolValues & a) { return a.stride; }
+    static uint8_t * out(const PoolUses & a) { return a.write<Output>(); }
+};
+
+struct PoolRows {
+    static int units(const PoolValues & a) { return a.height / 2; }
+};
+
+using PoolSchedule = schedule::WorkerPipeline<PoolUses, max_pool_int8::Pool<PoolUses, PoolLayout>, PoolRows>;
+
+template <int kWeights = 0, int kInitial = 1, int kMultipliers = 2, int kBiases = 3, int kZeroPoints = 4>
+inline depthwise_int8::Filter depthwise_filter(const LayerWeights & weights) {
+    return {weights.part<int8_t>(kWeights), weights.part<int32_t>(kInitial), weights.part<float>(kMultipliers),
+            weights.part<float>(kBiases), weights.part<uint8_t>(kZeroPoints)};
+}
+
+struct DepthwiseValues {
+    int height;
+    int width;
+    int offset;
+    int stride;
+    depthwise_int8::Filter filter;
+};
+
+using DepthwiseUses = schedule::Placed<DepthwiseValues, schedule::Reads<Input>, schedule::Writes<Output>>;
+
+template <int kChannels>
+struct DepthwiseLayout : depthwise_int8::Shape<kChannels> {
+    static const depthwise_int8::Filter & filter(const DepthwiseValues & a) { return a.filter; }
+    static const uint8_t * input(const DepthwiseUses & a) { return a.read<Input>() + a.offset; }
+    static int height(const DepthwiseValues & a) { return a.height; }
+    static int width(const DepthwiseValues & a) { return a.width; }
+    static int input_stride(const DepthwiseValues & a) { return a.stride; }
+    static uint8_t * out(const DepthwiseUses & a) { return a.write<Output>(); }
+};
+
+template <int kChannels>
+using DepthwiseConvolution = depthwise_int8::Convolution<DepthwiseUses, DepthwiseLayout<kChannels>>;
+
+template <int kChannels>
+struct DepthwiseBands {
+    static int units(const DepthwiseUses & a) { return DepthwiseConvolution<kChannels>::bands(a); }
+};
+
+template <int kChannels>
+using DepthwiseSchedule =
+    schedule::WorkerPipeline<DepthwiseUses, DepthwiseConvolution<kChannels>, DepthwiseBands<kChannels>>;
+
+template <int kChannels>
+inline void pack_to_region(const depthwise_int8::Filter & filter, uint8_t * packing,
+                           depthwise_int8::PackedFilter<kChannels> * region) {
+    using Packed = depthwise_int8::PackedFilter<kChannels>;
+    constexpr size_t kPackedBytes = (sizeof(Packed) + 127) / 128 * 128;
+    auto * packed = reinterpret_cast<Packed *>(packing);
+    depthwise_int8::pack<kChannels>(filter, packed);
+    const auto * from = reinterpret_cast<const vector::Vector<uint8_t> *>(packed);
+    auto * to = reinterpret_cast<vector::Vector<uint8_t> *>(region);
+    for (size_t v = 0; v < kPackedBytes / 128; v++) to[v] = from[v];
+}
+
+template <template <int> class Block, class Sequence>
+struct BlockEntriesOf;
+template <template <int> class Block, int... kBlocks>
+struct BlockEntriesOf<Block, std::integer_sequence<int, kBlocks...>> {
+    using Type = schedule::Sequence<typename Block<kBlocks>::Entries...>;
+};
+
+template <template <int> class Block, int kBlocks>
+using BlockSequence = typename BlockEntriesOf<Block, std::make_integer_sequence<int, kBlocks>>::Type;
 
 }

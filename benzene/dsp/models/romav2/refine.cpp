@@ -93,10 +93,9 @@ runtime::Status load_refiner(const runtime::Session & session, const int32_t * r
     for (int block = 0; block < rv::kRefinerBlocks; block++) {
         layer = layer_in_model(session, at);
         if (!layer) return std::unexpected(layer.error());
-        r->depthwise[block] = {
-            layer->part<int8_t>(depthwise_part::kWeights), layer->part<int32_t>(depthwise_part::kInitial),
-            layer->part<float>(depthwise_part::kMultipliers), layer->part<float>(depthwise_part::kBiases),
-            layer->part<uint8_t>(depthwise_part::kZeroPoints)};
+        r->depthwise[block] = int8_maps::depthwise_filter<depthwise_part::kWeights, depthwise_part::kInitial,
+                                                          depthwise_part::kMultipliers, depthwise_part::kBiases,
+                                                          depthwise_part::kZeroPoints>(*layer);
         at += depthwise_stride;
         layer = layer_in_model(session, at);
         if (!layer) return std::unexpected(layer.error());
@@ -392,55 +391,22 @@ struct HeadOf {
     }
 };
 
-struct DepthwiseValues {
-    int height;
-    int width;
-    depthwise_int8::Filter filter;
-};
-
-using DepthwiseUses = schedule::Placed<DepthwiseValues, Reads<Input>, Writes<Output>>;
-
-template <int kChannels>
-struct DepthwiseLayout : depthwise_int8::Shape<kChannels> {
-    static const depthwise_int8::Filter & filter(const DepthwiseValues & a) { return a.filter; }
-    static const uint8_t * input(const DepthwiseUses & a) { return a.read<Input>(); }
-    static int height(const DepthwiseValues & a) { return a.height; }
-    static int width(const DepthwiseValues & a) { return a.width; }
-    static int input_stride(const DepthwiseValues &) { return kChannels; }
-    static uint8_t * out(const DepthwiseUses & a) { return a.write<Output>(); }
-};
-
-template <int kChannels>
-using DepthwiseConvolution = depthwise_int8::Convolution<DepthwiseUses, DepthwiseLayout<kChannels>>;
-
-template <int kChannels>
-struct DepthwiseBands {
-    static int units(const DepthwiseUses & a) { return DepthwiseConvolution<kChannels>::bands(a); }
-};
-
-template <int kChannels>
-using DepthwiseSchedule = schedule::WorkerPipeline<DepthwiseUses, DepthwiseConvolution<kChannels>, DepthwiseBands<kChannels>>;
-
 template <int kIndex, int kBlock>
 struct DepthwiseOf {
-    static DepthwiseValues of(const RefineValues & a) {
-        return {scale_height(a, kIndex), scale_width(a, kIndex), a.refiners[kIndex].depthwise[kBlock]};
+    static int8_maps::DepthwiseValues of(const RefineValues & a) {
+        return {scale_height(a, kIndex), scale_width(a, kIndex), 0, InputShape<kIndex>::kHidden,
+                a.refiners[kIndex].depthwise[kBlock]};
     }
 };
 
 template <int kIndex, int kBlock>
 struct PackFilter {
     static constexpr int kChannels = InputShape<kIndex>::kHidden;
-    using Packed = depthwise_int8::PackedFilter<kChannels>;
     using Region = depthwise_int8::PackedFilterRegion<kChannels>;
 
     static runtime::Status run(const Refine<Writes<FilterPacking>, Writes<Region>> & a) {
-        constexpr size_t kPackedBytes = (sizeof(Packed) + 127) / 128 * 128;
-        auto * packed = reinterpret_cast<Packed *>(a.template write<FilterPacking>());
-        depthwise_int8::pack<kChannels>(a.refiners[kIndex].depthwise[kBlock], packed);
-        const auto * from = reinterpret_cast<const Vector<uint8_t> *>(packed);
-        auto * to = reinterpret_cast<Vector<uint8_t> *>(a.template write<Region>());
-        for (size_t v = 0; v < kPackedBytes / 128; v++) to[v] = from[v];
+        int8_maps::pack_to_region<kChannels>(a.refiners[kIndex].depthwise[kBlock], a.template write<FilterPacking>(),
+                                             a.template write<Region>());
         return {};
     }
 };
@@ -890,19 +856,19 @@ struct HiddenBlock {
     using Target = HiddenCodes<kIndex, kBlock % 2 == 0 ? 2 : 0>;
     using Entries = schedule::Sequence<
         schedule::Serial<PackFilter<kIndex, kBlock>>,
-        schedule::Bound<DepthwiseSchedule<kHidden>, DepthwiseOf<kIndex, kBlock>, Source, HiddenCodes<kIndex, 1>>,
+        schedule::Bound<int8_maps::DepthwiseSchedule<kHidden>, DepthwiseOf<kIndex, kBlock>, Source,
+                        HiddenCodes<kIndex, 1>>,
         schedule::Bound<Codes<kHidden, kHidden>, PointwiseOf<kIndex, kBlock>, HiddenCodes<kIndex, 1>, Target>>;
 };
 
-template <int kIndex, class Blocks>
-struct HiddenBlocksOf;
-template <int kIndex, int... kBlocks>
-struct HiddenBlocksOf<kIndex, std::integer_sequence<int, kBlocks...>> {
-    using Type = schedule::Sequence<typename HiddenBlock<kIndex, kBlocks>::Entries...>;
+template <int kIndex>
+struct RefinerBlocks {
+    template <int kBlock>
+    using Entry = HiddenBlock<kIndex, kBlock>;
 };
 
 template <int kIndex>
-using HiddenBlocks = typename HiddenBlocksOf<kIndex, std::make_integer_sequence<int, rv::kRefinerBlocks>>::Type;
+using HiddenBlocks = int8_maps::BlockSequence<RefinerBlocks<kIndex>::template Entry, rv::kRefinerBlocks>;
 
 template <int kIndex>
 using Projection = Rows<InputShape<kIndex>::kFine, InputShape<kIndex>::kColumns>;

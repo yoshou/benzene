@@ -489,6 +489,22 @@ constexpr int first_user(List<Uses...>) {
 }
 
 template <class P, class... Uses>
+constexpr int last_user(List<Uses...>) {
+    int stage = 0;
+    int last = -1;
+    ((last = contains<P>(Uses{}) ? stage : last, stage++), ...);
+    return last;
+}
+
+template <class B, class... Uses>
+constexpr bool written_only_at(int producer, List<Uses...>) {
+    int stage = 0;
+    bool ok = true;
+    ((ok = ok && (stage == producer || !contains<Out<B>>(Uses{})), stage++), ...);
+    return ok;
+}
+
+template <class P, class... Uses>
 constexpr bool used_at(int target, List<Uses...>) {
     int stage = 0;
     bool used = false;
@@ -730,7 +746,15 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     template <class B>
     static constexpr int kProducer = first_user<Out<B>>(Uses{});
     template <class B>
-    static constexpr int kDepth = kRings[kProducer<B>];
+    static constexpr int kConsumer = last_user<In<B>>(Uses{});
+    template <class B>
+    static constexpr int kDepth = [] {
+        int depth = 0;
+        if constexpr (kProducer<B> >= 0 && kConsumer<B> > kProducer<B> && kConsumer<B> < kStages) {
+            for (int stage = kProducer<B>; stage < kConsumer<B>; stage++) depth += kRings[stage];
+        }
+        return depth;
+    }();
     template <class W>
     static constexpr int kFirstReader = first_user<Resident<W>>(Uses{});
 
@@ -957,9 +981,12 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
 
     template <class... Bs>
     static consteval bool buffers_between_stages(List<Bs...>) {
-        return ((kProducer<Bs> >= 0 && kProducer<Bs> + 1 < kStages &&
-                 accessed_within<Bs>(kProducer<Bs>, kProducer<Bs> + 1, Uses{}) &&
-                 used_at<In<Bs>>(kProducer<Bs> + 1, Uses{})) &&
+        return ((kProducer<Bs> >= 0 && kConsumer<Bs> > kProducer<Bs> && kConsumer<Bs> < kStages &&
+                 accessed_within<Bs>(kProducer<Bs>, kConsumer<Bs>, Uses{}) &&
+                 (kConsumer<Bs> == kProducer<Bs> + 1
+                      ? used_at<In<Bs>>(kConsumer<Bs>, Uses{})
+                      : written_only_at<Bs>(kProducer<Bs>, Uses{}) && !used_at<In<Bs>>(kProducer<Bs>, Uses{}) &&
+                            !kOptional[kConsumer<Bs>])) &&
                 ...);
     }
 
@@ -1057,8 +1084,8 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
 
     template <int kStage, class B>
     [[gnu::always_inline]] static typename B::Element * output(const Run & run, int unit) {
-        if constexpr (kStage == kProducer<B> && kOptional[kStage + 1]) {
-            return kStage + 1 < run.stages ? entry<B>(run, unit) : nullptr;
+        if constexpr (kStage == kProducer<B> && kOptional[kConsumer<B>]) {
+            return kConsumer<B> < run.stages ? entry<B>(run, unit) : nullptr;
         } else {
             return entry<B>(run, unit);
         }

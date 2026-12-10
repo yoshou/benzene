@@ -1,8 +1,11 @@
 #pragma once
 
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
+
+#include "dsp/schedule/pipeline.h"
 
 namespace benzene::models::score_sort {
 
@@ -43,6 +46,68 @@ inline void sort_descending(float * scores, int32_t * positions, float * other_s
 
     *sorted_scores = scores;
     *sorted_positions = positions;
+}
+
+struct SortedBand {
+    const float * scores;
+    const int32_t * positions;
+};
+
+struct SortJob {
+    float * scores;
+    int32_t * positions;
+    float * other_scores;
+    int32_t * other_positions;
+    const int * counts;
+    int capacity;
+    SortedBand * sorted;
+};
+
+inline void sort_band(const SortJob & job, int band) {
+    const size_t offset = static_cast<size_t>(band) * job.capacity;
+    float * sorted_scores;
+    int32_t * sorted_positions;
+    sort_descending(job.scores + offset, job.positions + offset, job.other_scores + offset,
+                    job.other_positions + offset, job.counts[band], &sorted_scores, &sorted_positions);
+    job.sorted[band] = {sorted_scores, sorted_positions};
+}
+
+template <int kBands>
+struct SortBands {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static void run(const SortJob & a, schedule::Unit unit) { sort_band(a, unit.index); }
+};
+
+template <int kBands>
+using SortSchedule = schedule::WorkerPipeline<SortJob, SortBands<kBands>, schedule::FixedUnits<kBands>>;
+
+template <int kBands, class Emit>
+inline int merge_bands(const SortedBand * sorted, const int * counts, int max_keypoints, Emit && emit) {
+    const float * band_scores[kBands];
+    const int32_t * band_positions[kBands];
+    int band_left[kBands];
+    float heads[kBands];
+    for (int band = 0; band < kBands; band++) {
+        band_scores[band] = sorted[band].scores;
+        band_positions[band] = sorted[band].positions;
+        band_left[band] = counts[band];
+        heads[band] = band_left[band] > 0 ? band_scores[band][0] : 0.0f;
+    }
+    int count = 0;
+    while (count < max_keypoints) {
+        int best = -1;
+        for (int band = 0; band < kBands; band++) {
+            if (band_left[band] > 0 && (best < 0 || heads[band] > heads[best])) best = band;
+        }
+        if (best < 0) break;
+
+        const float best_score = heads[best];
+        const int32_t position = *band_positions[best]++;
+        band_scores[best]++;
+        if (--band_left[best] > 0) heads[best] = *band_scores[best];
+        emit(count++, best_score, position);
+    }
+    return count;
 }
 
 }

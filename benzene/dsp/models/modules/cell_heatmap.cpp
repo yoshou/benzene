@@ -71,6 +71,13 @@ void write_heatmap_cell(const CellHeatmapJob & job, int cell_y, int cell_x, cons
 }
 
 void softmax_cell_row(const CellHeatmapJob & job, int cell_y) {
+    if (job.stride > 8 * job.cell_columns) {
+        const int last = job.stride / 32 - 1;
+        for (int y = 8 * cell_y; y < 8 * cell_y + 8; y++) {
+            vector::vectors(job.heatmap + static_cast<size_t>(y) * job.stride)[last] = Vector<float>::zero();
+        }
+    }
+
     int cell_x = 0;
 
     for (; cell_x + 4 <= job.cell_columns; cell_x += 4) {

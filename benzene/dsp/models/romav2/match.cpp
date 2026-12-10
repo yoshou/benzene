@@ -2,10 +2,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/kernels/convolution_fp16.h"
 #include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/dpt_head.h"
-#include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/rope_blocks.h"
@@ -31,7 +29,6 @@ namespace prediction_part = protocol::dpt_head::prediction_part;
 namespace convolution = protocol::dpt_head::convolution;
 namespace attention = primitives::attention;
 namespace fp16 = tile::fp16;
-namespace conv = kernels::convolution_fp16;
 using schedule::Reads;
 using schedule::Writes;
 using vector::Vector;
@@ -574,36 +571,18 @@ struct CoarseImageOf {
     }
 };
 
-using CoarseUses = dpt_head::Trunk<Reads<dpt_head::HiddenRows>, Writes<CoarseMaps>>;
-
-struct CoarsePixels {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const dpt_head::TrunkValues & a) { return (a.height * a.width + 31) / 32; }
-
-    static void run(const CoarseUses & a, schedule::Unit unit) {
+struct CoarseOf {
+    static dpt_head::LastConvolutionArguments of(
+        const dpt_head::Trunk<Reads<dpt_head::HiddenRows>, Writes<CoarseMaps>> & a) {
         const LayerWeights & misc = a.head->parts[convolution::kCount];
-        const float * weights = misc.part<float>(prediction_part::kLastConvWeights);
-        const float * bias = misc.part<float>(prediction_part::kLastConvBias);
-        const int total = a.height * a.width;
-        const int first = 32 * unit.index;
-        const int pixels = total - first < 32 ? total - first : 32;
-        const auto * hidden = vector::vectors(a.read<dpt_head::HiddenRows>() + static_cast<size_t>(first) * 32);
-        alignas(128) float values[rv::kCoarseChannels][32];
-        for (int o = 0; o < rv::kCoarseChannels; o++) {
-            const Vector<float> w = vector::load(weights + 32 * o);
-            Vector<float> products[32];
-#pragma clang loop unroll(full)
-            for (int p = 0; p < 32; p++) products[p] = hidden[p < pixels ? p : 0] * w;
-            vector::store(values[o], dpt_head::lane_sums(products) + bias[o]);
-        }
-        float * out = a.write<CoarseMaps>() + static_cast<size_t>(first) * rv::kCoarseChannels;
-        for (int p = 0; p < pixels; p++) {
-            for (int o = 0; o < rv::kCoarseChannels; o++) out[p * rv::kCoarseChannels + o] = values[o][p];
-        }
+        return {a.read<dpt_head::HiddenRows>(),
+                misc.part<float>(prediction_part::kLastConvWeights),
+                misc.part<float>(prediction_part::kLastConvBias),
+                a.write<CoarseMaps>(),
+                rv::kCoarseChannels,
+                a.height * a.width};
     }
 };
-
-using CoarseSchedule = schedule::WorkerPipeline<CoarseUses, CoarsePixels>;
 
 struct HostCoarse {
     static runtime::Status run(runtime::Session & session, const Match<Reads<CoarseMaps>> & a) {
@@ -613,20 +592,11 @@ struct HostCoarse {
     }
 };
 
-using HalfRowUses = Match<Reads<MatchedRows>>;
-
-struct HalfRows {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const MatchValues & a) { return a.tokens; }
-
-    static void run(const HalfRowUses & a, schedule::Unit unit) {
-        const auto * in = vector::vectors(a.read<MatchedRows>() + static_cast<size_t>(unit.index) * rv::kMatchWidth);
-        auto * out = vector::vectors(a.host_matched + static_cast<size_t>(unit.index) * rv::kMatchWidth);
-        for (int k = 0; k < rv::kMatchWidth / 64; k++) out[k] = to_float16(in[2 * k], in[2 * k + 1]);
+struct HalfRowOf {
+    static vision_transformer::HalfRowsArguments of(const Match<Reads<MatchedRows>> & a) {
+        return {a.read<MatchedRows>(), a.host_matched, a.tokens, rv::kMatchWidth};
     }
 };
-
-using HalfRowSchedule = schedule::WorkerPipeline<HalfRowUses, HalfRows>;
 
 struct HostMatching {
     static bool usable(const MatchValues & a) { return a.host_matched != nullptr; }
@@ -643,13 +613,12 @@ using MatchEntries = schedule::Sequence<
     schedule::Bound<TileSchedule<TileKind::kQueries, true>, QueryTilesOf>,
     schedule::Bound<TileSchedule<TileKind::kKeys, true>, KeyTilesOf>,
     schedule::Bound<TileSchedule<TileKind::kValues, false>, ValueTilesOf>, MatchAttentionEntries, DptTokenSchedule,
-    schedule::With<
-        TrunkOf, dpt_head::TrunkEntries<rv::kDinov3Hidden>,
-        dpt_head::ResampleEntries<dpt_head::kHeadFeatures, CoarseImageOf>,
-        fp16_maps::ConvolutionEntries<conv::Shape<dpt_head::kHeadFeatures, 3, 3, 1, dpt_head::kHiddenFeatures, 8>,
-                                      conv::ToF32Relu, dpt_head::HiddenOf>,
-        CoarseSchedule>,
-    schedule::Serial<HostCoarse>, schedule::Either<HostMatching, HalfRowSchedule, schedule::Sequence<>>>;
+    schedule::With<TrunkOf, dpt_head::TrunkEntries<rv::kDinov3Hidden>,
+                   dpt_head::ResampleEntries<dpt_head::kHeadFeatures, CoarseImageOf>, dpt_head::HiddenEntries,
+                   schedule::Bound<dpt_head::LastConvolutionSchedule<false>, CoarseOf>>,
+    schedule::Serial<HostCoarse>,
+    schedule::Either<HostMatching, schedule::Bound<vision_transformer::HalfRowsSchedule<rv::kMatchWidth, 16>, HalfRowOf>,
+                     schedule::Sequence<>>>;
 
 using MatchGraph = schedule::Graph<MatchValues, MatchLayout, MatchEntries>;
 

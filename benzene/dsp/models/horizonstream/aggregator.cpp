@@ -248,37 +248,16 @@ struct LayoutTables {
     }
 };
 
-struct Dinov2Values : vt::Geometry {
-    const LayerWeights * blocks;
-    LayerWeights tail;
-    const _Float16 * patches;
-    const float * positions;
-    const float * special_tokens;
-};
-
 struct Dinov2Of {
-    static Dinov2Values of(const FramesValues & a) {
-        return {dinov2_geometry(a), a.blocks, a.tail, a.patches, a.positions, a.special_tokens};
-    }
-};
-
-struct Dinov2Embedding {
-    static vt::EmbeddingValues of(const Dinov2Values & a) {
-        return {a, a.patches, a.positions, a.special_tokens, a.tail.part<uint8_t>(tail_part::kPatchEmbedding)};
-    }
-};
-
-struct Dinov2Blocks {
-    static constexpr int count(const vt::Geometry &) { return kDinov2Blocks; }
-};
-
-struct Dinov2Block {
-    static vt::BlockValues of(const Dinov2Values & a, int block) { return {a, a.blocks[block]}; }
-};
-
-struct Dinov2PatchNorm {
-    static vt::PatchNormValues of(const Dinov2Values & a) {
-        return {a, a.tail.part<float>(tail_part::kDinov2NormGamma), a.tail.part<float>(tail_part::kDinov2NormBeta)};
+    static vt::Dinov2Values of(const FramesValues & a) {
+        return {dinov2_geometry(a),
+                a.blocks,
+                a.patches,
+                a.positions,
+                a.special_tokens,
+                a.tail.part<uint8_t>(tail_part::kPatchEmbedding),
+                a.tail.part<float>(tail_part::kDinov2NormGamma),
+                a.tail.part<float>(tail_part::kDinov2NormBeta)};
     }
 };
 
@@ -286,19 +265,8 @@ struct Dinov2Rows {
     static constexpr int layout_rows(const vt::Geometry & g) { return dinov2_geometry(g).frame_layout_rows; }
 };
 
-struct Dinov2Form {
-    static constexpr int kWidth = kHidden;
-    static constexpr float kEpsilon = 1e-6f;
-    using Qkv = vt::PlainQkv<kWidth, vt::FrameRows, kEpsilon>;
-    using Attention = vt::AttentionEntries<vt::FrameAttention<kWidth>, Dinov2Rows, kWidth>;
-    using Projection = vt::FrameProjection<kWidth>;
-};
-
-using Dinov2Entries =
-    schedule::With<Dinov2Of, schedule::Serial<vt::FrameRowTables>,
-                   schedule::With<Dinov2Embedding, vt::EmbeddingEntries<kPatchInputs>>,
-                   schedule::Repeat<Dinov2Blocks, schedule::With<Dinov2Block, vt::BlockEntries<Dinov2Form>>>,
-                   schedule::With<Dinov2PatchNorm, vt::PatchNormEntries>>;
+using Dinov2Entries = schedule::With<Dinov2Of, schedule::Serial<vt::FrameRowTables>,
+                                     vt::Dinov2Entries<kPatchInputs, Dinov2Rows, kDinov2Blocks>>;
 
 using InputUses = Frames<Reads<vt::Tokens<kHidden>>, Writes<AggregatorTokens>>;
 
@@ -749,40 +717,15 @@ struct LastKept {
     static bool usable(const LayerValues & a) { return a.kept == kKeptOutputs - 1; }
 };
 
-struct KeepArguments {
-    const float * x;
-    _Float16 * kept;
-    int rows;
-    int patch_tokens;
-    int frame_tokens;
-};
-
-struct KeepPatchRows {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const KeepArguments & a) { return (a.rows + kKeepItemRows - 1) / kKeepItemRows; }
-
-    static void run(const KeepArguments & a, schedule::Unit unit) {
-        const int first = unit.index * kKeepItemRows;
-        const int end = first + kKeepItemRows < a.rows ? first + kKeepItemRows : a.rows;
-        for (int row = first; row < end; row++) {
-            const int f = row / a.patch_tokens;
-            const int token = row % a.patch_tokens;
-            const auto * in = vector::vectors(a.x + static_cast<size_t>(f * a.frame_tokens + token) * kHidden);
-            auto * out = vector::vectors(a.kept + static_cast<size_t>(row) * kKeptWidth);
-            for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(in[2 * k], in[2 * k + 1]);
-        }
-    }
-};
-
-using KeepSchedule = schedule::WorkerPipeline<KeepArguments, KeepPatchRows>;
+using KeepSchedule = vt::HalfRowsSchedule<kHidden, kKeepItemRows, true>;
 
 template <int kHalf>
 struct KeepOf {
-    static KeepArguments of(const Layer<Reads<AggregatorTokens>> & a) {
+    static vt::HalfRowsArguments of(const Layer<Reads<AggregatorTokens>> & a) {
         const LayerValues & values = a;
         const int rows = values.frames * values.patch_tokens;
-        return {a.read<AggregatorTokens>(), values.kept_rows + kHalf * kHidden, rows, values.patch_tokens,
-                values.tokens_per_frame};
+        return {a.read<AggregatorTokens>(), values.kept_rows + kHalf * kHidden, rows, kKeptWidth,
+                values.patch_tokens,        values.tokens_per_frame};
     }
 };
 

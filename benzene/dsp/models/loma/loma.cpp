@@ -14,7 +14,6 @@
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/primitives/depthwise_int8.h"
-#include "dsp/primitives/max_pool_int8.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/status.h"
 #include "dsp/scalar/bilinear.h"
@@ -39,7 +38,6 @@ namespace quantizer_part = protocol::loma::quantizer_part;
 namespace tail_part = protocol::loma::dinov2_tail_part;
 namespace convolution_int8 = kernels::convolution_int8;
 namespace depthwise_int8 = primitives::depthwise_int8;
-namespace max_pool_int8 = primitives::max_pool_int8;
 using convolution_int8::kSlack;
 using scalar::bilinear_taps;
 using scalar::BilinearTap;
@@ -84,9 +82,8 @@ const uint8_t * convolution_weights(const LayerWeights & weights) {
 }
 
 depthwise_int8::Filter depthwise_filter(const LayerWeights & weights) {
-    return {weights.part<int8_t>(depthwise_part::kWeights), weights.part<int32_t>(depthwise_part::kInitial),
-            weights.part<float>(depthwise_part::kMultipliers), weights.part<float>(depthwise_part::kBiases),
-            weights.part<uint8_t>(depthwise_part::kZeroPoints)};
+    return int8_maps::depthwise_filter<depthwise_part::kWeights, depthwise_part::kInitial, depthwise_part::kMultipliers,
+                                       depthwise_part::kBiases, depthwise_part::kZeroPoints>(weights);
 }
 
 struct Quantizer {
@@ -142,59 +139,10 @@ using UpdatedCodes = int8_maps::CodesEntry<UpdatedCodesUses, MapLayout<LayerShap
 template <int kChannels, int kColumns>
 using Rows = int8_maps::RowsSchedule<RowsUses, MapLayout<LayerShape<kChannels, 1, kColumns>>>;
 
-struct PoolValues {
-    int height;
-    int width;
-    int channels;
-    int stride;
-};
-
-using PoolUses = schedule::Placed<PoolValues, Reads<Input>, Writes<Output>>;
-
-struct PoolLayout {
-    static const uint8_t * input(const PoolUses & a) { return a.read<Input>(); }
-    static int width(const PoolValues & a) { return a.width; }
-    static int channels(const PoolValues & a) { return a.channels; }
-    static int input_stride(const PoolValues & a) { return a.stride; }
-    static uint8_t * out(const PoolUses & a) { return a.write<Output>(); }
-};
-
-struct PoolRows {
-    static int units(const PoolValues & a) { return a.height / 2; }
-};
-
-using PoolSchedule = schedule::WorkerPipeline<PoolUses, max_pool_int8::Pool<PoolUses, PoolLayout>, PoolRows>;
-
-struct DepthwiseValues {
-    int height;
-    int width;
-    int offset;
-    int stride;
-    depthwise_int8::Filter filter;
-};
-
-using DepthwiseUses = schedule::Placed<DepthwiseValues, Reads<Input>, Writes<Output>>;
-
-template <int kChannels>
-struct DepthwiseLayout : depthwise_int8::Shape<kChannels> {
-    static const depthwise_int8::Filter & filter(const DepthwiseValues & a) { return a.filter; }
-    static const uint8_t * input(const DepthwiseUses & a) { return a.read<Input>() + a.offset; }
-    static int height(const DepthwiseValues & a) { return a.height; }
-    static int width(const DepthwiseValues & a) { return a.width; }
-    static int input_stride(const DepthwiseValues & a) { return a.stride; }
-    static uint8_t * out(const DepthwiseUses & a) { return a.write<Output>(); }
-};
-
-template <int kChannels>
-using DepthwiseConvolution = depthwise_int8::Convolution<DepthwiseUses, DepthwiseLayout<kChannels>>;
-
-template <int kChannels>
-struct DepthwiseBands {
-    static int units(const DepthwiseUses & a) { return DepthwiseConvolution<kChannels>::bands(a); }
-};
-
-template <int kChannels>
-using DepthwiseSchedule = schedule::WorkerPipeline<DepthwiseUses, DepthwiseConvolution<kChannels>, DepthwiseBands<kChannels>>;
+using int8_maps::DepthwiseSchedule;
+using int8_maps::DepthwiseValues;
+using int8_maps::PoolSchedule;
+using int8_maps::PoolValues;
 
 struct ContextArguments {
     const float * rows;
@@ -1582,16 +1530,11 @@ struct DepthwiseOf {
 
 template <int kChannels, int kBlock>
 struct PackFilter {
-    using Packed = depthwise_int8::PackedFilter<kChannels>;
     using Region = depthwise_int8::PackedFilterRegion<kChannels>;
 
     static runtime::Status run(const schedule::Placed<RefinerValues, Writes<FilterPacking>, Writes<Region>> & r) {
-        constexpr size_t kPackedBytes = (sizeof(Packed) + 127) / 128 * 128;
-        auto * packed = reinterpret_cast<Packed *>(r.template write<FilterPacking>());
-        depthwise_int8::pack<kChannels>(depthwise_filter(r.weights[refiner_part::depthwise(kBlock)]), packed);
-        const auto * from = reinterpret_cast<const Vector<uint8_t> *>(packed);
-        auto * to = reinterpret_cast<Vector<uint8_t> *>(r.template write<Region>());
-        for (size_t v = 0; v < kPackedBytes / 128; v++) to[v] = from[v];
+        int8_maps::pack_to_region<kChannels>(depthwise_filter(r.weights[refiner_part::depthwise(kBlock)]),
+                                             r.template write<FilterPacking>(), r.template write<Region>());
         return {};
     }
 };
@@ -1623,11 +1566,10 @@ struct HiddenBlock {
                         RefinerMiddle, Target>>;
 };
 
-template <class S, class Blocks>
-struct HiddenBlocksOf;
-template <class S, int... kBlocks>
-struct HiddenBlocksOf<S, std::integer_sequence<int, kBlocks...>> {
-    using Type = schedule::Sequence<typename HiddenBlock<S, kBlocks>::Entries...>;
+template <class S>
+struct RefinerBlocks {
+    template <int kBlock>
+    using Entry = HiddenBlock<S, kBlock>;
 };
 
 template <class S>
@@ -1687,7 +1629,7 @@ using Refiner = schedule::With<
     schedule::Bound<Codes<S::kWidth, 1, S::kWidth>,
                     PointwiseOf<refiner_part::kBlock1Conv2, S::kWide ? S::kWidth : 0, S::kWide ? S::kBoth : S::kWidth>,
                     RefinerMiddle, std::conditional_t<S::kWide, RefinerBoth, RefinerX0>>,
-    typename HiddenBlocksOf<S, std::make_integer_sequence<int, S::kHiddenBlocks>>::Type,
+    int8_maps::BlockSequence<RefinerBlocks<S>::template Entry, S::kHiddenBlocks>,
     typename ConcatenationEntry<S>::Type, typename ContextRowsEntry<S>::Type, typename DeltaRowsEntry<S>::Type>;
 
 struct DetectorRefiner {
@@ -1967,28 +1909,17 @@ using KeypointEntries =
 using DetectorGraph = schedule::Graph<DetectorArguments, DetectorLayout,
                                       schedule::Sequence<DetectorEncoder, DetectorScales, KeypointEntries>>;
 
-struct Dinov2Embedding {
-    static vision_transformer::EmbeddingValues of(const DescriptorArguments & a) {
+struct Dinov2Of {
+    static vision_transformer::Dinov2Values of(const DescriptorArguments & a) {
         const LayerWeights & tail = a.weights[loma::kDinov2Tail];
-        return {a, a.patches, a.positions, tail.part<float>(tail_part::kClassToken),
-                tail.part<uint8_t>(tail_part::kPatchEmbedding)};
-    }
-};
-
-struct Dinov2Blocks {
-    static constexpr int count(const DescriptorArguments &) { return loma::kDinov2Blocks; }
-};
-
-struct Dinov2Block {
-    static vision_transformer::BlockValues of(const DescriptorArguments & a, int block) {
-        return {a, a.weights[loma::dinov2_block(block)]};
-    }
-};
-
-struct Dinov2PatchNorm {
-    static vision_transformer::PatchNormValues of(const DescriptorArguments & a) {
-        const LayerWeights & tail = a.weights[loma::kDinov2Tail];
-        return {a, tail.part<float>(tail_part::kNormGamma), tail.part<float>(tail_part::kNormBeta)};
+        return {a,
+                a.weights + loma::dinov2_block(0),
+                a.patches,
+                a.positions,
+                tail.part<float>(tail_part::kClassToken),
+                tail.part<uint8_t>(tail_part::kPatchEmbedding),
+                tail.part<float>(tail_part::kNormGamma),
+                tail.part<float>(tail_part::kNormBeta)};
     }
 };
 
@@ -2002,9 +1933,8 @@ struct Dinov2Codes {
 
 using Dinov2Entries = schedule::Sequence<
     schedule::Serial<vision_transformer::FrameRowTables>,
-    schedule::With<Dinov2Embedding, vision_transformer::EmbeddingEntries<loma::kDinov2PatchInputs>>,
-    schedule::Repeat<Dinov2Blocks, schedule::With<Dinov2Block, vision_transformer::Dinov2BlockEntries>>,
-    schedule::With<Dinov2PatchNorm, vision_transformer::PatchNormEntries>,
+    schedule::With<Dinov2Of, vision_transformer::Dinov2Entries<loma::kDinov2PatchInputs, vision_transformer::FrameRows,
+                                                               loma::kDinov2Blocks>>,
     schedule::Bound<TokenCodeSchedule, Dinov2Codes>>;
 
 struct SampleTapRows {

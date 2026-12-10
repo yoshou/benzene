@@ -116,8 +116,9 @@ struct RmsNorm {
     const float * gamma;
     float epsilon;
     template <int kK>
-    void apply(const Vector<float> * const (&rows)[4], Vector<_Float16> * const (&out)[4]) const {
-        tile::rms_norm_quad<kK / 32>(rows, vector::vectors(gamma), epsilon, out);
+    void quantize(Vector<float> * const (&rows)[4], int count, Vector<_Float16> * const (&out)[4],
+                  Vector<uint8_t> * line, float * scales) const {
+        int8::rms_normalize_and_quantize_quad<kK>(rows, count, vector::vectors(gamma), epsilon, out, line, scales);
     }
 };
 
@@ -126,8 +127,10 @@ struct LayerNorm {
     const float * beta;
     float epsilon;
     template <int kK>
-    void apply(const Vector<float> * const (&rows)[4], Vector<_Float16> * const (&out)[4]) const {
-        tile::layer_norm_quad<kK / 32>(rows, vector::vectors(gamma), vector::vectors(beta), epsilon, out);
+    void quantize(Vector<float> * const (&rows)[4], int count, Vector<_Float16> * const (&out)[4],
+                  Vector<uint8_t> * line, float * scales) const {
+        int8::normalize_and_quantize_quad<kK>(rows, count, vector::vectors(gamma), vector::vectors(beta), epsilon, out,
+                                              line, scales);
     }
 };
 
@@ -146,9 +149,9 @@ template <int kK, class Norm, class Tiles>
 struct NormTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr size_t kQuadBytes = static_cast<size_t>(4) * kK * sizeof(float);
-    static constexpr size_t kSlotBytes = kQuadBytes + kQuadBytes / 2;
 
-    struct QuadSlots : schedule::LaneSlots<kSlotBytes, schedule::kLaneSlots> {};
+    struct QuadSlots : schedule::LaneSlots<kQuadBytes, schedule::kLaneSlots> {};
+    struct QuadScratch : schedule::Scratch<Vector<_Float16>, 4 * kK / 64> {};
 
     static int units(const NormArguments<kK, Norm> & a) { return a.blocks; }
 
@@ -158,7 +161,8 @@ struct NormTiles {
     }
 
     static void run(const NormArguments<kK, Norm> & a, schedule::Unit unit, schedule::HeldOut<Tiles> chunk_tiles,
-                    schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<QuadSlots> slots) {
+                    schedule::Local<QuadScratch> scratch, schedule::Local<schedule::LaneRing> lane_ring,
+                    schedule::Local<QuadSlots> slots) {
         schedule::Lane lane(*lane_ring.data, slots, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
         Vector<uint8_t> * tiles = chunk_tiles.data + static_cast<size_t>(unit.index) * (kK / 32) * int8::kVectors;
@@ -179,19 +183,20 @@ struct NormTiles {
             if (quad + QuadSlots::kSlots - 1 < 16) push(quad + QuadSlots::kSlots - 1);
             for (int i = 0; i < pushed[quad]; i++) ring.pop();
             const int first = 64 * block + 4 * quad;
-            const Vector<float> * inputs[4];
+            Vector<float> * inputs[4];
             Vector<_Float16> * outputs[4];
             const Vector<_Float16> * quad_rows[4];
-            auto * halves = reinterpret_cast<Vector<_Float16> *>(lane.slot(quad) + kQuadBytes);
             for (int r = 0; r < 4; r++) {
-                outputs[r] = halves + r * (kK / 64);
+                outputs[r] = scratch.data + r * (kK / 64);
                 quad_rows[r] = outputs[r];
-                inputs[r] =
-                    vector::vectors(reinterpret_cast<const float *>(lane.slot(quad)) + static_cast<size_t>(r) * kK);
+                inputs[r] = vector::vectors(reinterpret_cast<float *>(lane.slot(quad)) + static_cast<size_t>(r) * kK);
             }
-            if (pushed[quad] > 0) a.norm.template apply<kK>(inputs, outputs);
             float scales[4];
-            int8::quantize_quad<kK>(quad_rows, pushed[quad], tiles + quad, scales);
+            if (pushed[quad] > 0) {
+                a.norm.template quantize<kK>(inputs, pushed[quad], outputs, tiles + quad, scales);
+            } else {
+                int8::quantize_quad<kK>(quad_rows, 0, tiles + quad, scales);
+            }
             for (int r = 0; r < 4; r++) a.row_scales[first + r] = scales[r];
         }
     }
@@ -504,6 +509,14 @@ struct WriteQkv {
                     schedule::In<gemm_w8a8::StreamSums<L>> sums);
 };
 
+[[gnu::always_inline]] inline void rotate_pair(Vector<float> & v0, Vector<float> & v1, const float * angles) {
+    const Vector<float> c = vector::load(angles);
+    const Vector<float> s = vector::load(angles + 64);
+    const Vector<float> x0 = v0;
+    v0 = x0 * c - v1 * s;
+    v1 = v1 * c + x0 * s;
+}
+
 inline void row_pair_lines(const Words (&rows)[32], Vector<_Float16> * first, Vector<_Float16> * second) {
     for (int line = 0; line < 16; line++) {
         const VectorPair<_Float16> lines = fp16::lines_of_rows(vector::reinterpret<_Float16>(rows[2 * line]),
@@ -540,12 +553,7 @@ void WriteQkv<A, L>::run(const A & a, schedule::Unit unit, schedule::Part<kParts
         for (int i = 0; i < 4; i++) {
             if (section < 2) {
                 const int token = row + i < L::rows(a) ? row + i : L::rows(a) - 1;
-                const float * angles = L::rope(a) + static_cast<size_t>(token) * kRopeValuesPerToken + 32 * pair;
-                const Vector<float> c = vector::load(angles);
-                const Vector<float> s = vector::load(angles + 64);
-                const Vector<float> x0 = v[0][i];
-                v[0][i] = x0 * c - v[1][i] * s;
-                v[1][i] = v[1][i] * c + x0 * s;
+                rotate_pair(v[0][i], v[1][i], L::rope(a) + static_cast<size_t>(token) * kRopeValuesPerToken + 32 * pair);
             }
             words[4 * quad + i] = vector::reinterpret<uint32_t>(to_float16(v[0][i], v[1][i]));
         }
@@ -553,14 +561,17 @@ void WriteQkv<A, L>::run(const A & a, schedule::Unit unit, schedule::Part<kParts
 
     const size_t pair_tile = static_cast<size_t>(2 * pair) * fp16::kHalfwords;
     if (section == 0) {
-        Vector<_Float16> * tiles = vector::vectors(
-            L::queries(a) + (static_cast<size_t>(head) * L::blocks(a) + block) * kHeadTiles * fp16::kHalfwords +
-            pair_tile);
+        const vt::HeadStripes<kHeadTiles> query_stripes =
+            vt::head_stripes<kQueryHeads, kHeadTiles, 3, false>(L::blocks(a));
+        Vector<_Float16> * tiles =
+            vector::vectors(L::queries(a) + query_stripes.head_block(head, block) * kHeadTiles * fp16::kHalfwords +
+                            pair_tile);
         fp16::transpose_rows(words, tiles, tiles + 16);
     } else if (section == 1) {
-        Vector<_Float16> * tiles = vector::vectors(
-            L::keys(a) + (static_cast<size_t>(head) * L::blocks(a) + block) * kHeadTiles * fp16::kHalfwords +
-            pair_tile);
+        const vt::HeadStripes<kHeadTiles> kv_stripes = vt::head_stripes<kKvHeads, kHeadTiles, 3, false>(L::blocks(a));
+        Vector<_Float16> * tiles =
+            vector::vectors(L::keys(a) + kv_stripes.head_block(head, block) * kHeadTiles * fp16::kHalfwords +
+                            pair_tile);
         row_pair_lines(words, tiles, tiles + 16);
         if (L::cache_keys(a) != nullptr) {
             Vector<_Float16> * transposed = vector::vectors(
@@ -569,18 +580,16 @@ void WriteQkv<A, L>::run(const A & a, schedule::Unit unit, schedule::Part<kParts
             fp16::transpose_rows(words, transposed, transposed + 16);
         }
     } else {
+        const vt::HeadStripes<kHeadTiles> kv_stripes = vt::head_stripes<kKvHeads, kHeadTiles, 3, false>(L::blocks(a));
         if (L::cache_values(a) != nullptr) {
             Vector<_Float16> * lines = vector::vectors(
                 L::cache_values(a) +
                 (static_cast<size_t>(head) * L::cache_capacity(a) + block) * kHeadTiles * fp16::kHalfwords + pair_tile);
             row_pair_lines(words, lines, lines + 16);
         }
-        const auto value_tile = [&](int t) {
-            return vector::vectors(L::values(a) +
-                                   ((static_cast<size_t>(head) * kHeadTiles + 2 * pair + t) * L::blocks(a) + block) *
-                                       fp16::kHalfwords);
-        };
-        fp16::transpose_rows(words, value_tile(0), value_tile(1));
+        Vector<_Float16> * first =
+            vector::vectors(L::values(a) + kv_stripes.value_tile(head, 2 * pair, block) * fp16::kHalfwords);
+        fp16::transpose_rows(words, first, first + static_cast<size_t>(kv_stripes.stripe) * fp16::kVectors);
     }
 }
 
@@ -592,28 +601,24 @@ struct CausalArguments {
     _Float16 * outputs;
 };
 
+template <int kDTiles>
 struct HeadTiles {
     const _Float16 * keys;
     const _Float16 * values;
-    size_t halfwords;
+    vt::HeadStripes<kDTiles> stripes;
 };
 
 inline const Vector<_Float16> * tiles_at(const uint8_t * slot, size_t tiles) {
     return reinterpret_cast<const Vector<_Float16> *>(reinterpret_cast<uintptr_t>(slot) + tiles * fp16::kBytes);
 }
 
-template <class A, int A::* kHead>
+template <class A, int A::* kHead, int kDTiles>
 struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
-    using Source = HeadTiles;
-    static int transfers(const Source &, int) { return 2; }
+    using Source = HeadTiles<kDTiles>;
+    static int transfers(const Source & s, int) { return vt::head_transfers<kDTiles>(s.stripes); }
     static schedule::Transfer transfer(const Source & s, int head, int part) {
-        const uint32_t bytes = static_cast<uint32_t>(s.halfwords * sizeof(_Float16));
-        return {static_cast<size_t>(part) * bytes,
-                (part == 0 ? s.keys : s.values) + head * s.halfwords,
-                bytes,
-                1,
-                bytes,
-                bytes};
+        return vt::head_transfer<kDTiles>(s.keys, s.values, s.stripes, head, part, 0,
+                                          static_cast<size_t>(s.stripes.blocks) * kDTiles * fp16::kBytes);
     }
     static int segment(const A & a, int) { return a.*kHead; }
 };
@@ -624,7 +629,7 @@ struct CausalLayout {
     struct Scores : fp16::Buffer<kMaximumKeyBlocks> {};
     struct Probabilities : fp16::Buffer<kMaximumKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
-    using KeyValues = HeadKeyValues<CausalArguments, &CausalArguments::kv_head>;
+    using KeyValues = HeadKeyValues<CausalArguments, &CausalArguments::kv_head, kHeadTiles>;
     static attention::KeySpans spans(const CausalArguments & a, int unit, const uint8_t * slot) {
         const int block = unit % a.blocks;
         const size_t value_tiles = static_cast<size_t>(a.blocks) * kHeadTiles;
@@ -663,9 +668,9 @@ struct LoadCausalQueries {
     static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Queries> out) {
         const int index = unit.index;
         const int head = 2 * L::kv_head(a) + index / L::blocks(a);
+        const vt::HeadStripes<kHeadTiles> stripes = vt::head_stripes<kQueryHeads, kHeadTiles, 3, false>(L::blocks(a));
         const Vector<_Float16> * tiles =
-            vector::vectors(L::queries(a) + (static_cast<size_t>(head) * L::blocks(a) + index % L::blocks(a)) *
-                                                kHeadTiles * fp16::kHalfwords);
+            vector::vectors(L::queries(a) + stripes.head_block(head, index % L::blocks(a)) * kHeadTiles * fp16::kHalfwords);
         for (int v = 0; v < kHeadTiles * 16; v++) out.data[v] = tiles[v];
         tile::attention::write_score_block(out.data + kHeadTiles * 16, kHeadDimensions);
     }
@@ -735,13 +740,7 @@ struct LanguageModelState {
 
 void rotate_head(float * head, const float * rope) {
     Vector<float> * v = vector::vectors(head);
-    for (int pair = 0; pair < 2; pair++) {
-        const Vector<float> c = vector::load(rope + 32 * pair);
-        const Vector<float> s = vector::load(rope + 64 + 32 * pair);
-        const Vector<float> x0 = v[2 * pair];
-        v[2 * pair] = x0 * c - v[2 * pair + 1] * s;
-        v[2 * pair + 1] = v[2 * pair + 1] * c + x0 * s;
-    }
+    for (int pair = 0; pair < 2; pair++) rotate_pair(v[2 * pair], v[2 * pair + 1], rope + 32 * pair);
 }
 
 void append_to_cache(_Float16 * cache_keys, _Float16 * cache_values, int capacity, int position, const float * keys,
@@ -1129,10 +1128,12 @@ void WriteVisionQkv<A, L>::run(const A & a, schedule::Unit unit, schedule::Part<
                           L::row_scales(a) + 32 * block + 4 * quad, vector::load(L::column_scales(a) + column),
                           vector::load(L::bias(a) + column), v);
     };
+    const vt::HeadStripes<kVisionHeadTiles> stripes =
+        vt::head_stripes<kVisionHeads, kVisionHeadTiles, 3, false>(blocks);
     const auto tile = [&](int head, int block, int t) {
         _Float16 * base = section == 0 ? L::queries(a) : section == 1 ? L::keys(a) : L::values(a);
-        const size_t index = section == 2 ? (static_cast<size_t>(head) * kVisionHeadTiles + t) * blocks + block
-                                          : (static_cast<size_t>(head) * blocks + block) * kVisionHeadTiles + t;
+        const size_t index =
+            section == 2 ? stripes.value_tile(head, t, block) : stripes.head_block(head, block) * kVisionHeadTiles + t;
         return vector::vectors(base + index * fp16::kHalfwords);
     };
 
@@ -1208,7 +1209,7 @@ struct VisionAttentionLayout {
     struct Scores : fp16::Buffer<kVisionKeyBlocks> {};
     struct Probabilities : fp16::Buffer<kVisionKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kVisionHeadTiles> {};
-    using KeyValues = HeadKeyValues<VisionAttentionArguments, &VisionAttentionArguments::head>;
+    using KeyValues = HeadKeyValues<VisionAttentionArguments, &VisionAttentionArguments::head, kVisionHeadTiles>;
     static attention::KeySpans spans(const VisionAttentionArguments & a, int unit, const uint8_t * slot) {
         const int image = a.table->unit_images[unit];
         const int first = a.table->image_first_rows[image] / 32;
@@ -1255,9 +1256,10 @@ struct LoadVisionQueries {
 
     static void run(const A & a, schedule::Unit unit, schedule::Out<typename L::Queries> out) {
         const int block = L::unit_blocks(a)[unit.index];
+        const vt::HeadStripes<kVisionHeadTiles> stripes =
+            vt::head_stripes<kVisionHeads, kVisionHeadTiles, 3, false>(L::layout_rows(a) / 32);
         const Vector<_Float16> * tiles =
-            vector::vectors(L::queries(a) + (static_cast<size_t>(L::head(a)) * (L::layout_rows(a) / 32) + block) *
-                                                kVisionHeadTiles * fp16::kHalfwords);
+            vector::vectors(L::queries(a) + stripes.head_block(L::head(a), block) * kVisionHeadTiles * fp16::kHalfwords);
         for (int v = 0; v < kVisionHeadTiles * 16; v++) out.data[v] = tiles[v];
         tile::attention::write_score_block(out.data + kVisionHeadTiles * 16, kVisionHeadDimensions);
     }
@@ -1313,11 +1315,14 @@ struct TailNorm {
     const float * merger_gamma;
     const float * merger_beta;
     template <int kK>
-    void apply(const Vector<float> * const (&rows)[4], Vector<_Float16> * const (&out)[4]) const {
+    void quantize(Vector<float> * const (&rows)[4], int count, Vector<_Float16> * const (&out)[4],
+                  Vector<uint8_t> * line, float * scales) const {
         static_assert(kK == 4 * kPatchWidth);
         constexpr int kVectors = kPatchWidth / 32;
+        const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
+        Vector<int16_t> maxima[4];
         for (int r = 0; r < 4; r++) {
-            auto * row = const_cast<Vector<float> *>(rows[r]);
+            Vector<float> * row = rows[r];
             for (int patch = 0; patch < 4; patch++) {
                 Vector<float> * values = row + patch * kVectors;
                 tile::layer_norm_row<kVectors>(values, values, vector::vectors(post_gamma), vector::vectors(post_beta),
@@ -1325,8 +1330,15 @@ struct TailNorm {
                 tile::layer_norm_row<kVectors>(values, values, vector::vectors(merger_gamma) + patch * kVectors,
                                                vector::vectors(merger_beta) + patch * kVectors, 1e-6f);
             }
-            for (int i = 0; i < kK / 64; i++) out[r][i] = to_float16(row[2 * i], row[2 * i + 1]);
+            Vector<int16_t> m = Vector<int16_t>::zero();
+            for (int i = 0; i < kK / 64; i++) {
+                const Vector<_Float16> v = to_float16(row[2 * i], row[2 * i + 1]);
+                out[r][i] = v;
+                m = max(m, vector::reinterpret<int16_t>(v) & magnitude);
+            }
+            maxima[r] = m;
         }
+        int8::finish_quantize_quad<kK>(maxima, count, out, line, scales);
     }
 };
 
@@ -1567,7 +1579,7 @@ struct QkvOf {
 
 struct CausalValues {
     CausalArguments causal;
-    HeadTiles tiles;
+    HeadTiles<kHeadTiles> tiles;
 };
 
 struct CausalOf {
@@ -1575,9 +1587,8 @@ struct CausalOf {
         const Layer<Reads<QueryTiles>, Reads<KeyTiles>, Reads<ValueTiles>, Writes<AttentionRows>> & a) {
         const LayerValues & values = a;
         const int blocks = key_blocks_of(values.tokens);
-        return {
-            {a.read<QueryTiles>(), blocks, values.tokens, 0, a.write<AttentionRows>()},
-            {a.read<KeyTiles>(), a.read<ValueTiles>(), static_cast<size_t>(blocks) * kHeadTiles * fp16::kHalfwords}};
+        return {{a.read<QueryTiles>(), blocks, values.tokens, 0, a.write<AttentionRows>()},
+                {a.read<KeyTiles>(), a.read<ValueTiles>(), vt::head_stripes<kKvHeads, kHeadTiles, 3, false>(blocks)}};
     }
 };
 
@@ -2121,7 +2132,7 @@ struct VisionQkvOf {
 
 struct VisionHeadsValues {
     VisionAttentionArguments attention;
-    HeadTiles tiles;
+    HeadTiles<kVisionHeadTiles> tiles;
 };
 
 struct VisionAttentionOf {
@@ -2131,7 +2142,7 @@ struct VisionAttentionOf {
         return {{a.read<VisionQueryTiles>(), a.write<VisionAttentionRows>(), a.read<GroupTables>() + values.group,
                  values.layout_rows, values.first_patch, 0},
                 {a.read<VisionKeyTiles>(), a.read<VisionValueTiles>(),
-                 static_cast<size_t>(values.layout_rows / 32) * kVisionHeadTiles * fp16::kHalfwords}};
+                 vt::head_stripes<kVisionHeads, kVisionHeadTiles, 3, false>(values.layout_rows / 32)}};
     }
 };
 
@@ -2172,21 +2183,6 @@ struct VisionOutputOf {
     }
 };
 
-struct VisionMlpTables {
-    static runtime::Status run(
-        const VisionLayer<Writes<activations::GeluTable>, Writes<vt::Smoothing<kVisionMlpHidden>>> & a) {
-        const VisionLayerValues & values = a;
-        vector::place_gelu_table(a.write<activations::GeluTable>(), vector::GeluForm::kTanh);
-        Vector<_Float16> * smoothing = a.write<vt::Smoothing<kVisionMlpHidden>>();
-        const float * inverse_scale = values.layer.part<float>(vision_part::kFc2InverseScale);
-        for (int block = 0; block < kVisionMlpHidden / 32; block++) {
-            const Vector<float> scale = vector::load(inverse_scale + 32 * block);
-            smoothing[block] = to_float16_interleaved(scale, scale);
-        }
-        return {};
-    }
-};
-
 struct VisionFc1Of {
     static vt::Fc1Arguments of(const VisionLayer<Reads<VisionRows>, Writes<VisionRowScales>, Writes<VisionHiddenTiles>,
                                                  Writes<VisionHiddenScales>> & a) {
@@ -2224,7 +2220,9 @@ struct VisionFc2Of {
 using VisionLayerEntries = schedule::Sequence<
     schedule::With<AttentionPhase, schedule::Repeat<BatchGroups, schedule::With<GroupOf, GroupEntries>>,
                    schedule::Bound<vt::ProjectionSchedule<kVisionHidden, kVisionHidden, true>, VisionOutputOf>>,
-    schedule::Serial<VisionMlpTables>, schedule::Bound<vt::Fc1Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc1Of>,
+    schedule::Serial<
+        vt::MlpTables<kVisionMlpHidden, vision_part::kFc2InverseScale, vector::GeluForm::kTanh, VisionLayerValues>>,
+    schedule::Bound<vt::Fc1Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc1Of>,
     schedule::Bound<vt::Fc2Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc2Of>>;
 
 struct TailValues : BatchValues {
@@ -2240,13 +2238,6 @@ struct TailOf {
     static TailValues of(const BatchValues & a, int index) {
         const GroupPlan & plan = a.plan->groups[a.first_group + index];
         return {a, plan.first_patch, plan.patches / 4, a.y + static_cast<size_t>(plan.input_patch / 4) * kOutputWidth};
-    }
-};
-
-struct TailTables {
-    static runtime::Status run(const Tail<Writes<ErfGeluTable>> & a) {
-        vector::place_gelu_table(a.write<ErfGeluTable>(), vector::GeluForm::kErf);
-        return {};
     }
 };
 
@@ -2302,10 +2293,10 @@ struct TailFc2Of {
     }
 };
 
-using TailEntries =
-    schedule::Sequence<schedule::Serial<TailTables>,
-                       schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, Gelu>>,
-                       schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, Assign>>>;
+using TailEntries = schedule::Sequence<
+    schedule::Serial<activations::FillGeluTable<TailValues, vector::GeluForm::kErf, ErfGeluTable>>,
+    schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, Gelu>>,
+    schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, Assign>>>;
 
 using BatchEntries =
     schedule::Sequence<schedule::Serial<BatchInputs>,

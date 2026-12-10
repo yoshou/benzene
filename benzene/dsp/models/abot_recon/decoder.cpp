@@ -170,23 +170,16 @@ struct RopePositionTable {
     }
 };
 
-struct Dinov2Embedding {
-    static vt::EmbeddingValues of(const FrameValues & a) {
-        return {a, a.patches, a.positions, a.special_tokens, a.tail.part<uint8_t>(tail_part::kPatchEmbedding)};
-    }
-};
-
-struct Dinov2Blocks {
-    static constexpr int count(const FrameValues &) { return kDinov2Blocks; }
-};
-
-struct Dinov2Block {
-    static vt::BlockValues of(const FrameValues & a, int block) { return {a, a.blocks[block]}; }
-};
-
-struct Dinov2PatchNorm {
-    static vt::PatchNormValues of(const FrameValues & a) {
-        return {a, a.tail.part<float>(tail_part::kDinov2NormGamma), a.tail.part<float>(tail_part::kDinov2NormBeta)};
+struct Dinov2Of {
+    static vt::Dinov2Values of(const FrameValues & a) {
+        return {a,
+                a.blocks,
+                a.patches,
+                a.positions,
+                a.special_tokens,
+                a.tail.part<uint8_t>(tail_part::kPatchEmbedding),
+                a.tail.part<float>(tail_part::kDinov2NormGamma),
+                a.tail.part<float>(tail_part::kDinov2NormBeta)};
     }
 };
 
@@ -319,34 +312,13 @@ struct CacheOf {
     }
 };
 
-struct KeepArguments {
-    const float * x;
-    _Float16 * output;
-    int tokens;
-};
-
-struct KeepRows {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const KeepArguments & a) { return (a.tokens + kKeepItemRows - 1) / kKeepItemRows; }
-
-    static void run(const KeepArguments & a, schedule::Unit unit) {
-        const int first = unit.index * kKeepItemRows;
-        const int end = first + kKeepItemRows < a.tokens ? first + kKeepItemRows : a.tokens;
-        for (int token = first; token < end; token++) {
-            const auto * x = vector::vectors(a.x + static_cast<size_t>(token) * kHidden);
-            auto * out = vector::vectors(a.output + static_cast<size_t>(token) * kOutputWidth);
-            for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(x[2 * k], x[2 * k + 1]);
-        }
-    }
-};
-
-using KeepSchedule = schedule::WorkerPipeline<KeepArguments, KeepRows>;
+using KeepSchedule = vt::HalfRowsSchedule<kHidden, kKeepItemRows>;
 
 template <int kHalf>
 struct KeepOf {
-    static KeepArguments of(const Layer<Reads<vt::Tokens<kHidden>>, Updates<OutputRows>> & a) {
+    static vt::HalfRowsArguments of(const Layer<Reads<vt::Tokens<kHidden>>, Updates<OutputRows>> & a) {
         const LayerValues & values = a;
-        return {a.read<vt::Tokens<kHidden>>(), a.write<OutputRows>() + kHalf * kHidden, values.tokens};
+        return {a.read<vt::Tokens<kHidden>>(), a.write<OutputRows>() + kHalf * kHidden, values.tokens, kOutputWidth};
     }
 };
 
@@ -377,11 +349,10 @@ struct OutputCopy {
 
 using FrameGraph = schedule::Graph<
     FrameValues, FrameLayout,
-    schedule::Sequence<schedule::Serial<vt::FrameRowTables>, schedule::Serial<FramePositionTable>,
+    schedule::Sequence<schedule::Serial<vt::FrameRowTables>, schedule::Serial<vt::FramePositionTable>,
                        schedule::Serial<RopePositionTable>,
-                       schedule::With<Dinov2Embedding, vt::EmbeddingEntries<kPatchInputs>>,
-                       schedule::Repeat<Dinov2Blocks, schedule::With<Dinov2Block, vt::Dinov2BlockEntries>>,
-                       schedule::With<Dinov2PatchNorm, vt::PatchNormEntries>, schedule::Serial<RegisterTokens>,
+                       schedule::With<Dinov2Of, vt::Dinov2Entries<kPatchInputs, vt::FrameRows, kDinov2Blocks>>,
+                       schedule::Serial<RegisterTokens>,
                        schedule::Repeat<Pairs, schedule::With<PairOf, schedule::With<LayerOf<0>, FrameLayerEntries>,
                                                               schedule::With<LayerOf<1>, GlobalLayerEntries>>>,
                        schedule::Serial<OutputCopy>>>;

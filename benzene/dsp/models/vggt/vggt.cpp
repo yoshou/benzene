@@ -83,23 +83,16 @@ struct AggregatorLayout {
     }
 };
 
-struct PatchEmbedding {
-    static vision_transformer::EmbeddingValues of(const AggregatorArguments & a) {
-        return {a, a.patches, a.positions, a.special_tokens, a.tail.part<uint8_t>(tail_part::kPatchEmbedding)};
-    }
-};
-
-struct Dinov2Blocks {
-    static constexpr int count(const AggregatorArguments &) { return kDinov2Blocks; }
-};
-
-struct Dinov2Block {
-    static vision_transformer::BlockValues of(const AggregatorArguments & a, int block) { return {a, a.blocks[block]}; }
-};
-
-struct Dinov2PatchNorm {
-    static vision_transformer::PatchNormValues of(const AggregatorArguments & a) {
-        return {a, a.tail.part<float>(tail_part::kDinov2NormGamma), a.tail.part<float>(tail_part::kDinov2NormBeta)};
+struct Dinov2Of {
+    static vision_transformer::Dinov2Values of(const AggregatorArguments & a) {
+        return {a,
+                a.blocks,
+                a.patches,
+                a.positions,
+                a.special_tokens,
+                a.tail.part<uint8_t>(tail_part::kPatchEmbedding),
+                a.tail.part<float>(tail_part::kDinov2NormGamma),
+                a.tail.part<float>(tail_part::kDinov2NormBeta)};
     }
 };
 
@@ -147,34 +140,21 @@ struct Keeping {
     static bool usable(const PairBlockValues & a) { return a.kept >= 0; }
 };
 
-using KeepUses = schedule::Placed<PairBlockValues, Reads<vision_transformer::Tokens<kHidden>>>;
-
 template <int kHalf>
-struct KeepRows {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const PairBlockValues & a) { return (a.tokens + kKeepItemRows - 1) / kKeepItemRows; }
-
-    static void run(const KeepUses & a, schedule::Unit unit) {
-        const float * x = a.read<vision_transformer::Tokens<kHidden>>();
-        _Float16 * kept = a.kept_rows + static_cast<size_t>(kHalf) * kHidden;
-        const int first = unit.index * kKeepItemRows;
-        for (int row = first; row < first + kKeepItemRows && row < a.tokens; row++) {
-            const auto * in = vector::vectors(x + static_cast<size_t>(row) * kHidden);
-            auto * out = vector::vectors(kept + static_cast<size_t>(row) * kKeptOutputWidth);
-            for (int k = 0; k < kHidden / 64; k++) out[k] = to_float16(in[2 * k], in[2 * k + 1]);
-        }
+struct KeepOf {
+    static vision_transformer::HalfRowsArguments of(
+        const schedule::Placed<PairBlockValues, Reads<vision_transformer::Tokens<kHidden>>> & a) {
+        return {a.read<vision_transformer::Tokens<kHidden>>(), a.kept_rows + static_cast<size_t>(kHalf) * kHidden,
+                a.tokens, kKeptOutputWidth};
     }
 };
 
 template <int kHalf>
-using KeepSchedule = schedule::WorkerPipeline<KeepUses, KeepRows<kHalf>>;
-
-template <int kHalf>
-using PairEntries =
-    schedule::With<PairBlock<kHalf>,
-                   vision_transformer::BlockEntries<
-                       vision_transformer::BlockForm<kHalf == 0 ? BlockKind::kFrame : BlockKind::kGlobal>>,
-                   schedule::Either<Keeping, KeepSchedule<kHalf>, schedule::Sequence<>>>;
+using PairEntries = schedule::With<
+    PairBlock<kHalf>,
+    vision_transformer::BlockEntries<vision_transformer::BlockForm<kHalf == 0 ? BlockKind::kFrame : BlockKind::kGlobal>>,
+    schedule::Either<Keeping, schedule::Bound<vision_transformer::HalfRowsSchedule<kHidden, kKeepItemRows>, KeepOf<kHalf>>,
+                     schedule::Sequence<>>>;
 
 struct KeptCopy {
     static runtime::Status run(runtime::Session & session, const AggregatorArguments & a) {
@@ -194,9 +174,8 @@ using AggregatorGraph = schedule::Graph<
     schedule::Sequence<
         schedule::Serial<vision_transformer::FrameRowTables>, schedule::Serial<vision_transformer::GlobalRowTable>,
         schedule::Serial<vision_transformer::RopePositionTables>,
-        schedule::With<PatchEmbedding, vision_transformer::EmbeddingEntries<kPatchInputs>>,
-        schedule::Repeat<Dinov2Blocks, schedule::With<Dinov2Block, vision_transformer::Dinov2BlockEntries>>,
-        schedule::With<Dinov2PatchNorm, vision_transformer::PatchNormEntries>, SpecialTokenSchedule,
+        schedule::With<Dinov2Of, vision_transformer::Dinov2Entries<kPatchInputs, vision_transformer::FrameRows, kDinov2Blocks>>,
+        SpecialTokenSchedule,
         schedule::Repeat<AggregatorPairs, PairEntries<0>, PairEntries<1>>, schedule::Serial<KeptCopy>>>;
 
 KeptTokens * valid_kept(runtime::Session & session) {

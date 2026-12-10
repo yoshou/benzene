@@ -5,10 +5,12 @@
 #include <type_traits>
 
 #include "dsp/models/modules/layer_weights.h"
+#include "dsp/models/sam2/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
 #include "dsp/primitives/activations.h"
 #include "dsp/primitives/gemm_fp16.h"
+#include "dsp/scalar/bilinear.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/fp16.h"
@@ -50,38 +52,18 @@ constexpr int kGrid1 = kImageSize / 2;
 constexpr int kGrid2 = kImageSize / 4;
 constexpr int kGrid3 = kImageSize / 8;
 
-struct Interpolation {
-    int first;
-    int second;
-    float first_weight;
-    float second_weight;
-};
-
-Interpolation interpolation(int destination) {
-    const float scale = static_cast<float>(kLowRes) / static_cast<float>(kImageSize);
-    float source = scale * (static_cast<float>(destination) + 0.5f) - 0.5f;
-    source = source < 0.0f ? 0.0f : source;
-    const int first = static_cast<int>(source);
-    const float second_weight = source - static_cast<float>(first);
-    return {first, first + (first < kLowRes - 1 ? 1 : 0), 1.0f - second_weight, second_weight};
-}
-
 struct StridedArguments {
     const float * input;
-    int input_channels;
     int height;
     int width;
     const float * weights;
     const float * norm;
-    int output_channels;
     float * planes;
     _Float16 * rows;
 };
 
-constexpr int kMaximumStridedChannels = 64;
-
+template <int kInputChannels, int kOutputChannels, bool kPlanes>
 [[gnu::noinline]] void strided_group(const StridedArguments & a, int index) {
-    const int input_channels = a.input_channels;
     const int height = a.height;
     const int width = a.width;
     const float * input = a.input;
@@ -92,12 +74,11 @@ constexpr int kMaximumStridedChannels = 64;
     const int group = index % groups;
     const int input_width = 2 * width;
     const int input_height = 2 * height;
-    const int outputs = a.output_channels;
-    const float * biases = weights + static_cast<size_t>(outputs) * input_channels * 9;
-    Vector<float> sums[kMaximumStridedChannels];
-    for (int o = 0; o < outputs; o++) sums[o] = Vector<float>::splat(biases[o]);
+    const float * biases = weights + static_cast<size_t>(kOutputChannels) * kInputChannels * 9;
+    Vector<float> sums[kOutputChannels];
+    for (int o = 0; o < kOutputChannels; o++) sums[o] = Vector<float>::splat(biases[o]);
 
-    for (int c = 0; c < input_channels; c++) {
+    for (int c = 0; c < kInputChannels; c++) {
         for (int ky = 0; ky < 3; ky++) {
             const int row = 2 * y + ky - 1;
             if (row < 0 || row >= input_height) continue;
@@ -107,49 +88,61 @@ constexpr int kMaximumStridedChannels = 64;
             const Vector<float> right = pairs.high();
             const Vector<float> left = slide_up(right, Vector<float>::splat(group > 0 ? in[-1] : 0.0f), 4);
             const float * w = weights + (static_cast<size_t>(c) * 3 + ky) * 3;
-            for (int o = 0; o < outputs; o++) {
-                const float * wo = w + static_cast<size_t>(o) * input_channels * 9;
+            for (int o = 0; o < kOutputChannels; o++) {
+                const float * wo = w + static_cast<size_t>(o) * kInputChannels * 9;
                 sums[o] = sums[o] + left * wo[0] + center * wo[1] + right * wo[2];
             }
         }
     }
 
-    Vector<float> mean = Vector<float>::zero();
-    for (int o = 0; o < outputs; o++) mean = mean + sums[o];
-    mean = mean * (1.0f / static_cast<float>(outputs));
-    Vector<float> variance = Vector<float>::zero();
-    for (int o = 0; o < outputs; o++) {
-        sums[o] = sums[o] - mean;
-        variance = variance + sums[o] * sums[o];
-    }
-    const Vector<float> inverse = vector::precise_reciprocal_square_root(
-        variance * (1.0f / static_cast<float>(outputs)) + Vector<float>::splat(kNorm2dEpsilon));
-    for (int o = 0; o < outputs; o++) {
-        sums[o] = vector::gelu_erf(sums[o] * inverse * norm[o] + norm[outputs + o]);
+    if constexpr (kOutputChannels <= 16) {
+        tile::layer_norm_lanes(sums, norm, norm + kOutputChannels, kNorm2dEpsilon);
+        for (int o = 0; o < kOutputChannels; o++) sums[o] = vector::gelu_erf(sums[o]);
+    } else {
+        constexpr float kInverseOutputs = 1.0f / static_cast<float>(kOutputChannels);
+        Vector<float> mean = Vector<float>::zero();
+        for (int o = 0; o < kOutputChannels; o++) mean = mean + sums[o];
+        mean = mean * kInverseOutputs;
+        Vector<float> variance = Vector<float>::zero();
+        for (int o = 0; o < kOutputChannels; o++) {
+            sums[o] = sums[o] - mean;
+            variance = variance + sums[o] * sums[o];
+        }
+        const Vector<float> inverse =
+            vector::precise_reciprocal_square_root(variance * kInverseOutputs + Vector<float>::splat(kNorm2dEpsilon));
+        for (int o = 0; o < kOutputChannels; o++) {
+            sums[o] = vector::gelu_erf(sums[o] * inverse * norm[o] + norm[kOutputChannels + o]);
+        }
     }
 
     const size_t first_pixel = static_cast<size_t>(y) * width + 32 * group;
-    if (a.planes != nullptr) {
-        for (int o = 0; o < outputs; o++) {
+    if constexpr (kPlanes) {
+        for (int o = 0; o < kOutputChannels; o++) {
             vector::store(a.planes + static_cast<size_t>(o) * height * width + first_pixel, sums[o]);
         }
-        return;
-    }
-    alignas(128) _Float16 values[kMaximumStridedChannels][64];
-    for (int o = 0; o < outputs; o++) vector::store(values[o], to_float16(sums[o], Vector<float>::zero()));
-    for (int p = 0; p < 32; p++) {
-        _Float16 * row = a.rows + (first_pixel + p) * outputs;
-        for (int o = 0; o < outputs; o++) row[o] = values[o][p];
+    } else {
+        static_assert(kOutputChannels == 64);
+        fp16::Words packed[32];
+        for (int k = 0; k < 32; k++) {
+            packed[k] = vector::reinterpret<uint32_t>(to_float16_interleaved(sums[2 * k], sums[2 * k + 1]));
+        }
+        Vector<_Float16> * out_rows = vector::vectors(a.rows + first_pixel * kOutputChannels);
+        fp16::transpose_rows(packed, out_rows, out_rows + 16);
     }
 }
 
+template <int kInputChannels, int kOutputChannels, bool kPlanes>
 struct ConvolveStrided {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static int units(const StridedArguments & a) { return a.height * (a.width / 32); }
-    static void run(const StridedArguments & a, schedule::Unit unit) { strided_group(a, unit.index); }
+    static void run(const StridedArguments & a, schedule::Unit unit) {
+        strided_group<kInputChannels, kOutputChannels, kPlanes>(a, unit.index);
+    }
 };
 
-using StridedSchedule = schedule::WorkerPipeline<StridedArguments, ConvolveStrided>;
+template <int kInputChannels, int kOutputChannels, bool kPlanes>
+using StridedSchedule =
+    schedule::WorkerPipeline<StridedArguments, ConvolveStrided<kInputChannels, kOutputChannels, kPlanes>>;
 
 constexpr int kHiddenTiles = kHidden / 32;
 constexpr int kTapTiles = 9 * 64 / 32;
@@ -206,12 +199,7 @@ struct EncoderWeights2 : gemm_fp16::Weights<kK, kN> {
     static const uint8_t * source(const EncoderArguments & a) { return a.weights2; }
 };
 
-template <class L, class A>
-concept InputLayout = requires(const A & a) {
-    { L::input(a) } -> std::convertible_to<const _Float16 *>;
-};
-
-template <class A, InputLayout<A> L>
+template <class A, RowInputLayout<A> L>
 struct GatherTaps {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -258,24 +246,6 @@ struct NormalizeGelu {
     }
 };
 
-template <class L, class A>
-concept OutputLayout = requires(const A & a) {
-    { L::output(a) } -> std::convertible_to<_Float16 *>;
-};
-
-template <class A, OutputLayout<A> L, class Tiles, int kChannels>
-struct WriteF16 {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const A & a, schedule::Unit unit, schedule::In<Tiles> tiles) {
-        for (int line = 0; line < 16; line++) {
-            const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line;
-            rows::tiles_to_pair<kChannels>(tiles.data, line, L::output(a) + row * kChannels,
-                                           L::output(a) + (row + 1) * kChannels);
-        }
-    }
-};
-
 using DownsamplerSchedule = schedule::Pipeline<
     EncoderArguments,
     schedule::Chain<
@@ -285,24 +255,11 @@ using DownsamplerSchedule = schedule::Pipeline<
         schedule::Stage<NormalizeGelu<EncoderArguments, EncoderLayout>, schedule::OnWorkers<1>, schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<NormalizedTiles, EncoderWeights2<kHiddenTiles, kHiddenTiles>, OutputTiles>,
                         schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteF16<EncoderArguments, EncoderLayout, OutputTiles, kHidden>, schedule::OnWorkers<2>>>,
+        schedule::Stage<WriteRows<EncoderArguments, EncoderLayout, OutputTiles, kHidden>, schedule::OnWorkers<2>>>,
     TokenBlockUnits>;
 
-template <class A, InputLayout<A> L, class Tiles>
-struct GatherF16 {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const A & a, schedule::Unit unit, schedule::Out<Tiles> tiles) {
-        for (int line = 0; line < 16; line++) {
-            const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line;
-            rows::pair_to_tiles<kHidden>(L::input(a) + row * kHidden, L::input(a) + (row + 1) * kHidden, tiles.data,
-                                         line);
-        }
-    }
-};
-
 template <class L, class A>
-concept HiddenLayout = OutputLayout<L, A> && requires(const A & a) {
+concept HiddenLayout = RowOutputLayout<L, A> && requires(const A & a) {
     { L::x(a) } -> std::convertible_to<float *>;
 };
 
@@ -333,15 +290,10 @@ struct WriteProjected {
     }
 };
 
-using ProjectionSchedule = schedule::Pipeline<
-    EncoderArguments,
-    schedule::Chain<
-        schedule::Stage<GatherF16<EncoderArguments, EncoderLayout, PixelTiles>, schedule::OnWorkers<0>,
-                        schedule::Ring<3>>,
-        schedule::Stage<gemm_fp16::Multiply<PixelTiles, EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles>,
-                        schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<WriteProjected<EncoderArguments, EncoderLayout>, schedule::OnWorkers<1>>>,
-    TokenBlockUnits>;
+using ProjectionSchedule =
+    ProjectionPipeline<EncoderArguments, GatherRows<EncoderArguments, EncoderLayout, PixelTiles, kHidden>, PixelTiles,
+                       EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles,
+                       WriteProjected<EncoderArguments, EncoderLayout>, TokenBlockUnits>;
 
 [[gnu::always_inline]] inline void depthwise(const _Float16 * input, const Vector<_Float16> * weights,
                                              const Vector<float> * biases, int y, int x0, int group,
@@ -384,7 +336,7 @@ using ProjectionSchedule = schedule::Pipeline<
 }
 
 template <class L, class A>
-concept DepthwiseLayout = InputLayout<L, A> && requires(const A & a) {
+concept DepthwiseLayout = RowInputLayout<L, A> && requires(const A & a) {
     { L::depthwise16(a) } -> std::convertible_to<const _Float16 *>;
     { L::depthwise_parameters(a) } -> std::convertible_to<const float *>;
 };
@@ -488,7 +440,7 @@ Vector<float> round_to_bfloat16(Vector<float> x) {
 }
 
 template <class L, class A>
-concept MemoryLayout = OutputLayout<L, A> && requires(const A & a) {
+concept MemoryLayout = RowOutputLayout<L, A> && requires(const A & a) {
     { L::no_object(a) } -> std::convertible_to<const float *>;
 };
 
@@ -512,15 +464,10 @@ struct WriteMemory {
     }
 };
 
-using OutputSchedule = schedule::Pipeline<
-    EncoderArguments,
-    schedule::Chain<schedule::Stage<GatherF16<EncoderArguments, EncoderLayout, PixelTiles>, schedule::OnWorkers<0>,
-                                    schedule::Ring<3>>,
-                    schedule::Stage<gemm_fp16::Multiply<
-                                        PixelTiles, EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>, MemoryTiles>,
-                                    schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<WriteMemory<EncoderArguments, EncoderLayout>, schedule::OnWorkers<1>>>,
-    TokenBlockUnits>;
+using OutputSchedule =
+    ProjectionPipeline<EncoderArguments, GatherRows<EncoderArguments, EncoderLayout, PixelTiles, kHidden>, PixelTiles,
+                       EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>, MemoryTiles,
+                       WriteMemory<EncoderArguments, EncoderLayout>, TokenBlockUnits>;
 
 struct EncodingArguments {
     LayerWeights encoder;
@@ -610,8 +557,8 @@ struct RowInterpolation {
         const float * in = a.read<LowResLogits>() + static_cast<size_t>(y) * kLowRes;
         float * out = a.write<InterpolatedRows>() + static_cast<size_t>(y) * kImageSize;
         for (int x = 0; x < kImageSize; x++) {
-            const Interpolation i = interpolation(x);
-            out[x] = i.first_weight * in[i.first] + i.second_weight * in[i.second];
+            const scalar::BilinearTap i = scalar::bilinear_tap(x, kLowRes, kImageSize);
+            out[x] = i.l0 * in[i.i0] + i.l1 * in[i.i1];
         }
     }
 };
@@ -626,20 +573,16 @@ struct ColumnInterpolation {
 
     static void run(const ColumnInterpolationUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const Interpolation i = interpolation(y);
-        const Vector<float> first_weight = Vector<float>::splat(i.first_weight);
-        const Vector<float> second_weight = Vector<float>::splat(i.second_weight);
+        const scalar::BilinearTap i = scalar::bilinear_tap(y, kLowRes, kImageSize);
+        const Vector<float> first_weight = Vector<float>::splat(i.l0);
+        const Vector<float> second_weight = Vector<float>::splat(i.l1);
         const float * rows = a.read<InterpolatedRows>();
-        const Vector<float> * first = vector::vectors(rows + static_cast<size_t>(i.first) * kImageSize);
-        const Vector<float> * second = vector::vectors(rows + static_cast<size_t>(i.second) * kImageSize);
+        const Vector<float> * first = vector::vectors(rows + static_cast<size_t>(i.i0) * kImageSize);
+        const Vector<float> * second = vector::vectors(rows + static_cast<size_t>(i.i1) * kImageSize);
         Vector<float> * out = vector::vectors(a.write<MaskPlane>() + static_cast<size_t>(y) * kImageSize);
-        const Vector<float> one = Vector<float>::splat(1.0f);
         for (int v = 0; v < kImageSize / 32; v++) {
             const Vector<float> logit = first_weight * first[v] + second_weight * second[v];
-            const Vector<float> e = vector::exp2(vector::minus_absolute(logit) * 1.4426950408889634f);
-            const Vector<float> r = vector::reciprocal(one + e);
-            const Vector<float> sigmoid = select(vector::sign_bit_set(logit), e * r, r);
-            out[v] = sigmoid * kSigmoidScale + kSigmoidBias;
+            out[v] = vector::sigmoid(logit) * kSigmoidScale + kSigmoidBias;
         }
     }
 };
@@ -650,12 +593,10 @@ using ColumnInterpolationSchedule =
 struct FirstStridedOf {
     static StridedArguments of(const Encoding<Reads<MaskPlane>, Writes<FirstPlanes>> & a) {
         return {a.read<MaskPlane>(),
-                1,
                 kGrid1,
                 kGrid1,
                 a.encoder.part<float>(encoder_part::kDownsampler1),
                 a.encoder.part<float>(encoder_part::kDownsampler1Norm),
-                4,
                 a.write<FirstPlanes>(),
                 nullptr};
     }
@@ -664,12 +605,10 @@ struct FirstStridedOf {
 struct SecondStridedOf {
     static StridedArguments of(const Encoding<Reads<FirstPlanes>, Writes<SecondPlanes>> & a) {
         return {a.read<FirstPlanes>(),
-                4,
                 kGrid2,
                 kGrid2,
                 a.encoder.part<float>(encoder_part::kDownsampler2),
                 a.encoder.part<float>(encoder_part::kDownsampler2Norm),
-                16,
                 a.write<SecondPlanes>(),
                 nullptr};
     }
@@ -678,12 +617,10 @@ struct SecondStridedOf {
 struct ThirdStridedOf {
     static StridedArguments of(const Encoding<Reads<SecondPlanes>, Writes<ThirdRows>> & a) {
         return {a.read<SecondPlanes>(),
-                16,
                 kGrid3,
                 kGrid3,
                 a.encoder.part<float>(encoder_part::kDownsampler3),
                 a.encoder.part<float>(encoder_part::kDownsampler3Norm),
-                64,
                 nullptr,
                 a.write<ThirdRows>()};
     }
@@ -712,13 +649,6 @@ struct ProjectionOf {
         e.output = a.write<PixelRows>();
         e.x = a.write<StreamRows>();
         return e;
-    }
-};
-
-struct GeluPlacement {
-    static runtime::Status run(const Encoding<Writes<activations::GeluTable>> & a) {
-        vector::place_gelu_table(a.write<activations::GeluTable>());
-        return {};
     }
 };
 
@@ -779,10 +709,12 @@ struct HostCopy {
 using EncodingGraph = schedule::Graph<
     EncodingArguments, EncodingLayout,
     schedule::Sequence<
-        RowInterpolationSchedule, ColumnInterpolationSchedule, schedule::Bound<StridedSchedule, FirstStridedOf>,
-        schedule::Bound<StridedSchedule, SecondStridedOf>, schedule::Bound<StridedSchedule, ThirdStridedOf>,
+        RowInterpolationSchedule, ColumnInterpolationSchedule,
+        schedule::Bound<StridedSchedule<1, 4, true>, FirstStridedOf>,
+        schedule::Bound<StridedSchedule<4, 16, true>, SecondStridedOf>,
+        schedule::Bound<StridedSchedule<16, 64, false>, ThirdStridedOf>,
         schedule::Bound<DownsamplerSchedule, DownsamplerOf>, schedule::Bound<ProjectionSchedule, ProjectionOf>,
-        schedule::Serial<GeluPlacement>, schedule::Serial<DepthwisePreparation<0>>,
+        schedule::Serial<activations::FillGeluTable<EncodingArguments>>, schedule::Serial<DepthwisePreparation<0>>,
         schedule::Bound<FuserSchedule, FuserOf<0>>, schedule::Serial<DepthwisePreparation<1>>,
         schedule::Bound<FuserSchedule, FuserOf<1>>, schedule::Bound<OutputSchedule, OutputOf>,
         schedule::Serial<HostCopy>>>;

@@ -39,16 +39,4 @@ using FrameAttentionEntries =
 using BlockMlpEntries = vision_transformer::MlpEntries<kHidden, kBlockEpsilon, vision_transformer::Tokens<kHidden>,
                                                        vision_transformer::BlockMlpParts>;
 
-struct FramePositionTable {
-    static runtime::Status run(const schedule::Placed<vision_transformer::Geometry,
-                                                      schedule::Writes<vision_transformer::FramePositions>> & a) {
-        int16_t * positions = a.write<vision_transformer::FramePositions>();
-        for (int row = 0; row < a.frame_layout_rows; row++) {
-            const int token = row % a.padded_frame_tokens;
-            vision_transformer::write_rope_position(positions, row, token < a.tokens_per_frame ? token : 0, a);
-        }
-        return {};
-    }
-};
-
 }
