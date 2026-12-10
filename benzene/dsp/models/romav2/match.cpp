@@ -572,15 +572,17 @@ struct CoarseImageOf {
 };
 
 struct CoarseOf {
-    static dpt_head::LastConvolutionArguments of(
-        const dpt_head::Trunk<Reads<dpt_head::HiddenRows>, Writes<CoarseMaps>> & a) {
+    static dpt_head::FusedLastArguments of(
+        const dpt_head::Trunk<Reads<dpt_head::ImageFeatures>, Writes<CoarseMaps>> & a) {
         const LayerWeights & misc = a.head->parts[convolution::kCount];
-        return {a.read<dpt_head::HiddenRows>(),
+        return {a.read<dpt_head::ImageFeatures>(),
+                a.height,
+                a.width,
+                dpt_head::convolution_weights(*a.head, convolution::kOutputConv2),
                 misc.part<float>(prediction_part::kLastConvWeights),
                 misc.part<float>(prediction_part::kLastConvBias),
                 a.write<CoarseMaps>(),
-                rv::kCoarseChannels,
-                a.height * a.width};
+                rv::kCoarseChannels};
     }
 };
 
@@ -614,8 +616,8 @@ using MatchEntries = schedule::Sequence<
     schedule::Bound<TileSchedule<TileKind::kKeys, true>, KeyTilesOf>,
     schedule::Bound<TileSchedule<TileKind::kValues, false>, ValueTilesOf>, MatchAttentionEntries, DptTokenSchedule,
     schedule::With<TrunkOf, dpt_head::TrunkEntries<rv::kDinov3Hidden>,
-                   dpt_head::ResampleEntries<dpt_head::kHeadFeatures, CoarseImageOf>, dpt_head::HiddenEntries,
-                   schedule::Bound<dpt_head::LastConvolutionSchedule<false>, CoarseOf>>,
+                   dpt_head::ResampleEntries<dpt_head::kHeadFeatures, CoarseImageOf>,
+                   schedule::Bound<dpt_head::FusedLastSchedule<false>, CoarseOf>>,
     schedule::Serial<HostCoarse>,
     schedule::Either<HostMatching, schedule::Bound<vision_transformer::HalfRowsSchedule<rv::kMatchWidth, 16>, HalfRowOf>,
                      schedule::Sequence<>>>;
