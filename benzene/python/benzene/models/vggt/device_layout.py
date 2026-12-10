@@ -34,6 +34,15 @@ DPT_CONVS = (["projects.0", "projects.1", "projects.2", "projects.3", "resize_la
                 for m in ("resConfUnit1.conv1", "resConfUnit1.conv2", "resConfUnit2.conv1", "resConfUnit2.conv2", "out_conv")]
              + ["scratch.output_conv1", "scratch.output_conv2.0"])
 TRANSPOSED = ("resize_layers.0", "resize_layers.1")
+# Low-arithmetic-intensity DPT convs (1x1 K=256 ref*.out_conv and Cout=32 output_conv2.0) stay fp16 in the W8A8
+# device layout: they are HVX/bandwidth-bound where fp16 HMX + 2D strip reuse is >2x faster and adds only ~0.65 MiB.
+DPT_HYBRID_FP16_CONVS = frozenset({
+    "scratch.refinenet4.out_conv",
+    "scratch.refinenet3.out_conv",
+    "scratch.refinenet2.out_conv",
+    "scratch.refinenet1.out_conv",
+    "scratch.output_conv2.0",
+})
 
 
 def block_names() -> list[tuple[str, int]]:
@@ -125,6 +134,39 @@ class Layout:
         if conv in TRANSPOSED:
             b = np.tile(b, w.shape[2] * w.shape[3])
         return pack_parts([gemm_fp16_stream(np.ascontiguousarray(convolution_matrix(w, conv in TRANSPOSED)), b)])
+
+    def blob_dpt_conv_w8a8(self, recipe: str, module: str, conv: str) -> tuple[bytes, np.ndarray]:
+        """One DPT head convolution as the W8A8 HMX GEMM (protocol.h dpt_head::w8a8_convolution_part):
+        [stream, column_scales, bias, inv_smooth]. Permutes Conv2d K from PyTorch (ci, ky, kx) to tap-major
+        (ky, kx, ci), and ConvTranspose2d output columns from (co, ky, kx) to (ky, kx, co)."""
+        name = f"{module}.{conv}"
+        w = self.tensor(name + ".weight")
+        rec = self.record(recipe, name)
+        codes, scales = int8_codes(rec)
+        transposed = conv in TRANSPOSED
+        if transposed:
+            ci, co, kh, kw = w.shape
+            taps = kh * kw
+            codes = np.ascontiguousarray(codes.reshape(co, taps, ci).transpose(1, 0, 2).reshape(taps * co, ci))
+            scales = np.ascontiguousarray(scales.reshape(co, taps).transpose(1, 0).reshape(taps * co), np.float32)
+            ref = rec["w"].float().numpy().reshape(co, taps, ci).transpose(1, 0, 2).reshape(taps * co, ci)
+        else:
+            co, ci, kh, kw = w.shape
+            taps = kh * kw
+            codes = np.ascontiguousarray(codes.reshape(co, ci, taps).transpose(0, 2, 1).reshape(co, taps * ci))
+            scales = np.ascontiguousarray(scales, np.float32)
+            ref = rec["w"].float().numpy().reshape(co, ci, taps).transpose(0, 2, 1).reshape(co, taps * ci)
+        assert np.array_equal(codes.astype(np.float32) * scales[:, None], ref), f"{name}: W8A8 layout mismatch"
+        try:
+            b = self.tensor(name + ".bias")
+        except Exception:  # noqa: BLE001 - layer<k>_rn have no bias
+            b = np.zeros(co, np.float32)
+        if transposed:
+            b = np.tile(b, taps)
+        inv_s = (np.ones(ci, np.float32) if rec["smooth"] is None
+                 else (1.0 / rec["smooth"].float()).numpy().astype(np.float32))
+        assert inv_s.shape == (ci,), f"{name}: inv_s shape {inv_s.shape} != ({ci},)"
+        return pack_parts([gemm_w8a8_stream(codes), scales, np.ascontiguousarray(b, np.float32), inv_s])
 
     def blob_dpt_misc(self, module: str) -> tuple[bytes, np.ndarray]:
         """norm weight / bias, output_conv2.2 weight [c][32] and bias of the DPT head module `module`

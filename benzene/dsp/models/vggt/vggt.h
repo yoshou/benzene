@@ -39,6 +39,7 @@ struct DptHeadArguments {
     int channels = 0;
     float * out = nullptr;
     int out_values = 0;
+    bool w8a8 = false;
 };
 
 runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments & arguments);

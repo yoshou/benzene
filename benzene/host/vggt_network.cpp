@@ -154,9 +154,9 @@ bool run_vggt_camera_head(const VggtWeights & weights, int frames, std::vector<f
 }
 
 bool run_vggt_dpt_head(const char * head, const int32_t * references, int channels, const std::vector<float> & uv,
-                       float * out, size_t values) {
+                       float * out, size_t values, int references_length) {
     const double start = now_microseconds();
-    const int error = benzene_vggt_dpt_head(session(), references, protocol::dpt_head::kPredictionReferences,
+    const int error = benzene_vggt_dpt_head(session(), references, references_length,
                                             static_cast<uint32_t>(channels), uv.data(), static_cast<int>(uv.size()),
                                             out, static_cast<int>(values));
     const double end = now_microseconds();

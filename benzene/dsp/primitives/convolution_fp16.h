@@ -148,6 +148,20 @@ struct Im2col {
             } else {
                 const int y = origin.y * L::kStride - L::kTapRows / 2 + set / L::kTapColumns;
                 const int x = origin.x * L::kStride + set % L::kTapColumns - L::kTapColumns / 2;
+                if (set % L::kTapColumns == 0 &&
+                    static_cast<size_t>(L::width(a)) * L::kChannels * sizeof(_Float16) > 0xFFFFu) {
+                    const int ny = y + 1;
+                    const int nx = origin.x * L::kStride - L::kTapColumns / 2;
+                    const int cx0 = nx > 0 ? nx : 0;
+                    const int cx1 = nx + 31 * L::kStride + L::kTapColumns < L::width(a)
+                                        ? nx + 31 * L::kStride + L::kTapColumns
+                                        : L::width(a);
+                    if (ny >= 0 && ny < L::height(a) && cx1 > cx0) {
+                        vector::prefetch_bytes(
+                            L::input(a) + (static_cast<size_t>(ny) * L::width(a) + cx0) * L::kChannels,
+                            static_cast<size_t>(cx1 - cx0) * L::kChannels * sizeof(_Float16));
+                    }
+                }
                 Vector<_Float16> * out =
                     activations.data + static_cast<size_t>(set) * L::kChannelTiles * fp16::kVectors;
                 if (y >= 0 && y < L::height(a) && x >= 0 && x + 31 * L::kStride < L::width(a) &&
@@ -214,9 +228,17 @@ struct Im2col {
         x = x > 0 ? x : 0;
         end_x = end_x < L::width(a) ? end_x : L::width(a);
         if (end_y <= y || end_x <= x) return;
-        vector::prefetch_to_l2(L::input(a) + (static_cast<size_t>(y) * L::width(a) + x) * L::kChannels,
-                               static_cast<uint32_t>(end_x - x) * pixel_bytes,
-                               static_cast<uint32_t>(L::width(a)) * pixel_bytes, static_cast<uint32_t>(end_y - y));
+        const size_t stride_bytes = static_cast<size_t>(L::width(a)) * pixel_bytes;
+        const size_t box_width = static_cast<size_t>(end_x - x) * pixel_bytes;
+        if (stride_bytes <= 0xFFFFu && box_width <= 0xFFFFu) {
+            vector::prefetch_to_l2(L::input(a) + (static_cast<size_t>(y) * L::width(a) + x) * L::kChannels,
+                                   static_cast<uint32_t>(box_width), static_cast<uint32_t>(stride_bytes),
+                                   static_cast<uint32_t>(end_y - y));
+        } else {
+            // Prefetch the bottom (newest) row slice with 1D prefetch_bytes to avoid 16-bit l2fetch stride overflow.
+            vector::prefetch_bytes(L::input(a) + (static_cast<size_t>(end_y - 1) * L::width(a) + x) * L::kChannels,
+                                   box_width);
+        }
     }
 
     [[gnu::always_inline]] static void lines(const Vector<_Float16> * first, Vector<_Float16> * out) {

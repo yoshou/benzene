@@ -42,6 +42,7 @@ bool run_vggt_transformer(const char * name, const VggtWeights & weights, const 
                           _Float16 * kept, size_t kept_values);
 bool run_vggt_camera_head(const VggtWeights & weights, int frames, std::vector<float> * pose);
 bool run_vggt_dpt_head(const char * head, const int32_t * references, int channels, const std::vector<float> & uv,
-                       float * out, size_t values);
+                       float * out, size_t values,
+                       int references_length = protocol::dpt_head::kPredictionReferences);
 
 }

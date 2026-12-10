@@ -13,6 +13,7 @@ struct DptHeadTensors {
     const char * own;
     int own_parts;
     int32_t * references;
+    int * references_length = nullptr;
 };
 
 bool plan_dpt_heads(const ModelTable & table, const char * model, const DptHeadTensors * heads, int count,

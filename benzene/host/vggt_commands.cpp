@@ -28,10 +28,11 @@ int run_vggt(int argc, char ** argv) {
     const int patch_columns = width / protocol::vggt::kPatchSize;
     const int tokens = frames * (protocol::vggt::kSpecialTokens + patch_rows * patch_columns);
     VggtWeights weights;
-    int32_t dpt[2][protocol::dpt_head::kPredictionReferences];
+    int32_t dpt[2][protocol::dpt_head::kW8a8PredictionReferences] = {};
+    int dpt_length[2] = {};
     const DptHeadTensors heads[2] = {
-        {"vggt.dpt.depth", "misc", protocol::dpt_head::prediction_part::kCount, dpt[0]},
-        {"vggt.dpt.point", "misc", protocol::dpt_head::prediction_part::kCount, dpt[1]},
+        {"vggt.dpt.depth", "misc", protocol::dpt_head::prediction_part::kCount, dpt[0], &dpt_length[0]},
+        {"vggt.dpt.point", "misc", protocol::dpt_head::prediction_part::kCount, dpt[1], &dpt_length[1]},
     };
     if (!plan_vggt_weights(table, model, &weights) || !plan_vggt_dpt_heads(table, model, heads, 2, &weights)) {
         return 1;
@@ -63,7 +64,9 @@ int run_vggt(int argc, char ** argv) {
         const size_t values = static_cast<size_t>(frames) * height * width * kHeadChannels[head];
         auto * out = static_cast<float *>(allocate_rpc_memory(values * 4));
         if (out == nullptr) return 1;
-        if (!run_vggt_dpt_head(kHeads[head], dpt[head], kHeadChannels[head], uv, out, values)) return 1;
+        if (!run_vggt_dpt_head(kHeads[head], dpt[head], kHeadChannels[head], uv, out, values, dpt_length[head])) {
+            return 1;
+        }
         if (!write_file(output, kHeadFiles[head], out, values * 4)) return 1;
     }
     return 0;

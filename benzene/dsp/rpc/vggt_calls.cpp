@@ -64,7 +64,8 @@ AEEResult benzene_vggt_dpt_head(remote_handle64 handle, const int32_t * referenc
                                 uint32_t channels, const float * position_tables, int position_tables_length, float * y,
                                 int y_length) {
     Session * session = session_from_handle(handle);
-    if (session == nullptr || references_length != benzene::protocol::dpt_head::kPredictionReferences) {
+    const bool w8a8 = references_length == benzene::protocol::dpt_head::kW8a8PredictionReferences;
+    if (session == nullptr || (!w8a8 && references_length != benzene::protocol::dpt_head::kPredictionReferences)) {
         return AEE_EBADPARM;
     }
     const vggt::DptHeadArguments arguments{
@@ -74,6 +75,7 @@ AEEResult benzene_vggt_dpt_head(remote_handle64 handle, const int32_t * referenc
         .channels = static_cast<int>(channels),
         .out = y,
         .out_values = y_length,
+        .w8a8 = w8a8,
     };
     return aee_code(vggt::run_dpt_head(*session, arguments));
 }

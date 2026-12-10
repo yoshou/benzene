@@ -24,7 +24,7 @@ from pathlib import Path
 
 from benzene.model_file import Writer
 
-from .device_layout import DPT_CONVS, VGGT, block_names, ckpt
+from .device_layout import DPT_CONVS, DPT_HYBRID_FP16_CONVS, VGGT, block_names, ckpt
 from .paths import MODEL_DIR, WORK
 from .recipes import DEVICE_RECIPE
 
@@ -35,7 +35,7 @@ def main() -> None:
     parser.add_argument("--out", default=str(WORK / "export"))
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
-    from .recipes import apply_recipe
+    from .recipes import RECIPES, apply_recipe, spec_of
     from .runner import load_model
 
     apply_recipe(load_model(args.device), args.recipe)  # quantizes (and caches) the layers that are not cached yet
@@ -54,9 +54,14 @@ def main() -> None:
         w.blob(f"vggt.cam.blocks.{i}", VGGT.blob_block(args.recipe, f"camera_head.trunk.{i}.", False))
     w.blob("vggt.cam.head", VGGT.blob_cam_head(args.recipe))
     print("camera head", flush=True)
+    recipe_rules = RECIPES[args.recipe][1]
     for h in ("depth", "point"):
         for i, conv in enumerate(DPT_CONVS):
-            w.blob(f"vggt.dpt.{h}.{i}", VGGT.blob_dpt_conv(f"{h}_head", conv))
+            spec = spec_of(recipe_rules, f"{h}_head.{conv}")
+            blob = (VGGT.blob_dpt_conv_w8a8(args.recipe, f"{h}_head", conv)
+                    if spec is not None and spec.get("a8") and conv not in DPT_HYBRID_FP16_CONVS
+                    else VGGT.blob_dpt_conv(f"{h}_head", conv))
+            w.blob(f"vggt.dpt.{h}.{i}", blob)
         w.blob(f"vggt.dpt.{h}.misc", VGGT.blob_dpt_misc(f"{h}_head"))
         print(f"{h} head", flush=True)
     size = w.finish({"model": "VGGT-1B", "recipe": args.recipe, "config": json.loads((MODEL_DIR / "config.json").read_text())})

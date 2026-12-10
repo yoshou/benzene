@@ -275,7 +275,7 @@ runtime::Status run_dpt_head(runtime::Session & session, const DptHeadArguments 
     a.position_tables = arguments.position_tables;
     a.channels = arguments.channels;
     a.out = arguments.out;
-    return dpt_head::run_prediction(use, a);
+    return arguments.w8a8 ? dpt_head::run_prediction_w8a8(use, a) : dpt_head::run_prediction(use, a);
 }
 
 KeptOutputs kept_outputs(runtime::Session & session) {

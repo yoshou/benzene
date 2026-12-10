@@ -200,12 +200,25 @@ namespace convolution_part {
 enum : int { kWeights = 0, kCount };
 }
 
+namespace w8a8_convolution_part {
+enum : int { kWeights = 0, kScales, kBias, kInverseSmooth, kCount };
+}
+
+constexpr bool is_hybrid_fp16_convolution(int index) {
+    return index == convolution::kRefine4Output || index == convolution::kRefine3Output ||
+           index == convolution::kRefine2Output || index == convolution::kRefine1Output ||
+           index == convolution::kOutputConv2;
+}
+
 namespace prediction_part {
 enum : int { kNormGamma = 0, kNormBeta, kLastConvWeights, kLastConvBias, kCount };
 }
 
 constexpr int kPredictionReferences =
     convolution::kCount * blob_references(convolution_part::kCount) + blob_references(prediction_part::kCount);
+
+constexpr int kW8a8PredictionReferences =
+    convolution::kCount * blob_references(w8a8_convolution_part::kCount) + blob_references(prediction_part::kCount);
 
 }
 
