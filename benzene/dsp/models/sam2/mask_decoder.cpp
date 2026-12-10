@@ -10,6 +10,7 @@
 #include "dsp/models/sam2/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
+#include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention.h"
 #include "dsp/primitives/gemm_fp16.h"
 #include "dsp/runtime/cache.h"
@@ -21,6 +22,7 @@
 #include "dsp/tile/fp16.h"
 #include "dsp/tile/layer_norm.h"
 #include "dsp/tile/rows.h"
+#include "dsp/vector/gelu_table.h"
 #include "dsp/vector/math.h"
 #include "dsp/vector/prefetch.h"
 #include "dsp/vector/reductions.h"
@@ -31,6 +33,7 @@
 namespace benzene::models::sam2 {
 namespace {
 
+namespace activations = primitives::activations;
 namespace attention = primitives::attention;
 namespace decoder_part = protocol::sam2::mask_decoder_part;
 namespace fp16 = tile::fp16;
@@ -62,6 +65,7 @@ using schedule::Writes;
 constexpr int kHeads = 8;
 constexpr int kInternal = 128;
 constexpr int kMlpHidden = 2048;
+constexpr int kMlpHiddenStride = kMlpHidden + 32;
 constexpr int kOutputTokens = 2 + kMaskTokens;
 constexpr int kMaximumTokens = kOutputTokens + kMaximumPoints + 1;
 constexpr int kUpscaledGrid = 2 * kGrid;
@@ -269,8 +273,8 @@ struct ArrangeImage {
                 for (int which = 0; which < 2; which++) {
                     const int head = 2 * pair + which;
                     Vector<_Float16> * queries =
-                        vector::vectors(L::queries(a)) + (static_cast<size_t>(head) * kKeyBlocks + block) * kVectors;
-                    head_rows(transposed, which, queries);
+                        vector::vectors(L::queries(a)) + (static_cast<size_t>(head) * kKeyBlocks + block) * 8;
+                    for (int line = 0; line < 8; line++) queries[line] = transposed[8 * which + line];
                 }
             }
         }
@@ -409,7 +413,6 @@ struct ImageToTokenArguments {
     const _Float16 * queries;
     int keys;
     const uint8_t * output_weights;
-    float * keys32;
     _Float16 * keys16;
     _Float16 * keys_pe16;
     const float * positions;
@@ -420,7 +423,6 @@ struct ImageToTokenArguments {
 struct ImageToTokenLayout {
     static const _Float16 * queries(const ImageToTokenArguments & a) { return a.queries; }
     static int keys(const ImageToTokenArguments & a) { return a.keys; }
-    static float * keys32(const ImageToTokenArguments & a) { return a.keys32; }
     static _Float16 * keys16(const ImageToTokenArguments & a) { return a.keys16; }
     static _Float16 * keys_pe16(const ImageToTokenArguments & a) { return a.keys_pe16; }
     static const float * positions(const ImageToTokenArguments & a) { return a.positions; }
@@ -443,11 +445,13 @@ struct CopyHeadQueries {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const A & a, schedule::Unit unit, schedule::Out<HeadQueries> queries) {
+        const Vector<_Float16> zero = Vector<_Float16>::zero();
         for (int head = 0; head < kHeads; head++) {
             const Vector<_Float16> * source =
-                vector::vectors(L::queries(a)) + (static_cast<size_t>(head) * kKeyBlocks + unit.index) * kVectors;
+                vector::vectors(L::queries(a)) + (static_cast<size_t>(head) * kKeyBlocks + unit.index) * 8;
             Vector<_Float16> * out = queries.data + head * 2 * kVectors;
-            for (int i = 0; i < kVectors; i++) out[i] = source[i];
+            for (int i = 0; i < 8; i++) out[i] = source[i];
+            for (int i = 8; i < kVectors; i++) out[i] = zero;
             tile::attention::write_score_block(out + kVectors, kHeadDimensions);
         }
     }
@@ -471,14 +475,54 @@ concept KeyCountLayout = requires(const A & a) {
     { L::keys(a) } -> std::convertible_to<int>;
 };
 
+[[gnu::always_inline]] inline void softmax_small(const Vector<_Float16> * scores, int keys,
+                                                 Vector<_Float16> * probabilities) {
+    const int lines = (keys + 1) / 2;
+    const Vector<_Float16> lowest = Vector<_Float16>::splat_bits(0xFBFF);
+    Vector<_Float16> maxima[4] = {lowest, lowest, lowest, lowest};
+    for (int line = 0; line < lines; line++) {
+        const Vector<_Float16> v = tile::attention::mask_line(scores[line], line, keys);
+        probabilities[line] = v;
+        maxima[line & 3] = max(maxima[line & 3], v);
+    }
+    const tile::attention::SoftmaxScale parameters = tile::attention::softmax_scale(maxima);
+    const auto two_to_minus_12 = Vector<_Float16>::splat_bits(0x0C00);
+    const auto c0 = Vector<_Float16>::splat_bits(0x3C00);
+    const auto c1 = Vector<_Float16>::splat_bits(0x398C);
+    const auto c2 = Vector<_Float16>::splat_bits(0x33BF);
+    const auto c3 = Vector<_Float16>::splat_bits(0x2B1A);
+    Vector<float> sums[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
+                             Vector<float>::zero()};
+    for (int first = 0; first < lines; first += 4) {
+        const int batch = lines - first < 4 ? lines - first : 4;
+        Vector<_Float16> x[4];
+        Vector<int16_t> n[4];
+        Vector<_Float16> d[4];
+        Vector<_Float16> q[4];
+        for (int k = 0; k < batch; k++) x[k] = max(probabilities[first + k], parameters.low_clamp);
+        for (int k = 0; k < batch; k++) n[k] = round_to_int16(x[k]);
+        for (int k = 0; k < batch; k++) d[k] = x[k] - to_float16(n[k]);
+        for (int k = 0; k < batch; k++) n[k] = n[k] - parameters.exponent_bias;
+        for (int k = 0; k < batch; k++) q[k] = (((c3 * d[k] + c2) * d[k] + c1) * d[k]) + c0;
+        for (int k = 0; k < batch; k++) {
+            q[k] = vector::reinterpret<_Float16>(add_shifted_left(vector::reinterpret<int16_t>(q[k]), n[k], 10));
+            sums[k] = vector::dot_product_accumulate(sums[k], q[k], two_to_minus_12);
+            probabilities[first + k] = q[k] * two_to_minus_12;
+        }
+    }
+    const Vector<_Float16> zero = Vector<_Float16>::zero();
+    for (int line = lines; line < kVectors; line++) probabilities[line] = zero;
+    tile::attention::softmax_finish<false>(sums, parameters.offset, 1, 1.0f, probabilities, nullptr);
+}
+
 template <class A, KeyCountLayout<A> L>
 struct HeadSoftmax {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const A & a, schedule::In<HeadScores> scores, schedule::Out<HeadProbabilities> probabilities) {
+        const int keys = L::keys(a);
         for (int head = 0; head < kHeads; head++) {
-            tile::attention::softmax(scores.data + head * kVectors, L::keys(a),
-                                     probabilities.data + head * 2 * kVectors);
+            softmax_small(scores.data + head * kVectors, keys, probabilities.data + head * 2 * kVectors);
         }
     }
 };
@@ -503,6 +547,7 @@ struct HeadOutputsToTiles {
     static void run(schedule::In<HeadOutputs> outputs, schedule::Out<ImageOutputInput> tiles) {
         Vector<_Float16> joined[16];
         for (int pair = 0; pair < kHeads / 2; pair++) {
+#pragma clang loop unroll(full)
             for (int line = 0; line < 8; line++) {
                 joined[line] = outputs.data[(2 * pair) * kVectors + line];
                 joined[8 + line] = outputs.data[(2 * pair + 1) * kVectors + line];
@@ -514,7 +559,6 @@ struct HeadOutputsToTiles {
 
 template <class L, class A>
 concept KeyNormLayout = requires(const A & a) {
-    { L::keys32(a) } -> std::convertible_to<float *>;
     { L::keys16(a) } -> std::convertible_to<_Float16 *>;
     { L::keys_pe16(a) } -> std::convertible_to<_Float16 *>;
     { L::positions(a) } -> std::convertible_to<const float *>;
@@ -530,21 +574,55 @@ struct AccumulateNorm4 {
         const auto * gamma = vector::vectors(L::gamma(a));
         const auto * beta = vector::vectors(L::beta(a));
         for (int line = 0; line < 16; line++) {
-            Vector<float> x[2][kHidden / 32];
-            rows::tile_rows_f32<kHidden>(tiles.data, line, x[0], x[1]);
             const size_t row = 32 * static_cast<size_t>(unit.index) + 2 * line;
-            for (int p = 0; p < 2; p++) {
-                const Vector<float> * keys = vector::vectors(L::keys32(a) + (row + p) * kHidden);
-                for (int i = 0; i < kHidden / 32; i++) x[p][i] = x[p][i] + keys[i];
+            Vector<_Float16> r0[4];
+            Vector<_Float16> r1[4];
+#pragma clang loop unroll(full)
+            for (int v = 0; v < kHidden / 64; v++) {
+                const VectorPair<_Float16> pair = fp16::rows_of_lines(
+                    tiles.data[(2 * v) * kVectors + line], tiles.data[(2 * v + 1) * kVectors + line]);
+                r0[v] = pair.low();
+                r1[v] = pair.high();
             }
-            tile::layer_norm<2, kHidden / 32>(x, gamma, beta, kNormEpsilon);
-            for (int p = 0; p < 2; p++) {
-                Vector<float> * keys = vector::vectors(L::keys32(a) + (row + p) * kHidden);
-                const Vector<float> * positions = vector::vectors(L::positions(a) + (row + p) * kHidden);
-                for (int i = 0; i < kHidden / 32; i++) keys[i] = x[p][i];
-                rows::store<kHidden>(L::keys16(a) + (row + p) * kHidden, x[p]);
-                for (int i = 0; i < kHidden / 32; i++) x[p][i] = x[p][i] + positions[i];
-                rows::store<kHidden>(L::keys_pe16(a) + (row + p) * kHidden, x[p]);
+            {
+                Vector<float> x[1][kHidden / 32];
+                _Float16 * k16 = L::keys16(a) + row * kHidden;
+#pragma clang loop unroll(full)
+                for (int v = 0; v < kHidden / 64; v++) {
+                    const VectorPair<float> f = to_float32(r0[v]);
+                    const VectorPair<float> k = to_float32(vector::load(k16 + 64 * v));
+                    x[0][2 * v] = f.low() + k.low();
+                    x[0][2 * v + 1] = f.high() + k.high();
+                }
+                tile::layer_norm<1, kHidden / 32>(x, gamma, beta, kNormEpsilon);
+                const Vector<float> * positions = vector::vectors(L::positions(a) + row * kHidden);
+                _Float16 * kpe16 = L::keys_pe16(a) + row * kHidden;
+#pragma clang loop unroll(full)
+                for (int v = 0; v < kHidden / 64; v++) {
+                    vector::store(k16 + 64 * v, to_float16(x[0][2 * v], x[0][2 * v + 1]));
+                    vector::store(kpe16 + 64 * v,
+                                  to_float16(x[0][2 * v] + positions[2 * v], x[0][2 * v + 1] + positions[2 * v + 1]));
+                }
+            }
+            {
+                Vector<float> x[1][kHidden / 32];
+                _Float16 * k16 = L::keys16(a) + (row + 1) * kHidden;
+#pragma clang loop unroll(full)
+                for (int v = 0; v < kHidden / 64; v++) {
+                    const VectorPair<float> f = to_float32(r1[v]);
+                    const VectorPair<float> k = to_float32(vector::load(k16 + 64 * v));
+                    x[0][2 * v] = f.low() + k.low();
+                    x[0][2 * v + 1] = f.high() + k.high();
+                }
+                tile::layer_norm<1, kHidden / 32>(x, gamma, beta, kNormEpsilon);
+                const Vector<float> * positions = vector::vectors(L::positions(a) + (row + 1) * kHidden);
+                _Float16 * kpe16 = L::keys_pe16(a) + (row + 1) * kHidden;
+#pragma clang loop unroll(full)
+                for (int v = 0; v < kHidden / 64; v++) {
+                    vector::store(k16 + 64 * v, to_float16(x[0][2 * v], x[0][2 * v + 1]));
+                    vector::store(kpe16 + 64 * v,
+                                  to_float16(x[0][2 * v] + positions[2 * v], x[0][2 * v + 1] + positions[2 * v + 1]));
+                }
             }
         }
     }
@@ -565,6 +643,11 @@ using ImageToTokenSchedule = schedule::Pipeline<
         schedule::Stage<AccumulateNorm4<ImageToTokenArguments, ImageToTokenLayout>, schedule::OnWorkers<3>>>,
     KeyBlockUnits>;
 
+struct Choice {
+    int mask;
+    float object_score;
+};
+
 struct UpscalingArguments {
     const _Float16 * input;
     const uint8_t * weights;
@@ -572,6 +655,10 @@ struct UpscalingArguments {
     _Float16 * output;
     const float * gamma;
     const float * beta;
+    const float * hyper;
+    const Choice * choice;
+    float * low_res;
+    float * host_low_res;
 };
 
 template <int kGridSide, int kRowBlocks>
@@ -596,134 +683,249 @@ struct UpscalingWeights : gemm_fp16::Weights<kInputChannels / 32, 4 * kOutputCha
     static const uint8_t * source(const UpscalingArguments & a) { return a.weights; }
 };
 
-template <class L, class A>
-concept UpscaledLayout = requires(const A & a) {
-    { L::features(a) } -> std::convertible_to<const _Float16 *>;
-    { L::output(a) } -> std::convertible_to<_Float16 *>;
-    { L::gamma(a) } -> std::convertible_to<const float *>;
-    { L::beta(a) } -> std::convertible_to<const float *>;
+struct WriteFirstUpscaled {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr int kChannels = 64;
+    static constexpr int kTiles = kChannels / 32;
+    static constexpr int kGridSide = kGrid;
+
+    static void run(const UpscalingArguments & a, schedule::Unit unit,
+                    schedule::In<UpscalingOutput<4 * kChannels, 1>> tiles) {
+        const Vector<float> gamma[2] = {vector::load(a.gamma), vector::load(a.gamma + 32)};
+        const Vector<float> beta[2] = {vector::load(a.beta), vector::load(a.beta + 32)};
+        const int in_y = unit.index / 2;
+        const int in_x0 = (unit.index % 2) * 32;
+        const size_t row0 = static_cast<size_t>(2 * in_y) * (2 * kGridSide) + static_cast<size_t>(2 * in_x0);
+        const size_t row1 = static_cast<size_t>(2 * in_y + 1) * (2 * kGridSide) + static_cast<size_t>(2 * in_x0);
+        const _Float16 * features = a.features;
+        _Float16 * output = a.output;
+        for (int line = 0; line < 16; line++) {
+            const size_t col = static_cast<size_t>(4 * line);
+            for (int tap = 0; tap < 4; tap++) {
+                const size_t base = (tap < 2 ? row0 : row1) + col + static_cast<size_t>(tap & 1);
+                Vector<float> x[2][kTiles];
+                rows::tile_rows_f32<kChannels>(tiles.data + static_cast<size_t>(tap) * kTiles * kVectors, line, x[0],
+                                               x[1]);
+                const VectorPair<float> f0 = to_float32(vector::load(features + base * kChannels));
+                x[0][0] = x[0][0] + f0.low();
+                x[0][1] = x[0][1] + f0.high();
+                const VectorPair<float> f1 = to_float32(vector::load(features + (base + 2) * kChannels));
+                x[1][0] = x[1][0] + f1.low();
+                x[1][1] = x[1][1] + f1.high();
+                tile::layer_norm<2, kTiles>(x, gamma, beta, kNorm2dEpsilon);
+                vector::gelu_erf_batch<kTiles>(x[0]);
+                vector::gelu_erf_batch<kTiles>(x[1]);
+                vector::store(output + base * kChannels, to_float16(x[0][0], x[0][1]));
+                vector::store(output + (base + 2) * kChannels, to_float16(x[1][0], x[1][1]));
+            }
+        }
+    }
 };
 
-template <class A, UpscaledLayout<A> L, int kChannels, int kGridSide, int kRowBlocks, bool kNormalized>
-struct WriteUpscaled {
+struct WriteSecondUpscaledLogits {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static constexpr int kTiles = kChannels / 32;
+    static constexpr int kChannels = kFeatS0Channels;
+    static constexpr int kGridSide = kUpscaledGrid;
+    static constexpr int kRowBlocks = 4;
 
-    static size_t pixel(int token, int tap) {
-        return static_cast<size_t>(2 * (token / kGridSide) + tap / 2) * (2 * kGridSide) + 2 * (token % kGridSide) +
-               tap % 2;
-    }
-
-    static void run(const A & a, schedule::Unit unit, schedule::In<UpscalingOutput<4 * kChannels, kRowBlocks>> tiles) {
-        const auto * gamma = vector::vectors(L::gamma(a));
-        const auto * beta = vector::vectors(L::beta(a));
+    static void run(const UpscalingArguments & a, schedule::Unit unit,
+                    schedule::In<UpscalingOutput<4 * kChannels, kRowBlocks>> tiles) {
+        const bool absent = !(a.choice->object_score > 0.0f);
+        const Vector<float> hyper = vector::load(a.hyper);
+        const _Float16 * features = a.features;
+        float * low_res = a.low_res;
+        float * host_low_res = a.host_low_res;
+        const Vector<float> no_object = Vector<float>::splat(kNoObjectScore);
         for (int block = 0; block < kRowBlocks; block++) {
             const int first = (unit.index * kRowBlocks + block) * 32;
-            const Vector<_Float16> * block_tiles = tiles.data + static_cast<size_t>(block) * 4 * kTiles * kVectors;
-            for (int line = 0; line < 16; line++) {
-                if constexpr (kChannels == 32 && !kNormalized) {
-                    Vector<float> x[8];
-                    size_t pixels[4];
-                    for (int half = 0; half < 2; half++) {
-                        const VectorPair<_Float16> pair = fp16::rows_of_lines(
-                            block_tiles[(2 * half) * kVectors + line], block_tiles[(2 * half + 1) * kVectors + line]);
-                        for (int p = 0; p < 2; p++) {
-                            const int k = 2 * half + p;
-                            pixels[k] = pixel(first + 2 * line + p, 2 * half);
-                            const VectorPair<float> values = to_float32(p != 0 ? pair.high() : pair.low());
-                            const VectorPair<float> features =
-                                to_float32(vector::load(L::features(a) + pixels[k] * kChannels));
-                            x[2 * k] = values.low() + features.low();
-                            x[2 * k + 1] = values.high() + features.high();
-                        }
+            const int in_y = first / kGridSide;
+            const int out_x0 = 2 * (first % kGridSide);
+            if (absent) {
+                for (int half = 0; half < 2; half++) {
+                    const size_t base = static_cast<size_t>(2 * in_y + half) * kLowRes + out_x0;
+                    vector::store(low_res + base, no_object);
+                    vector::store(low_res + base + 32, no_object);
+                    vector::store_unaligned(host_low_res + base, no_object);
+                    vector::store_unaligned(host_low_res + base + 32, no_object);
+                }
+                continue;
+            }
+            const Vector<_Float16> * block_tiles =
+                tiles.data + static_cast<size_t>(block) * 4 * (kChannels / 32) * kVectors;
+            for (int half = 0; half < 2; half++) {
+                const size_t row_base = static_cast<size_t>(2 * in_y + half) * kLowRes + out_x0;
+                const Vector<_Float16> * t0 = block_tiles + static_cast<size_t>(2 * half) * kVectors;
+                const Vector<_Float16> * t1 = block_tiles + static_cast<size_t>(2 * half + 1) * kVectors;
+                for (int chunk = 0; chunk < 2; chunk++) {
+                    const size_t chunk_base = row_base + static_cast<size_t>(chunk) * 32;
+                    Vector<float> logits = Vector<float>::zero();
+                    for (int s = 0; s < 8; s++) {
+                        const int line = 8 * chunk + s;
+                        const VectorPair<_Float16> pair = fp16::rows_of_lines(t0[line], t1[line]);
+                        const size_t px = chunk_base + static_cast<size_t>(4 * s);
+                        const VectorPair<float> p01 = to_float32(pair.low());
+                        const VectorPair<float> f01 = to_float32(vector::load(features + px * kChannels));
+                        const VectorPair<float> p23 = to_float32(pair.high());
+                        const VectorPair<float> f23 = to_float32(vector::load(features + (px + 2) * kChannels));
+                        Vector<float> v[4] = {p01.low() + f01.low(), p01.high() + f01.high(), p23.low() + f23.low(),
+                                              p23.high() + f23.high()};
+                        vector::gelu_erf_batch<4>(v);
+                        Vector<float> prods[4] = {v[0] * hyper, v[1] * hyper, v[2] * hyper, v[3] * hyper};
+                        vector::sum_to_all_lanes_batch<4>(prods);
+                        logits = slide_down(prods[0], logits, 4);
+                        logits = slide_down(prods[1], logits, 4);
+                        logits = slide_down(prods[2], logits, 4);
+                        logits = slide_down(prods[3], logits, 4);
                     }
-                    vector::gelu_erf_batch<8>(x);
-                    for (int k = 0; k < 4; k++)
-                        vector::store(L::output(a) + pixels[k] * kChannels, to_float16(x[2 * k], x[2 * k + 1]));
-                } else {
-                    for (int taps = 0; taps < 4; taps += 2) {
-                        Vector<float> x[4][kTiles];
-                        size_t pixels[4];
-                        for (int t = 0; t < 2; t++) {
-                            const int tap = taps + t;
-                            rows::tile_rows_f32<kChannels>(block_tiles + static_cast<size_t>(tap) * kTiles * kVectors,
-                                                           line, x[2 * t], x[2 * t + 1]);
-                            for (int p = 0; p < 2; p++) {
-                                const int k = 2 * t + p;
-                                pixels[k] = pixel(first + 2 * line + p, tap);
-                                Vector<float> feature[kTiles];
-                                rows::load<kChannels>(L::features(a) + pixels[k] * kChannels, feature);
-                                for (int i = 0; i < kTiles; i++) x[k][i] = x[k][i] + feature[i];
-                            }
-                        }
-                        if constexpr (kNormalized) {
-                            for (int k = 0; k < 4; k += 2) {
-                                Vector<float> pair[2][kTiles];
-                                for (int i = 0; i < kTiles; i++) {
-                                    pair[0][i] = x[k][i];
-                                    pair[1][i] = x[k + 1][i];
-                                }
-                                tile::layer_norm<2, kTiles>(pair, gamma, beta, kNorm2dEpsilon);
-                                for (int i = 0; i < kTiles; i++) {
-                                    x[k][i] = pair[0][i];
-                                    x[k + 1][i] = pair[1][i];
-                                }
-                            }
-                        }
-                        vector::gelu_erf_batch<4 * kTiles>(&x[0][0]);
-                        for (int k = 0; k < 4; k++) rows::store<kChannels>(L::output(a) + pixels[k] * kChannels, x[k]);
-                    }
+                    vector::store(low_res + chunk_base, logits);
+                    vector::store_unaligned(host_low_res + chunk_base, logits);
                 }
             }
         }
     }
 };
 
-template <int kInputChannels, int kOutputChannels, int kGridSide, int kRowBlocks, bool kNormalized>
-using UpscalingSchedule = ProjectionPipeline<
+using FirstUpscalingSchedule = ProjectionPipeline<
     UpscalingArguments,
-    GatherRows<UpscalingArguments, UpscalingLayout, UpscalingInput<kInputChannels, kRowBlocks>, kInputChannels,
-               kRowBlocks>,
-    UpscalingInput<kInputChannels, kRowBlocks>, UpscalingWeights<kInputChannels, kOutputChannels, kRowBlocks>,
-    UpscalingOutput<4 * kOutputChannels, kRowBlocks>,
-    WriteUpscaled<UpscalingArguments, UpscalingLayout, kOutputChannels, kGridSide, kRowBlocks, kNormalized>,
-    GridBlockUnits<kGridSide, kRowBlocks>, kRowBlocks>;
+    GatherRows<UpscalingArguments, UpscalingLayout, UpscalingInput<kHidden, 1>, kHidden, 1>,
+    UpscalingInput<kHidden, 1>, UpscalingWeights<kHidden, 64, 1>, UpscalingOutput<4 * 64, 1>, WriteFirstUpscaled,
+    GridBlockUnits<kGrid, 1>, 1>;
+
+using SecondUpscalingSchedule = ProjectionPipeline<
+    UpscalingArguments,
+    GatherRows<UpscalingArguments, UpscalingLayout, UpscalingInput<64, 4>, 64, 4>,
+    UpscalingInput<64, 4>, UpscalingWeights<64, kFeatS0Channels, 4>, UpscalingOutput<4 * kFeatS0Channels, 4>,
+    WriteSecondUpscaledLogits, GridBlockUnits<kUpscaledGrid, 4>, 4>;
 
 struct MatrixArguments {
     const float * x;
     const float * matrix;
     int inputs;
     int outputs;
+    int x_stride;
+    int y_stride;
     float * y;
     int rows;
     bool accumulate;
     bool relu;
 };
 
+constexpr int kMatrixRowBlock = 8;
+
 struct MultiplyRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const MatrixArguments & a) { return a.rows * (a.outputs / 32); }
+    static int units(const MatrixArguments & a) {
+        return ((a.rows + kMatrixRowBlock - 1) / kMatrixRowBlock) * (a.outputs / 32);
+    }
 
     static void run(const MatrixArguments & a, schedule::Unit unit) {
         const int inputs = a.inputs;
         const int outputs = a.outputs;
+        const int x_stride = a.x_stride;
+        const int y_stride = a.y_stride;
         const int groups = outputs / 32;
-        const int row = unit.index / groups;
-        const int column = unit.index % groups * 32;
-        const float * x = a.x + static_cast<size_t>(row) * inputs;
+        const int row_block = unit.index / groups;
+        const int col_group = unit.index % groups;
+        const int column = col_group * 32;
+        const int first_row = row_block * kMatrixRowBlock;
+        const int count = a.rows - first_row < kMatrixRowBlock ? a.rows - first_row : kMatrixRowBlock;
         const float * weights = a.matrix + column;
-        if (unit.index + runtime::kHvxThreads < groups) {
-            const int next = (unit.index + runtime::kHvxThreads) * 32;
-            vector::prefetch_to_l2(a.matrix + next, 128, static_cast<uint32_t>(outputs) * 4,
+        const uint32_t stride = static_cast<uint32_t>(outputs) * 4;
+        const bool windowed_prefetch = inputs > 256 || outputs >= 1024;
+        if (!windowed_prefetch && row_block == 0 && col_group + runtime::kHvxThreads < groups) {
+            vector::prefetch_to_l2(a.matrix + (col_group + runtime::kHvxThreads) * 32, 128, stride,
                                    static_cast<uint32_t>(inputs + 1));
+        } else if (windowed_prefetch) {
+            vector::prefetch_to_l2(weights, 128, stride, static_cast<uint32_t>(inputs < 64 ? inputs : 64));
         }
-        Vector<float> sum = vector::load(a.matrix + static_cast<size_t>(inputs) * outputs + column);
+        const Vector<float> bias = vector::load(a.matrix + static_cast<size_t>(inputs) * outputs + column);
+        const bool accumulate = a.accumulate;
+        const bool relu = a.relu;
+
+        if (count == 1) {
+            const float * x = a.x + static_cast<size_t>(first_row) * x_stride;
+            Vector<float> sum = bias;
+            for (int i = 0; i < inputs; i++) {
+                if (windowed_prefetch && (i & 31) == 0 && i + 64 < inputs) {
+                    const int remain = inputs - (i + 64);
+                    vector::prefetch_to_l2(weights + static_cast<size_t>(i + 64) * outputs, 128, stride,
+                                           static_cast<uint32_t>(remain < 32 ? remain : 32));
+                }
+                sum = sum + Vector<float>::splat(x[i]) * vector::load(weights + static_cast<size_t>(i) * outputs);
+            }
+            if (relu) sum = max(sum, Vector<float>::zero());
+            Vector<float> & y = vector::vector_at<float>(a.y + static_cast<size_t>(first_row) * y_stride + column);
+            y = accumulate ? y + sum : sum;
+            return;
+        }
+
+        if (count == kMatrixRowBlock) {
+            const float * x0 = a.x + static_cast<size_t>(first_row) * x_stride;
+            const float * x1 = x0 + x_stride;
+            const float * x2 = x1 + x_stride;
+            const float * x3 = x2 + x_stride;
+            const float * x4 = x3 + x_stride;
+            const float * x5 = x4 + x_stride;
+            const float * x6 = x5 + x_stride;
+            const float * x7 = x6 + x_stride;
+            Vector<float> s0 = bias, s1 = bias, s2 = bias, s3 = bias;
+            Vector<float> s4 = bias, s5 = bias, s6 = bias, s7 = bias;
+            for (int i = 0; i < inputs; i++) {
+                if (windowed_prefetch && (i & 31) == 0 && i + 64 < inputs) {
+                    const int remain = inputs - (i + 64);
+                    vector::prefetch_to_l2(weights + static_cast<size_t>(i + 64) * outputs, 128, stride,
+                                           static_cast<uint32_t>(remain < 32 ? remain : 32));
+                }
+                if (inputs > 256 && (i & 7) == 0 && i + 16 < inputs) {
+                    vector::prefetch_to_l1(x0 + i + 16);
+                    vector::prefetch_to_l1(x1 + i + 16);
+                    vector::prefetch_to_l1(x2 + i + 16);
+                    vector::prefetch_to_l1(x3 + i + 16);
+                    vector::prefetch_to_l1(x4 + i + 16);
+                    vector::prefetch_to_l1(x5 + i + 16);
+                    vector::prefetch_to_l1(x6 + i + 16);
+                    vector::prefetch_to_l1(x7 + i + 16);
+                }
+                const Vector<float> w = vector::load(weights + static_cast<size_t>(i) * outputs);
+                s0 = s0 + Vector<float>::splat(x0[i]) * w;
+                s1 = s1 + Vector<float>::splat(x1[i]) * w;
+                s2 = s2 + Vector<float>::splat(x2[i]) * w;
+                s3 = s3 + Vector<float>::splat(x3[i]) * w;
+                s4 = s4 + Vector<float>::splat(x4[i]) * w;
+                s5 = s5 + Vector<float>::splat(x5[i]) * w;
+                s6 = s6 + Vector<float>::splat(x6[i]) * w;
+                s7 = s7 + Vector<float>::splat(x7[i]) * w;
+            }
+            Vector<float> sums[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
+            const Vector<float> zero = Vector<float>::zero();
+            for (int r = 0; r < 8; r++) {
+                if (relu) sums[r] = max(sums[r], zero);
+                Vector<float> & y =
+                    vector::vector_at<float>(a.y + static_cast<size_t>(first_row + r) * y_stride + column);
+                y = accumulate ? y + sums[r] : sums[r];
+            }
+            return;
+        }
+
+        Vector<float> sums[kMatrixRowBlock];
+        for (int r = 0; r < count; r++) sums[r] = bias;
         for (int i = 0; i < inputs; i++) {
-            sum = sum + Vector<float>::splat(x[i]) * vector::load(weights + static_cast<size_t>(i) * outputs);
+            if (windowed_prefetch && (i & 31) == 0 && i + 64 < inputs) {
+                const int remain = inputs - (i + 64);
+                vector::prefetch_to_l2(weights + static_cast<size_t>(i + 64) * outputs, 128, stride,
+                                       static_cast<uint32_t>(remain < 32 ? remain : 32));
+            }
+            const Vector<float> w = vector::load(weights + static_cast<size_t>(i) * outputs);
+            for (int r = 0; r < count; r++) {
+                sums[r] = sums[r] + Vector<float>::splat(a.x[static_cast<size_t>(first_row + r) * x_stride + i]) * w;
+            }
         }
-        if (a.relu) sum = max(sum, Vector<float>::zero());
-        Vector<float> & y = vector::vector_at<float>(a.y + static_cast<size_t>(row) * outputs + column);
-        y = a.accumulate ? y + sum : sum;
+        const Vector<float> zero = Vector<float>::zero();
+        for (int r = 0; r < count; r++) {
+            if (relu) sums[r] = max(sums[r], zero);
+            Vector<float> & y = vector::vector_at<float>(a.y + static_cast<size_t>(first_row + r) * y_stride + column);
+            y = accumulate ? y + sums[r] : sums[r];
+        }
     }
 };
 
@@ -820,10 +1022,6 @@ struct LowResLogits {
     static float * address(const DecoderArguments & a) { return a.decoded->low_res.get(); }
 };
 
-struct KeyRows : schedule::Tensor<float> {
-    static constexpr size_t kCount = static_cast<size_t>(kTokens) * kHidden;
-};
-
 struct KeyHalves : schedule::Tensor<_Float16> {
     static constexpr size_t kCount = static_cast<size_t>(kTokens) * kHidden;
 };
@@ -833,15 +1031,11 @@ struct PositionedKeyHalves : schedule::Tensor<_Float16> {
 };
 
 struct ImageQueries : schedule::Tensor<_Float16> {
-    static constexpr size_t kCount = kImageKeyTiles * 1024;
+    static constexpr size_t kCount = kImageKeyTiles * 512;
 };
 
-struct FirstUpscaled : schedule::Tensor<_Float16, schedule::Memory::kDdr> {
+struct FirstUpscaled : schedule::Tensor<_Float16> {
     static constexpr size_t kCount = static_cast<size_t>(kUpscaledGrid) * kUpscaledGrid * 64;
-};
-
-struct Upscaled : schedule::Tensor<_Float16, schedule::Memory::kDdr> {
-    static constexpr size_t kCount = static_cast<size_t>(kLowResPixels) * kFeatS0Channels + 64;
 };
 
 struct DenseRows : schedule::Tensor<float> {
@@ -897,7 +1091,7 @@ struct AttendedRows : schedule::Tensor<float, schedule::Memory::kDdr> {
 };
 
 struct HiddenRows : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t kCount = static_cast<size_t>(kMaximumTokens) * kMlpHidden;
+    static constexpr size_t kCount = static_cast<size_t>(kMaximumTokens) * kMlpHiddenStride;
 };
 
 struct TokenQueryHalves : schedule::Tensor<_Float16, schedule::Memory::kDdr> {
@@ -939,11 +1133,6 @@ struct HyperRow : schedule::Tensor<float, schedule::Memory::kDdr> {
 
 struct ChosenTokenRow : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t kCount = kHidden;
-};
-
-struct Choice {
-    int mask;
-    float object_score;
 };
 
 struct ChoiceRecord : schedule::Tensor<Choice, schedule::Memory::kDdr> {
@@ -1077,13 +1266,18 @@ struct AntialiasColumnSums {
         const int y = unit.index;
         const AntialiasTaps & taps = *a.read<AntialiasTable>();
         const float * rows = a.read<AntialiasRows>();
-        float * out = a.write<LowResLogits>();
-        for (int x = 0; x < kLowRes; x++) {
-            float sum = 0.0f;
-            for (int j = 0; j < taps.taps[y]; j++) {
-                sum += taps.weights[y][j] * rows[static_cast<size_t>(taps.first[y] + j) * kLowRes + x];
+        float * out = a.write<LowResLogits>() + static_cast<size_t>(y) * kLowRes;
+        float * host_out = a.low_res + static_cast<size_t>(y) * kLowRes;
+        const int first = taps.first[y];
+        const int count = taps.taps[y];
+        for (int v = 0; v < kLowRes / 32; v++) {
+            Vector<float> sum = Vector<float>::zero();
+            for (int j = 0; j < count; j++) {
+                sum = sum + Vector<float>::splat(taps.weights[y][j]) *
+                                vector::load(rows + static_cast<size_t>(first + j) * kLowRes + 32 * v);
             }
-            out[y * kLowRes + x] = sum;
+            vector::store(out + 32 * v, sum);
+            vector::store_unaligned(host_out + 32 * v, sum);
         }
     }
 };
@@ -1097,7 +1291,6 @@ concept KeySourceLayout = requires(const A & a) {
     { L::dense_position(a) } -> std::convertible_to<const float *>;
     { L::image_embedding(a) } -> std::convertible_to<const float *>;
     { L::dense_values(a) } -> std::convertible_to<const float *>;
-    { L::key_rows(a) } -> std::convertible_to<float *>;
     { L::key_halves(a) } -> std::convertible_to<_Float16 *>;
     { L::positioned_key_halves(a) } -> std::convertible_to<_Float16 *>;
 };
@@ -1113,14 +1306,11 @@ struct SourceRows {
             const Vector<float> * image = vector::vectors(L::image_embedding(a) + offset);
             const Vector<float> * dense = vector::vectors(L::dense_values(a) + (L::kDenseRows ? offset : 0));
             const Vector<float> * position = vector::vectors(positions + offset);
-            Vector<float> * keys = vector::vectors(L::key_rows(a) + offset);
             Vector<_Float16> * keys16 = vector::vectors(L::key_halves(a) + offset);
             Vector<_Float16> * keys_pe16 = vector::vectors(L::positioned_key_halves(a) + offset);
             for (int i = 0; i < kHidden / 64; i++) {
                 const Vector<float> low = image[2 * i] + dense[2 * i];
                 const Vector<float> high = image[2 * i + 1] + dense[2 * i + 1];
-                keys[2 * i] = low;
-                keys[2 * i + 1] = high;
                 keys16[i] = to_float16(low, high);
                 keys_pe16[i] = to_float16(low + position[2 * i], high + position[2 * i + 1]);
             }
@@ -1129,7 +1319,7 @@ struct SourceRows {
 };
 
 using MaskSourceUses =
-    Decoder<Reads<ImageEmbedding>, Reads<DenseRows>, Writes<KeyRows>, Writes<KeyHalves>, Writes<PositionedKeyHalves>>;
+    Decoder<Reads<ImageEmbedding>, Reads<DenseRows>, Writes<KeyHalves>, Writes<PositionedKeyHalves>>;
 
 struct MaskSourceLayout {
     static constexpr bool kDenseRows = true;
@@ -1138,7 +1328,6 @@ struct MaskSourceLayout {
     }
     static const float * image_embedding(const MaskSourceUses & a) { return a.read<ImageEmbedding>(); }
     static const float * dense_values(const MaskSourceUses & a) { return a.read<DenseRows>(); }
-    static float * key_rows(const MaskSourceUses & a) { return a.write<KeyRows>(); }
     static _Float16 * key_halves(const MaskSourceUses & a) { return a.write<KeyHalves>(); }
     static _Float16 * positioned_key_halves(const MaskSourceUses & a) { return a.write<PositionedKeyHalves>(); }
 };
@@ -1146,7 +1335,7 @@ struct MaskSourceLayout {
 using MaskSourceSchedule = schedule::WorkerPipeline<MaskSourceUses, SourceRows<MaskSourceUses, MaskSourceLayout>,
                                                     schedule::FixedUnits<kTokens / kRowsPerItem>>;
 
-using PointSourceUses = Decoder<Reads<ImageEmbedding>, Writes<KeyRows>, Writes<KeyHalves>, Writes<PositionedKeyHalves>>;
+using PointSourceUses = Decoder<Reads<ImageEmbedding>, Writes<KeyHalves>, Writes<PositionedKeyHalves>>;
 
 struct PointSourceLayout {
     static constexpr bool kDenseRows = false;
@@ -1157,7 +1346,6 @@ struct PointSourceLayout {
     static const float * dense_values(const PointSourceUses & a) {
         return a.decoder.part<float>(decoder_part::kNoMaskEmbedding);
     }
-    static float * key_rows(const PointSourceUses & a) { return a.write<KeyRows>(); }
     static _Float16 * key_halves(const PointSourceUses & a) { return a.write<KeyHalves>(); }
     static _Float16 * positioned_key_halves(const PointSourceUses & a) { return a.write<PositionedKeyHalves>(); }
 };
@@ -1165,47 +1353,8 @@ struct PointSourceLayout {
 using PointSourceSchedule = schedule::WorkerPipeline<PointSourceUses, SourceRows<PointSourceUses, PointSourceLayout>,
                                                      schedule::FixedUnits<kTokens / kRowsPerItem>>;
 
-using MaskLogitsUses = Decoder<Reads<Upscaled>, Reads<HyperRow>, Reads<ChoiceRecord>, Writes<LowResLogits>>;
-
-struct MaskLogits {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const MaskLogitsUses & a, schedule::Unit unit) {
-        const int item = unit.index;
-        const _Float16 * upscaled = a.read<Upscaled>();
-        float * out = a.write<LowResLogits>();
-        if (item + runtime::kHvxThreads < kLowResPixels / 128) {
-            vector::prefetch_to_l2(vector::vectors(upscaled) + static_cast<size_t>(item + runtime::kHvxThreads) * 64,
-                                   8192, 8192, 1);
-        }
-        const Vector<float> hyper = vector::load(a.read<HyperRow>());
-        const bool absent = !(a.read<ChoiceRecord>()->object_score > 0.0f);
-        const Mask last_lane = Mask::first_bytes(124);
-        alignas(128) float values[32];
-        for (int group = item * 4; group < (item + 1) * 4; group++) {
-            if (absent) {
-                for (int p = 0; p < 32; p++) out[group * 32 + p] = kNoObjectScore;
-                continue;
-            }
-            Vector<float> sums = Vector<float>::zero();
-            for (int v = 0; v < 16; v++) {
-                const VectorPair<float> pixels = to_float32(vector::vectors(upscaled)[group * 16 + v]);
-                sums = select(last_lane, rotate_right_bytes(sums, 4), vector::sum_to_all_lanes(pixels.low() * hyper));
-                sums = select(last_lane, rotate_right_bytes(sums, 4), vector::sum_to_all_lanes(pixels.high() * hyper));
-            }
-            vector::store(values, sums);
-            for (int p = 0; p < 32; p++) out[group * 32 + p] = values[p];
-        }
-    }
-};
-
-using MaskLogitsSchedule =
-    schedule::WorkerPipeline<MaskLogitsUses, MaskLogits, schedule::FixedUnits<kLowResPixels / 128>>;
-
 using SelfAttentionSchedule = TokenSchedule<kHidden / kHeads, kHidden, TokenKeys, TokenValues>;
 using TokenToImageSchedule = TokenSchedule<kHeadDimensions, kInternal, ImageKeys, ImageValues>;
-using FirstUpscalingSchedule = UpscalingSchedule<kHidden, 64, kGrid, 1, true>;
-using SecondUpscalingSchedule = UpscalingSchedule<64, kFeatS0Channels, kUpscaledGrid, 4, false>;
 
 template <int kLayer, int kPart>
 struct LayerPart {
@@ -1312,9 +1461,14 @@ struct Choose {
 
 struct MaskAppearance {
     static runtime::Status run(const Decoder<Reads<PromptMask>, Updates<ChoiceRecord>> & a) {
-        const uint8_t * mask = a.read<PromptMask>();
+        const Vector<uint8_t> * mask = vector::vectors(a.read<PromptMask>());
         bool appearing = false;
-        for (size_t i = 0; i < static_cast<size_t>(kImageSize) * kImageSize && !appearing; i++) appearing = mask[i];
+        constexpr int kTotalVectors = kImageSize * kImageSize / 128;
+        for (int base = 0; base < kTotalVectors && !appearing; base += 64) {
+            Vector<uint8_t> acc = Vector<uint8_t>::zero();
+            for (int k = 0; k < 64; k++) acc = acc | mask[base + k];
+            appearing = vector::extract_word(vector::or_to_all_lanes(vector::reinterpret<uint32_t>(acc)), 0) != 0;
+        }
         a.write<ChoiceRecord>()->object_score = appearing ? 10.0f : -10.0f;
         return {};
     }
@@ -1342,17 +1496,17 @@ struct HostOutputs {
         }
         *a.chosen = choice.mask;
         *a.object_score = choice.object_score;
-        memcpy(a.low_res, a.read<LowResLogits>(), sizeof(float) * kLowResPixels);
         a.decoded->object_score = choice.object_score;
         return {};
     }
 };
 
-template <class M, class X, class Y, int kInputs, int kOutputs, bool kAccumulate = false, bool kRelu = false>
+template <class M, class X, class Y, int kInputs, int kOutputs, bool kAccumulate = false, bool kRelu = false,
+          int kXStride = kInputs, int kYStride = kOutputs>
 struct LinearOf {
     static MatrixArguments of(const Decoder<Reads<X>, std::conditional_t<kAccumulate, Updates<Y>, Writes<Y>>> & a) {
-        return {a.template read<X>(),  M::floats(a),   kInputs,     kOutputs,
-                a.template write<Y>(), token_count(a), kAccumulate, kRelu};
+        return {a.template read<X>(), M::floats(a),   kInputs,     kOutputs, kXStride,
+                kYStride,             a.template write<Y>(), token_count(a), kAccumulate, kRelu};
     }
 };
 
@@ -1360,6 +1514,8 @@ struct MaskDenseOf {
     static MatrixArguments of(const Decoder<Reads<SecondScaledMask>, Writes<DenseRows>> & a) {
         return {a.read<SecondScaledMask>(),
                 a.decoder.part<float>(decoder_part::kMaskScaling3),
+                16,
+                kHidden,
                 16,
                 kHidden,
                 a.write<DenseRows>(),
@@ -1374,6 +1530,8 @@ struct HeadLayerOf {
     static MatrixArguments of(const Decoder<Reads<X>, Writes<Y>> & a) {
         return {a.template read<X>() + kRow * kHidden,
                 M::floats(a),
+                kHidden,
+                kOutputs,
                 kHidden,
                 kOutputs,
                 a.template write<Y>(),
@@ -1415,15 +1573,14 @@ struct FinalImageOf {
 template <int kLayer>
 struct ImageToTokenOf {
     static ImageToTokenArguments of(
-        const Decoder<Reads<ImageQueries>, Updates<KeyRows>, Writes<KeyHalves>, Writes<PositionedKeyHalves>> & a) {
+        const Decoder<Reads<ImageQueries>, Updates<KeyHalves>, Writes<PositionedKeyHalves>> & a) {
         const LayerWeights & layer = a.layers[kLayer];
-        return {a.read<ImageQueries>(),
+        return {a.template read<ImageQueries>(),
                 token_count(a),
                 layer.part<uint8_t>(layer_part::kImageOutput),
-                a.write<KeyRows>(),
-                a.write<KeyHalves>(),
-                a.write<PositionedKeyHalves>(),
-                a.decoder.part<float>(decoder_part::kDensePosition),
+                a.template write<KeyHalves>(),
+                a.template write<PositionedKeyHalves>(),
+                a.decoder.template part<float>(decoder_part::kDensePosition),
                 layer.part<float>(layer_part::kNorm4Gamma),
                 layer.part<float>(layer_part::kNorm4Beta)};
     }
@@ -1436,18 +1593,28 @@ struct FirstUpscalingOf {
                 a.read<FeatS1>(),
                 a.write<FirstUpscaled>(),
                 a.decoder.part<float>(decoder_part::kUpscalingNormGamma),
-                a.decoder.part<float>(decoder_part::kUpscalingNormBeta)};
+                a.decoder.part<float>(decoder_part::kUpscalingNormBeta),
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr};
     }
 };
 
 struct SecondUpscalingOf {
-    static UpscalingArguments of(const Decoder<Reads<FirstUpscaled>, Reads<FeatS0>, Writes<Upscaled>> & a) {
+    static UpscalingArguments of(
+        const Decoder<Reads<FirstUpscaled>, Reads<FeatS0>, Reads<HyperRow>, Reads<ChoiceRecord>, Writes<LowResLogits>> &
+            a) {
         return {a.read<FirstUpscaled>(),
                 a.decoder.part<uint8_t>(decoder_part::kUpscaling2),
                 a.read<FeatS0>(),
-                a.write<Upscaled>(),
-                a.decoder.part<float>(decoder_part::kUpscalingNormGamma),
-                a.decoder.part<float>(decoder_part::kUpscalingNormBeta)};
+                nullptr,
+                nullptr,
+                nullptr,
+                a.read<HyperRow>(),
+                a.read<ChoiceRecord>(),
+                a.write<LowResLogits>(),
+                a.low_res};
     }
 };
 
@@ -1492,9 +1659,9 @@ using MlpEntries = schedule::Sequence<
     schedule::Serial<
         NormalizeTokens<LayerPart<kLayer, layer_part::kNorm2Gamma>, LayerPart<kLayer, layer_part::kNorm2Beta>>>,
     schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kFc1>, TokenRows, HiddenRows, kHidden,
-                                             kMlpHidden, false, true>>,
-    schedule::Bound<MatrixSchedule,
-                    LinearOf<LayerPart<kLayer, layer_part::kFc2>, HiddenRows, TokenRows, kMlpHidden, kHidden, true>>,
+                                             kMlpHidden, false, true, kHidden, kMlpHiddenStride>>,
+    schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kFc2>, HiddenRows, TokenRows, kMlpHidden,
+                                             kHidden, true, false, kMlpHiddenStride, kHidden>>,
     schedule::Serial<
         NormalizeTokens<LayerPart<kLayer, layer_part::kNorm3Gamma>, LayerPart<kLayer, layer_part::kNorm3Beta>>>>;
 
@@ -1549,9 +1716,9 @@ using MaskSourceEntries =
 using MaskHeadEntries = schedule::Sequence<schedule::Serial<MaskAppearance>, schedule::Serial<AntialiasSetup>,
                                            AntialiasRowsSchedule, AntialiasColumnsSchedule>;
 
-using PointHeadEntries = schedule::Sequence<schedule::Bound<FirstUpscalingSchedule, FirstUpscalingOf>,
-                                            schedule::Bound<SecondUpscalingSchedule, SecondUpscalingOf>,
-                                            typename HyperChoice<0>::Type, MaskLogitsSchedule>;
+using PointHeadEntries =
+    schedule::Sequence<typename HyperChoice<0>::Type, schedule::Bound<FirstUpscalingSchedule, FirstUpscalingOf>,
+                       schedule::Bound<SecondUpscalingSchedule, SecondUpscalingOf>>;
 
 using DecoderGraph = schedule::Graph<
     DecoderArguments, DecoderLayout,
