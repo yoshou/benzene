@@ -20,7 +20,7 @@ namespace benzene::primitives::gemv {
 using vector::Vector;
 using vector::VectorPair;
 
-enum class Format : uint8_t { kInt8, kQ4 };
+enum class Format : uint8_t { kInt8, kQ4, kQ4Group128 };
 
 constexpr int kMaximumK = 16384;
 
@@ -80,24 +80,36 @@ struct Multiply {
 
     static void run(const A & a, schedule::Unit unit, schedule::Local<schedule::LaneRing> lane_ring,
                     schedule::Local<ColumnSlots> slots) {
+        if (L::k(a) <= 0 || L::k(a) > kMaximumK || L::k(a) % required_k_multiple(L::format(a)) != 0 || L::n(a) <= 0 ||
+            L::n(a) % 32 != 0) {
+            return;
+        }
         const int per_unit = blocks_per_unit(a);
         const int first = unit.index * per_unit;
         const int end = first + per_unit < L::n(a) / 32 ? first + per_unit : L::n(a) / 32;
         schedule::Lane lane(*lane_ring.data, slots, a, runtime::DmaBypass::kBoth);
         if (L::format(a) == Format::kInt8) {
             int8_unit(a, unit.index, first, end, lane);
+        } else if (L::format(a) == Format::kQ4Group128) {
+            q4_unit<128>(a, unit.index, first, end, lane);
         } else {
-            q4_unit(a, unit.index, first, end, lane);
+            q4_unit<32>(a, unit.index, first, end, lane);
         }
     }
+
+    static constexpr int required_k_multiple(Format format) { return format == Format::kQ4Group128 ? 256 : 128; }
 
     static int units(const A & a) { return (L::n(a) / 32 + blocks_per_unit(a) - 1) / blocks_per_unit(a); }
 
     static int blocks_per_unit(const A & a) { return (L::n(a) / 32 + schedule::kLanes - 1) / schedule::kLanes; }
 
-    static size_t block_bytes(Format format, int k) {
-        return format == Format::kInt8 ? static_cast<size_t>(k / 32) * tile::int8::kWeightBytes + 1024
-                                       : static_cast<size_t>(k) * 16 + static_cast<size_t>(k / 64) * 128;
+    static constexpr size_t q4_block_bytes(int group, int k) {
+        return static_cast<size_t>(k) * 16 + static_cast<size_t>(k / (2 * group)) * 128;
+    }
+
+    static constexpr size_t block_bytes(Format format, int k) {
+        if (format == Format::kInt8) return static_cast<size_t>(k / 32) * tile::int8::kWeightBytes + 1024;
+        return q4_block_bytes(format == Format::kQ4Group128 ? 128 : 32, k);
     }
 
     [[gnu::always_inline]] static void write(const Output & out, int block, Vector<float> v) {
@@ -161,6 +173,8 @@ struct Multiply {
                     for (int w = 0; w < 8; w++) sum += words[8 * group + w];
                     codes->block_sums[4 * v + group] = sum;
                 }
+            } else if (format == Format::kQ4Group128) {
+                codes->block_sums[v] = vector::extract_word(vector::sum_to_all_lanes(fours), 0);
             }
         }
         codes->total = vector::extract_word(vector::sum_to_all_lanes(totals), 0);
@@ -251,8 +265,10 @@ struct Multiply {
         }
     }
 
+    template <int kGroup>
     static void q4_unit(const A & a, int unit, int first, int end, schedule::Lane & lane) {
-        const size_t bytes = block_bytes(Format::kQ4, L::k(a));
+        static_assert(kGroup == 32 || kGroup == 128);
+        const size_t bytes = q4_block_bytes(kGroup, L::k(a));
         const int per_group = static_cast<int>(ColumnSlots::slot_bytes(a) / bytes);
         const int groups = (end - first + per_group - 1) / per_group;
         const auto group_end = [&](int g) {
@@ -260,9 +276,9 @@ struct Multiply {
         };
         runtime::DmaRing & ring = lane.ring();
         const auto push = [&](int g) {
-            const int b0 = first + g * per_group;
-            ring.push_contiguous(lane.slot(g), L::stream(a) + static_cast<size_t>(b0) * bytes,
-                                 static_cast<uint32_t>(static_cast<size_t>(group_end(g) - b0) * bytes));
+            const int first_block = first + g * per_group;
+            ring.push_contiguous(lane.slot(g), L::stream(a) + static_cast<size_t>(first_block) * bytes,
+                                 static_cast<uint32_t>(static_cast<size_t>(group_end(g) - first_block) * bytes));
         };
         for (int g = 0; g < ColumnSlots::kSlots - 1 && g < groups; g++) push(g);
         await_codes(a, unit);
@@ -271,29 +287,42 @@ struct Multiply {
             ring.pop();
             for (int block = first + g * per_group; block < group_end(g); block++) {
                 const uint8_t * weights = lane.slot(g) + static_cast<size_t>(block - first - g * per_group) * bytes;
-                write(L::out(a), block, q4_block(a, weights));
+                write(L::out(a), block, q4_block<kGroup>(a, weights));
             }
         }
     }
 
+    template <int kGroup>
     static Vector<float> q4_block(const A & a, const uint8_t * __restrict weights) {
+        static_assert(kGroup % 16 == 0);
+        constexpr int kGroupVectors = kGroup / 8;
         const Vector<uint8_t> * codes = vector::vectors(weights);
         const Vector<_Float16> * scales =
             vector::vectors(reinterpret_cast<const _Float16 *>(weights + static_cast<size_t>(L::k(a)) * 16));
         const int32_t * __restrict words = L::codes(a)->words;
+        const int32_t * __restrict block_sums = L::codes(a)->block_sums;
         const Vector<uint8_t> low_nibbles = Vector<uint8_t>::splat(0x0F);
         Vector<float> y = Vector<float>::zero();
-        for (int b = 0; b < L::k(a) / 32; b++) {
-            Vector<int32_t> sum = Vector<int32_t>::splat(-8 * L::codes(a)->block_sums[b]);
-
+        for (int pair = 0; pair < L::k(a) / (2 * kGroup); pair++) {
+            const VectorPair<float> both = to_float32_deinterleaved(scales[pair]);
 #pragma clang loop unroll(full)
-            for (int h = 0; h < 4; h++) {
-                const Vector<uint8_t> v = codes[4 * b + h];
-                sum = vector::dot_product_accumulate_scalar(sum, v & low_nibbles, words[8 * b + 2 * h]);
-                sum = vector::dot_product_accumulate_scalar(sum, v >> 4, words[8 * b + 2 * h + 1]);
+            for (int half = 0; half < 2; half++) {
+                const int group = 2 * pair + half;
+                Vector<int32_t> sums[4] = {Vector<int32_t>::splat(-8 * block_sums[group]), Vector<int32_t>::zero(),
+                                           Vector<int32_t>::zero(), Vector<int32_t>::zero()};
+                const Vector<uint8_t> * group_codes = codes + kGroupVectors * group;
+                const int32_t * group_words = words + 2 * kGroupVectors * group;
+                for (int h = 0; h < kGroupVectors; h += 2) {
+                    const Vector<uint8_t> v0 = group_codes[h];
+                    const Vector<uint8_t> v1 = group_codes[h + 1];
+                    sums[0] = vector::dot_product_accumulate_scalar(sums[0], v0 & low_nibbles, group_words[2 * h]);
+                    sums[1] = vector::dot_product_accumulate_scalar(sums[1], v0 >> 4, group_words[2 * h + 1]);
+                    sums[2] = vector::dot_product_accumulate_scalar(sums[2], v1 & low_nibbles, group_words[2 * h + 2]);
+                    sums[3] = vector::dot_product_accumulate_scalar(sums[3], v1 >> 4, group_words[2 * h + 3]);
+                }
+                const Vector<int32_t> sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+                y = y + to_float(sum) * (half == 0 ? both.low() : both.high());
             }
-            const VectorPair<float> both = to_float32_deinterleaved(scales[b / 2]);
-            y = y + to_float(sum) * (b % 2 == 0 ? both.low() : both.high());
         }
         return y * Vector<float>::splat(L::codes(a)->row_scale);
     }

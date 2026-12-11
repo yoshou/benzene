@@ -44,6 +44,8 @@ enum : int { kKey = 0, kSet, kFirst, kIntervals, kNanoseconds, kPcycles, kCount 
 namespace cosmos3_edge {
 
 constexpr int kLlmHidden = 2048;
+constexpr int kLlmQkvColumns = 4096;
+constexpr int kLlmMlpHidden = 9216;
 constexpr int kVisionHidden = 1152;
 constexpr int kRopeValuesPerToken = 128;
 constexpr int kPatchesPerVisionToken = 4;
@@ -74,6 +76,21 @@ enum : int { kQkv = 0, kOutput, kFc1, kFc2, kCount };
 }
 
 constexpr int kLlmLayer4BitReferences = blob_references(llm_layer_4bit_part::kCount);
+
+enum class Decode4BitFormat : int32_t {
+    kGroup32 = 0,
+    kGroup128 = 1,
+};
+
+constexpr bool known_decode_4bit_format(int32_t format) {
+    return format == static_cast<int32_t>(Decode4BitFormat::kGroup32) ||
+           format == static_cast<int32_t>(Decode4BitFormat::kGroup128);
+}
+
+constexpr uint64_t decode_4bit_stream_bytes(int columns, int k, Decode4BitFormat format) {
+    const uint64_t scale_vectors = static_cast<uint64_t>(format == Decode4BitFormat::kGroup128 ? k / 256 : k / 64);
+    return static_cast<uint64_t>(columns / 32) * (static_cast<uint64_t>(k) * 16 + scale_vectors * 128);
+}
 
 namespace llm_head_reference {
 enum : int { kNormSlot = 0, kNormOffset, kLmHeadSlot, kLmHeadOffset, kScalesSlot, kScalesOffset, kColumns, kCount };

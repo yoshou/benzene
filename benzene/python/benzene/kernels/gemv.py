@@ -1,19 +1,22 @@
-"""The decode GEMVs (benzene/dsp/kernels/gemv.h): the Q4_0 weight stream. (The int8 GEMV reads the W8A8 GEMM's weight
-stream, gemm_w8a8.py.)"""
+"""The decode GEMVs (benzene/dsp/primitives/gemv.h): the 4-bit (Q4_0 / int4_g128) weight streams. (The int8 GEMV reads
+the W8A8 GEMM's weight stream, gemm_w8a8.py.)"""
 
 from __future__ import annotations
 
 import numpy as np
 import torch
 
+Q4_GROUPS = {"q4_0": 32, "int4_g128": 128}
+
 
 def q4_codes(rec: dict) -> tuple[np.ndarray, np.ndarray]:
-    """Cached q4_0 weight record -> (codes int8 [N, K] in [-8, 7], block scales fp16 [N, K/32])."""
+    """Cached q4_0 / int4_g128 weight record -> (codes int8 [N, K] in [-8, 7], block scales fp16 [N, K/group])."""
     w = rec["w"].float()
     n, k = w.shape
-    assert k % 64 == 0 and rec["fmt"] == "q4_0" and rec["cols_padded"] == k
-    sc = rec["scales"].float().reshape(n, k // 32)
-    se = sc.repeat_interleave(32, 1)
+    group = Q4_GROUPS[rec["fmt"]]
+    assert k % (2 * group) == 0 and rec["cols_padded"] == k
+    sc = rec["scales"].float().reshape(n, k // group)
+    se = sc.repeat_interleave(group, 1)
     q = torch.where(se != 0, torch.round(w / torch.where(se != 0, se, 1)), 0)
     assert torch.equal(q * se, w), "weights are not integer multiples of the block scales"
     assert q.min() >= -8 and q.max() <= 7
@@ -23,14 +26,18 @@ def q4_codes(rec: dict) -> tuple[np.ndarray, np.ndarray]:
 
 
 def gemv_q4_stream(codes: np.ndarray, scales: np.ndarray) -> bytes:
-    """int8 [N, K] in [-8, 7] + fp16 [N, K/32] -> the Q4_0 GEMV stream (benzene dsp/primitives/gemv.h Format::kQ4):
-    per 32-row group, per 32-k block 512 B of codes + 8 (byte (kk/8)*128 + r*4 + kk%4: low nibble kk%8 < 4, high
-    nibble kk%8 >= 4), then K/64 vectors of block scales (fp16 lane 2r + (b&1) of vector b/2)."""
+    """int8 [N, K] in [-8, 7] + fp16 [N, K/group] -> the 4-bit GEMV stream (benzene dsp/primitives/gemv.h Format::kQ4
+    for group=32, Format::kQ4Group128 for group=128): per 32-row group, K*16 B of codes + 8 (byte (kk/8)*128 + r*4 +
+    kk%4: low nibble kk%8 < 4, high nibble kk%8 >= 4), then K/(2*group) vectors of block scales (fp16 lane 2r + (b&1)
+    of vector b/2)."""
     n, k = codes.shape
-    assert n % 32 == 0 and k % 64 == 0
-    c = (codes.astype(np.int16) + 8).astype(np.uint8).reshape(n // 32, 32, k // 32, 4, 2, 4)  # g, r, b, h, half, j
-    by = (c[:, :, :, :, 0, :] | (c[:, :, :, :, 1, :] << 4)).transpose(0, 2, 3, 1, 4)  # g, b, h, r, j
-    sc = scales.astype(np.float16).reshape(n // 32, 32, k // 64, 2).transpose(0, 2, 1, 3)  # g, bp, r, parity
+    groups = scales.shape[1]
+    assert n % 32 == 0 and k % groups == 0
+    group = k // groups
+    assert group in (32, 128) and k % (2 * group) == 0
+    c = (codes.astype(np.int16) + 8).astype(np.uint8).reshape(n // 32, 32, k // 8, 2, 4)  # g, r, vec, half, j
+    by = (c[:, :, :, 0, :] | (c[:, :, :, 1, :] << 4)).transpose(0, 2, 1, 3)  # g, vec, r, j
+    sc = scales.astype(np.float16).reshape(n // 32, 32, groups // 2, 2).transpose(0, 2, 1, 3)  # g, bp, r, parity
     out = []
     for g in range(n // 32):
         out.append(np.ascontiguousarray(by[g]).tobytes())

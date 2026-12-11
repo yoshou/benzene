@@ -38,8 +38,9 @@ interface benzene : remote_handle64 {
                                        in uint32 tokens, rout sequence<float> y);
     // One decode step: x, the token's embedding [kLlmHidden], at the KV cache's next position (rope: its cosines [64],
     // then sines [64]) through the layers of references, then the head (llm_head_reference) into logits [columns].
-    // references_4bit (may be empty): the 4-bit decode weights instead, kLlmLayer4BitReferences per layer, then
-    // {slot, offset} of the lm_head stream; the head's lm_head and scales are then unused.
+    // references_4bit (may be empty): the 4-bit decode weights instead, kLlmLayer4BitReferences per layer,
+    // {slot, offset} of the lm_head stream, and optionally a trailing Decode4BitFormat (default kGroup32); the head's
+    // lm_head and scales are then unused.
     AEEResult cosmos3_edge_llm_decode_step(in sequence<int32> references, in sequence<int32> head,
                                            in sequence<int32> references_4bit, in sequence<float> x,
                                            in sequence<float> rope, rout sequence<float> logits);

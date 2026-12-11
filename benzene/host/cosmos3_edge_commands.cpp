@@ -23,9 +23,13 @@ namespace benzene::host {
 namespace {
 
 namespace head_reference = protocol::cosmos3_edge::llm_head_reference;
+using protocol::cosmos3_edge::Decode4BitFormat;
+using protocol::cosmos3_edge::decode_4bit_stream_bytes;
 using protocol::cosmos3_edge::kLlmHidden;
 using protocol::cosmos3_edge::kLlmLayer4BitReferences;
 using protocol::cosmos3_edge::kLlmLayerReferences;
+using protocol::cosmos3_edge::kLlmMlpHidden;
+using protocol::cosmos3_edge::kLlmQkvColumns;
 using protocol::cosmos3_edge::kMaximumVisionImages;
 using protocol::cosmos3_edge::kPatchesPerVisionToken;
 using protocol::cosmos3_edge::kRopeValuesPerToken;
@@ -36,7 +40,7 @@ using protocol::cosmos3_edge::kVisionTailReferences;
 constexpr int kLlmLayersPerBuffer = 5;
 constexpr int kVisionLayersPerBuffer = 16;
 constexpr int k4BitLayersPerBuffer = 9;
-constexpr int kMaximum4BitReferences = kLlmLayer4BitReferences * kMaximumLayers + 2;
+constexpr int kMaximum4BitReferences = kLlmLayer4BitReferences * kMaximumLayers + 3;
 constexpr int kKvCacheMargin = 32;
 constexpr int kVisionSlot = 0;
 constexpr int kDefaultMaxNewTokens = 256;
@@ -62,11 +66,42 @@ class BackgroundThread {
     std::thread thread_;
 };
 
+uint64_t round_up_4096(uint64_t bytes) {
+    return (bytes + 4095) & ~uint64_t{4095};
+}
+
+bool layer_matches_4bit_format(const TensorRecord & record, Decode4BitFormat format) {
+    const uint64_t qkv = round_up_4096(decode_4bit_stream_bytes(kLlmQkvColumns, kLlmHidden, format));
+    const uint64_t output = round_up_4096(decode_4bit_stream_bytes(kLlmHidden, kLlmHidden, format));
+    const uint64_t fc1 = round_up_4096(decode_4bit_stream_bytes(kLlmMlpHidden, kLlmHidden, format));
+    const uint64_t fc2 = round_up_4096(decode_4bit_stream_bytes(kLlmHidden, kLlmMlpHidden, format));
+    return record.part_count == protocol::cosmos3_edge::llm_layer_4bit_part::kCount && record.parts[0] == 0 &&
+           record.parts[1] == qkv && record.parts[2] == qkv + output && record.parts[3] == qkv + output + fc1 &&
+           record.bytes == qkv + output + fc1 + fc2;
+}
+
+const char * format_4bit_name(Decode4BitFormat format) {
+    return format == Decode4BitFormat::kGroup128 ? "int4_g128" : "q4_0";
+}
+
 int plan_4bit_decode(const ModelTable & table, const char * model, int layers, int columns, int first_slot,
-                     int32_t * references_4bit, std::vector<WeightRange> * ranges) {
+                     int32_t * references_4bit, std::vector<WeightRange> * ranges, Decode4BitFormat * format_out) {
     const TensorRecord * head = table.find("llm.dec4.head");
     if (head == nullptr || table.find("llm.dec4.0") == nullptr) {
         fprintf(stderr, "--dec4: %s has no 4-bit decode weights (export_hexmodel --dec4)\n", model);
+        return 0;
+    }
+
+    Decode4BitFormat format = Decode4BitFormat::kGroup32;
+    if (columns > 0 && columns % 32 == 0 &&
+        head->bytes == decode_4bit_stream_bytes(columns, kLlmHidden, Decode4BitFormat::kGroup32)) {
+        format = Decode4BitFormat::kGroup32;
+    } else if (columns > 0 && columns % 32 == 0 &&
+               head->bytes == decode_4bit_stream_bytes(columns, kLlmHidden, Decode4BitFormat::kGroup128)) {
+        format = Decode4BitFormat::kGroup128;
+    } else {
+        fprintf(stderr, "--dec4: unrecognized 4-bit lm_head size %llu bytes (%d columns)\n",
+                static_cast<unsigned long long>(head->bytes), columns);
         return 0;
     }
 
@@ -80,11 +115,20 @@ int plan_4bit_decode(const ModelTable & table, const char * model, int layers, i
         fprintf(stderr, "--dec4: unexpected 4-bit weight layout (%d layers, %d groups)\n", layers_4bit, groups);
         return 0;
     }
+    for (int i = 0; i < layers_4bit; i++) {
+        const TensorRecord * layer = table.find("llm.dec4", i);
+        if (layer == nullptr || !layer_matches_4bit_format(*layer, format)) {
+            fprintf(stderr, "--dec4: layer %d does not match %s layout\n", i, format_4bit_name(format));
+            return 0;
+        }
+    }
 
     references_4bit[kLlmLayer4BitReferences * layers_4bit] = first_slot + groups - 1;
     references_4bit[kLlmLayer4BitReferences * layers_4bit + 1] =
         static_cast<int32_t>(head->offset - ranges->back().offset);
-    return kLlmLayer4BitReferences * layers_4bit + 2;
+    references_4bit[kLlmLayer4BitReferences * layers_4bit + 2] = static_cast<int32_t>(format);
+    if (format_out != nullptr) *format_out = format;
+    return kLlmLayer4BitReferences * layers_4bit + 3;
 }
 
 uint64_t llm_head_end(const TensorRecord & norm, const TensorRecord & lm_head, const TensorRecord & lm_head_scales,
@@ -237,6 +281,7 @@ struct GenerationWeights {
     int32_t head[head_reference::kCount] = {};
     int32_t references_4bit[kMaximum4BitReferences] = {};
     int references_4bit_count = 0;
+    Decode4BitFormat format_4bit = Decode4BitFormat::kGroup32;
     int llm_layers = 0;
     int vision_layers = 0;
     int head_slot = 0;
@@ -285,8 +330,8 @@ bool plan_generation_weights(const ModelTable & table, const char * model, bool 
     plan_head(*norm, *lm_head, *lm_head_scales, w->head_slot, head_base, w->head);
     if (!decode_4bit) return true;
 
-    w->references_4bit_count =
-        plan_4bit_decode(table, model, w->llm_layers, w->columns, w->slots, w->references_4bit, &w->ranges);
+    w->references_4bit_count = plan_4bit_decode(table, model, w->llm_layers, w->columns, w->slots, w->references_4bit,
+                                                &w->ranges, &w->format_4bit);
     if (w->references_4bit_count == 0) return false;
     w->head[head_reference::kLmHeadOffset] = 0;
     w->head[head_reference::kScalesOffset] = 0;
@@ -551,8 +596,10 @@ int run_cosmos3_edge_llm_decode(int argc, char ** argv) {
     plan_head(*norm, *lm_head, *lm_head_scales, head_slot, head_base, head);
     int32_t references_4bit[kMaximum4BitReferences];
     int references_4bit_count = 0;
+    Decode4BitFormat format_4bit = Decode4BitFormat::kGroup32;
     if (decode_4bit) {
-        references_4bit_count = plan_4bit_decode(table, model, layers, columns, llm_groups, references_4bit, &ranges);
+        references_4bit_count =
+            plan_4bit_decode(table, model, layers, columns, llm_groups, references_4bit, &ranges, &format_4bit);
         if (references_4bit_count == 0) return 1;
         head[head_reference::kLmHeadOffset] = 0;
         head[head_reference::kScalesOffset] = 0;
@@ -566,7 +613,11 @@ int run_cosmos3_edge_llm_decode(int argc, char ** argv) {
     }
     print_model_load(ranges.back().offset + ranges.back().bytes - ranges[0].offset, static_cast<int>(ranges.size()),
                      now_microseconds() - load_start);
-    printf("decode weights: %s\n", decode_4bit ? "4-bit (--dec4)" : "int8");
+    if (decode_4bit) {
+        printf("decode weights: 4-bit %s (--dec4)\n", format_4bit_name(format_4bit));
+    } else {
+        printf("decode weights: int8\n");
+    }
 
     const float * cosines = rope_rows.get();
     const float * sines = rope_rows.get() + static_cast<size_t>(rows) * kRopeAngles;
@@ -811,10 +862,10 @@ int run_cosmos3_edge_generate(int argc, char ** argv) {
 
     if (decode_4bit) {
         printf(
-            "decode weights: 4-bit (--dec4; %d buffers, %d of them in the vision weights' windows: swapped in %.0f ms, "
-            "back %.0f ms; read wait after the prefill %.0f ms)\n",
-            weights.groups_4bit, weights.groups_4bit - weights.early_4bit, swap_in_time / 1e3, swap_back_time / 1e3,
-            read_wait_4bit / 1e3);
+            "decode weights: 4-bit %s (--dec4; %d buffers, %d of them in the vision weights' windows: swapped in %.0f "
+            "ms, back %.0f ms; read wait after the prefill %.0f ms)\n",
+            format_4bit_name(weights.format_4bit), weights.groups_4bit, weights.groups_4bit - weights.early_4bit,
+            swap_in_time / 1e3, swap_back_time / 1e3, read_wait_4bit / 1e3);
     } else {
         printf("decode weights: int8\n");
     }

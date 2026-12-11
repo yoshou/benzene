@@ -159,7 +159,8 @@ def blob_vision_tail(recipe: str) -> tuple[bytes, np.ndarray]:
 
 
 def q4_linear(recipe: str, names: list[str], perm: np.ndarray | None = None) -> bytes:
-    """Fused Q4_0 stream of the decode-side weights of Linear layers (rows concatenated, optionally reordered)."""
+    """Fused 4-bit (Q4_0 / int4_g128) stream of the decode-side weights of Linear layers (rows concatenated, optionally
+    reordered)."""
     cs, ss = zip(*(q4_codes(_rec_dec(recipe, n)) for n in names))
     c, s = np.concatenate(cs), np.concatenate(ss)
     if perm is not None:
@@ -168,7 +169,7 @@ def q4_linear(recipe: str, names: list[str], perm: np.ndarray | None = None) -> 
 
 
 def blob_decoder_layer_dec4(recipe: str, base: str, pre: str) -> tuple[bytes, np.ndarray]:
-    """The four Q4_0 decode streams (qkv, o, fc1, fc2) of an LLM layer of the mixed recipe `recipe`. The device feeds
+    """The four 4-bit decode streams (qkv, o, fc1, fc2) of an LLM layer of the mixed recipe `recipe`. The device feeds
     them the activations it prepares for the int8 copy of `base`, so both must use the same smoothing vectors."""
     for n in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.fc1", "mlp.fc2"):
         assert torch.equal(_rec_dec(recipe, pre + n)["smooth"], _rec(base, pre + n)["smooth"]), f"{pre + n}: smoothing differs"

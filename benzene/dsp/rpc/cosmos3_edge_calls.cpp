@@ -44,11 +44,15 @@ AEEResult benzene_cosmos3_edge_llm_decode_step(remote_handle64 handle, const int
     Session * session = session_from_handle(handle);
     const int layers_4bit =
         references_4bit_length >= 2 ? (references_4bit_length - 2) / protocol::kLlmLayer4BitReferences : 0;
+    const int base_4bit_length = layers_4bit * protocol::kLlmLayer4BitReferences + 2;
+    const bool has_4bit_format = references_4bit != nullptr && references_4bit_length == base_4bit_length + 1;
+    const int32_t raw_format = has_4bit_format ? references_4bit[base_4bit_length]
+                                               : static_cast<int32_t>(protocol::Decode4BitFormat::kGroup32);
     if (session == nullptr || references_length < 0 || references_length % protocol::kLlmLayerReferences != 0 ||
-        references_4bit_length < 0 ||
-        (references_4bit_length != 0 &&
-         references_4bit_length != layers_4bit * protocol::kLlmLayer4BitReferences + 2) ||
-        head == nullptr || head_length != protocol::llm_head_reference::kCount || x_length != kLlmHidden ||
+        references_4bit_length < 0 || (references_4bit_length != 0 && references_4bit == nullptr) ||
+        (references_4bit_length != 0 && references_4bit_length != base_4bit_length && !has_4bit_format) ||
+        !protocol::known_decode_4bit_format(raw_format) || head == nullptr ||
+        head_length != protocol::llm_head_reference::kCount || x_length != kLlmHidden ||
         rope_length != kRopeValuesPerToken || logits_length != head[protocol::llm_head_reference::kColumns]) {
         return AEE_EBADPARM;
     }
@@ -58,6 +62,7 @@ AEEResult benzene_cosmos3_edge_llm_decode_step(remote_handle64 handle, const int
         .head = head,
         .references_4bit = references_4bit_length != 0 ? references_4bit : nullptr,
         .layers_4bit = references_4bit_length != 0 ? layers_4bit : 0,
+        .format_4bit = static_cast<protocol::Decode4BitFormat>(raw_format),
         .x = x,
         .rope = rope,
         .logits = logits};

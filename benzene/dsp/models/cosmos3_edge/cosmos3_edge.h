@@ -26,6 +26,7 @@ struct DecodeStepArguments {
     const int32_t * head = nullptr;
     const int32_t * references_4bit = nullptr;
     int layers_4bit = 0;
+    protocol::cosmos3_edge::Decode4BitFormat format_4bit = protocol::cosmos3_edge::Decode4BitFormat::kGroup32;
     const float * x = nullptr;
     const float * rope = nullptr;
     float * logits = nullptr;

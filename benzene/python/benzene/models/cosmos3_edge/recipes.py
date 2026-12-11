@@ -2,7 +2,7 @@
 
 A recipe is an ordered list of (module regex, spec); the first match wins and
 unmatched Linear layers stay fp16. spec keys:
-  fmt        : q8_0 | q4_0 | iq4_nl | int8_pc | int4_pc
+  fmt        : q8_0 | q4_0 | int4_g128 | iq4_nl | int8_pc | int4_pc
   method     : rtn | gptq
   act_order  : GPTQ column order by diag(H) (static block scales)   [True]
   a8         : activation fake-quant: False | "tok" (per-token int8, =True) |
@@ -103,12 +103,16 @@ RECIPES: dict[str, list] = {
     # lm_head always runs as a GEMV. All W8A8 (one weight set) is w8a8_sq05s_gptq.
     "dev_w8a8_iq4": _r([VISION, PROJ], **W8A8S) + _r([LLM], **W8A8S, decode=IQ4BLK)
     + _r([HEAD], **HEAD8BLK),
-    # w8a8_sq05s_gptq with the decode copy of the LLM and the lm_head as 4-bit blocks (Q4_0, GPTQ) on the same
-    # per-token int8 activations and the same smoothing vectors as the int8 copy, so the device feeds both the same
-    # scaled activations (benzene cosmos3_edge_generate --dec4; export_hexmodel w8a8_sq05s_gptq --dec4 dev_w8a8_q4hs)
+    # w8a8_sq05s_gptq with the decode copy of the LLM and the lm_head as 4-bit blocks (Q4_0 or int4_g128, GPTQ) on the
+    # same per-token int8 activations and the same smoothing vectors as the int8 copy, so the device feeds both the same
+    # scaled activations (benzene cosmos3_edge_generate --dec4; export_hexmodel w8a8_sq05s_gptq --dec4 dev_w8a8_q4hs or
+    # dev_w8a8_q4g128hs)
     "dev_w8a8_q4hs": _r([VISION, PROJ], **W8A8S)
     + _r([LLM], **W8A8S, decode=dict(fmt="q4_0", method="gptq", a8=True, smooth=0.5, smooth_qkv=True))
     + _r([HEAD], fmt="q4_0", method="gptq", a8=True, smooth=0.5),
+    "dev_w8a8_q4g128hs": _r([VISION, PROJ], **W8A8S)
+    + _r([LLM], **W8A8S, decode=dict(fmt="int4_g128", method="gptq", a8=True, smooth=0.5, smooth_qkv=True))
+    + _r([HEAD], fmt="int4_g128", method="gptq", a8=True, smooth=0.5),
 }
 DEVICE_RECIPE = "w8a8_sq05s_gptq"  # the recipe the device runs: export_hexmodel's and the checks' default
 

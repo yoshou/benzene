@@ -10,12 +10,13 @@ plus <model>.tab, the fixed-size tensor table the device runtime reads (benzene.
 
 Contents: the vision patch embedding (fp32; the host computes it) and position embedding grid, 27 vision layers, the
 vision tail (post norm + projector), 28 language model layers, the final norm (times inv_s of the lm_head), the lm_head
-W8A8 stream (decode GEMV). With --dec4 also "llm.dec4.<l>" (per layer the four Q4_0 decode streams qkv, o, fc1, fc2 of
+W8A8 stream (decode GEMV). With --dec4 also "llm.dec4.<l>" (per layer the four 4-bit decode streams qkv, o, fc1, fc2 of
 benzene.kernels.gemv.gemv_q4_stream) and "llm.dec4.head". The token embedding table goes to a separate fp16 file read
 by the host.
 
   python -m benzene.models.cosmos3_edge.export_hexmodel w8a8_sq05s_gptq
   python -m benzene.models.cosmos3_edge.export_hexmodel w8a8_sq05s_gptq --dec4 dev_w8a8_q4hs
+  python -m benzene.models.cosmos3_edge.export_hexmodel w8a8_sq05s_gptq --dec4 dev_w8a8_q4g128hs
       (the same file plus the 4-bit decode weights)
 """
 
@@ -69,14 +70,18 @@ def main() -> None:
     if args.dec4:  # after the int8 head: a run without --dec4 never reads these
         import torch
 
+        from benzene.kernels.gemv import Q4_GROUPS
+
         from .device_layout import _rec, _rec_dec, blob_decoder_layer_dec4, q4_linear
 
         for i in range(LANGUAGE_MODEL_LAYERS):
             writer.blob(f"llm.dec4.{i}", blob_decoder_layer_dec4(args.dec4, args.recipe, f"{LANGUAGE_MODEL}layers.{i}."))
             print("llm dec4 layer", i, flush=True)
-        assert torch.equal(_rec_dec(args.dec4, "lm_head")["smooth"], _rec(args.recipe, "lm_head")["smooth"])
+        head_rec = _rec_dec(args.dec4, "lm_head")
+        assert torch.equal(head_rec["smooth"], _rec(args.recipe, "lm_head")["smooth"])
         head_4bit = q4_linear(args.dec4, ["lm_head"])
-        assert len(head_4bit) == int(head_scales.shape[0]) // 32 * 2048 * 18
+        head_group = Q4_GROUPS[head_rec["fmt"]]
+        assert len(head_4bit) == int(head_scales.shape[0]) // 32 * (2048 * 16 + 2048 // (2 * head_group) * 128)
         writer.raw("llm.dec4.head", head_4bit, cols=int(head_scales.shape[0]), k=2048)
     size = writer.finish({"model": "Cosmos3-Edge", "recipe": args.recipe, "dec4": args.dec4, "config": config})
     embeddings = ckpt(LANGUAGE_MODEL + "embed_tokens.weight").astype(np.float16)

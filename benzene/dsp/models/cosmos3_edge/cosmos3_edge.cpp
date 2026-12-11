@@ -50,9 +50,13 @@ namespace q4_part = protocol::cosmos3_edge::llm_layer_4bit_part;
 namespace tail_part = protocol::cosmos3_edge::vision_tail_part;
 namespace vision_part = protocol::cosmos3_edge::vision_layer_part;
 namespace head_reference = protocol::cosmos3_edge::llm_head_reference;
+using protocol::cosmos3_edge::Decode4BitFormat;
+using protocol::cosmos3_edge::decode_4bit_stream_bytes;
 using protocol::cosmos3_edge::kLlmHidden;
 using protocol::cosmos3_edge::kLlmLayer4BitReferences;
 using protocol::cosmos3_edge::kLlmLayerReferences;
+using protocol::cosmos3_edge::kLlmMlpHidden;
+using protocol::cosmos3_edge::kLlmQkvColumns;
 using protocol::cosmos3_edge::kRopeValuesPerToken;
 using protocol::cosmos3_edge::kVisionHidden;
 using protocol::cosmos3_edge::kVisionLayerReferences;
@@ -70,7 +74,6 @@ constexpr int kHeadTiles = kHeadDimensions / 32;
 constexpr int kQueryWidth = kQueryHeads * kHeadDimensions;
 constexpr int kKvWidth = kKvHeads * kHeadDimensions;
 constexpr int kQkvColumns = kQueryWidth + 2 * kKvWidth;
-constexpr int kLlmMlpHidden = 9216;
 constexpr int kMaximumKeyBlocks = 128;
 constexpr int kMaximumKvCacheBlocks = 1024;
 constexpr int kMaximumKvCacheLayers = 64;
@@ -101,7 +104,8 @@ constexpr int kPlannedGroups = 8;
 constexpr int kPlannedGroupRows = 1216;
 
 static_assert(kBatchPatches <= vt::kMlpChunkTokens);
-static_assert(kLlmHidden % 128 == 0 && kQueryWidth % 128 == 0 && kLlmMlpHidden % 128 == 0 &&
+static_assert(kQkvColumns == kLlmQkvColumns);
+static_assert(kLlmHidden % 256 == 0 && kQueryWidth % 256 == 0 && kLlmMlpHidden % 256 == 0 &&
               kLlmMlpHidden <= gemv::kMaximumK && kQkvColumns % 32 == 0);
 
 constexpr int row_blocks_of(int rows) {
@@ -998,10 +1002,35 @@ struct DecodeWeights {
     const int32_t * offsets_4bit;
 };
 
-gemv::CodesArguments layer_gemv(const DecodeWeights & layer, int stream_part, int scales_part, int part_4bit,
-                                const gemv::Row & row, const gemv::Output & out, int k, int n, gemv::Codes * codes) {
+gemv::Format decode_4bit_format(Decode4BitFormat format) {
+    return format == Decode4BitFormat::kGroup128 ? gemv::Format::kQ4Group128 : gemv::Format::kQ4;
+}
+
+runtime::Result<LayerWeights> layer_4bit_in_model(const runtime::Session & session, const int32_t * reference,
+                                                  Decode4BitFormat format) {
+    const runtime::Result<uint8_t *> blob = mapped_region_in_model(session, reference, 1);
+    if (!blob) return std::unexpected(blob.error());
+    const uint64_t remaining = session.model_bytes(reference[0]) - static_cast<uint64_t>(reference[1]);
+    const uint64_t part_bytes[q4_part::kCount] = {
+        decode_4bit_stream_bytes(kQkvColumns, kLlmHidden, format),
+        decode_4bit_stream_bytes(kLlmHidden, kQueryWidth, format),
+        decode_4bit_stream_bytes(kLlmMlpHidden, kLlmHidden, format),
+        decode_4bit_stream_bytes(kLlmHidden, kLlmMlpHidden, format),
+    };
+    for (int part = 0; part < q4_part::kCount; part++) {
+        const int32_t part_offset = reference[2 + part];
+        if (part_offset < 0 || static_cast<uint64_t>(part_offset) + part_bytes[part] > remaining) {
+            return std::unexpected(runtime::Error::kBadParameter);
+        }
+    }
+    return LayerWeights{*blob, reference + 2};
+}
+
+gemv::CodesArguments layer_gemv(const DecodeWeights & layer, gemv::Format decode_format, int stream_part,
+                                int scales_part, int part_4bit, const gemv::Row & row, const gemv::Output & out, int k,
+                                int n, gemv::Codes * codes) {
     if (layer.blob_4bit != nullptr) {
-        return {{gemv::Format::kQ4, k, n, layer.blob_4bit + layer.offsets_4bit[part_4bit], nullptr, row, out}, codes};
+        return {{decode_format, k, n, layer.blob_4bit + layer.offsets_4bit[part_4bit], nullptr, row, out}, codes};
     }
     return {{gemv::Format::kInt8, k, n, layer.weights.part<uint8_t>(stream_part),
              layer.weights.part<float>(scales_part), row, out},
@@ -1708,7 +1737,7 @@ struct DecodeStepValues {
     const float * x;
     const float * rope;
     const float * head_gamma;
-    gemv::Format head_format;
+    gemv::Format decode_format;
     const uint8_t * head_stream;
     const float * head_scales;
     int columns;
@@ -1834,7 +1863,7 @@ struct QkvGemv {
     static gemv::CodesArguments of(const DecodeLayer<Reads<DecodeRow>, Writes<QkvRow>, Updates<GemvCodes>> & a) {
         const DecodeLayerValues & values = a;
         return layer_gemv(
-            values.layer, layer_part::kQkvWeights, layer_part::kQkvScales, q4_part::kQkv,
+            values.layer, values.decode_format, layer_part::kQkvWeights, layer_part::kQkvScales, q4_part::kQkv,
             normalized(a.read<DecodeRow>(), values.layer.weights.part<float>(layer_part::kInputNormGamma)),
             {a.write<QkvRow>(), gemv::Epilogue::kStore, nullptr}, kLlmHidden, kQkvColumns, a.write<GemvCodes>());
     }
@@ -1871,7 +1900,8 @@ struct MergeChunks {
 struct OutputGemv {
     static gemv::CodesArguments of(const DecodeLayer<Reads<HeadRows>, Updates<DecodeRow>, Updates<GemvCodes>> & a) {
         const DecodeLayerValues & values = a;
-        return layer_gemv(values.layer, layer_part::kOutputWeights, layer_part::kOutputScales, q4_part::kOutput,
+        return layer_gemv(values.layer, values.decode_format, layer_part::kOutputWeights, layer_part::kOutputScales,
+                          q4_part::kOutput,
                           {gemv::Row::Kind::kHalves, nullptr, nullptr, 0.0f, a.read<HeadRows>(),
                            values.layer.weights.part<float>(layer_part::kOutputInverseScale)},
                           {a.write<DecodeRow>(), gemv::Epilogue::kAccumulate, nullptr}, kQueryWidth, kLlmHidden,
@@ -1883,7 +1913,7 @@ struct Fc1Gemv {
     static gemv::CodesArguments of(const DecodeLayer<Reads<DecodeRow>, Writes<MlpRow>, Updates<GemvCodes>> & a) {
         const DecodeLayerValues & values = a;
         return layer_gemv(
-            values.layer, layer_part::kFc1Weights, layer_part::kFc1Scales, q4_part::kFc1,
+            values.layer, values.decode_format, layer_part::kFc1Weights, layer_part::kFc1Scales, q4_part::kFc1,
             normalized(a.read<DecodeRow>(), values.layer.weights.part<float>(layer_part::kPostAttentionNormGamma)),
             {a.write<MlpRow>(), gemv::Epilogue::kReluSquared,
              values.layer.weights.part<float>(layer_part::kFc2InverseScale)},
@@ -1894,8 +1924,8 @@ struct Fc1Gemv {
 struct Fc2Gemv {
     static gemv::CodesArguments of(const DecodeLayer<Reads<MlpRow>, Updates<DecodeRow>, Updates<GemvCodes>> & a) {
         const DecodeLayerValues & values = a;
-        return layer_gemv(values.layer, layer_part::kFc2Weights, layer_part::kFc2Scales, q4_part::kFc2,
-                          {gemv::Row::Kind::kValues, a.read<MlpRow>(), nullptr, 0.0f, nullptr, nullptr},
+        return layer_gemv(values.layer, values.decode_format, layer_part::kFc2Weights, layer_part::kFc2Scales,
+                          q4_part::kFc2, {gemv::Row::Kind::kValues, a.read<MlpRow>(), nullptr, 0.0f, nullptr, nullptr},
                           {a.write<DecodeRow>(), gemv::Epilogue::kAccumulate, nullptr}, kLlmMlpHidden, kLlmHidden,
                           a.write<GemvCodes>());
     }
@@ -1904,7 +1934,7 @@ struct Fc2Gemv {
 struct HeadGemv {
     static gemv::CodesArguments of(const Decode<Reads<DecodeRow>, Writes<Logits>, Updates<GemvCodes>> & a) {
         const DecodeStepValues & values = a;
-        return {{values.head_format,
+        return {{values.decode_format,
                  kLlmHidden,
                  values.columns,
                  values.head_stream,
@@ -2411,6 +2441,10 @@ runtime::Status run_decode_step(runtime::Session & session, const DecodeStepArgu
         !resolved) {
         return resolved;
     }
+    const int32_t * head = arguments.head;
+    if (head == nullptr) return std::unexpected(runtime::Error::kBadParameter);
+    const int columns = head[head_reference::kColumns];
+    if (columns < 32 || columns % 32 != 0) return std::unexpected(runtime::Error::kBadParameter);
     DecodeWeights weights[kMaximumLayers];
     for (int index = 0; index < layers; index++) weights[index] = {base_weights[index], nullptr, nullptr};
     const bool decode_4bit = arguments.references_4bit != nullptr;
@@ -2419,23 +2453,24 @@ runtime::Status run_decode_step(runtime::Session & session, const DecodeStepArgu
     if (decode_4bit) {
         if (layers_4bit < layers) return std::unexpected(runtime::Error::kBadParameter);
         for (int i = 0; i < layers_4bit; i++) {
-            const runtime::Result<LayerWeights> layer_4bit =
-                layer_in_model(session, arguments.references_4bit + i * kLlmLayer4BitReferences);
+            const runtime::Result<LayerWeights> layer_4bit = layer_4bit_in_model(
+                session, arguments.references_4bit + i * kLlmLayer4BitReferences, arguments.format_4bit);
             if (!layer_4bit) return std::unexpected(layer_4bit.error());
             if (i < layers) {
                 weights[i].blob_4bit = layer_4bit->blob;
                 weights[i].offsets_4bit = layer_4bit->offsets;
             }
         }
+        const uint64_t head_4bit_bytes = decode_4bit_stream_bytes(columns, kLlmHidden, arguments.format_4bit);
         const runtime::Result<uint8_t *> lm_head =
-            mapped_region_in_model(session, arguments.references_4bit + layers_4bit * kLlmLayer4BitReferences, 1);
+            mapped_region_in_model(session, arguments.references_4bit + layers_4bit * kLlmLayer4BitReferences,
+                                   static_cast<size_t>(head_4bit_bytes));
         if (!lm_head) return std::unexpected(lm_head.error());
         lm_head_4bit = *lm_head;
     }
-    const int32_t * head = arguments.head;
-    if (head == nullptr) return std::unexpected(runtime::Error::kBadParameter);
     const runtime::Result<uint8_t *> head_norm =
-        mapped_region_in_model(session, head[head_reference::kNormSlot], head[head_reference::kNormOffset], 1);
+        mapped_region_in_model(session, head[head_reference::kNormSlot], head[head_reference::kNormOffset],
+                               static_cast<size_t>(kLlmHidden) * sizeof(float));
     if (!head_norm) return std::unexpected(head_norm.error());
     const uint8_t * head_stream = lm_head_4bit;
     const float * head_scales = nullptr;
@@ -2443,13 +2478,12 @@ runtime::Status run_decode_step(runtime::Session & session, const DecodeStepArgu
         const runtime::Result<uint8_t *> stream =
             mapped_region_in_model(session, head[head_reference::kLmHeadSlot], head[head_reference::kLmHeadOffset], 1);
         const runtime::Result<uint8_t *> scales =
-            mapped_region_in_model(session, head[head_reference::kScalesSlot], head[head_reference::kScalesOffset], 1);
+            mapped_region_in_model(session, head[head_reference::kScalesSlot], head[head_reference::kScalesOffset],
+                                   static_cast<size_t>(columns) * sizeof(float));
         if (!stream || !scales) return std::unexpected(runtime::Error::kBadParameter);
         head_stream = *stream;
         head_scales = reinterpret_cast<const float *>(*scales);
     }
-    const int columns = head[head_reference::kColumns];
-    if (columns < 32 || columns % 32 != 0) return std::unexpected(runtime::Error::kBadParameter);
 
     DecodeStepValues values{};
     values.layers = weights;
@@ -2461,7 +2495,7 @@ runtime::Status run_decode_step(runtime::Session & session, const DecodeStepArgu
     values.x = arguments.x;
     values.rope = arguments.rope;
     values.head_gamma = reinterpret_cast<const float *>(*head_norm);
-    values.head_format = decode_4bit ? gemv::Format::kQ4 : gemv::Format::kInt8;
+    values.decode_format = decode_4bit ? decode_4bit_format(arguments.format_4bit) : gemv::Format::kInt8;
     values.head_stream = head_stream;
     values.head_scales = head_scales;
     values.columns = columns;
