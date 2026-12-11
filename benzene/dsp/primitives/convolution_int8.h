@@ -46,8 +46,8 @@ struct Shape {
     static constexpr int kTilePixels = kPool ? 16 : 64;
     static_assert(kChannels == 1 ? kTaps == 9 : kChannels % 32 == 0);
     static_assert(!kPool || kStride == 1);
-    static_assert(kStripRows == 0 ||
-                  (kTaps == 9 && kStride == 1 && kPairChannels<kChannels> && kStripRows % (kPool ? 2 : 1) == 0));
+    static_assert(kStripRows == 0 || (kTaps == 9 && kStride == 1 && (kChannels == 32 || kPairChannels<kChannels>) &&
+                                      kStripRows % (kPool ? 2 : 1) == 0));
 };
 
 template <class L>
@@ -76,6 +76,11 @@ template <class L, class A>
 concept CodesLayout = Layout<L, A> && requires(const A & a, int column_block) {
     { L::maps(a, column_block) } -> std::convertible_to<uint8_t *>;
     { L::map_stride(a) } -> std::convertible_to<int>;
+};
+
+template <class L, class A>
+concept DualCodesLayout = CodesLayout<L, A> && (!L::kPool) && requires(const A & a, int column_block) {
+    { L::pooled_maps(a, column_block) } -> std::convertible_to<uint8_t *>;
 };
 
 template <class L, class A>
@@ -112,6 +117,7 @@ template <class G, class A>
 concept Tiling = requires(const A & a, int unit) {
     typename G::Activations;
     typename G::Sums;
+    { G::kSaturated } -> std::convertible_to<bool>;
     { G::kOutputTiles } -> std::convertible_to<int>;
     { G::kTileStride } -> std::convertible_to<int>;
     { G::units(a) } -> std::convertible_to<int>;
@@ -146,12 +152,34 @@ template <class L, class A>
     return L::width(a) / L::kStride / (L::kPool ? 2 : 1);
 }
 
-template <Shaped L>
+template <class L, class A>
+    requires Layout<L, A>
+[[gnu::always_inline]] inline int first_input_row(const A & a) {
+    if constexpr (requires { L::first_input_row(a); }) {
+        return L::first_input_row(a);
+    } else {
+        return 0;
+    }
+}
+
+template <class L, class A>
+    requires Layout<L, A>
+[[gnu::always_inline]] inline int end_input_row(const A & a) {
+    if constexpr (requires { L::end_input_row(a); }) {
+        return L::end_input_row(a);
+    } else {
+        return L::height(a);
+    }
+}
+
+template <Shaped L, bool kSaturatedValue = false>
 struct RasterTiles {
+    static constexpr bool kSaturated = kSaturatedValue;
     static constexpr int kOutputTiles = L::kRowBlocks;
     static constexpr int kTileStride = L::kKTiles;
     struct Activations : tile::int8::Buffer<kOutputTiles * L::kKTiles> {};
-    struct Sums : tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
+    struct Sums : std::conditional_t<kSaturated, tile::int8::SaturatedBuffer<kOutputTiles * L::kColumnBlocks>,
+                                     tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks>> {};
 
     template <class A>
         requires Layout<L, A>
@@ -182,20 +210,23 @@ struct RasterTiles {
     }
 };
 
-template <Shaped L>
+template <Shaped L, bool kSaturatedValue = false>
     requires(L::kStripRows > 0)
 struct StripTiles {
+    static constexpr bool kSaturated = kSaturatedValue;
     static constexpr int kOutputTiles = L::kStripRows;
     static constexpr int kRowTiles = 3 * L::kChannels / 32;
     static constexpr int kTileStride = kRowTiles;
     struct Activations : tile::int8::Buffer<(kOutputTiles + 2) * kRowTiles> {};
-    struct Sums : tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks> {};
+    struct Sums : std::conditional_t<kSaturated, tile::int8::SaturatedBuffer<kOutputTiles * L::kColumnBlocks>,
+                                     tile::int8::SumBuffer<kOutputTiles * L::kColumnBlocks>> {};
 
     template <class A>
         requires InputLayout<L, A>
     static bool usable(const A & a) {
         const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
-        return L::width(a) >= 64 && L::width(a) % 4 == 0 && (!L::kPool || L::height(a) % 2 == 0) &&
+        const bool need_even_height = L::kPool || DualCodesLayout<L, A>;
+        return L::width(a) >= 64 && L::width(a) % 4 == 0 && (!need_even_height || L::height(a) % 2 == 0) &&
                reinterpret_cast<uintptr_t>(L::input(a)) % 128 == 0 && row_bytes % 128 == 0;
     }
     template <class A>
@@ -272,9 +303,11 @@ struct Im2col {
         if constexpr (L::kTaps == 9) {
             row += tap / 3 - 1;
             column += tap % 3 - 1;
-            if (row < 0 || row >= L::height(a) || column < 0 || column >= L::width(a)) return nullptr;
+            if (row < first_input_row<L>(a) || row >= end_input_row<L>(a) || column < 0 || column >= L::width(a)) {
+                return nullptr;
+            }
         }
-        return L::input(a) + (static_cast<size_t>(row) * L::width(a) + column) * L::kChannels;
+        return L::input(a) + (static_cast<ptrdiff_t>(row) * L::width(a) + column) * L::kChannels;
     }
 
     [[gnu::always_inline]] static Pairs load_pairs(const uint8_t * __restrict row, int s) {
@@ -406,16 +439,35 @@ struct Im2col {
     static void strip(const A & a, int unit, Vector<uint8_t> * __restrict activations) {
         prefetch_strip(a, unit + runtime::kHvxThreads);
         const auto [y, x] = G::origin(a, unit);
-        const int height = L::height(a);
-        const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
+        const int first_row = first_input_row<L>(a);
+        const int end_row = end_input_row<L>(a);
+        const ptrdiff_t row_bytes = static_cast<ptrdiff_t>(L::width(a)) * L::kChannels;
+        if constexpr (L::kChannels == 32) {
+            const Vector<uint8_t> padding32 = padding_quad(a);
+            const Vector<uint8_t> pad_line = line_of_pixels(padding32);
+            for (int k = 0; k < G::kOutputTiles + 2; k++) {
+                const int row = y - 1 + k;
+                Vector<uint8_t> * row_tiles = activations + static_cast<size_t>(k) * G::kRowTiles * kVectors;
+                if (row < first_row || row >= end_row) {
+                    for (int tap = 0; tap < 3; tap++) {
+                        for (int q = 0; q < 16; q++) row_tiles[static_cast<size_t>(tap) * kVectors + q] = pad_line;
+                    }
+                } else {
+                    row_taps32(L::input(a) + static_cast<ptrdiff_t>(row) * row_bytes, L::width(a), x, 16, padding32,
+                               row_tiles, 0);
+                }
+            }
+            return;
+        }
         const Pairs padding = padding_pairs(a);
         for (int k = 0; k < G::kOutputTiles + 2; k++) {
             const int row = y - 1 + k;
             Vector<uint8_t> * row_tiles = activations + static_cast<size_t>(k) * G::kRowTiles * kVectors;
-            if (row < 0 || row >= height) {
+            if (row < first_row || row >= end_row) {
                 padding_lines(padding, row_tiles, 3, 0, 16);
             } else {
-                row_taps(L::input(a) + static_cast<size_t>(row) * row_bytes, L::width(a), x, 16, padding, row_tiles, 0);
+                row_taps(L::input(a) + static_cast<ptrdiff_t>(row) * row_bytes, L::width(a), x, 16, padding, row_tiles,
+                         0);
             }
         }
     }
@@ -423,21 +475,23 @@ struct Im2col {
     static void prefetch_strip(const A & a, int unit) {
         if (unit >= G::units(a)) return;
         const auto [y, x] = G::origin(a, unit);
-        const int first_row = y > 0 ? y - 1 : 0;
-        const int end_row = y + G::kOutputTiles + 1 < L::height(a) ? y + G::kOutputTiles + 1 : L::height(a);
+        const int valid_first = first_input_row<L>(a);
+        const int valid_end = end_input_row<L>(a);
+        const int first_row = y - 1 > valid_first ? y - 1 : valid_first;
+        const int end_row = y + G::kOutputTiles + 1 < valid_end ? y + G::kOutputTiles + 1 : valid_end;
         const int first_column = x >= 2 ? x - 2 : 0;
         const int end_column = x + 66 < L::width(a) ? x + 66 : L::width(a);
-        const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
+        const ptrdiff_t row_bytes = static_cast<ptrdiff_t>(L::width(a)) * L::kChannels;
         if (end_row <= first_row) return;
         if (row_bytes > 0xFFFF) {
-            vector::prefetch_bytes(L::input(a) + static_cast<size_t>(first_row) * row_bytes,
-                                   (end_row - first_row) * row_bytes);
+            vector::prefetch_bytes(L::input(a) + static_cast<ptrdiff_t>(first_row) * row_bytes,
+                                   static_cast<size_t>(end_row - first_row) * static_cast<size_t>(row_bytes));
             return;
         }
-        vector::prefetch_to_l2(
-            L::input(a) + static_cast<size_t>(first_row) * row_bytes + static_cast<size_t>(first_column) * L::kChannels,
-            static_cast<uint32_t>(end_column - first_column) * L::kChannels, static_cast<uint32_t>(row_bytes),
-            static_cast<uint32_t>(end_row - first_row));
+        vector::prefetch_to_l2(L::input(a) + static_cast<ptrdiff_t>(first_row) * row_bytes +
+                                   static_cast<ptrdiff_t>(first_column) * L::kChannels,
+                               static_cast<uint32_t>(end_column - first_column) * L::kChannels,
+                               static_cast<uint32_t>(row_bytes), static_cast<uint32_t>(end_row - first_row));
     }
 
     static void row_blocks(const A & a, int unit, Vector<uint8_t> * activations) {
@@ -528,9 +582,10 @@ struct Im2col {
     }
 
     static void grid_rows(const A & a, int block, Vector<uint8_t> * __restrict tiles) {
-        const int height = L::height(a);
+        const int first_row = first_input_row<L>(a);
+        const int end_row = end_input_row<L>(a);
         const int width = L::width(a);
-        const size_t row_bytes = static_cast<size_t>(width) * L::kChannels;
+        const ptrdiff_t row_bytes = static_cast<ptrdiff_t>(width) * L::kChannels;
         const int columns = output_width<L>(a);
         const int pixels = output_height<L>(a) * columns;
         const Pairs padding = padding_pairs(a);
@@ -561,7 +616,7 @@ struct Im2col {
             for (int dy = 0; dy < 3; dy++) {
                 const int row = L::kStride * y + dy - 1;
                 Vector<uint8_t> * tap_tiles = tiles + 3 * dy * kTapVectors;
-                if (row < 0 || row >= height) {
+                if (row < first_row || row >= end_row) {
                     for (int i = 0; i < quads; i++) {
                         for (int dx = 0; dx < 3; dx++) {
                             if constexpr (L::kChannels == 32) {
@@ -573,7 +628,7 @@ struct Im2col {
                     }
                     continue;
                 }
-                const uint8_t * input_row = L::input(a) + static_cast<size_t>(row) * row_bytes;
+                const uint8_t * input_row = L::input(a) + static_cast<ptrdiff_t>(row) * row_bytes;
                 if constexpr (L::kStride == 2 && L::kChannels == 32) {
                     row_taps32_stride2(input_row, x, quads, padding32, tap_tiles, quad);
                 } else if constexpr (L::kStride == 2) {
@@ -631,8 +686,10 @@ struct Im2col {
 
     static void pooled_rows(const A & a, int block, Vector<uint8_t> * __restrict tiles) {
         const int height = L::height(a);
+        const int first_row = first_input_row<L>(a);
+        const int end_row = end_input_row<L>(a);
         const int width = L::width(a);
-        const size_t row_bytes = static_cast<size_t>(width) * L::kChannels;
+        const ptrdiff_t row_bytes = static_cast<ptrdiff_t>(width) * L::kChannels;
         const int columns = width / 2;
         const int pixels = height / 2 * columns;
         const Pairs padding = padding_pairs(a);
@@ -650,7 +707,8 @@ struct Im2col {
             bool inside = true;
             for (int m = 0; m < 4; m++) {
                 const int row = 2 * y - 1 + m;
-                rows[m] = row >= 0 && row < height ? L::input(a) + static_cast<size_t>(row) * row_bytes : nullptr;
+                rows[m] =
+                    row >= first_row && row < end_row ? L::input(a) + static_cast<ptrdiff_t>(row) * row_bytes : nullptr;
                 inside = inside && rows[m] != nullptr;
             }
             if (inside) {
@@ -675,17 +733,20 @@ struct Im2col {
             return;
         }
         const int scale = L::kPool ? 2 : L::kStride;
+        const int valid_first = first_input_row<L>(a);
+        const int valid_end = end_input_row<L>(a);
         int first_row = scale * (first / output_columns) - (L::kTaps == 9 ? 1 : 0);
         int end_row = scale * (last / output_columns) + (L::kPool ? 2 : 1) + (L::kTaps == 9 ? 1 : 0);
-        if (first_row < 0) first_row = 0;
-        if (end_row > L::height(a)) end_row = L::height(a);
-        const size_t row_bytes = static_cast<size_t>(L::width(a)) * L::kChannels;
+        if (first_row < valid_first) first_row = valid_first;
+        if (end_row > valid_end) end_row = valid_end;
+        if (end_row <= first_row) return;
+        const ptrdiff_t row_bytes = static_cast<ptrdiff_t>(L::width(a)) * L::kChannels;
         if (row_bytes > 0xFFFF || end_row - first_row > 0xFF) {
-            vector::prefetch_bytes(L::input(a) + static_cast<size_t>(first_row) * row_bytes,
-                                   (end_row - first_row) * row_bytes);
+            vector::prefetch_bytes(L::input(a) + static_cast<ptrdiff_t>(first_row) * row_bytes,
+                                   static_cast<size_t>(end_row - first_row) * static_cast<size_t>(row_bytes));
             return;
         }
-        vector::prefetch_to_l2(L::input(a) + static_cast<size_t>(first_row) * row_bytes,
+        vector::prefetch_to_l2(L::input(a) + static_cast<ptrdiff_t>(first_row) * row_bytes,
                                static_cast<uint32_t>(row_bytes), static_cast<uint32_t>(row_bytes),
                                static_cast<uint32_t>(end_row - first_row));
     }
@@ -693,7 +754,11 @@ struct Im2col {
     static bool single_channel_row(const A & a, int block, Vector<uint8_t> * tile) {
         const int width = L::width(a);
         const int height = L::height(a);
+        const int first_row = first_input_row<L>(a);
+        const int end_row = end_input_row<L>(a);
         const long total = static_cast<long>(height) * width;
+        const long min_offset = static_cast<long>(first_row) * width;
+        const long max_offset = static_cast<long>(end_row) * width;
         const int first = block * 64;
         const int y = first / width;
         const int x = first % width;
@@ -710,13 +775,13 @@ struct Im2col {
 #pragma clang loop unroll(full)
         for (int dy = 0; dy < 3; dy++) {
             const int upper = y + dy - 1;
-            const bool upper_inside = upper >= 0 && upper < height;
-            const bool lower_inside = n < 64 && upper + 1 < height;
+            const bool upper_inside = upper >= first_row && upper < end_row;
+            const bool lower_inside = n < 64 && upper + 1 >= first_row && upper + 1 < end_row;
             if (!upper_inside && !lower_inside) continue;
 #pragma clang loop unroll(full)
             for (int dx = 0; dx < 3; dx++) {
                 const long start = static_cast<long>(upper) * width + x + dx - 1;
-                if (start < 0 || start + 256 > total) return false;
+                if (start < min_offset || start + 256 > max_offset) return false;
                 Vector<uint8_t> taps = vector::load_unaligned<uint8_t>(L::input(a) + start);
                 if (!upper_inside) taps = select(Mask::first_bytes(n), padding, taps);
                 if (n < 64 && !lower_inside) taps = select(Mask::first_bytes(n), taps, padding);
@@ -817,7 +882,8 @@ struct Im2col {
     template <bool kAligned>
     static void gather_from(const A & a, int block, Vector<uint8_t> * tiles) {
         constexpr int kGroups = (L::kChannels / 32 + 3) / 4;
-        const int height = L::height(a);
+        const int first_row = first_input_row<L>(a);
+        const int end_row = end_input_row<L>(a);
         const int width = L::width(a);
         const size_t row_bytes = static_cast<size_t>(width) * L::kChannels;
         const int output_columns = output_width<L>(a);
@@ -843,8 +909,8 @@ struct Im2col {
             const int center_column = L::kStride * x;
             const int last_column = center_column + (L::kPool ? 1 : 3 * L::kStride);
             const int last_row = center_row + (L::kPool ? 1 : 0);
-            const bool interior = L::kTaps == 1 || (center_row >= 1 && last_row + 1 < height && center_column >= 1 &&
-                                                    last_column + 1 < width);
+            const bool interior = L::kTaps == 1 || (center_row - 1 >= first_row && last_row + 1 < end_row &&
+                                                    center_column >= 1 && last_column + 1 < width);
             if (!interior) {
                 border_quad(a, block, quad, tiles);
                 continue;
@@ -952,6 +1018,15 @@ struct Multiply {
 
     static void run(const A & a, schedule::Unit unit, schedule::In<typename G::Activations> activations,
                     schedule::Resident<Weights> weights, schedule::Out<typename G::Sums> sums) {
+        if constexpr (G::kSaturated) {
+            if (unit.index == 0) {
+                auto * vtcm_weights = const_cast<uint8_t *>(weights.data);
+                for (int cb = 0; cb < L::kColumnBlocks; cb++) {
+                    tile::int8::build_saturated_block(vtcm_weights + static_cast<size_t>(cb) * L::kColumnBlockBytes +
+                                                      static_cast<size_t>(L::kKTiles) * kBytes);
+                }
+            }
+        }
         tile::clear_integer_accumulator();
         const int per_load = tile::tiles_per_load(L::kKTiles);
         const int output_tiles = G::output_tiles(a, unit.index);
@@ -966,10 +1041,16 @@ struct Multiply {
                                                            column + static_cast<size_t>(first) * kBytes,
                                                            static_cast<uint32_t>(count) * kBytes - 1);
                 }
-                tile::int8::store_int32_as_uint8_slices(
-                    reinterpret_cast<uint8_t *>(sums.data) +
-                        (static_cast<size_t>(t) * L::kColumnBlocks + cb) * 4 * kBytes,
-                    column + static_cast<size_t>(L::kKTiles) * kBytes);
+                if constexpr (G::kSaturated) {
+                    tile::load_output_block(column + static_cast<size_t>(L::kKTiles) * kBytes);
+                    tile::store_uint8_saturated(reinterpret_cast<uint8_t *>(sums.data) +
+                                                (static_cast<size_t>(t) * L::kColumnBlocks + cb) * kBytes);
+                } else {
+                    tile::int8::store_int32_as_uint8_slices(
+                        reinterpret_cast<uint8_t *>(sums.data) +
+                            (static_cast<size_t>(t) * L::kColumnBlocks + cb) * 4 * kBytes,
+                        column + static_cast<size_t>(L::kKTiles) * kBytes);
+                }
             }
         }
     }
@@ -1032,11 +1113,24 @@ struct WriteCodes {
         Constants constants[kColumnBlocks];
         uint8_t * maps[kColumnBlocks];
         for (int cb = 0; cb < kColumnBlocks; cb++) {
-            R::prepare(a, cb, constants[cb]);
+            if constexpr (!G::kSaturated) R::prepare(a, cb, constants[cb]);
             maps[cb] = L::maps(a, cb);
         }
         const int stride = L::map_stride(a);
-        bool increasing = L::kPool;
+        if constexpr (DualCodesLayout<L, A> && StripTiling<G, A>) {
+            uint8_t * pooled_maps[kColumnBlocks];
+            for (int cb = 0; cb < kColumnBlocks; cb++) pooled_maps[cb] = L::pooled_maps(a, cb);
+            if (store_layout(maps, stride) == StoreLayout::kWhole &&
+                store_layout(pooled_maps, stride) == StoreLayout::kWhole) {
+                write_dual<StoreLayout::kWhole, StoreLayout::kWhole>(a, unit.index, sums.data, constants, maps,
+                                                                     pooled_maps, stride);
+            } else {
+                write_dual<StoreLayout::kMasked, StoreLayout::kMasked>(a, unit.index, sums.data, constants, maps,
+                                                                       pooled_maps, stride);
+            }
+            return;
+        }
+        bool increasing = !G::kSaturated && L::kPool;
         for (int cb = 0; cb < kColumnBlocks && increasing; cb++) increasing = R::increasing(constants[cb]);
         switch (store_layout(maps, stride)) {
             case StoreLayout::kWhole:
@@ -1122,45 +1216,104 @@ struct WriteCodes {
 
     [[gnu::always_inline]] static Vector<uint8_t> quad_codes(const Vector<uint8_t> * __restrict slices, int quad,
                                                              const Constants & constants) {
-        Vector<float> rows[4];
-        quad_sums(slices, quad, rows);
-        R::codes(constants, rows);
-        return codes_of_rows(rows);
+        if constexpr (G::kSaturated) {
+            return tile::int8::unpack_saturated_quad(slices[quad]);
+        } else {
+            Vector<float> rows[4];
+            quad_sums(slices, quad, rows);
+            R::codes(constants, rows);
+            return codes_of_rows(rows);
+        }
     }
 
     template <bool kIncreasing>
     [[gnu::always_inline]] static Vector<uint8_t> pooled_codes(const Vector<uint8_t> * __restrict (&slices)[2],
                                                                const int (&quads)[2], const Constants & constants) {
-        Vector<float> rows[4];
+        if constexpr (G::kSaturated) {
+            return tile::int8::unpack_saturated_pooled_strip(slices[0][quads[0]], slices[0][quads[1]],
+                                                             slices[1][quads[0]], slices[1][quads[1]]);
+        } else {
+            Vector<float> rows[4];
 #pragma clang loop unroll(full)
-        for (int h = 0; h < 2; h++) {
-            if constexpr (kIncreasing) {
-                Vector<int32_t> top[4];
-                Vector<int32_t> bottom[4];
-                tile::int8::load_int32_row_quad(slices[0], quads[h], top);
-                tile::int8::load_int32_row_quad(slices[1], quads[h], bottom);
-                rows[2 * h] = to_float(max(max(top[0], top[1]), max(bottom[0], bottom[1])));
-                rows[2 * h + 1] = to_float(max(max(top[2], top[3]), max(bottom[2], bottom[3])));
-            } else {
-                Vector<float> top[4];
-                Vector<float> bottom[4];
-                quad_sums(slices[0], quads[h], top);
-                quad_sums(slices[1], quads[h], bottom);
-                R::codes(constants, top);
-                R::codes(constants, bottom);
-                rows[2 * h] = max(max(top[0], top[1]), max(bottom[0], bottom[1]));
-                rows[2 * h + 1] = max(max(top[2], top[3]), max(bottom[2], bottom[3]));
+            for (int h = 0; h < 2; h++) {
+                if constexpr (kIncreasing) {
+                    Vector<int32_t> top[4];
+                    Vector<int32_t> bottom[4];
+                    tile::int8::load_int32_row_quad(slices[0], quads[h], top);
+                    tile::int8::load_int32_row_quad(slices[1], quads[h], bottom);
+                    rows[2 * h] = to_float(max(max(top[0], top[1]), max(bottom[0], bottom[1])));
+                    rows[2 * h + 1] = to_float(max(max(top[2], top[3]), max(bottom[2], bottom[3])));
+                } else {
+                    Vector<float> top[4];
+                    Vector<float> bottom[4];
+                    quad_sums(slices[0], quads[h], top);
+                    quad_sums(slices[1], quads[h], bottom);
+                    R::codes(constants, top);
+                    R::codes(constants, bottom);
+                    rows[2 * h] = max(max(top[0], top[1]), max(bottom[0], bottom[1]));
+                    rows[2 * h + 1] = max(max(top[2], top[3]), max(bottom[2], bottom[3]));
+                }
+            }
+            if constexpr (kIncreasing) R::codes(constants, rows);
+            return codes_of_rows(rows);
+        }
+    }
+
+    template <StoreLayout kLayout, StoreLayout kPoolLayout>
+    static void write_dual(const A & a, int unit, const Vector<uint8_t> * __restrict sums,
+                           const Constants (&constants)[kColumnBlocks], uint8_t * const (&maps)[kColumnBlocks],
+                           uint8_t * const (&pooled_maps)[kColumnBlocks], int stride)
+        requires(DualCodesLayout<L, A> && StripTiling<G, A>)
+    {
+        constexpr size_t kBlockSums = (G::kSaturated ? 1 : 4) * kVectors;
+        constexpr size_t kTileSums = static_cast<size_t>(kColumnBlocks) * kBlockSums;
+        const GridPixel origin = G::origin(a, unit);
+        const int y = origin.y;
+        const int x = origin.x;
+        const int rows = G::output_tiles(a, unit);
+        const int width = L::width(a);
+        const int pooled_width = width / 2;
+        for (int p = 0; p < rows / 2; p++) {
+            const Vector<uint8_t> * __restrict top_tile = sums + static_cast<size_t>(2 * p) * kTileSums;
+            const Vector<uint8_t> * __restrict bottom_tile = sums + static_cast<size_t>(2 * p + 1) * kTileSums;
+            const size_t top_row = static_cast<size_t>(y + 2 * p) * width + x;
+            const size_t bottom_row = static_cast<size_t>(y + 2 * p + 1) * width + x;
+            const size_t pooled_row = static_cast<size_t>(y / 2 + p) * pooled_width + x / 2;
+            for (int k = 0; k < 8; k++) {
+#pragma clang loop unroll(full)
+                for (int cb = 0; cb < kColumnBlocks; cb += kGroup) {
+                    Vector<uint8_t> top0[kGroup];
+                    Vector<uint8_t> top1[kGroup];
+                    Vector<uint8_t> bottom0[kGroup];
+                    Vector<uint8_t> bottom1[kGroup];
+                    Vector<uint8_t> pooled[kGroup];
+#pragma clang loop unroll(full)
+                    for (int i = 0; i < kGroup; i++) {
+                        const Vector<uint8_t> * __restrict top_slices = top_tile + (cb + i) * kBlockSums;
+                        const Vector<uint8_t> * __restrict bottom_slices = bottom_tile + (cb + i) * kBlockSums;
+                        top0[i] = quad_codes(top_slices, 2 * k, constants[cb + i]);
+                        top1[i] = quad_codes(top_slices, 2 * k + 1, constants[cb + i]);
+                        bottom0[i] = quad_codes(bottom_slices, 2 * k, constants[cb + i]);
+                        bottom1[i] = quad_codes(bottom_slices, 2 * k + 1, constants[cb + i]);
+                        const VectorPair<uint8_t> pair =
+                            deinterleave_chunks<32>(max(top1[i], bottom1[i]), max(top0[i], bottom0[i]));
+                        pooled[i] = max(pair.low(), pair.high());
+                    }
+                    store_pixels<kGroup, kLayout>(top0, maps + cb, stride, top_row + 8 * k);
+                    store_pixels<kGroup, kLayout>(top1, maps + cb, stride, top_row + 8 * k + 4);
+                    store_pixels<kGroup, kLayout>(bottom0, maps + cb, stride, bottom_row + 8 * k);
+                    store_pixels<kGroup, kLayout>(bottom1, maps + cb, stride, bottom_row + 8 * k + 4);
+                    store_pixels<kGroup, kPoolLayout>(pooled, pooled_maps + cb, stride, pooled_row + 4 * k);
+                }
             }
         }
-        if constexpr (kIncreasing) R::codes(constants, rows);
-        return codes_of_rows(rows);
     }
 
     template <StoreLayout kLayout, bool kIncreasing>
     static void write(const A & a, int unit, const Vector<uint8_t> * __restrict sums,
                       const Constants (&constants)[kColumnBlocks], uint8_t * const (&maps)[kColumnBlocks], int stride) {
-        constexpr size_t kTileSums = static_cast<size_t>(kColumnBlocks) * 4 * kVectors;
-        constexpr size_t kBlockSums = 4 * kVectors;
+        constexpr size_t kBlockSums = (G::kSaturated ? 1 : 4) * kVectors;
+        constexpr size_t kTileSums = static_cast<size_t>(kColumnBlocks) * kBlockSums;
         if constexpr (StripTiling<G, A>) {
             const GridPixel origin = G::origin(a, unit);
             const int y = origin.y;
@@ -1218,22 +1371,26 @@ struct WriteCodes {
                     const int cb = first_cb + i;
                     const Vector<uint8_t> * __restrict slices = tile_sums + cb * kBlockSums;
                     if constexpr (L::kPool) {
-                        Vector<float> rows[4];
+                        if constexpr (G::kSaturated) {
+                            codes[i] = tile::int8::unpack_saturated_pooled_raster(slices, 4 * in_tile);
+                        } else {
+                            Vector<float> rows[4];
 #pragma clang loop unroll(full)
-                        for (int j = 0; j < 4; j++) {
-                            if constexpr (kIncreasing) {
-                                Vector<int32_t> block[4];
-                                tile::int8::load_int32_row_quad(slices, 4 * in_tile + j, block);
-                                rows[j] = to_float(max(max(block[0], block[1]), max(block[2], block[3])));
-                            } else {
-                                Vector<float> block[4];
-                                quad_sums(slices, 4 * in_tile + j, block);
-                                R::codes(constants[cb], block);
-                                rows[j] = max(max(block[0], block[1]), max(block[2], block[3]));
+                            for (int j = 0; j < 4; j++) {
+                                if constexpr (kIncreasing) {
+                                    Vector<int32_t> block[4];
+                                    tile::int8::load_int32_row_quad(slices, 4 * in_tile + j, block);
+                                    rows[j] = to_float(max(max(block[0], block[1]), max(block[2], block[3])));
+                                } else {
+                                    Vector<float> block[4];
+                                    quad_sums(slices, 4 * in_tile + j, block);
+                                    R::codes(constants[cb], block);
+                                    rows[j] = max(max(block[0], block[1]), max(block[2], block[3]));
+                                }
                             }
+                            if constexpr (kIncreasing) R::codes(constants[cb], rows);
+                            codes[i] = codes_of_rows(rows);
                         }
-                        if constexpr (kIncreasing) R::codes(constants[cb], rows);
-                        codes[i] = codes_of_rows(rows);
                     } else {
                         codes[i] = quad_codes(slices, in_tile, constants[cb]);
                     }
@@ -1311,7 +1468,7 @@ struct SeluCodes {
 };
 
 template <class A, RowsLayout<A> L, Tiling<A> G>
-    requires(!StripTiling<G, A>)
+    requires(!StripTiling<G, A> && !G::kSaturated)
 struct WriteRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kColumnBlocks = L::kColumnBlocks;

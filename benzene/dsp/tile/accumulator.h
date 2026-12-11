@@ -54,4 +54,8 @@ inline void store_uint8(void * output) {
     asm volatile("mxmem(%0, %1):after.ub = acc\n" ::"r"(output), "r"(0) : "memory");
 }
 
+inline void store_uint8_saturated(void * output) {
+    asm volatile("mxmem(%0, %1):after:sat.ub = acc\n" ::"r"(output), "r"(0) : "memory");
+}
+
 }

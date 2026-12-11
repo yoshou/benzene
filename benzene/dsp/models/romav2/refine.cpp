@@ -365,7 +365,7 @@ using LayerShape =
     convolution_int8::Shape<kChannels, 1, 1, kColumns, false, convolution_int8::kRowBlocks<kChannels, 1>>;
 
 template <int kChannels, int kColumns>
-using Codes = int8_maps::CodesEntry<CodesUses, int8_maps::Layout<LayerShape<kChannels, kColumns>>>;
+using Codes = int8_maps::SaturatedCodesEntry<CodesUses, int8_maps::Layout<LayerShape<kChannels, kColumns>>>;
 
 template <int kChannels, int kColumns>
 using Rows = int8_maps::RowsSchedule<RowsUses, int8_maps::Layout<LayerShape<kChannels, kColumns>>>;

@@ -2,6 +2,7 @@
 #include <cstdint>
 
 #include "dsp/kernels/convolution_int8.h"
+#include "dsp/models/modules/horizontal_band.h"
 #include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/romav2/romav2.h"
@@ -24,6 +25,8 @@ using convolution_int8::kSlack;
 using schedule::Reads;
 using schedule::Writes;
 using vector::Vector;
+
+constexpr int kScale01BandRows = 12;
 
 template <class T>
 bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
@@ -115,8 +118,6 @@ struct QuarterCodes : schedule::Tensor<uint8_t> {
     static constexpr size_t bytes(const FineValues & a) { return scaled_pixels(a, 4) * rv::kFineChannels[2] + kSlack; }
 };
 
-using int8_maps::Input;
-using int8_maps::Output;
 struct ConvolutionTag {};
 using ConvolutionValues = int8_maps::Values<ConvolutionTag>;
 using CodesUses = int8_maps::CodesUses<ConvolutionValues>;
@@ -125,18 +126,68 @@ struct ImageConvolutionValues : ConvolutionValues {
     const uint8_t * padding_codes;
 };
 
-template <int kChannels, int kColumns>
+struct BandImageValues : int8_maps::BandValues {
+    const uint8_t * padding_codes;
+};
+
+template <int kChannels, int kColumns, int kStripRows = 0>
 using LayerShape =
-    convolution_int8::Shape<kChannels, 9, 1, kColumns, false, convolution_int8::kRowBlocks<kChannels, 9>>;
+    convolution_int8::Shape<kChannels, 9, 1, kColumns, false, convolution_int8::kRowBlocks<kChannels, 9>, kStripRows>;
 
 struct ImageLayout : int8_maps::Layout<LayerShape<rv::kImageChannels, rv::kFineChannels[0]>> {
     static Vector<uint8_t> padding(const ImageConvolutionValues & a, int) { return vector::load(a.padding_codes); }
 };
 
-template <int kChannels, int kColumns>
-using Codes = int8_maps::CodesEntry<CodesUses, int8_maps::Layout<LayerShape<kChannels, kColumns>>>;
+struct BandImageLayout : int8_maps::BandLayout<LayerShape<rv::kImageChannels, rv::kFineChannels[0], 16>> {
+    static Vector<uint8_t> padding(const BandImageValues & a, int) { return vector::load(a.padding_codes); }
+};
 
-using ImageCodesEntry = int8_maps::CodesEntry<int8_maps::CodesUses<ImageConvolutionValues>, ImageLayout>;
+template <int kChannels, int kColumns, int kStripRows = 0>
+using Codes = int8_maps::SaturatedCodesEntry<CodesUses, int8_maps::Layout<LayerShape<kChannels, kColumns, kStripRows>>>;
+
+using ImageCodesEntry = int8_maps::SaturatedCodesEntry<int8_maps::CodesUses<ImageConvolutionValues>, ImageLayout>;
+
+using BandImageEntry = int8_maps::SaturatedStripCodesSchedule<int8_maps::BandUses<BandImageValues>, BandImageLayout>;
+
+template <int kChannels, int kColumns, int kStripRows = 8, int kRing = 3>
+using BandCodes =
+    int8_maps::SaturatedStripCodesSchedule<int8_maps::BandUses<>,
+                                           int8_maps::BandLayout<LayerShape<kChannels, kColumns, kStripRows>>, kRing>;
+
+template <int kChannels, int kColumns, int kStripRows = 8, int kRing = 3>
+using DualBandCodes =
+    int8_maps::SaturatedStripCodesSchedule<int8_maps::DualBandUses<>,
+                                           int8_maps::DualBandLayout<LayerShape<kChannels, kColumns, kStripRows>>,
+                                           kRing>;
+
+struct BandImageOf {
+    static BandImageValues of(const FineValues & a, const horizontal_band::Window & window) {
+        return {int8_maps::band_values(window, a.weights[0]), a.padding_codes};
+    }
+};
+
+template <int kLayer>
+struct BandConvolutionOf {
+    static int8_maps::BandValues of(const FineValues & a, const horizontal_band::Window & window) {
+        return int8_maps::band_values(window, a.weights[kLayer]);
+    }
+};
+
+template <int kLayer>
+struct DualBandConvolutionOf {
+    static int8_maps::DualBandValues of(const FineValues & a, const horizontal_band::Window & window) {
+        return int8_maps::dual_band_values(window, a.weights[kLayer]);
+    }
+};
+
+using Scale01Band = horizontal_band::Chain<
+    FineValues, ImageCodes, PooledCodes<1>, rv::kImageChannels, kScale01BandRows,
+    horizontal_band::Stage<BandImageEntry, BandImageOf, rv::kFineChannels[0]>,
+    horizontal_band::DualStage<DualBandCodes<64, 64, 8, 3>, DualBandConvolutionOf<1>, FineMap<0>, rv::kFineChannels[0],
+                               1, 2>,
+    horizontal_band::Stage<BandCodes<64, 128, 8, 3>, BandConvolutionOf<2>, rv::kFineChannels[1]>,
+    horizontal_band::DualStage<DualBandCodes<128, 128, 8, 2>, DualBandConvolutionOf<3>, FineMap<1>,
+                               rv::kFineChannels[1], 1, 2>>;
 
 struct ImageConvolutionOf {
     static ImageConvolutionValues of(const FineValues & a) {
@@ -175,19 +226,28 @@ struct HostMaps {
 };
 
 using FineEntries =
+    schedule::Sequence<Scale01Band::Entries,
+                       schedule::Bound<Codes<128, 256, 0>, ConvolutionOf<4, 4>, PooledCodes<1>, QuarterCodes<0>>,
+                       schedule::Bound<Codes<256, 256, 0>, ConvolutionOf<5, 4>, QuarterCodes<0>, QuarterCodes<1>>,
+                       schedule::Bound<Codes<256, 256, 0>, ConvolutionOf<6, 4>, QuarterCodes<1>, QuarterCodes<2>>,
+                       schedule::Bound<Codes<256, 256, 0>, ConvolutionOf<7, 4>, QuarterCodes<2>, FineMap<2>>,
+                       schedule::Serial<HostMaps>>;
+
+using SmallFineEntries =
     schedule::Sequence<schedule::Bound<ImageCodesEntry, ImageConvolutionOf, ImageCodes, FirstCodes>,
-                       schedule::Bound<Codes<64, 64>, ConvolutionOf<1, 1>, FirstCodes, FineMap<0>>,
+                       schedule::Bound<Codes<64, 64, 0>, ConvolutionOf<1, 1>, FirstCodes, FineMap<0>>,
                        schedule::Bound<int8_maps::PoolSchedule, PoolOf<0>, FineMap<0>, PooledCodes<0>>,
-                       schedule::Bound<Codes<64, 128>, ConvolutionOf<2, 2>, PooledCodes<0>, HalfCodes>,
-                       schedule::Bound<Codes<128, 128>, ConvolutionOf<3, 2>, HalfCodes, FineMap<1>>,
+                       schedule::Bound<Codes<64, 128, 0>, ConvolutionOf<2, 2>, PooledCodes<0>, HalfCodes>,
+                       schedule::Bound<Codes<128, 128, 0>, ConvolutionOf<3, 2>, HalfCodes, FineMap<1>>,
                        schedule::Bound<int8_maps::PoolSchedule, PoolOf<1>, FineMap<1>, PooledCodes<1>>,
-                       schedule::Bound<Codes<128, 256>, ConvolutionOf<4, 4>, PooledCodes<1>, QuarterCodes<0>>,
-                       schedule::Bound<Codes<256, 256>, ConvolutionOf<5, 4>, QuarterCodes<0>, QuarterCodes<1>>,
-                       schedule::Bound<Codes<256, 256>, ConvolutionOf<6, 4>, QuarterCodes<1>, QuarterCodes<2>>,
-                       schedule::Bound<Codes<256, 256>, ConvolutionOf<7, 4>, QuarterCodes<2>, FineMap<2>>,
+                       schedule::Bound<Codes<128, 256, 0>, ConvolutionOf<4, 4>, PooledCodes<1>, QuarterCodes<0>>,
+                       schedule::Bound<Codes<256, 256, 0>, ConvolutionOf<5, 4>, QuarterCodes<0>, QuarterCodes<1>>,
+                       schedule::Bound<Codes<256, 256, 0>, ConvolutionOf<6, 4>, QuarterCodes<1>, QuarterCodes<2>>,
+                       schedule::Bound<Codes<256, 256, 0>, ConvolutionOf<7, 4>, QuarterCodes<2>, FineMap<2>>,
                        schedule::Serial<HostMaps>>;
 
 using FineGraph = schedule::Graph<FineValues, FineLayout, FineEntries>;
+using SmallFineGraph = schedule::Graph<FineValues, FineLayout, SmallFineEntries>;
 
 }
 
@@ -231,7 +291,8 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     values.padding_codes = image->part<uint8_t>(image_part::kPadding);
     values.maps = state->fine[a.slot].get();
     values.host_maps = a.maps;
-    if (const runtime::Status status = FineGraph::run(use, values); !status) return status;
+    const runtime::Status status = a.width >= 128 ? FineGraph::run(use, values) : SmallFineGraph::run(use, values);
+    if (!status) return status;
     state->fine_ready[a.slot] = true;
     return {};
 }

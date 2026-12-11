@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "dsp/models/modules/feature_slots.h"
+#include "dsp/models/modules/horizontal_band.h"
 #include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/cell_heatmap.h"
 #include "dsp/models/modules/int8_maps.h"
@@ -37,6 +38,7 @@ constexpr int kBorder = 4;
 constexpr int kBands = runtime::kHvxThreads;
 constexpr int kLocateItemKeypoints = 32;
 constexpr int kRingRows = 10;
+constexpr int kStemBandRows = 20;
 
 struct GraphArguments {
     LayerWeights model;
@@ -212,8 +214,29 @@ template <int kChannels, int kTaps, int kColumns, bool kPool, int kRowBlocks, in
 using Shape = convolution_int8::Shape<kChannels, kTaps, 1, kColumns, kPool, kRowBlocks, kStripRows>;
 
 template <class S, int kConvolution, int kDivisor, class Source, class Maps>
-using Codes = schedule::Bound<int8_maps::CodesEntry<CodesUses, int8_maps::Layout<S>>,
+using Codes = schedule::Bound<int8_maps::SaturatedCodesEntry<CodesUses, int8_maps::Layout<S>>,
                               ConvolutionOf<kConvolution, kDivisor>, Source, Maps>;
+
+using BandFirstCodes =
+    int8_maps::SaturatedCodesEntry<int8_maps::BandUses<>, int8_maps::BandLayout<Shape<1, 9, 64, false, 16>>>;
+
+template <bool kPool, int kStripRows = 16>
+using BandCodes = int8_maps::SaturatedStripCodesSchedule<int8_maps::BandUses<>,
+                                                         int8_maps::BandLayout<Shape<64, 9, 64, kPool, 8, kStripRows>>>;
+
+template <int kConvolution>
+struct BandConvolutionOf {
+    static int8_maps::BandValues of(const GraphArguments & a, const horizontal_band::Window & window) {
+        return int8_maps::band_values(window, a.model.part<uint8_t>(kConvolution));
+    }
+};
+
+using StemBand = horizontal_band::Chain<
+    GraphArguments, Image, Map2b, 1, kStemBandRows,
+    horizontal_band::Stage<BandFirstCodes, BandConvolutionOf<convolution::kConv1a>, 64>,
+    horizontal_band::Stage<BandCodes<true, 16>, BandConvolutionOf<convolution::kConv1b>, 64, 1, 2>,
+    horizontal_band::Stage<BandCodes<false, 8>, BandConvolutionOf<convolution::kConv2a>, 64>,
+    horizontal_band::Stage<BandCodes<true, 8>, BandConvolutionOf<convolution::kConv2b>, 64, 1, 2>>;
 
 using DescriptorRows =
     schedule::Bound<int8_maps::RowsSchedule<RowsUses, int8_maps::Layout<Shape<256, 1, 256, false, 1>>>,
@@ -899,23 +922,30 @@ struct DescriptorCopy {
     }
 };
 
-using SuperpointGraph = schedule::Graph<
+using TailEntries =
+    schedule::Sequence<Codes<Shape<64, 9, 128, false, 4, 16>, convolution::kConv3a, 4, Map2b, Map3a>,
+                       Codes<Shape<128, 9, 128, true, 4>, convolution::kConv3b, 4, Map3a, Map3b>,
+                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4a, 8, Map3b, Map4a>,
+                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>, HeadsSchedule,
+                       schedule::Bound<cell_heatmap::Schedule, HeatmapOf, Logits, Heatmap>,
+                       NmsSchedule<InitialMaximaUses, InitialMaximaLayout>,
+                       NmsSchedule<SuppressionUses, SuppressionLayout>, NmsSchedule<NewMaximaUses, NewMaximaLayout>,
+                       NmsSchedule<SuppressionUses, SuppressionLayout>, NmsSchedule<NewMaximaUses, NewMaximaLayout>,
+                       CandidateSchedule, schedule::Serial<KeypointSelection>, CornerSchedule,
+                       schedule::Serial<CellCompaction>, CompactSchedule, DescriptorRows, NormalizeSchedule,
+                       SampleSchedule, schedule::Serial<DescriptorCopy>>;
+
+using SuperpointGraph =
+    schedule::Graph<GraphArguments, GraphLayout,
+                    schedule::Sequence<schedule::Serial<ImageCopy>, StemBand::Entries, TailEntries>>;
+
+using SmallSuperpointGraph = schedule::Graph<
     GraphArguments, GraphLayout,
-    schedule::Sequence<
-        schedule::Serial<ImageCopy>, Codes<Shape<1, 9, 64, false, 16>, convolution::kConv1a, 1, Image, Map1a>,
-        Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv1b, 1, Map1a, Map1b>,
-        Codes<Shape<64, 9, 64, false, 8, 16>, convolution::kConv2a, 2, Map1b, Map2a>,
-        Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv2b, 2, Map2a, Map2b>,
-        Codes<Shape<64, 9, 128, false, 4>, convolution::kConv3a, 4, Map2b, Map3a>,
-        Codes<Shape<128, 9, 128, true, 4>, convolution::kConv3b, 4, Map3a, Map3b>,
-        Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4a, 8, Map3b, Map4a>,
-        Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>, HeadsSchedule,
-        schedule::Bound<cell_heatmap::Schedule, HeatmapOf, Logits, Heatmap>,
-        NmsSchedule<InitialMaximaUses, InitialMaximaLayout>, NmsSchedule<SuppressionUses, SuppressionLayout>,
-        NmsSchedule<NewMaximaUses, NewMaximaLayout>, NmsSchedule<SuppressionUses, SuppressionLayout>,
-        NmsSchedule<NewMaximaUses, NewMaximaLayout>, CandidateSchedule, schedule::Serial<KeypointSelection>,
-        CornerSchedule, schedule::Serial<CellCompaction>, CompactSchedule, DescriptorRows, NormalizeSchedule,
-        SampleSchedule, schedule::Serial<DescriptorCopy>>>;
+    schedule::Sequence<schedule::Serial<ImageCopy>,
+                       Codes<Shape<1, 9, 64, false, 16>, convolution::kConv1a, 1, Image, Map1a>,
+                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv1b, 1, Map1a, Map1b>,
+                       Codes<Shape<64, 9, 64, false, 8, 16>, convolution::kConv2a, 2, Map1b, Map2a>,
+                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv2b, 2, Map2a, Map2b>, TailEntries>>;
 
 }
 
@@ -947,7 +977,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.scores,
                                          arguments.descriptors,
                                          arguments.count};
-    return SuperpointGraph::run(use, graph_arguments);
+    return width >= 128 ? SuperpointGraph::run(use, graph_arguments) : SmallSuperpointGraph::run(use, graph_arguments);
 }
 
 }

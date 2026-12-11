@@ -32,12 +32,12 @@ struct Im2colOf<A, L, G, true> {
     using Type = primitives::convolution_int8::StagedIm2col<A, L, G>;
 };
 
-template <class A, InputLayout<A> L, Tiling<A> G, class Write>
+template <class A, InputLayout<A> L, Tiling<A> G, class Write, int kRing = 3>
 using Schedule = schedule::Pipeline<
     A,
     schedule::Chain<
-        schedule::Stage<typename Im2colOf<A, L, G>::Type, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<primitives::convolution_int8::Multiply<A, L, G>, schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<typename Im2colOf<A, L, G>::Type, schedule::OnWorkers<0>, schedule::Ring<kRing>>,
+        schedule::Stage<primitives::convolution_int8::Multiply<A, L, G>, schedule::OnDriver<0>, schedule::Ring<kRing>>,
         schedule::Stage<Write, schedule::OnWorkers<1>>>,
     G>;
 

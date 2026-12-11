@@ -26,6 +26,10 @@ struct Output {
     using Element = uint8_t;
 };
 
+struct PooledOutput {
+    using Element = uint8_t;
+};
+
 struct RowsOutput {
     using Element = float;
 };
@@ -37,11 +41,47 @@ struct Values {
     const uint8_t * weights;
 };
 
+struct BandValues {
+    int height;
+    int width;
+    const uint8_t * weights;
+    size_t input_offset;
+    size_t output_offset;
+    int first_row;
+    int end_row;
+};
+
+struct DualBandValues : BandValues {
+    size_t pooled_offset;
+};
+
+template <class W>
+constexpr BandValues band_values(const W & window, const uint8_t * weights) {
+    return {window.height,        window.width,           weights,
+            window.input_offset,  window.output_offset,   window.first_input_row,
+            window.end_input_row};
+}
+
+template <class W>
+constexpr DualBandValues dual_band_values(const W & window, const uint8_t * weights) {
+    return {{window.height,        window.width,            weights,
+             window.input_offset,  window.unpooled_offset,  window.first_input_row,
+             window.end_input_row},
+            window.output_offset};
+}
+
 template <class V = Values<>>
 using CodesUses = schedule::Placed<V, schedule::Reads<Input>, schedule::Writes<Output>>;
 
 template <class V = Values<>>
 using UpdatedCodesUses = schedule::Placed<V, schedule::Reads<Input>, schedule::Updates<Output>>;
+
+template <class V = BandValues>
+using BandUses = schedule::Placed<V, schedule::Reads<Input>, schedule::Updates<Output>>;
+
+template <class V = DualBandValues>
+using DualBandUses =
+    schedule::Placed<V, schedule::Reads<Input>, schedule::Writes<Output>, schedule::Updates<PooledOutput>>;
 
 template <class V = Values<>>
 using RowsUses = schedule::Placed<V, schedule::Reads<Input>, schedule::Writes<RowsOutput>>;
@@ -90,21 +130,64 @@ struct Layout : S {
     }
 };
 
-template <class A, class L, class R, bool kStrips = (L::kStripRows > 0)>
-struct CodesEntryOf {
-    using Raster = primitives::convolution_int8::RasterTiles<L>;
-    using Type = convolution_int8::Schedule<A, L, Raster, primitives::convolution_int8::WriteCodes<A, L, Raster, R>>;
-};
-template <class A, class L, class R>
-struct CodesEntryOf<A, L, R, true> {
-    using Strips = primitives::convolution_int8::StripTiles<L>;
-    using Type = schedule::Either<
-        Strips, convolution_int8::Schedule<A, L, Strips, primitives::convolution_int8::WriteCodes<A, L, Strips, R>>,
-        typename CodesEntryOf<A, L, R, false>::Type>;
+template <class S>
+struct BandLayout : Layout<S> {
+    template <class U>
+    static const uint8_t * input(const U & a) {
+        return a.template read<Input>() + a.input_offset;
+    }
+    template <class U>
+    static uint8_t * maps(const U & a, int column_block) {
+        return a.template write<Output>() + a.output_offset + 32 * column_block;
+    }
+    template <class U>
+    static int first_input_row(const U & a) {
+        return a.first_row;
+    }
+    template <class U>
+    static int end_input_row(const U & a) {
+        return a.end_row;
+    }
 };
 
-template <class A, class L, class R = convolution_int8::LinearCodes<L>>
-using CodesEntry = typename CodesEntryOf<A, L, R>::Type;
+template <class S>
+struct DualBandLayout : BandLayout<S> {
+    template <class U>
+    static uint8_t * pooled_maps(const U & a, int column_block) {
+        return a.template write<PooledOutput>() + a.pooled_offset + 32 * column_block;
+    }
+};
+
+template <class A, class L, class R, bool kStrips = (L::kStripRows > 0), bool kSaturated = false, int kRing = 3>
+struct CodesEntryOf {
+    using Raster = primitives::convolution_int8::RasterTiles<L, kSaturated>;
+    using Type =
+        convolution_int8::Schedule<A, L, Raster, primitives::convolution_int8::WriteCodes<A, L, Raster, R>, kRing>;
+};
+template <class A, class L, class R, bool kSaturated, int kRing>
+struct CodesEntryOf<A, L, R, true, kSaturated, kRing> {
+    using Strips = primitives::convolution_int8::StripTiles<L, kSaturated>;
+    using Type = schedule::Either<
+        Strips,
+        convolution_int8::Schedule<A, L, Strips, primitives::convolution_int8::WriteCodes<A, L, Strips, R>, kRing>,
+        typename CodesEntryOf<A, L, R, false, kSaturated, kRing>::Type>;
+};
+
+template <class A, class L, class R = convolution_int8::LinearCodes<L>, bool kSaturated = false, int kRing = 3>
+using CodesEntry = typename CodesEntryOf<A, L, R, (L::kStripRows > 0), kSaturated, kRing>::Type;
+
+template <class A, class L, int kRing = 3>
+using SaturatedCodesEntry = CodesEntry<A, L, convolution_int8::LinearCodes<L>, true, kRing>;
+
+template <class A, class L, class R = convolution_int8::LinearCodes<L>, bool kSaturated = false, int kRing = 3>
+using StripCodesSchedule =
+    convolution_int8::Schedule<A, L, primitives::convolution_int8::StripTiles<L, kSaturated>,
+                               primitives::convolution_int8::WriteCodes<
+                                   A, L, primitives::convolution_int8::StripTiles<L, kSaturated>, R>,
+                               kRing>;
+
+template <class A, class L, int kRing = 3>
+using SaturatedStripCodesSchedule = StripCodesSchedule<A, L, convolution_int8::LinearCodes<L>, true, kRing>;
 
 template <class A, class L>
 using RowsSchedule = convolution_int8::Schedule<

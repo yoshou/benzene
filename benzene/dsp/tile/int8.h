@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/accumulator.h"
@@ -29,6 +30,71 @@ using Buffer = schedule::Buffer<Vector<uint8_t>, static_cast<size_t>(kTiles) * k
 
 template <int kBlocks>
 using SumBuffer = schedule::Buffer<Vector<uint8_t>, static_cast<size_t>(kBlocks) * kSumVectors>;
+
+template <int kBlocks>
+using SaturatedBuffer = schedule::Buffer<Vector<uint8_t>, static_cast<size_t>(kBlocks) * kVectors>;
+
+inline void build_saturated_block(uint8_t * output_block) {
+    auto * words = reinterpret_cast<uint32_t *>(output_block);
+    const auto * tail = reinterpret_cast<const float *>(output_block + 1024);
+    for (int c = 0; c < 32; c++) {
+        const float multiplier = tail[4 * c];
+        const float bias = tail[128 + 4 * c];
+        const int32_t base_bias = static_cast<int32_t>(words[32 + c]);
+        const float clamped_bias = bias < 0.0f ? 0.0f : (bias > 255.0f ? 255.0f : bias);
+        const int zero_point = static_cast<int>(clamped_bias);
+        uint16_t scale_bits = 0;
+        int64_t total_bias = base_bias;
+        if (multiplier > 0.0f) {
+            const float scaled = multiplier * 512.0f;
+            const _Float16 scale = static_cast<_Float16>(scaled > 65504.0f ? 65504.0f : scaled);
+            scale_bits = __builtin_bit_cast(uint16_t, scale);
+            const float effective = static_cast<float>(scale) * (1.0f / 512.0f);
+            if (effective > 0.0f) {
+                float delta_float = (bias - static_cast<float>(zero_point)) / effective;
+                if (delta_float > 2e9f) delta_float = 2e9f;
+                if (delta_float < -2e9f) delta_float = -2e9f;
+                int64_t delta = static_cast<int64_t>(delta_float >= 0.0f ? delta_float + 0.5f : delta_float - 0.5f);
+                const int exponent = (scale_bits >> 10) & 0x1F;
+                if (exponent > 0 && exponent < 20) delta += int64_t{1} << (19 - exponent);
+                total_bias = static_cast<int64_t>(base_bias) + delta;
+                if (total_bias > std::numeric_limits<int32_t>::max()) total_bias = std::numeric_limits<int32_t>::max();
+                if (total_bias < std::numeric_limits<int32_t>::min()) total_bias = std::numeric_limits<int32_t>::min();
+            }
+        }
+        words[c] = (static_cast<uint32_t>(zero_point) << 23) | static_cast<uint32_t>(scale_bits);
+        words[32 + c] = static_cast<uint32_t>(static_cast<int32_t>(total_bias));
+    }
+}
+
+[[gnu::always_inline]] inline Vector<uint8_t> unpack_saturated_quad(Vector<uint8_t> tile_line) {
+    return vector::deinterleave_halves(vector::deinterleave_halves(tile_line));
+}
+
+[[gnu::always_inline]] inline Vector<uint8_t> unpack_saturated_pooled_strip(Vector<uint8_t> top0, Vector<uint8_t> top1,
+                                                                            Vector<uint8_t> bottom0,
+                                                                            Vector<uint8_t> bottom1) {
+    const Vector<uint8_t> left = unpack_saturated_quad(max(top0, bottom0));
+    const Vector<uint8_t> right = unpack_saturated_quad(max(top1, bottom1));
+    const VectorPair<uint8_t> pairs = vector::deinterleave_chunks<32>(right, left);
+    return max(pairs.low(), pairs.high());
+}
+
+[[gnu::always_inline]] inline Vector<uint8_t> unpack_saturated_pooled_raster(const Vector<uint8_t> * __restrict tile,
+                                                                             int first_quad) {
+    Vector<uint8_t> maxima[4];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 4; j++) {
+        const Vector<uint8_t> v = tile[first_quad + j];
+        const Vector<uint8_t> pair = max(v, vector::rotate_right_bytes(v, 1));
+        maxima[j] = max(pair, vector::rotate_right_bytes(pair, 2));
+    }
+    const Vector<uint8_t> low = vector::pack_low_halves(vector::reinterpret<uint16_t>(maxima[1]),
+                                                        vector::reinterpret<uint16_t>(maxima[0]));
+    const Vector<uint8_t> high = vector::pack_low_halves(vector::reinterpret<uint16_t>(maxima[3]),
+                                                         vector::reinterpret<uint16_t>(maxima[2]));
+    return vector::pack_low_halves(vector::reinterpret<uint16_t>(high), vector::reinterpret<uint16_t>(low));
+}
 
 template <int kK>
 constexpr size_t column_block_bytes() {
