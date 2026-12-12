@@ -202,12 +202,27 @@ class TileSchedule {
     static constexpr int kProducerStepOf =
         kPrepGroups[kStep].source_op >= 0 ? kStepOf[kPrepGroups[kStep].source_op] : 0;
 
+    using Load = typename Primitives::Load;
+
+    template <int kStep>
+    using InputBackDep =
+        std::conditional_t<(kPrepGroups[kStep].source_op < 0),
+                           detail::TypeList<schedule::Prefix<HmxTag<kStep>, typename Primitives::ReuseMap>>,
+                           detail::TypeList<>>;
+
+    template <int... kStep>
+    static auto input_deps(std::integer_sequence<int, kStep...>) ->
+        typename detail::Apply<typename detail::Join<InputBackDep<kStep>...>::Type, schedule::Needs>::Type;
+
+    using FillNode = typename Load::template Node<decltype(input_deps(std::make_integer_sequence<int, kSteps>{})), -1>;
+
     template <int kStep>
     using PrepDeps = std::conditional_t<
-        (kPrepGroups[kStep].source_op < 0), schedule::Needs<schedule::RingFree<HmxTag<kStep>, kRingDepth>>,
+        (kPrepGroups[kStep].source_op < 0),
+        schedule::Needs<typename Load::Ready, schedule::RingFree<HmxTag<kStep>, kRingDepth>>,
         std::conditional_t<
             (kPrepGroups[kStep].kernel == 3),
-            schedule::Needs<schedule::Prefix<HmxTag<kProducerStepOf<kStep>>, typename Primitives::RasterHaloMapper>,
+            schedule::Needs<schedule::Prefix<HmxTag<kProducerStepOf<kStep>>, typename Primitives::MapWindow>,
                             schedule::RingFree<HmxTag<kStep>, kRingDepth>>,
             schedule::Needs<schedule::Exact<HmxTag<kProducerStepOf<kStep>>>,
                             schedule::RingFree<HmxTag<kStep>, kRingDepth>>>>;
@@ -229,21 +244,41 @@ class TileSchedule {
     static constexpr bool kNeedsWriteOut =
         kOutputKind[kOp] == TileOutputKind::kFp32 || kOutputKind[kOp] == TileOutputKind::kHwc;
 
+    template <int kOp>
+    using Store = typename Primitives::template Store<kOp>;
+
     template <int kStep, int kOp>
     using StepOpBackDep = std::conditional_t<
-        kStepOf[kOp] == kStep && kNeedsWriteOut<kOp>,
-        detail::TypeList<schedule::RingFree<WriteOutTag<kOp>, kRingDepth>>, detail::TypeList<>>;
+        kStepOf[kOp] != kStep, detail::TypeList<>,
+        std::conditional_t<kNeedsWriteOut<kOp>, detail::TypeList<schedule::RingFree<WriteOutTag<kOp>, kRingDepth>>,
+                           std::conditional_t<kOutputKind[kOp] == TileOutputKind::kNative,
+                                              detail::TypeList<typename Store<kOp>::Reuse>, detail::TypeList<>>>>;
 
-    template <int kStep, int... kOp>
-    static auto step_deps(std::integer_sequence<int, kOp...>) -> typename detail::Apply<
-        typename detail::Join<detail::TypeList<schedule::Exact<PrepTag<kStep>>>, StepOpBackDep<kStep, kOp>...>::Type,
-        schedule::Needs>::Type;
+    template <int kStep, int kNext>
+    using MapBackDep =
+        std::conditional_t<kPrepGroups[kNext].source_op >= 0 && kProducerStepOf<kNext> == kStep &&
+                               kNeedsInternalMap[kPrepGroups[kNext].source_op],
+                           detail::TypeList<schedule::Prefix<HmxTag<kNext>, typename Primitives::ReuseMap>>,
+                           detail::TypeList<>>;
+
+    template <int kStep, int... kOp, int... kNext>
+    static auto step_deps(std::integer_sequence<int, kOp...>, std::integer_sequence<int, kNext...>) ->
+        typename detail::Apply<typename detail::Join<detail::TypeList<schedule::Exact<PrepTag<kStep>>>,
+                                                     StepOpBackDep<kStep, kOp>..., MapBackDep<kStep, kNext>...>::Type,
+                               schedule::Needs>::Type;
 
     template <int kStep>
     using HmxNode =
         schedule::DataflowNode<HmxTag<kStep>, typename Primitives::template Hmx<kStep>, schedule::OnDriver<kStep>,
-                               decltype(step_deps<kStep>(std::make_integer_sequence<int, kOps>{})),
+                               decltype(step_deps<kStep>(std::make_integer_sequence<int, kOps>{},
+                                                         std::make_integer_sequence<int, kSteps>{})),
                                decltype(step_weights<kStep>(std::make_integer_sequence<int, kOps>{}))>;
+
+    template <int kOp>
+    using SpillNodeList =
+        std::conditional_t<kOutputKind[kOp] == TileOutputKind::kNative,
+                           detail::TypeList<typename Store<kOp>::template Node<HmxTag<kStepOf[kOp]>, kSteps + kOp>>,
+                           detail::TypeList<>>;
 
     template <int kOp>
     using WriteOutNodeList = std::conditional_t<
@@ -255,6 +290,8 @@ class TileSchedule {
 
     template <int kOp>
     using OpBuffers = typename detail::Join<
+        std::conditional_t<kOutputKind[kOp] == TileOutputKind::kNative, detail::TypeList<Store<kOp>>,
+                           detail::TypeList<>>,
         std::conditional_t<kNeedsInternalMap[kOp], detail::TypeList<typename Primitives::template MapBuffer<kOp>>,
                            detail::TypeList<>>,
         std::conditional_t<kTileDirectOutput[kOp],
@@ -267,15 +304,14 @@ class TileSchedule {
 
     template <int... kStep, int... kOp>
     static auto build_nodes(std::integer_sequence<int, kStep...>, std::integer_sequence<int, kOp...>) ->
-        typename detail::Apply<
-            typename detail::Join<detail::TypeList<PrepNode<kStep>..., HmxNode<kStep>...>,
-                                  WriteOutNodeList<kOp>...>::Type,
-            schedule::NodeList>::Type;
+        typename detail::Apply<typename detail::Join<detail::TypeList<FillNode, PrepNode<kStep>..., HmxNode<kStep>...>,
+                                                     SpillNodeList<kOp>..., WriteOutNodeList<kOp>...>::Type,
+                               schedule::NodeList>::Type;
 
     template <int... kStep, int... kOp>
     static auto build_buffers(std::integer_sequence<int, kStep...>, std::integer_sequence<int, kOp...>) ->
         typename detail::Apply<
-            typename detail::Join<detail::TypeList<typename Primitives::BiasBuffer,
+            typename detail::Join<detail::TypeList<typename Primitives::BiasBuffer, Load,
                                                    typename Primitives::template ActRingBuffer<kStep>...>,
                                   OpBuffers<kOp>...>::Type,
             schedule::BufferList>::Type;

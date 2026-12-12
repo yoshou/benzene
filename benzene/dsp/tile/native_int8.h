@@ -71,14 +71,6 @@ constexpr size_t native_map_bytes(int height, int width, int channels) {
            kTileBytes;
 }
 
-inline int needed_producer_tiles(int tile_index, int height, int row_quads) {
-    const int last_quad = 16 * tile_index + 15;
-    int max_y = last_quad / row_quads + 1;
-    if (max_y >= height) max_y = height - 1;
-    const int last_needed_quad = (max_y + 1) * row_quads - 1;
-    return last_needed_quad / 16 + 1;
-}
-
 template <int kKTiles>
 constexpr size_t packed_weight_column_bytes() {
     return round_up_tile(static_cast<size_t>(kKTiles) * kWeightTileBytes);
@@ -404,16 +396,16 @@ template <int kRowTiles>
     }
 }
 
-inline void pack_single_channel_row(const uint8_t * image, int height, int width, int y,
+inline void pack_single_channel_row(const uint8_t * image, int height, int width, int stride, int y,
                                     Vector<uint8_t> * __restrict destination) {
     const Vector<uint8_t> zero = Vector<uint8_t>::zero();
     const int segments = segments_of(width);
     const int chunks = (width + 127) / 128;
-    const bool aligned = (width & 127) == 0 && (reinterpret_cast<uintptr_t>(image) & 127) == 0;
+    const bool aligned = ((width | stride) & 127) == 0 && (reinterpret_cast<uintptr_t>(image) & 127) == 0;
     const uint8_t * rows[3];
     for (int dy = 0; dy < 3; dy++) {
         const int source_y = y + dy - 1;
-        rows[dy] = source_y >= 0 && source_y < height ? image + static_cast<size_t>(source_y) * width : nullptr;
+        rows[dy] = source_y >= 0 && source_y < height ? image + static_cast<size_t>(source_y) * stride : nullptr;
     }
 
     const auto load_chunk = [&] [[gnu::always_inline]] (const uint8_t * row, int offset) {
@@ -650,7 +642,7 @@ inline void shift_hybrid_row_in_place(Vector<uint8_t> * __restrict ring_row, con
 }
 
 template <int kChannelBlocks>
-inline void shift_native_map_row(const Vector<uint8_t> * __restrict native_map, int row_index, int width, int row_quads,
+inline void shift_native_map_row(const Vector<uint8_t> * __restrict native_map, int row_index, int width, int stride,
                                  int plane_quads, int full_segments, bool half_tail, int tail_pixels,
                                  Vector<uint8_t> * __restrict ring_row) {
     constexpr size_t kSegmentVectors = static_cast<size_t>(3 * kChannelBlocks) * kTileVectors;
@@ -659,6 +651,7 @@ inline void shift_native_map_row(const Vector<uint8_t> * __restrict native_map, 
     const Vector<uint8_t> zero = Vector<uint8_t>::zero();
     const Mask mask0 = byte0_mask();
     const int tail_bytes = width & 3;
+    const int row_quads = row_quads_of(width);
     const Vector<uint32_t> tail_mask = tail_word_mask(tail_bytes == 0 ? 4 : tail_bytes);
 
     for (int segment = 0; segment < full_segments; segment++) {
@@ -667,7 +660,7 @@ inline void shift_native_map_row(const Vector<uint8_t> * __restrict native_map, 
         Vector<uint8_t> * segment_base = ring_row + static_cast<size_t>(segment) * kSegmentVectors;
         for (int cb = 0; cb < kChannelBlocks; cb++) {
             const Vector<uint8_t> * source_row =
-                native_map + static_cast<size_t>(cb) * plane_quads + static_cast<size_t>(row_index) * row_quads;
+                native_map + static_cast<size_t>(cb) * plane_quads + static_cast<size_t>(row_index) * stride;
             Vector<uint8_t> * out_left = segment_base + static_cast<size_t>(cb) * kTileVectors;
             Vector<uint8_t> * out_center = segment_base + kCenterOffset + static_cast<size_t>(cb) * kTileVectors;
             Vector<uint8_t> * out_right = segment_base + kRightOffset + static_cast<size_t>(cb) * kTileVectors;
@@ -691,7 +684,7 @@ inline void shift_native_map_row(const Vector<uint8_t> * __restrict native_map, 
         Vector<uint8_t> * tail_base = ring_row + static_cast<size_t>(full_segments) * kSegmentVectors;
         for (int cb = 0; cb < kChannelBlocks; cb++) {
             const Vector<uint8_t> * source_row =
-                native_map + static_cast<size_t>(cb) * plane_quads + static_cast<size_t>(row_index) * row_quads;
+                native_map + static_cast<size_t>(cb) * plane_quads + static_cast<size_t>(row_index) * stride;
             const Vector<uint8_t> left_border = quad_start > 0 ? source_row[quad_start - 1] : zero;
             Vector<uint8_t> * out_left = tail_base + static_cast<size_t>(cb) * 8;
             Vector<uint8_t> * out_center = out_left + kChannelBlocks * 8;
@@ -985,8 +978,8 @@ inline void pack_half_tail_pair(const Vector<uint8_t> * __restrict ring_base, si
 
 template <int kChannelBlocks>
 [[gnu::noinline]] inline void build_raster_tile_activations(const Vector<uint8_t> * __restrict input, int height,
-                                                            int width, int row_quads, int plane_quads, int tile_index,
-                                                            Vector<uint8_t> * __restrict activations) {
+                                                            int width, int row_quads, int plane_quads, int row_mask,
+                                                            int tile_index, Vector<uint8_t> * __restrict activations) {
     constexpr int kKTiles = 9 * kChannelBlocks;
     const Vector<uint8_t> zero = Vector<uint8_t>::zero();
     const Mask mask0 = byte0_mask();
@@ -1023,7 +1016,7 @@ template <int kChannelBlocks>
             }
             for (int cb = 0; cb < kChannelBlocks; cb++) {
                 const Vector<uint8_t> * source_row =
-                    input + static_cast<size_t>(cb) * plane_quads + static_cast<size_t>(row) * row_quads;
+                    input + static_cast<size_t>(cb) * plane_quads + static_cast<size_t>(row & row_mask) * row_quads;
                 Vector<uint8_t> * out_left =
                     activations + static_cast<size_t>(3 * dy * kChannelBlocks + cb) * kTileVectors + quad_offset;
                 Vector<uint8_t> * out_center = out_left + kChannelBlocks * kTileVectors;

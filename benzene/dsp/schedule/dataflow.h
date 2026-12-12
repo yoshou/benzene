@@ -14,6 +14,8 @@
 #include "dsp/runtime/synchronization.h"
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/vtcm_layout.h"
+#include "dsp/schedule/window.h"
 #include "dsp/vector/vector.h"
 
 namespace benzene::schedule {
@@ -36,6 +38,9 @@ struct Downsample {
 
 template <class ProducerTag, class Mapper>
 struct Prefix {};
+
+template <class ProducerTag, class Window>
+struct WindowReady {};
 
 template <class ConsumerTag, int kDepthValue>
 struct RingFree {
@@ -98,6 +103,121 @@ struct DataflowNode {
     static_assert(kOnDriver != kOnWorkers, "a dataflow node runs on the driver or on the workers");
     static_assert(!kOnWorkers || detail::weight_use_count(static_cast<const WeightUseList *>(nullptr)) == 0,
                   "worker dataflow nodes cannot declare weight uses");
+};
+
+template <class Port, int kPlanes, size_t kTileBytes>
+struct TilePages {
+    static_assert(kPlanes > 0 && kTileBytes >= vector::kVectorBytes && (kTileBytes & (kTileBytes - 1)) == 0 &&
+                  kTileBytes <= kRegionAlignment);
+
+    struct Target {
+        uint8_t * data;
+        size_t stride;
+    };
+
+    template <class T>
+    static T * aligned(T * base) {
+        return reinterpret_cast<T *>(detail::round_up(reinterpret_cast<uintptr_t>(base), kTileBytes));
+    }
+
+    template <class Plan>
+    static bool active(const Plan & plan) {
+        return !plan.arguments.template in_vtcm<Port>();
+    }
+
+    static void copy(Target out, const uint8_t * data, size_t stride) {
+        constexpr int kVectors = kTileBytes / vector::kVectorBytes;
+        for (int p = 0; p < kPlanes; p++) {
+            const auto * src = vector::vectors(data + p * stride);
+            auto * dst = vector::vectors(out.data + p * out.stride);
+            for (int i = 0; i < kVectors; i++) dst[i] = src[i];
+        }
+    }
+};
+
+template <class Port, int kPlanes, size_t kTileBytes, class Window>
+struct TileLoad : TilePages<Port, kPlanes, kTileBytes> {
+    using Pages = TilePages<Port, kPlanes, kTileBytes>;
+    using Pages::active;
+
+    template <class A>
+    static size_t bytes(const A & a) {
+        return a.template in_vtcm<Port>() ? 0 : Window::capacity(a) * kPlanes * kTileBytes;
+    }
+
+    template <class Plan>
+    static const uint8_t * backing(const Plan & plan) {
+        return Pages::aligned(plan.arguments.template read<Port>());
+    }
+
+    template <class Plan, class Ctx>
+    static const uint8_t * source(const Plan & plan, const Ctx & ctx) {
+        return active(plan) ? ctx.template buffer<TileLoad>() : backing(plan);
+    }
+
+    struct Fill {
+        template <class Plan>
+        static int units(const Plan & plan) {
+            return active(plan) ? plan.tiles : 0;
+        }
+
+        template <class Plan, class Ctx>
+        static void run(const Plan & plan, const Ctx & ctx, int unit) {
+            const int slots = plan.window.tiles;
+            auto * dst = ctx.template buffer<TileLoad>() + (unit % slots) * kTileBytes;
+            Pages::copy({dst, slots * kTileBytes}, backing(plan) + unit * kTileBytes, plan.tiles * kTileBytes);
+        }
+    };
+
+    using Ready = When<TileLoad, WindowReady<Fill, Window>>;
+    template <class Dependencies, int kPriority>
+    using Node = DataflowNode<Fill, Fill, OnWorkers<kPriority>, Dependencies>;
+};
+
+template <class Port, int kPlanes, size_t kTileBytes, int kDepth>
+struct TileStore : TilePages<Port, kPlanes, kTileBytes> {
+    static_assert(kDepth > 0);
+    using Pages = TilePages<Port, kPlanes, kTileBytes>;
+    using Pages::active;
+    using typename Pages::Target;
+
+    template <class A>
+    static size_t bytes(const A & a) {
+        return a.template in_vtcm<Port>() ? 0 : kDepth * kPlanes * kTileBytes;
+    }
+
+    template <class Plan>
+    static Target backing(const Plan & plan, int unit) {
+        auto * base = Pages::aligned(plan.arguments.template write<Port>());
+        return {base + unit * kTileBytes, plan.tiles * kTileBytes};
+    }
+
+    template <class Ctx>
+    static uint8_t * slot(const Ctx & ctx, int unit) {
+        return ctx.template buffer<TileStore>() + (unit % kDepth) * kPlanes * kTileBytes;
+    }
+
+    template <class Plan, class Ctx>
+    static Target target(const Plan & plan, const Ctx & ctx, int unit) {
+        if (!active(plan)) return backing(plan, unit);
+        return {slot(ctx, unit), kTileBytes};
+    }
+
+    struct Spill {
+        template <class Plan>
+        static int units(const Plan & plan) {
+            return active(plan) ? plan.tiles : 0;
+        }
+
+        template <class Plan, class Ctx>
+        static void run(const Plan & plan, const Ctx & ctx, int unit) {
+            Pages::copy(backing(plan, unit), slot(ctx, unit), kTileBytes);
+        }
+    };
+
+    using Reuse = When<TileStore, RingFree<Spill, kDepth>>;
+    template <class Producer, int kPriority>
+    using Node = DataflowNode<Spill, Spill, OnWorkers<kPriority>, Needs<Exact<Producer>>>;
 };
 
 template <class... Nodes>
@@ -230,19 +350,38 @@ class Dataflow<Arguments, PlanOf, NodeList<Ns...>, BufferList<Bs...>, WeightList
     template <class W>
     static constexpr int kWeightIndex = detail::index_of<W>(detail::List<Ws...>{});
 
-    static size_t vtcm_bytes(const Arguments & arguments) {
+  private:
+    static size_t working_bytes(const Arguments & arguments) {
         size_t total = kRegionAlignment;
         ((total += detail::round_up(Ws::bytes(arguments), kRegionAlignment)), ...);
         ((total += detail::round_up(Bs::bytes(arguments), kRegionAlignment)), ...);
         return total;
     }
 
+  public:
+    static size_t vtcm_bytes(const Arguments & arguments, size_t budget = kVtcmBytes) {
+        return partition<PlanOf>(arguments, budget, working_bytes).peak;
+    }
+
     static int units(const Arguments &) { return 1; }
 
     static runtime::Status run(runtime::Session & session, const Arguments & arguments, int = 1) {
-        const size_t required_vtcm = vtcm_bytes(arguments);
-        if (required_vtcm > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
+        const auto layout = partition<PlanOf>(arguments, session.vtcm_bytes(), working_bytes);
+        if (layout.peak > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
+        if constexpr (requires { PlanOf::kWindowQuantum; }) {
+            if (layout.step) {
+                for (int first = 0; first < PlanOf::extent(arguments); first += layout.step) {
+                    const auto status = run_window(session, PlanOf::window(arguments, first, layout.step));
+                    if (!status) return status;
+                }
+                return {};
+            }
+        }
+        return run_window(session, arguments);
+    }
 
+  private:
+    static runtime::Status run_window(runtime::Session & session, const Arguments & arguments) {
         Resources * resources = session_resources(session);
         if (resources == nullptr) return std::unexpected(runtime::Error::kNoMemory);
         const runtime::ExclusiveUse use(resources->in_use);
@@ -465,6 +604,20 @@ class Dataflow<Arguments, PlanOf, NodeList<Ns...>, BufferList<Bs...>, WeightList
         template <bool kOnDriverCaller, int kBoostTarget = -1, int kBoostLead = 0>
         [[gnu::always_inline]] static bool satisfied(const Run & run, const int * driver_next, int unit) {
             return driver_done_count<kProducer, kOnDriverCaller>(run, driver_next) >= Mapper::needed(run.plan, unit);
+        }
+    };
+
+    template <class ProducerTag, class Window>
+    struct CheckDep<WindowReady<ProducerTag, Window>> {
+        static constexpr int kProducer = kNodeIndex<ProducerTag>;
+        static_assert(kProducer >= 0, "unknown producer node tag");
+        template <bool kOnDriverCaller, int kBoostTarget = -1, int kBoostLead = 0>
+        [[gnu::always_inline]] static bool satisfied(const Run & run, const int * driver_next, int unit) {
+            const int end = Window::needed(run.plan, unit);
+            for (int i = Window::first(run.plan, unit); i < end; i++) {
+                if (!unit_done<kProducer, kOnDriverCaller>(run, driver_next, i)) return false;
+            }
+            return true;
         }
     };
 

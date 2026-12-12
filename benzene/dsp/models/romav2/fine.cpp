@@ -2,7 +2,6 @@
 #include <cstdint>
 
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/native_cnn.h"
 #include "dsp/models/romav2/romav2.h"
@@ -12,7 +11,6 @@
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/native_int8.h"
-#include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::romav2 {
@@ -26,7 +24,6 @@ namespace native_int8 = tile::native_int8;
 using convolution_int8::kSlack;
 using schedule::Reads;
 using schedule::Writes;
-using vector::Vector;
 
 template <class T>
 bool allocate_with_slack(runtime::HeapArray<T> & buffer, size_t bytes) {
@@ -76,10 +73,6 @@ struct FineLayout {
     }
 };
 
-constexpr size_t scaled_pixels(const FineValues & a, int scale) {
-    return static_cast<size_t>(a.height / scale) * (a.width / scale);
-}
-
 struct ImageCodes {
     using Element = uint8_t;
     static uint8_t * address(const FineValues & a) { return const_cast<uint8_t *>(a.image); }
@@ -96,47 +89,6 @@ struct NativePooled1 : schedule::Tensor<uint8_t> {
         return native_int8::native_map_bytes(a.height / 4, a.width / 4, rv::kFineChannels[1]);
     }
 };
-
-struct FirstCodes : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const FineValues & a) { return scaled_pixels(a, 1) * rv::kFineChannels[0] + kSlack; }
-};
-
-template <int kScale>
-struct PooledCodes : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const FineValues & a) {
-        return scaled_pixels(a, 2 << kScale) * rv::kFineChannels[kScale] + kSlack;
-    }
-};
-
-struct HalfCodes : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const FineValues & a) { return scaled_pixels(a, 2) * rv::kFineChannels[1] + kSlack; }
-};
-
-template <int kLayer>
-struct QuarterCodes : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const FineValues & a) { return scaled_pixels(a, 4) * rv::kFineChannels[2] + kSlack; }
-};
-
-struct ConvolutionTag {};
-using ConvolutionValues = int8_maps::Values<ConvolutionTag>;
-using CodesUses = int8_maps::CodesUses<ConvolutionValues>;
-
-struct ImageConvolutionValues : ConvolutionValues {
-    const uint8_t * padding_codes;
-};
-
-template <int kChannels, int kColumns, int kStripRows = 0>
-using LayerShape =
-    convolution_int8::Shape<kChannels, 9, 1, kColumns, false, convolution_int8::kRowBlocks<kChannels, 9>, kStripRows>;
-
-struct ImageLayout : int8_maps::Layout<LayerShape<rv::kImageChannels, rv::kFineChannels[0]>> {
-    static Vector<uint8_t> padding(const ImageConvolutionValues & a, int) { return vector::load(a.padding_codes); }
-};
-
-template <int kChannels, int kColumns, int kStripRows = 0>
-using Codes = int8_maps::SaturatedCodesEntry<CodesUses, int8_maps::Layout<LayerShape<kChannels, kColumns, kStripRows>>>;
-
-using ImageCodesEntry = int8_maps::SaturatedCodesEntry<int8_maps::CodesUses<ImageConvolutionValues>, ImageLayout>;
 
 using Scale01Values = native_cnn::RowValues<4, true>;
 using Scale01Uses = schedule::Placed<Scale01Values, Reads<native_cnn::Input>, Writes<native_cnn::Tap<0>>,
@@ -169,26 +121,6 @@ struct QuarterBackbone {
     }
 };
 
-struct ImageConvolutionOf {
-    static ImageConvolutionValues of(const FineValues & a) {
-        return {{a.height, a.width, a.weights[0].stream}, a.padding_codes};
-    }
-};
-
-template <int kLayer, int kScale>
-struct ConvolutionOf {
-    static ConvolutionValues of(const FineValues & a) {
-        return {a.height / kScale, a.width / kScale, a.weights[kLayer].stream};
-    }
-};
-
-template <int kScale>
-struct PoolOf {
-    static int8_maps::PoolValues of(const FineValues & a) {
-        return {a.height >> kScale, a.width >> kScale, rv::kFineChannels[kScale], rv::kFineChannels[kScale]};
-    }
-};
-
 struct HostMaps {
     static runtime::Status run(runtime::Session & session,
                                const Fine<Reads<FineMap<0>>, Reads<FineMap<1>>, Reads<FineMap<2>>> & a) {
@@ -209,21 +141,7 @@ using FineEntries = schedule::Sequence<
     schedule::Bound<Scale01Schedule, Scale01Backbone, ImageCodes, FineMap<0>, FineMap<1>, NativePooled1>,
     schedule::Bound<QuarterSchedule, QuarterBackbone, NativePooled1, FineMap<2>>, schedule::Serial<HostMaps>>;
 
-using SmallFineEntries =
-    schedule::Sequence<schedule::Bound<ImageCodesEntry, ImageConvolutionOf, ImageCodes, FirstCodes>,
-                       schedule::Bound<Codes<64, 64, 0>, ConvolutionOf<1, 1>, FirstCodes, FineMap<0>>,
-                       schedule::Bound<int8_maps::PoolSchedule, PoolOf<0>, FineMap<0>, PooledCodes<0>>,
-                       schedule::Bound<Codes<64, 128, 0>, ConvolutionOf<2, 2>, PooledCodes<0>, HalfCodes>,
-                       schedule::Bound<Codes<128, 128, 0>, ConvolutionOf<3, 2>, HalfCodes, FineMap<1>>,
-                       schedule::Bound<int8_maps::PoolSchedule, PoolOf<1>, FineMap<1>, PooledCodes<1>>,
-                       schedule::Bound<Codes<128, 256, 0>, ConvolutionOf<4, 4>, PooledCodes<1>, QuarterCodes<0>>,
-                       schedule::Bound<Codes<256, 256, 0>, ConvolutionOf<5, 4>, QuarterCodes<0>, QuarterCodes<1>>,
-                       schedule::Bound<Codes<256, 256, 0>, ConvolutionOf<6, 4>, QuarterCodes<1>, QuarterCodes<2>>,
-                       schedule::Bound<Codes<256, 256, 0>, ConvolutionOf<7, 4>, QuarterCodes<2>, FineMap<2>>,
-                       schedule::Serial<HostMaps>>;
-
 using FineGraph = schedule::Graph<FineValues, FineLayout, FineEntries>;
-using SmallFineGraph = schedule::Graph<FineValues, FineLayout, SmallFineEntries>;
 
 }
 
@@ -267,7 +185,7 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     values.padding_codes = image->part<uint8_t>(image_part::kPadding);
     values.maps = state->fine[a.slot].get();
     values.host_maps = a.maps;
-    const runtime::Status status = FineGraph::run_or<SmallFineGraph>(use, values);
+    const runtime::Status status = FineGraph::run(use, values);
     if (!status) return status;
     state->fine_ready[a.slot] = true;
     return {};

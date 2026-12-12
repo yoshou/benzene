@@ -9,6 +9,7 @@
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
+#include "dsp/schedule/dataflow.h"
 #include "dsp/tile/accumulator.h"
 #include "dsp/tile/native_int8.h"
 #include "dsp/vector/vector.h"
@@ -81,9 +82,46 @@ struct RowPrimitives {
         int output_width;
         int output_row_quads;
         int output_plane_quads;
+
+        template <int kLayer>
+        int first_segment() const {
+            return arguments.columns.left / (64 * kInputScale[kLayer]);
+        }
+
+        template <int kLayer>
+        int end_segment() const {
+            if (arguments.columns.right == 0) return full_segments[kLayer];
+            return (arguments.width - arguments.columns.right) / (64 * kInputScale[kLayer]);
+        }
+
+        template <int kScale>
+        size_t column(int y) const {
+            return (static_cast<size_t>(y) * arguments.columns.extent + arguments.columns.offset) / kScale;
+        }
+
+        Vector<uint8_t> * native_output() const {
+            return vector::vectors(tile_int8::align_tile_pointer(output)) +
+                   arguments.columns.offset / (4 * kFinalScale);
+        }
     };
 
     struct PlanOf {
+        static constexpr int kWindowQuantum = 64 * kInputScale[kLayers - 1];
+        static constexpr int kHalo = [] {
+            int radius = 0;
+            for (int scale : kInputScale) radius += scale;
+            return (radius + kWindowQuantum - 1) / kWindowQuantum * kWindowQuantum;
+        }();
+
+        static int extent(const Arguments & a) { return a.width; }
+
+        static Arguments window(const Arguments & a, int first, int step) {
+            Arguments part = a;
+            part.columns = schedule::AxisWindow::at(a.width, first, step, kHalo);
+            part.width = part.columns.size(step);
+            return part;
+        }
+
         static runtime::Result<Plan> prepare(runtime::Session &, const Arguments & arguments) {
             constexpr int kMinHeightDivisor = 2 * kInputScale[kLayers - 1];
             if (arguments.height < kMinHeightDivisor || arguments.width < Topology::kWidthDivisor ||
@@ -94,6 +132,9 @@ struct RowPrimitives {
             Plan plan{};
             plan.arguments = arguments;
             plan.input = arguments.template read<InputPort>();
+            if constexpr (kSingleChannelInput || kHwcInput) {
+                plan.input += static_cast<size_t>(arguments.columns.offset) * kInChannels[0];
+            }
             plan.output = arguments.template write<OutputPort>();
             plan.padding_codes = nullptr;
             if constexpr (kHasPadding) {
@@ -116,10 +157,10 @@ struct RowPrimitives {
                 plan.out_ring_row_bytes[i] = row_bytes;
                 plan.out_ring_row_vectors[i] = row_bytes / vector::kVectorBytes;
             }
-            plan.input_row_quads = tile_int8::row_quads_of(arguments.width);
-            plan.input_plane_quads = tile_int8::plane_quads_of(arguments.height, arguments.width);
+            plan.input_row_quads = tile_int8::row_quads_of(arguments.columns.extent);
+            plan.input_plane_quads = tile_int8::plane_quads_of(arguments.height, arguments.columns.extent);
             plan.output_height = arguments.height / kFinalScale;
-            plan.output_width = arguments.width / kFinalScale;
+            plan.output_width = arguments.columns.extent / kFinalScale;
             plan.output_row_quads = tile_int8::row_quads_of(plan.output_width);
             plan.output_plane_quads = tile_int8::plane_quads_of(plan.output_height, plan.output_width);
             return plan;
@@ -228,16 +269,16 @@ struct RowPrimitives {
                 const int full = plan.full_segments[kLayer];
                 for (int r = 0; r < 2; r++) {
                     const int y = 2 * unit + r;
-                    uint8_t * row_out = tap + static_cast<size_t>(y) * width * kChannels;
+                    uint8_t * row_out = tap + plan.template column<kInputScale[kLayer]>(y) * kChannels;
                     const Vector<uint8_t> * row_sums = sums + static_cast<size_t>(r) * sum_row_vectors;
-                    for (int s = 0; s < full; s++) {
+                    for (int s = plan.template first_segment<kLayer>(); s < plan.template end_segment<kLayer>(); s++) {
                         const int valid = width - 64 * s < 64 ? width - 64 * s : 64;
                         tile_int8::unpack_native_segment_to_hwc<kBlocks>(
                             row_sums + static_cast<size_t>(s * kBlocks) * tile_int8::kTileVectors,
                             tile_int8::kTileVectors, 0, valid, row_out + static_cast<size_t>(64 * s) * kChannels);
                     }
                     if constexpr (kAllowHybrid[kLayer]) {
-                        if (plan.half_tail[kLayer]) {
+                        if (plan.half_tail[kLayer] && !plan.arguments.columns.right) {
                             tile_int8::unpack_native_segment_to_hwc<kBlocks>(
                                 tail_sums, tile_int8::kTileVectors, 8 * r, plan.tail_pixels[kLayer],
                                 row_out + static_cast<size_t>(64 * full) * kChannels);
@@ -260,17 +301,17 @@ struct RowPrimitives {
                 const int full = plan.full_segments[kLayer];
                 for (int r = 0; r < 2; r++) {
                     const int y = 2 * unit + r;
-                    uint8_t * row_out = tap + static_cast<size_t>(y) * width * kChannels;
+                    uint8_t * row_out = tap + plan.template column<kInputScale[kLayer]>(y) * kChannels;
                     const Vector<uint8_t> * ring_row =
                         ring_base + static_cast<size_t>(y & kRingMask) * ring_row_vectors;
-                    for (int s = 0; s < full; s++) {
+                    for (int s = plan.template first_segment<kLayer>(); s < plan.template end_segment<kLayer>(); s++) {
                         const int valid = width - 64 * s < 64 ? width - 64 * s : 64;
                         tile_int8::unpack_native_segment_to_hwc<kBlocks>(
                             ring_row + static_cast<size_t>(s) * kSegVectors + kCenterOff, tile_int8::kTileVectors, 0,
                             valid, row_out + static_cast<size_t>(64 * s) * kChannels);
                     }
                     if constexpr (kAllowHybrid[kLayer]) {
-                        if (plan.half_tail[kLayer]) {
+                        if (plan.half_tail[kLayer] && !plan.arguments.columns.right) {
                             tile_int8::unpack_native_segment_to_hwc<kBlocks>(
                                 tail_sums, tile_int8::kTileVectors, 8 * r, plan.tail_pixels[kLayer],
                                 row_out + static_cast<size_t>(64 * full) * kChannels);
@@ -293,7 +334,7 @@ struct RowPrimitives {
                     ctx.template vectors<InputBuffer>() + static_cast<size_t>(unit % kSumRing) * slot_vectors;
                 for (int r = 0; r < 2; r++) {
                     tile_int8::pack_single_channel_row(
-                        plan.input, plan.height[0], plan.width[0], 2 * unit + r,
+                        plan.input, plan.height[0], plan.width[0], plan.arguments.columns.extent, 2 * unit + r,
                         slot + static_cast<size_t>(r * segments0) * tile_int8::kTileVectors);
                 }
             } else if constexpr (kHwcInput) {
@@ -305,7 +346,7 @@ struct RowPrimitives {
                     auto * ring_row =
                         vector::vectors(ring_base + static_cast<size_t>(row_index & kRingMask) * row_bytes);
                     tile_int8::pack_hwc_row_to_ring<kBlocks>(
-                        plan.input + static_cast<size_t>(row_index) * plan.width[0] * kInChannels[0],
+                        plan.input + static_cast<size_t>(row_index) * plan.arguments.columns.extent * kInChannels[0],
                         plan.padding_codes, plan.width[0], plan.full_segments[0], plan.half_tail[0],
                         plan.tail_pixels[0], ring_row);
                 }
@@ -318,9 +359,10 @@ struct RowPrimitives {
                     const int row_index = 2 * unit + r;
                     auto * ring_row =
                         vector::vectors(ring_base + static_cast<size_t>(row_index & kRingMask) * row_bytes);
-                    tile_int8::shift_native_map_row<kBlocks>(
-                        native_input, row_index, plan.width[0], plan.input_row_quads, plan.input_plane_quads,
-                        plan.full_segments[0], plan.half_tail[0], plan.tail_pixels[0], ring_row);
+                    tile_int8::shift_native_map_row<kBlocks>(native_input + plan.arguments.columns.offset / 4,
+                                                             row_index, plan.width[0], plan.input_row_quads,
+                                                             plan.input_plane_quads, plan.full_segments[0],
+                                                             plan.half_tail[0], plan.tail_pixels[0], ring_row);
                 }
             }
         }
@@ -653,8 +695,8 @@ struct RowPrimitives {
                 UnpackTapHelper<kLayer>::emit_from_sums(plan, sums, tail_sums, sum_row_vectors, unit);
 
                 if constexpr (!kHwcOutput) {
-                    Vector<uint8_t> * output_map = vector::vectors(tile_int8::align_tile_pointer(plan.output));
-                    for (int s = 0; s < full; s++) {
+                    Vector<uint8_t> * output_map = plan.native_output();
+                    for (int s = plan.template first_segment<kLayer>(); s < plan.template end_segment<kLayer>(); s++) {
                         const int valid_in = width - 64 * s < 64 ? width - 64 * s : 64;
                         const int pooled_pixels = valid_in / 2;
                         const int pooled_quads = (pooled_pixels + 3) / 4;
@@ -675,7 +717,7 @@ struct RowPrimitives {
                         }
                     }
                     if constexpr (kAllowHybrid[kLayer]) {
-                        if (plan.half_tail[kLayer]) {
+                        if (plan.half_tail[kLayer] && !plan.arguments.columns.right) {
                             const int pooled_pixels = plan.tail_pixels[kLayer] / 2;
                             const int pooled_quads = (pooled_pixels + 3) / 4;
                             const int tail_bytes = pooled_pixels - 4 * (pooled_quads - 1);
@@ -697,9 +739,9 @@ struct RowPrimitives {
                     }
                 } else {
                     constexpr int kChannels = kOutChannels[kLayer];
-                    uint8_t * row_out = plan.output + static_cast<size_t>(unit) * plan.output_width * kChannels;
+                    uint8_t * row_out = plan.output + plan.template column<kFinalScale>(unit) * kChannels;
                     alignas(128) Vector<uint8_t> pooled_seg[kBlocks * 8];
-                    for (int s = 0; s < full; s++) {
+                    for (int s = plan.template first_segment<kLayer>(); s < plan.template end_segment<kLayer>(); s++) {
                         const int valid_in = width - 64 * s < 64 ? width - 64 * s : 64;
                         const int pooled_pixels = valid_in / 2;
                         const int pooled_quads = (pooled_pixels + 3) / 4;
@@ -713,7 +755,7 @@ struct RowPrimitives {
                             pooled_seg, 8, 0, pooled_pixels, row_out + static_cast<size_t>(32 * s) * kChannels);
                     }
                     if constexpr (kAllowHybrid[kLayer]) {
-                        if (plan.half_tail[kLayer]) {
+                        if (plan.half_tail[kLayer] && !plan.arguments.columns.right) {
                             const int pooled_pixels = plan.tail_pixels[kLayer] / 2;
                             const int pooled_quads = (pooled_pixels + 3) / 4;
                             for (int cb = 0; cb < kBlocks; cb++) {
@@ -734,11 +776,12 @@ struct RowPrimitives {
                 UnpackTapHelper<kLayer>::emit_from_sums(plan, sums, tail_sums, sum_row_vectors, unit);
 
                 if constexpr (!kHwcOutput) {
-                    Vector<uint8_t> * output_map = vector::vectors(tile_int8::align_tile_pointer(plan.output));
+                    Vector<uint8_t> * output_map = plan.native_output();
                     for (int r = 0; r < 2; r++) {
                         const int y = 2 * unit + r;
                         const Vector<uint8_t> * row_sums = sums + static_cast<size_t>(r) * sum_row_vectors;
-                        for (int s = 0; s < full; s++) {
+                        for (int s = plan.template first_segment<kLayer>(); s < plan.template end_segment<kLayer>();
+                             s++) {
                             const int valid = width - 64 * s < 64 ? width - 64 * s : 64;
                             const int quads = (valid + 3) / 4;
                             const int tail_bytes = valid - 4 * (quads - 1);
@@ -756,7 +799,7 @@ struct RowPrimitives {
                             }
                         }
                         if constexpr (kAllowHybrid[kLayer]) {
-                            if (plan.half_tail[kLayer]) {
+                            if (plan.half_tail[kLayer] && !plan.arguments.columns.right) {
                                 const int quads = (plan.tail_pixels[kLayer] + 3) / 4;
                                 const int tail_bytes = plan.tail_pixels[kLayer] - 4 * (quads - 1);
                                 for (int cb = 0; cb < kBlocks; cb++) {
@@ -779,16 +822,17 @@ struct RowPrimitives {
                     constexpr int kChannels = kOutChannels[kLayer];
                     for (int r = 0; r < 2; r++) {
                         const int y = 2 * unit + r;
-                        uint8_t * row_out = plan.output + static_cast<size_t>(y) * width * kChannels;
+                        uint8_t * row_out = plan.output + plan.template column<kInputScale[kLayer]>(y) * kChannels;
                         const Vector<uint8_t> * row_sums = sums + static_cast<size_t>(r) * sum_row_vectors;
-                        for (int s = 0; s < full; s++) {
+                        for (int s = plan.template first_segment<kLayer>(); s < plan.template end_segment<kLayer>();
+                             s++) {
                             const int valid = width - 64 * s < 64 ? width - 64 * s : 64;
                             tile_int8::unpack_native_segment_to_hwc<kBlocks>(
                                 row_sums + static_cast<size_t>(s * kBlocks) * tile_int8::kTileVectors,
                                 tile_int8::kTileVectors, 0, valid, row_out + static_cast<size_t>(64 * s) * kChannels);
                         }
                         if constexpr (kAllowHybrid[kLayer]) {
-                            if (plan.half_tail[kLayer]) {
+                            if (plan.half_tail[kLayer] && !plan.arguments.columns.right) {
                                 tile_int8::unpack_native_segment_to_hwc<kBlocks>(
                                     tail_sums, tile_int8::kTileVectors, 8 * r, plan.tail_pixels[kLayer],
                                     row_out + static_cast<size_t>(64 * full) * kChannels);
@@ -824,15 +868,38 @@ struct TilePrimitives {
     static constexpr auto kFusedToParent = Topology::kFusedToParent;
     static constexpr auto kStepOf = Topology::kStepOf;
 
+    struct MapWindow {
+        static schedule::TileWindow of(const Arguments & a) {
+            const int row = tile_int8::row_quads_of(a.width);
+            return schedule::TileWindow::raster<tile_int8::kTileVectors>(a.height, row, row + 1, kRingDepth);
+        }
+        static size_t capacity(const Arguments & a) { return of(a).tiles; }
+
+        template <class Plan>
+        static int first(const Plan & plan, int unit) {
+            return plan.window.first(unit);
+        }
+
+        template <class Plan>
+        static int needed(const Plan & plan, int unit) {
+            return plan.window.end(unit, plan.tiles);
+        }
+    };
+
+    using Load = schedule::TileLoad<InputPort, kPrepGroups[0].in_blocks, tile_int8::kTileBytes, MapWindow>;
+
+    template <int kOp>
+    using Store = schedule::TileStore<typename Topology::template OutputPortAt<kOp>, kOutBlocks[kOp],
+                                      tile_int8::kTileBytes, kRingDepth>;
+
     struct Plan {
         Arguments arguments;
-        const Vector<uint8_t> * input_map;
         int height;
         int width;
         int row_quads;
         int plane_quads;
         int tiles;
-        std::array<const uint8_t *, kOps> weights;
+        schedule::TileWindow window;
     };
 
     struct PlanOf {
@@ -841,17 +908,13 @@ struct TilePrimitives {
                 return std::unexpected(runtime::Error::kBadParameter);
             }
 
-            Plan plan{arguments,
-                      vector::vectors(tile_int8::align_tile_pointer(arguments.template read<InputPort>())),
-                      arguments.height,
-                      arguments.width,
-                      tile_int8::row_quads_of(arguments.width),
-                      tile_int8::plane_quads_of(arguments.height, arguments.width),
-                      tile_int8::tile_count_of(arguments.height, arguments.width),
-                      {}};
-
-            for (int i = 0; i < kOps; i++) plan.weights[i] = arguments.weights[kWeightIndex[i]].stream;
-            return plan;
+            return Plan{arguments,
+                        arguments.height,
+                        arguments.width,
+                        tile_int8::row_quads_of(arguments.width),
+                        tile_int8::plane_quads_of(arguments.height, arguments.width),
+                        tile_int8::tile_count_of(arguments.height, arguments.width),
+                        MapWindow::of(arguments)};
         }
 
         static void driver_init(const Plan &) { tile::clear_integer_accumulator(); }
@@ -867,12 +930,12 @@ struct TilePrimitives {
             }
         }
         static uint32_t push(runtime::DmaRing & ring, uint8_t * destination, const Plan & plan) {
+            const auto * stream = plan.arguments.weights[kWeightIndex[kOp]].stream;
             if constexpr (kOutputKind[kOp] == TileOutputKind::kFp32) {
                 return tile_int8::push_packed_weights_with_output<kKTiles[kOp], kOutBlocks[kOp]>(ring, destination,
-                                                                                                 plan.weights[kOp]);
+                                                                                                 stream);
             } else {
-                return tile_int8::push_packed_weights_only<kKTiles[kOp], kOutBlocks[kOp]>(ring, destination,
-                                                                                          plan.weights[kOp]);
+                return tile_int8::push_packed_weights_only<kKTiles[kOp], kOutBlocks[kOp]>(ring, destination, stream);
             }
         }
     };
@@ -898,8 +961,7 @@ struct TilePrimitives {
     template <int kOp>
     struct MapBuffer {
         static size_t bytes(const Arguments & a) {
-            return static_cast<size_t>(kOutBlocks[kOp]) *
-                   static_cast<size_t>(tile_int8::plane_quads_of(a.height, a.width)) * vector::kVectorBytes;
+            return static_cast<size_t>(kOutBlocks[kOp]) * MapWindow::capacity(a) * tile_int8::kTileBytes;
         }
     };
 
@@ -924,10 +986,8 @@ struct TilePrimitives {
         }
     };
 
-    struct RasterHaloMapper {
-        static int needed(const Plan & plan, int unit) {
-            return tile_int8::needed_producer_tiles(unit, plan.height, plan.row_quads);
-        }
+    struct ReuseMap {
+        static int needed(const Plan & plan, int unit) { return plan.window.released_after(unit); }
     };
 
     template <int kStep>
@@ -941,9 +1001,12 @@ struct TilePrimitives {
             constexpr int kBlocks = kPrepGroups[kStep].in_blocks;
             constexpr size_t kUnitVectors =
                 static_cast<size_t>((kKern == 3 ? 9 : 1) * kBlocks) * tile_int8::kTileVectors;
+            constexpr bool kInternal = kSrc >= 0 && kNeedsInternalMap[kSrc];
+            const bool windowed = kInternal || (kSrc < 0 && Load::active(plan));
+            const int plane = windowed ? plan.window.tiles * tile_int8::kTileVectors : plan.plane_quads;
             const Vector<uint8_t> * source = [&]() -> const Vector<uint8_t> * {
                 if constexpr (kSrc < 0) {
-                    return plan.input_map;
+                    return vector::vectors(Load::source(plan, ctx));
                 } else if constexpr (kNeedsInternalMap[kSrc]) {
                     return ctx.template vectors<MapBuffer<kSrc>>();
                 } else {
@@ -955,9 +1018,11 @@ struct TilePrimitives {
                 ctx.template vectors<ActRingBuffer<kStep>>() + static_cast<size_t>(unit % kRingDepth) * kUnitVectors;
             if constexpr (kKern == 3) {
                 tile_int8::build_raster_tile_activations<kBlocks>(source, plan.height, plan.width, plan.row_quads,
-                                                                  plan.plane_quads, unit, destination);
+                                                                  plane, windowed ? plan.window.row_mask : -1, unit,
+                                                                  destination);
             } else {
-                tile_int8::gather_pointwise_tile_activations<kBlocks>(source, plan.plane_quads, unit, destination);
+                tile_int8::gather_pointwise_tile_activations<kBlocks>(
+                    source, plane, windowed ? unit % plan.window.tiles : unit, destination);
             }
         }
     };
@@ -974,13 +1039,10 @@ struct TilePrimitives {
                 ctx.template buffer<Fp32SumBuffer<kOp>>() + static_cast<size_t>(unit % kRingDepth) * kSumBytes;
             tile_int8::multiply_packed_int32_tile<kK>(activations, weights, kBlocks, sums);
         } else if constexpr (kOutputKind[kOp] == TileOutputKind::kNative) {
-            using Port = typename Topology::template OutputPortAt<kOp>;
-            const size_t plane_bytes = static_cast<size_t>(plan.plane_quads) * vector::kVectorBytes;
-            uint8_t * map_base = tile_int8::align_tile_pointer(plan.arguments.template write<Port>());
-            uint8_t * destination = map_base + static_cast<size_t>(unit) * tile_int8::kTileBytes;
+            const auto target = Store<kOp>::target(plan, ctx, unit);
             const uint8_t * bias = ctx.template buffer<BiasBuffer>() + kBiasOffset[kOp];
-            tile_int8::multiply_packed_saturated_tile<kK>(activations, weights, bias, kBlocks, destination,
-                                                          plane_bytes);
+            tile_int8::multiply_packed_saturated_tile<kK>(activations, weights, bias, kBlocks, target.data,
+                                                          target.stride);
         } else if constexpr (kOutputKind[kOp] == TileOutputKind::kHwc) {
             constexpr size_t kTileGroupBytes = static_cast<size_t>(kBlocks) * tile_int8::kTileBytes;
             uint8_t * destination =
@@ -989,9 +1051,9 @@ struct TilePrimitives {
             tile_int8::multiply_packed_saturated_tile<kK>(activations, weights, bias, kBlocks, destination,
                                                           tile_int8::kTileBytes);
         } else if constexpr (kNeedsInternalMap[kOp]) {
-            const size_t plane_bytes = static_cast<size_t>(plan.plane_quads) * vector::kVectorBytes;
+            const size_t plane_bytes = static_cast<size_t>(plan.window.tiles) * tile_int8::kTileBytes;
             uint8_t * destination =
-                ctx.template buffer<MapBuffer<kOp>>() + static_cast<size_t>(unit) * tile_int8::kTileBytes;
+                ctx.template buffer<MapBuffer<kOp>>() + (unit % plan.window.tiles) * tile_int8::kTileBytes;
             const uint8_t * bias = ctx.template buffer<BiasBuffer>() + kBiasOffset[kOp];
             tile_int8::multiply_packed_saturated_tile<kK>(activations, weights, bias, kBlocks, destination,
                                                           plane_bytes);

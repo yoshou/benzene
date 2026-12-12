@@ -48,6 +48,7 @@ struct RowValues {
     int width;
     std::array<Weights, kLayers> weights;
     [[no_unique_address]] std::conditional_t<kHasPadding, const uint8_t *, NoPadding> padding_codes{};
+    schedule::AxisWindow columns{width};
 };
 
 template <int kLayers, class Tag = void>
@@ -429,6 +430,16 @@ struct TileTopology {
         }
         return has;
     }();
+
+    static_assert(
+        [] {
+            for (int i = 0; i < kOps; i++) {
+                if (kOutputKind[i] == TileOutputKind::kNative && (kHasConv1x1Consumer[i] || kHasConv3x3Consumer[i]))
+                    return false;
+            }
+            return true;
+        }(),
+        "a paged native output must be a terminal op");
 
     static constexpr std::array<bool, kOps> kNeedsInternalMap = [] {
         std::array<bool, kOps> needs{};
