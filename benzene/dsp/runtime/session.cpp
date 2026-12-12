@@ -164,6 +164,7 @@ Status Session::map_model(int slot, int file_descriptor, uint32_t bytes) {
     if (mapped == nullptr || mapped == reinterpret_cast<void *>(-1)) return std::unexpected(Error::kNoMemory);
     shared_->model_base[slot] = static_cast<uint8_t *>(mapped);
     shared_->model_bytes[slot] = bytes;
+    shared_->model_generation++;
     return {};
 }
 
@@ -172,6 +173,7 @@ Status Session::unmap_model(int slot) {
     const int error = HAP_munmap2(shared_->model_base[slot], shared_->model_bytes[slot]);
     shared_->model_base[slot] = nullptr;
     shared_->model_bytes[slot] = 0;
+    shared_->model_generation++;
     if (error != 0) return std::unexpected(Error::kFailed);
     return {};
 }

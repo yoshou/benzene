@@ -43,6 +43,9 @@ struct Tensor {
     static constexpr Memory kMemory = kMemoryValue;
 };
 
+template <class Arguments, class PlanOf, class Nodes, class Buffers, class Weights>
+class Dataflow;
+
 namespace detail {
 
 template <class Edge>
@@ -241,6 +244,10 @@ struct FirstStage<Pipeline<Arguments, Chain<Stage<Primitive, Options...>, Stages
 };
 template <class P, class U>
 struct FirstStage<Counted<P, U>> : FirstStage<P> {};
+template <class Arguments, class PlanOf, class Nodes, class Buffers, class Weights>
+struct FirstStage<Dataflow<Arguments, PlanOf, Nodes, Buffers, Weights>> {
+    using Type = PlanOf;
+};
 
 template <class P, class N>
 constexpr void put_pipeline(N & names) {
@@ -1518,6 +1525,60 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
         marks.finish(step.has_value());
         if (!step) return std::unexpected(step.error());
         return {};
+    }
+
+    static bool fits_vtcm(const runtime::Session & session, const A & a) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(session.vtcm());
+        const uintptr_t top = (base + session.vtcm_bytes()) / kRegionAlignment * kRegionAlignment;
+        if (top <= base) return false;
+        const size_t total = top - base;
+        uint8_t * bases[kTensors + kGivenTensors] = {};
+        size_t sizes[kTensors + kGivenTensors] = {};
+        StreamStore<StreamTensors> streams{};
+        StreamStore<StreamTensors> * const opened = kStreams > 0 ? &streams : nullptr;
+        (given<Gs>(a, bases), ...);
+        if (!size_streams(a, streams.states, StreamTensors{})) return false;
+        const std::array<size_t, kTensors> tensor_bytes = {least_bytes<Ts>(a, streams.states)...};
+
+        size_t zero_tensor_needs[kTensors] = {};
+        Placement before{};
+        before.in_vtcm = arena::place_firm(kFirm, tensor_bytes.data(), zero_tensor_needs, total, before.begin.data(),
+                                           before.end.data());
+        place_elastic_each(a, kNoNeeds.data(), nullptr, total, before, std::make_index_sequence<kVtcmPlan.count>{});
+        for (int t = 0; t < kTensors; t++) {
+            sizes[t] = arena::member(before.in_vtcm, t) ? before.end[t] - before.begin[t] : tensor_bytes[t];
+        }
+
+        size_t needs[kClassCount] = {};
+        need_all(a, bases, sizes, opened, needs);
+
+        size_t tensor_needs[kTensors] = {};
+        arena::spread_needs(kClasses.sets.data(), needs, kClassCount, tensor_needs);
+        Placement at{};
+        at.in_vtcm = arena::place_firm(kFirm, tensor_bytes.data(), tensor_needs, total, at.begin.data(), at.end.data());
+        place_elastic_each(a, needs, nullptr, total, at, std::make_index_sequence<kVtcmPlan.count>{});
+        size_t extents[kClassCount] = {};
+        if (!arena::extents_fit(kClasses.sets.data(), needs, kClassCount, at.end.data(), total, extents)) {
+            return false;
+        }
+        if constexpr (kElasticSet != 0) {
+            if (((at.in_vtcm ^ before.in_vtcm) & ~kElasticSet) != 0) {
+                for (int t = 0; t < kTensors; t++) {
+                    sizes[t] = arena::member(at.in_vtcm, t) ? at.end[t] - at.begin[t] : tensor_bytes[t];
+                }
+                size_t grown_needs[kClassCount] = {};
+                need_all(a, bases, sizes, opened, grown_needs);
+                size_t grown_tensor_needs[kTensors] = {};
+                arena::spread_needs(kClasses.sets.data(), grown_needs, kClassCount, grown_tensor_needs);
+                Placement grown{};
+                grown.in_vtcm = arena::place_firm(kFirm, tensor_bytes.data(), grown_tensor_needs, total,
+                                                  grown.begin.data(), grown.end.data());
+                place_elastic_each(a, grown_needs, &at, total, grown, std::make_index_sequence<kVtcmPlan.count>{});
+                return arena::extents_fit(kClasses.sets.data(), grown_needs, kClassCount, grown.end.data(), total,
+                                          extents);
+            }
+        }
+        return true;
     }
 
   private:

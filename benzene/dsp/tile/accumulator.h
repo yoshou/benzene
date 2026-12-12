@@ -36,6 +36,17 @@ inline void multiply_uint8_int8(const void * activations, const void * weights, 
                  : "memory");
 }
 
+inline void multiply_uint8_int8_packed(const void * activations, uint32_t activation_range, const void * weights,
+                                       uint32_t weight_range) {
+    asm volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(activations),
+                 "r"(activation_range), "r"(weights), "r"(weight_range)
+                 : "memory");
+}
+
+inline void swap_accumulator() {
+    asm volatile("mxswapacc\n" ::: "memory");
+}
+
 inline void multiply_uint8_int8_deep_weights(const void * activations, const void * weights, uint32_t range) {
     asm volatile("{\n activation.ub = mxmem(%0, %2):deep\n weight.b = mxmem(%1, %2):deep\n}\n" ::"r"(activations),
                  "r"(weights), "r"(range)
