@@ -18,6 +18,7 @@ import numpy as np
 from benzene.kernels.gemm_w8a8 import SLICE_SCALE
 
 TILE_BYTES = 2048
+STORE_BYTES = 256
 
 
 def convolution_int8_stream_bytes(K: int, N: int) -> int:
@@ -71,19 +72,35 @@ def convolution_int8_stream(codes: np.ndarray, u8: tuple | None = None, f32: tup
     return data
 
 
-def _native_bias_block(codes: np.ndarray, base: np.ndarray, m: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Match the HMX rounding in tile::int8::build_saturated_block for one channel block."""
-    zero = np.clip(b, 0, 255).astype(np.uint32)
+def _saturation_limits(codes: np.ndarray, m: np.ndarray, b: np.ndarray):
     scaled = m * np.float32(512)
     overflow = scaled > 65504
-    dead = overflow & (b <= 0) & (base == 0) & ~codes.any(axis=1)
+    # All-zero weights also imply a zero input zero-point correction.
+    dead = overflow & (b <= 0) & ~codes.any(axis=1)
+    return scaled, overflow, dead
+
+
+def saturated_fallback_mask(codes: np.ndarray, m: np.ndarray, b: np.ndarray) -> int:
+    """One FP32 fallback bit per 32 channels whose live scales exceed HMX sat.ub range."""
+    if (codes.ndim != 2 or not 0 < len(codes) <= 1024 or len(codes) % 32
+            or m.shape != b.shape or m.shape != (len(codes),)):
+        raise ValueError("expected up to 32 blocks of 32 output channels")
+    _, overflow, dead = _saturation_limits(codes, m, b)
+    fallback = (overflow & ~dead).reshape(-1, 32).any(axis=1)
+    return sum(1 << i for i, needed in enumerate(fallback) if needed)
+
+
+def _native_bias_block(codes: np.ndarray, base: np.ndarray, m: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Encode the HMX sat.ub scale and rounded bias for one channel block."""
+    zero = np.clip(b, 0, 255).astype(np.uint32)
+    scaled, _, dead = _saturation_limits(codes, m, b)
     scale = np.clip(scaled, 0, 65504).astype(np.float16)
     bits = scale.view(np.uint16).astype(np.uint32)
     effective = scale.astype(np.float32) / 512
     delta = np.divide(b - zero.astype(np.float32), effective, out=np.zeros_like(b), where=effective > 0)
     delta = np.clip(delta, -2e9, 2e9)
     rounded = (delta + np.copysign(np.float32(0.5), delta)).astype(np.int64)
-    # The device adds a half-step correction for representable small scales.
+    # Add the HMX half-step correction for representable small scales.
     exponent = (bits >> 10) & 31
     small = (exponent > 0) & (exponent < 20)
     rounded[small] += 1 << (19 - exponent[small])
@@ -98,8 +115,7 @@ def native_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -
     """Native CNN output tensor in column order, 256 bytes per 32 channels.
 
     A sat.ub block holds 32 scale/zero-point words followed by 32 adjusted int32 biases.
-    An fp32 block holds 32 scales and 32 biases. The original convolution stream remains
-    available for int32 accumulation and for schedules that consume the full stream.
+    An fp32 block holds 32 scales and 32 biases.
     """
     if K <= 0 or N <= 0 or N % 32 or len(stream) < convolution_int8_stream_bytes(K, N):
         raise ValueError("invalid convolution stream dimensions")
@@ -110,10 +126,27 @@ def native_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -
     blocks = []
     for cb in range(N // 32):
         sl = slice(cb * 32, (cb + 1) * 32)
-        # The first accumulator slice contains the input zero-point correction.
-        base = np.frombuffer(stream, "<u4", count=32, offset=(cb + 1) * column_bytes - TILE_BYTES + 128)
+        # Every accumulator slice carries the same correction. Slot zero may contain a sat.ub store.
+        offset = (cb + 1) * column_bytes - TILE_BYTES + STORE_BYTES
+        base = np.frombuffer(stream, "<u4", count=32, offset=offset + 128)
         blocks.append(_native_bias_block(codes[sl], base, scales[sl], biases[sl]))
     return np.stack(blocks).tobytes()
+
+
+def saturated_stream(stream: bytes, K: int, N: int, output: bytes) -> bytes:
+    """Place sat.ub blocks in the first store slot of each column for the HMX pipeline.
+
+    These columns only store uint8. The native schedule reads the same blocks contiguously
+    from its own tensor. Keep the FP32 tail for the exported model reader.
+    """
+    stride = convolution_int8_stream_bytes(K, 32)
+    if K <= 0 or N <= 0 or N % 32 or len(stream) < stride * (N // 32) or len(output) != STORE_BYTES * (N // 32):
+        raise ValueError("invalid saturated convolution dimensions")
+    packed = bytearray(stream)
+    for cb in range(N // 32):
+        offset = (cb + 1) * stride - TILE_BYTES
+        packed[offset:offset + STORE_BYTES] = output[cb * STORE_BYTES:(cb + 1) * STORE_BYTES]
+    return bytes(packed)
 
 
 def read_convolution_int8_stream(stream: bytes, K: int, N: int, u8: bool):

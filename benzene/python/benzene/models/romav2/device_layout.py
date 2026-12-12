@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from benzene.kernels.gemm_fp16 import gemm_fp16_stream
-from benzene.kernels.gemm_w8a8 import gemm_w8a8_stream, int8_codes
+from benzene.kernels.gemm_w8a8 import fp16_scales, gemm_w8a8_stream, int8_codes
 from benzene.model_file import pack_parts
 
 from ..vggt.device_layout import DPT_CONVS, Layout
@@ -94,9 +94,10 @@ def blob_block(settings, record_prefix: str, module_prefix: str, width: int, lay
                        fc1, fc1_s, t(module_prefix + "mlp.fc1.bias"),
                        fc2, fc2_s, t(module_prefix + "mlp.fc2.bias") * ls2,
                        t(module_prefix + "norm1.weight") * i_qkv, t(module_prefix + "norm1.bias") * i_qkv,
-                       inverse_smoothing(settings, record_prefix + "attn.proj"),
+                       fp16_scales(inverse_smoothing(settings, record_prefix + "attn.proj")),
                        t(module_prefix + "norm2.weight") * i_fc1, t(module_prefix + "norm2.bias") * i_fc1,
-                       inverse_smoothing(settings, record_prefix + "mlp.fc2"), np.zeros(256, np.float32)])
+                       fp16_scales(inverse_smoothing(settings, record_prefix + "mlp.fc2"), paired=True),
+                       np.zeros(256, np.float32)])
 
 
 def blob_dinov3_block(settings, i: int):
@@ -124,10 +125,10 @@ def blob_matcher(settings):
     projector, projector_s = w8a8(settings, "matcher.projector")
     output, output_s = w8a8(settings, "matcher.output_projector")
     return pack_parts([projector, projector_s, t("matcher.mv_vit.projector.bias"),
-                       inverse_smoothing(settings, "matcher.projector"),
+                       fp16_scales(inverse_smoothing(settings, "matcher.projector")),
                        t("matcher.mv_vit.norm.weight"), t("matcher.mv_vit.norm.bias"),
                        output, output_s, t("matcher.mv_vit.output_projector.bias"),
-                       inverse_smoothing(settings, "matcher.output_projector"),
+                       fp16_scales(inverse_smoothing(settings, "matcher.output_projector")),
                        t("matcher.temp").reshape(1)])
 
 

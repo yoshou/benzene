@@ -5,7 +5,6 @@
 #include <utility>
 
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/modules/layer_weights.h"
 #include "dsp/primitives/depthwise_int8.h"
 #include "dsp/primitives/max_pool_int8.h"
 #include "dsp/schedule/graph.h"
@@ -139,25 +138,17 @@ struct PoolRows {
 
 using PoolSchedule = schedule::WorkerPipeline<PoolUses, max_pool_int8::Pool<PoolUses, PoolLayout>, PoolRows>;
 
-template <int kWeights = 0, int kInitial = 1, int kMultipliers = 2, int kBiases = 3, int kZeroPoints = 4>
-inline depthwise_int8::Filter depthwise_filter(const LayerWeights & weights) {
-    return {weights.part<int8_t>(kWeights), weights.part<int32_t>(kInitial), weights.part<float>(kMultipliers),
-            weights.part<float>(kBiases), weights.part<uint8_t>(kZeroPoints)};
-}
-
 struct DepthwiseValues {
     int height;
     int width;
     int offset;
     int stride;
-    depthwise_int8::Filter filter;
 };
 
 using DepthwiseUses = schedule::Placed<DepthwiseValues, schedule::Reads<Input>, schedule::Writes<Output>>;
 
 template <int kChannels>
 struct DepthwiseLayout : depthwise_int8::Shape<kChannels> {
-    static const depthwise_int8::Filter & filter(const DepthwiseValues & a) { return a.filter; }
     static const uint8_t * input(const DepthwiseUses & a) { return a.read<Input>() + a.offset; }
     static int height(const DepthwiseValues & a) { return a.height; }
     static int width(const DepthwiseValues & a) { return a.width; }
@@ -176,18 +167,6 @@ struct DepthwiseBands {
 template <int kChannels>
 using DepthwiseSchedule =
     schedule::WorkerPipeline<DepthwiseUses, DepthwiseConvolution<kChannels>, DepthwiseBands<kChannels>>;
-
-template <int kChannels>
-inline void pack_to_region(const depthwise_int8::Filter & filter, uint8_t * packing,
-                           depthwise_int8::PackedFilter<kChannels> * region) {
-    using Packed = depthwise_int8::PackedFilter<kChannels>;
-    constexpr size_t kPackedBytes = (sizeof(Packed) + 127) / 128 * 128;
-    auto * packed = reinterpret_cast<Packed *>(packing);
-    depthwise_int8::pack<kChannels>(filter, packed);
-    const auto * from = reinterpret_cast<const vector::Vector<uint8_t> *>(packed);
-    auto * to = reinterpret_cast<vector::Vector<uint8_t> *>(region);
-    for (size_t v = 0; v < kPackedBytes / 128; v++) to[v] = from[v];
-}
 
 template <template <int> class Block, class Sequence>
 struct BlockEntriesOf;

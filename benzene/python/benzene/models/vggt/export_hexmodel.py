@@ -51,7 +51,7 @@ def main() -> None:
         print("block", l, pre, flush=True)
     w.blob("vggt.tail", VGGT.blob_tail())
     for i in range(4):
-        w.blob(f"vggt.cam.blocks.{i}", VGGT.blob_block(args.recipe, f"camera_head.trunk.{i}.", False))
+        w.blob(f"vggt.cam.blocks.{i}", VGGT.blob_trunk_block(args.recipe, f"camera_head.trunk.{i}."))
     w.blob("vggt.cam.head", VGGT.blob_cam_head(args.recipe))
     print("camera head", flush=True)
     recipe_rules = RECIPES[args.recipe][1]

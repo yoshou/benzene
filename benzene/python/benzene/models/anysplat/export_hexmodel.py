@@ -6,7 +6,8 @@ point head), then the Gaussian head:
   vggt.dpt.depth.<i>, vggt.dpt.depth.misc
   anysplat.gaussians.<i>    the Gaussian head's convolution i in dpt_head::convolution order (output_conv2.0: 3x3
                             128 -> 128) as the fp16 HMX GEMM's weight stream (dpt_head::convolution_part)
-  anysplat.gaussians.head   norm, the merger and the output convolution (protocol.h anysplat::gaussian_head_part)
+  anysplat.sh_mask          the Gaussian adapter's per-basis spherical harmonic weights
+  anysplat.gaussians.head   norm, merger, output convolution and pixel values (protocol.h anysplat::gaussian_head_part)
 
   python -m benzene.models.anysplat.export_hexmodel w8a8_tfc
 """
@@ -21,6 +22,7 @@ from benzene.model_file import Writer
 
 from ..vggt.device_layout import DPT_CONVS, block_names
 from .device_layout import ANYSPLAT, blob_gaussian_head, ckpt
+from .gaussians import sh_mask
 from .paths import MODEL_DIR, WORK
 from .recipes import DEVICE_RECIPE
 
@@ -47,7 +49,7 @@ def main() -> None:
     print("transformer blocks", flush=True)
     w.blob("vggt.tail", ANYSPLAT.blob_tail())
     for i in range(4):
-        w.blob(f"vggt.cam.blocks.{i}", ANYSPLAT.blob_block(args.recipe, f"camera_head.trunk.{i}.", False))
+        w.blob(f"vggt.cam.blocks.{i}", ANYSPLAT.blob_trunk_block(args.recipe, f"camera_head.trunk.{i}."))
     w.blob("vggt.cam.head", ANYSPLAT.blob_cam_head(args.recipe))
     for i, conv in enumerate(DPT_CONVS):
         w.blob(f"vggt.dpt.depth.{i}", ANYSPLAT.blob_dpt_conv("depth_head", conv))
@@ -55,6 +57,7 @@ def main() -> None:
     for i, conv in enumerate(DPT_CONVS):
         w.blob(f"anysplat.gaussians.{i}", ANYSPLAT.blob_dpt_conv("gaussian_param_head", conv))
     w.blob("anysplat.gaussians.head", blob_gaussian_head())
+    w.f32("anysplat.sh_mask", sh_mask().numpy())
     print("camera, depth and Gaussian heads", flush=True)
     size = w.finish({"model": "AnySplat", "recipe": args.recipe,
                      "config": json.loads((MODEL_DIR / "config.json").read_text())})

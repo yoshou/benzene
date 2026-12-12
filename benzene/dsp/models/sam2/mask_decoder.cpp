@@ -141,29 +141,6 @@ void taps_2x2(const float * row, size_t stride, int x, Vector<float> (&taps)[4])
     }
 }
 
-void antialias_taps(AntialiasTaps * a) {
-    const float scale = static_cast<float>(kImageSize) / static_cast<float>(kLowRes);
-    const float support = scale;
-    const float inverse = 1.0f / scale;
-    for (int i = 0; i < kLowRes; i++) {
-        const float center = scale * (static_cast<float>(i) + 0.5f);
-        int first = static_cast<int>(center - support + 0.5f);
-        first = first > 0 ? first : 0;
-        int end = static_cast<int>(center + support + 0.5f);
-        end = end < kImageSize ? end : kImageSize;
-        float total = 0.0f;
-        for (int j = 0; j < end - first; j++) {
-            const float t = (static_cast<float>(j + first) - center + 0.5f) * inverse;
-            const float w = t > -1.0f && t < 1.0f ? 1.0f - fabsf(t) : 0.0f;
-            a->weights[i][j] = w;
-            total += w;
-        }
-        for (int j = 0; j < end - first; j++) a->weights[i][j] /= total;
-        a->first[i] = first;
-        a->taps[i] = end - first;
-    }
-}
-
 constexpr int kHeadDimensions = kInternal / kHeads;
 constexpr int kKeyBlocks = kTokens / 32;
 constexpr size_t kImageKeyTiles = static_cast<size_t>(kHeads) * kKeyBlocks;
@@ -1058,10 +1035,6 @@ struct AntialiasRows : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t kCount = static_cast<size_t>(kImageSize) * kLowRes;
 };
 
-struct AntialiasTable : schedule::Tensor<AntialiasTaps, schedule::Memory::kDdr> {
-    static constexpr size_t kCount = 1;
-};
-
 struct TokenRows : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t kCount = static_cast<size_t>(kMaximumTokens) * kHidden;
 };
@@ -1234,14 +1207,14 @@ struct SecondScalingRows {
 
 using SecondScalingSchedule = schedule::WorkerPipeline<SecondScalingUses, SecondScalingRows, schedule::FixedUnits<kGrid>>;
 
-using AntialiasRowsUses = Decoder<Reads<PromptMask>, Reads<AntialiasTable>, Writes<AntialiasRows>>;
+using AntialiasRowsUses = Decoder<Reads<PromptMask>, Writes<AntialiasRows>>;
 
 struct AntialiasRowSums {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const AntialiasRowsUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const AntialiasTaps & taps = *a.read<AntialiasTable>();
+        const AntialiasTaps & taps = *a.heads.part<AntialiasTaps>(head_part::kAntialiasTaps);
         const uint8_t * row = a.read<PromptMask>() + static_cast<size_t>(y) * kImageSize;
         float * rows = a.write<AntialiasRows>();
         for (int x = 0; x < kLowRes; x++) {
@@ -1257,14 +1230,14 @@ struct AntialiasRowSums {
 using AntialiasRowsSchedule =
     schedule::WorkerPipeline<AntialiasRowsUses, AntialiasRowSums, schedule::FixedUnits<kImageSize>>;
 
-using AntialiasColumnsUses = Decoder<Reads<AntialiasRows>, Reads<AntialiasTable>, Writes<LowResLogits>>;
+using AntialiasColumnsUses = Decoder<Reads<AntialiasRows>, Writes<LowResLogits>>;
 
 struct AntialiasColumnSums {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const AntialiasColumnsUses & a, schedule::Unit unit) {
         const int y = unit.index;
-        const AntialiasTaps & taps = *a.read<AntialiasTable>();
+        const AntialiasTaps & taps = *a.heads.part<AntialiasTaps>(head_part::kAntialiasTaps);
         const float * rows = a.read<AntialiasRows>();
         float * out = a.write<LowResLogits>() + static_cast<size_t>(y) * kLowRes;
         float * host_out = a.low_res + static_cast<size_t>(y) * kLowRes;
@@ -1470,13 +1443,6 @@ struct MaskAppearance {
             appearing = vector::extract_word(vector::or_to_all_lanes(vector::reinterpret<uint32_t>(acc)), 0) != 0;
         }
         a.write<ChoiceRecord>()->object_score = appearing ? 10.0f : -10.0f;
-        return {};
-    }
-};
-
-struct AntialiasSetup {
-    static runtime::Status run(const Decoder<Writes<AntialiasTable>> & a) {
-        antialias_taps(a.write<AntialiasTable>());
         return {};
     }
 };
@@ -1713,7 +1679,7 @@ using MaskSourceEntries =
     schedule::Sequence<schedule::Serial<MaskArrival>, DownsampleSchedule, FirstScalingSchedule, SecondScalingSchedule,
                        schedule::Bound<MatrixSchedule, MaskDenseOf>, MaskSourceSchedule>;
 
-using MaskHeadEntries = schedule::Sequence<schedule::Serial<MaskAppearance>, schedule::Serial<AntialiasSetup>,
+using MaskHeadEntries = schedule::Sequence<schedule::Serial<MaskAppearance>,
                                            AntialiasRowsSchedule, AntialiasColumnsSchedule>;
 
 using PointHeadEntries =

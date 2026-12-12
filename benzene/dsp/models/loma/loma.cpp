@@ -81,11 +81,6 @@ const uint8_t * convolution_weights(const LayerWeights & weights) {
     return weights.part<uint8_t>(convolution_part::kWeights);
 }
 
-depthwise_int8::Filter depthwise_filter(const LayerWeights & weights) {
-    return int8_maps::depthwise_filter<depthwise_part::kWeights, depthwise_part::kInitial, depthwise_part::kMultipliers,
-                                       depthwise_part::kBiases, depthwise_part::kZeroPoints>(weights);
-}
-
 struct Quantizer {
     const float * R;
     const float * Zq;
@@ -1274,11 +1269,6 @@ struct ScaleTaps : schedule::Tensor<BilinearTap, schedule::Memory::kDdr> {
     }
 };
 
-struct FilterPacking : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DetectorArguments &) { return sizeof(depthwise_int8::PackedFilter<512>); }
-    static constexpr size_t bytes(const DescriptorArguments &) { return sizeof(depthwise_int8::PackedFilter<768>); }
-};
-
 struct LogitRows : schedule::Tensor<float> {
     static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
 };
@@ -1521,20 +1511,21 @@ struct RowsOf {
     }
 };
 
-template <int kBlock, int kOffset, int kStride>
+template <int kOffset, int kStride>
 struct DepthwiseOf {
     static DepthwiseValues of(const RefinerValues & r) {
-        return {r.height, r.width, kOffset, kStride, depthwise_filter(r.weights[refiner_part::depthwise(kBlock)])};
+        return {r.height, r.width, kOffset, kStride};
     }
 };
 
 template <int kChannels, int kBlock>
-struct PackFilter {
+struct LoadFilter {
     using Region = depthwise_int8::PackedFilterRegion<kChannels>;
 
-    static runtime::Status run(const schedule::Placed<RefinerValues, Writes<FilterPacking>, Writes<Region>> & r) {
-        int8_maps::pack_to_region<kChannels>(depthwise_filter(r.weights[refiner_part::depthwise(kBlock)]),
-                                             r.template write<FilterPacking>(), r.template write<Region>());
+    static runtime::Status run(const schedule::Placed<RefinerValues, Writes<Region>> & r) {
+        using Filter = depthwise_int8::PackedFilter<kChannels>;
+        const auto & layer = r.weights[refiner_part::depthwise(kBlock)];
+        memcpy(r.template write<Region>(), layer.template part<Filter>(depthwise_part::kPackedFilter), sizeof(Filter));
         return {};
     }
 };
@@ -1558,9 +1549,9 @@ struct HiddenBlock {
     using Target = std::conditional_t<kIntoBoth, RefinerBoth, std::conditional_t<kBlock % 2 == 0, HiddenA, HiddenB>>;
     using Pointwise = std::conditional_t<kIntoBoth, UpdatedCodes<S::kWidth, S::kWidth>, Codes<S::kWidth, 1, S::kWidth>>;
     using Entries = schedule::Sequence<
-        schedule::Serial<PackFilter<S::kWidth, kBlock>>,
+        schedule::Serial<LoadFilter<S::kWidth, kBlock>>,
         schedule::Bound<DepthwiseSchedule<S::kWidth>,
-                        DepthwiseOf<kBlock, kFromBoth ? S::kWidth : 0, kFromBoth ? S::kBoth : S::kWidth>, Source,
+                        DepthwiseOf<kFromBoth ? S::kWidth : 0, kFromBoth ? S::kBoth : S::kWidth>, Source,
                         RefinerMiddle>,
         schedule::Bound<Pointwise, PointwiseOf<refiner_part::pointwise(kBlock), 0, kIntoBoth ? S::kBoth : S::kWidth>,
                         RefinerMiddle, Target>>;

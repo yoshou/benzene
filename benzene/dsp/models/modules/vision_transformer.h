@@ -769,7 +769,7 @@ struct ProjectionArguments {
     const _Float16 * rows;
     const int * layout_rows;
     int tokens;
-    const float * inverse_scale;
+    const _Float16 * inverse_scale;
     float * row_scales;
     const uint8_t * stream;
     const float * column_scales;
@@ -796,7 +796,7 @@ struct ProjectionLayout {
     static const _Float16 * rows(const ProjectionArguments & a) { return a.rows; }
     static const int * layout_rows(const ProjectionArguments & a) { return a.layout_rows; }
     static int tokens(const ProjectionArguments & a) { return a.tokens; }
-    static const float * inverse_scale(const ProjectionArguments & a) { return a.inverse_scale; }
+    static const _Float16 * inverse_scale(const ProjectionArguments & a) { return a.inverse_scale; }
 };
 
 template <class L, class A>
@@ -804,7 +804,7 @@ concept ScaledRowsLayout = requires(const A & a) {
     { L::rows(a) } -> std::convertible_to<const _Float16 *>;
     { L::layout_rows(a) } -> std::convertible_to<const int *>;
     { L::tokens(a) } -> std::convertible_to<int>;
-    { L::inverse_scale(a) } -> std::convertible_to<const float *>;
+    { L::inverse_scale(a) } -> std::convertible_to<const _Float16 *>;
     { L::row_scales(a) } -> std::convertible_to<float *>;
 };
 
@@ -816,11 +816,7 @@ struct ScaledTiles {
     template <int kParts>
     static void run(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::Out<typename L::Tiles> tiles, schedule::Local<QuadScratch> scratch) {
-        Vector<_Float16> scale[L::kK / 64];
-        for (int v = 0; v < L::kK / 64; v++) {
-            scale[v] =
-                to_float16(vector::load(L::inverse_scale(a) + 64 * v), vector::load(L::inverse_scale(a) + 64 * v + 32));
-        }
+        const auto * scale = vector::vectors(L::inverse_scale(a));
         const int unit_index = unit.index;
         const int first_quad = 16 * part.index / kParts;
         const int end_quad = 16 * (part.index + 1) / kParts;
@@ -1624,7 +1620,7 @@ inline ProjectionArguments block_projection(const BlockValues & a, const _Float1
     return {rows,
             layout_rows,
             a.tokens,
-            a.layer.part<float>(block_part::kOutputInverseScale),
+            a.layer.part<_Float16>(block_part::kOutputInverseScale),
             row_scales,
             a.layer.part<uint8_t>(block_part::kOutputWeights),
             a.layer.part<float>(block_part::kOutputScales),
@@ -1679,18 +1675,15 @@ concept MlpParts = requires {
 
 template <int kMlpWidth, int kInverseScalePart, vector::GeluForm kGeluForm = vector::GeluForm::kErf,
           class Values = BlockValues>
-struct MlpTables {
+struct LoadMlpTables {
     static runtime::Status run(
         const schedule::Placed<Values, schedule::Writes<activations::GeluTable>,
                                schedule::Writes<Smoothing<kMlpWidth>>> & a) {
         const Values & values = a;
         vector::place_gelu_table(a.template write<activations::GeluTable>(), kGeluForm);
-        Vector<_Float16> * smoothing = a.template write<Smoothing<kMlpWidth>>();
-        const float * inverse_scale = values.layer.template part<float>(kInverseScalePart);
-        for (int block = 0; block < kMlpWidth / 32; block++) {
-            const Vector<float> scale = vector::load(inverse_scale + 32 * block);
-            smoothing[block] = to_float16_interleaved(scale, scale);
-        }
+        const auto * scales = vector::vectors(values.layer.template part<_Float16>(kInverseScalePart));
+        auto * smoothing = a.template write<Smoothing<kMlpWidth>>();
+        for (int block = 0; block < kMlpWidth / 32; block++) smoothing[block] = scales[block];
         return {};
     }
 };
@@ -1780,7 +1773,7 @@ struct BlockForm<BlockKind::kGlobal> {
 
 template <int kWidth, float kEpsilon, class X, MlpParts P>
 using MlpEntries = schedule::Sequence<
-    schedule::Serial<MlpTables<4 * kWidth, P::kFc2InverseScale>>,
+    schedule::Serial<LoadMlpTables<4 * kWidth, P::kFc2InverseScale>>,
     schedule::Repeat<MlpChunks, schedule::Bound<Fc1Schedule<kWidth, 4 * kWidth>, MlpFc1<kWidth, kEpsilon, X, P>>,
                      schedule::Bound<Fc2Schedule<kWidth, 4 * kWidth>, MlpFc2<kWidth, X, P>>>>;
 

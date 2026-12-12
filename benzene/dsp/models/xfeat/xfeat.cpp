@@ -384,12 +384,18 @@ void layer2_row(const EightChannelJob * job, int y) {
     }
 }
 
-struct Layer3Constants {
+struct Block1Constants {
+    EightChannelConstants layer1;
+    EightChannelConstants layer2;
     Vector<float> scales[24];
     Vector<float> biases[24];
+    Vector<float> inverse_scales[24];
+};
+static_assert(sizeof(Block1Constants) == (2 * 16 + 3 * 24) * kVectorBytes);
+
+struct Layer3Normalization {
     Vector<float> skip_multipliers[24];
     Vector<float> skip_offsets[24];
-    Vector<float> inverse_scales[24];
 };
 
 struct Layer3Job {
@@ -400,20 +406,21 @@ struct Layer3Job {
     uint8_t * output;
     int output_width;
     const int32_t * weights;
-    const Layer3Constants * constants;
+    const Block1Constants * constants;
+    const Layer3Normalization * normalization;
 };
 
 inline void store_block2_input(const Layer3Job * job, const Vector<int32_t> acc[24], HVX_Vector block_sums,
                                Vector<uint8_t> * output, int pixels) {
     const Vector<float> sums = to_float(Vector<int32_t>{block_sums});
     const Vector<float> half_offset = Vector<float>::splat(128.5f);
-    const Layer3Constants * constants = job->constants;
+    const Block1Constants * constants = job->constants;
     Vector<int32_t> q[24];
 #pragma clang loop unroll(full)
     for (int n = 0; n < 24; n++) {
         const Vector<float> x1 =
             max(to_float(acc[n]) * constants->scales[n] + constants->biases[n], Vector<float>::zero());
-        const Vector<float> skip = sums * constants->skip_multipliers[n] + constants->skip_offsets[n];
+        const Vector<float> skip = sums * job->normalization->skip_multipliers[n] + job->normalization->skip_offsets[n];
         const Vector<float> t = x1 + skip;
         q[n] = truncate_to_int32(t * constants->inverse_scales[n] + half_offset);
     }
@@ -903,9 +910,7 @@ struct BandSums : schedule::Tensor<ImageSums, schedule::Memory::kDdr> {
 
 struct ImageScaling {
     Layer0Constants layer0;
-    EightChannelConstants layer1;
-    EightChannelConstants layer2;
-    Layer3Constants layer3;
+    Layer3Normalization layer3;
     float keypoint_multipliers[64];
     float keypoint_biases[64];
 };
@@ -1172,13 +1177,6 @@ ImageNormalization image_normalization(const ImageSums & sums, int height, int w
     return normalization;
 }
 
-void eight_channel_constants(const LayerTensor & layer, EightChannelConstants & constants) {
-    for (int n = 0; n < 8; n++) {
-        constants.multipliers[n] = Vector<float>::splat(layer.constants[n]);
-        constants.biases[n] = Vector<float>::splat(layer.constants[32 + n]);
-    }
-}
-
 struct ScalingSetup {
     static runtime::Status run(const With<Reads<BandSums>, Writes<Scaling>> & a) {
         const ImageNormalization normalization = image_normalization(*a.read<BandSums>(), a.height, a.width);
@@ -1199,20 +1197,14 @@ struct ScalingSetup {
             }
         }
 
-        eight_channel_constants(layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer1), 72), scaling.layer1);
-        eight_channel_constants(layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer2), 144), scaling.layer2);
-
         {
             const LayerTensor layer = layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer3), 432);
             for (int n = 0; n < 24; n++) {
-                scaling.layer3.scales[n] = Vector<float>::splat(layer.constants[n]);
-                scaling.layer3.biases[n] = Vector<float>::splat(layer.constants[32 + n]);
                 const float multiplier = layer.constants[64 + n] * normalization.inverse_std;
                 const float weighted_mean = layer.constants[96 + n] * normalization.mean;
                 const float scaled_mean = weighted_mean * normalization.inverse_std;
                 scaling.layer3.skip_multipliers[n] = Vector<float>::splat(multiplier);
                 scaling.layer3.skip_offsets[n] = Vector<float>::splat(layer.constants[128 + n] - scaled_mean);
-                scaling.layer3.inverse_scales[n] = Vector<float>::splat(layer.constants[160 + n]);
             }
         }
 
@@ -1252,7 +1244,7 @@ struct Layer0Rows {
 
 using Layer0Schedule = schedule::WorkerPipeline<Layer0Uses, Layer0Rows>;
 
-using Layer1Uses = With<Reads<Block1First>, Reads<Scaling>, Writes<Block1Second>>;
+using Layer1Uses = With<Reads<Block1First>, Writes<Block1Second>>;
 
 struct Layer1Rows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -1267,14 +1259,14 @@ struct Layer1Rows {
                                   output,
                                   a.width / 2,
                                   layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer1), 72).weights,
-                                  &a.read<Scaling>()->layer1};
+                                  &a.model.part<Block1Constants>(tensor::kBlock1Constants)->layer1};
         layer1_row(&job, unit.index);
     }
 };
 
 using Layer1Schedule = schedule::WorkerPipeline<Layer1Uses, Layer1Rows, HalfRowUnits>;
 
-using Layer2Uses = With<Reads<Block1Second>, Reads<Scaling>, Writes<Block1Third>>;
+using Layer2Uses = With<Reads<Block1Second>, Writes<Block1Third>>;
 
 struct Layer2Rows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -1288,7 +1280,7 @@ struct Layer2Rows {
                                   output,
                                   a.width / 2,
                                   layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer2), 144).weights,
-                                  &a.read<Scaling>()->layer2};
+                                  &a.model.part<Block1Constants>(tensor::kBlock1Constants)->layer2};
         layer2_row(&job, unit.index);
     }
 };
@@ -1310,6 +1302,7 @@ struct Layer3Rows {
                             a.write<Block2Input>(),
                             a.width / 4,
                             layer_tensor(a.model.part<uint8_t>(tensor::kBlock1Layer3), 432).weights,
+                            a.model.part<Block1Constants>(tensor::kBlock1Constants),
                             &a.read<Scaling>()->layer3};
         layer3_row(&job, unit.index);
     }

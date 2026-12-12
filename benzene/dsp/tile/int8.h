@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/accumulator.h"
@@ -33,39 +32,6 @@ using SumBuffer = schedule::Buffer<Vector<uint8_t>, static_cast<size_t>(kBlocks)
 
 template <int kBlocks>
 using SaturatedBuffer = schedule::Buffer<Vector<uint8_t>, static_cast<size_t>(kBlocks) * kVectors>;
-
-inline void build_saturated_block(uint8_t * output_block) {
-    auto * words = reinterpret_cast<uint32_t *>(output_block);
-    const auto * tail = reinterpret_cast<const float *>(output_block + 1024);
-    for (int c = 0; c < 32; c++) {
-        const float multiplier = tail[4 * c];
-        const float bias = tail[128 + 4 * c];
-        const int32_t base_bias = static_cast<int32_t>(words[32 + c]);
-        const float clamped_bias = bias < 0.0f ? 0.0f : (bias > 255.0f ? 255.0f : bias);
-        const int zero_point = static_cast<int>(clamped_bias);
-        uint16_t scale_bits = 0;
-        int64_t total_bias = base_bias;
-        if (multiplier > 0.0f) {
-            const float scaled = multiplier * 512.0f;
-            const _Float16 scale = static_cast<_Float16>(scaled > 65504.0f ? 65504.0f : scaled);
-            scale_bits = __builtin_bit_cast(uint16_t, scale);
-            const float effective = static_cast<float>(scale) * (1.0f / 512.0f);
-            if (effective > 0.0f) {
-                float delta_float = (bias - static_cast<float>(zero_point)) / effective;
-                if (delta_float > 2e9f) delta_float = 2e9f;
-                if (delta_float < -2e9f) delta_float = -2e9f;
-                int64_t delta = static_cast<int64_t>(delta_float >= 0.0f ? delta_float + 0.5f : delta_float - 0.5f);
-                const int exponent = (scale_bits >> 10) & 0x1F;
-                if (exponent > 0 && exponent < 20) delta += int64_t{1} << (19 - exponent);
-                total_bias = static_cast<int64_t>(base_bias) + delta;
-                if (total_bias > std::numeric_limits<int32_t>::max()) total_bias = std::numeric_limits<int32_t>::max();
-                if (total_bias < std::numeric_limits<int32_t>::min()) total_bias = std::numeric_limits<int32_t>::min();
-            }
-        }
-        words[c] = (static_cast<uint32_t>(zero_point) << 23) | static_cast<uint32_t>(scale_bits);
-        words[32 + c] = static_cast<uint32_t>(static_cast<int32_t>(total_bias));
-    }
-}
 
 [[gnu::always_inline]] inline Vector<uint8_t> unpack_saturated_quad(Vector<uint8_t> tile_line) {
     return vector::deinterleave_halves(vector::deinterleave_halves(tile_line));

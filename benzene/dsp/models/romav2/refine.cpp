@@ -2,6 +2,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 #include "dsp/kernels/convolution_int8.h"
@@ -76,7 +77,7 @@ struct InputShape {
 
 struct Refiner {
     const uint8_t * proj;
-    depthwise_int8::Filter depthwise[rv::kRefinerBlocks];
+    const uint8_t * depthwise[rv::kRefinerBlocks];
     const uint8_t * pointwise[rv::kRefinerBlocks];
     const uint8_t * head;
     LayerWeights own;
@@ -93,9 +94,7 @@ runtime::Status load_refiner(const runtime::Session & session, const int32_t * r
     for (int block = 0; block < rv::kRefinerBlocks; block++) {
         layer = layer_in_model(session, at);
         if (!layer) return std::unexpected(layer.error());
-        r->depthwise[block] = int8_maps::depthwise_filter<depthwise_part::kWeights, depthwise_part::kInitial,
-                                                          depthwise_part::kMultipliers, depthwise_part::kBiases,
-                                                          depthwise_part::kZeroPoints>(*layer);
+        r->depthwise[block] = layer->part<uint8_t>(depthwise_part::kPackedFilter);
         at += depthwise_stride;
         layer = layer_in_model(session, at);
         if (!layer) return std::unexpected(layer.error());
@@ -188,9 +187,9 @@ struct HeadRows : schedule::Tensor<float> {
 };
 
 template <int kIndex>
-struct Tables : schedule::Tensor<float, schedule::Memory::kDdr> {
+struct Grid : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t bytes(const RefineValues & a) {
-        return (static_cast<size_t>(3) * kTableChannels + scale_height(a, kIndex) + scale_width(a, kIndex)) *
+        return (static_cast<size_t>(scale_height(a, kIndex)) + scale_width(a, kIndex)) *
                sizeof(float);
     }
 };
@@ -205,12 +204,6 @@ struct ResampleTaps : schedule::Tensor<BilinearTap, schedule::Memory::kDdr> {
 template <int kIndex>
 struct ResampleForm : schedule::Tensor<int, schedule::Memory::kDdr> {
     static constexpr size_t bytes(const RefineValues &) { return sizeof(int); }
-};
-
-struct FilterPacking : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const RefineValues &) {
-        return sizeof(depthwise_int8::PackedFilter<rv::kRefinerHidden[0]>);
-    }
 };
 
 using CoarseUses = Refine<Reads<Coarse>, Writes<States<0>>>;
@@ -391,45 +384,31 @@ struct HeadOf {
     }
 };
 
-template <int kIndex, int kBlock>
+template <int kIndex>
 struct DepthwiseOf {
     static int8_maps::DepthwiseValues of(const RefineValues & a) {
-        return {scale_height(a, kIndex), scale_width(a, kIndex), 0, InputShape<kIndex>::kHidden,
-                a.refiners[kIndex].depthwise[kBlock]};
+        return {scale_height(a, kIndex), scale_width(a, kIndex), 0, InputShape<kIndex>::kHidden};
     }
 };
 
 template <int kIndex, int kBlock>
-struct PackFilter {
+struct LoadFilter {
     static constexpr int kChannels = InputShape<kIndex>::kHidden;
     using Region = depthwise_int8::PackedFilterRegion<kChannels>;
 
-    static runtime::Status run(const Refine<Writes<FilterPacking>, Writes<Region>> & a) {
-        int8_maps::pack_to_region<kChannels>(a.refiners[kIndex].depthwise[kBlock], a.template write<FilterPacking>(),
-                                             a.template write<Region>());
+    static runtime::Status run(const Refine<Writes<Region>> & a) {
+        memcpy(a.template write<Region>(), a.refiners[kIndex].depthwise[kBlock],
+               sizeof(depthwise_int8::PackedFilter<kChannels>));
         return {};
     }
 };
 
 template <int kIndex>
-struct TablesSetup {
-    static runtime::Status run(const Refine<Writes<Tables<kIndex>>> & a) {
-        const LayerWeights & own = a.refiners[kIndex].own;
-        const float * displacement_weights = own.part<float>(refiner_part::kDisplacementWeights);
-        const float * displacement_bias = own.part<float>(refiner_part::kDisplacementBias);
-        const int displacements = InputShape<kIndex>::kDisplacements;
+struct GridSetup {
+    static runtime::Status run(const Refine<Writes<Grid<kIndex>>> & a) {
         const int height = scale_height(a, kIndex);
         const int width = scale_width(a, kIndex);
-        float * weights_x = a.template write<Tables<kIndex>>();
-        float * weights_y = weights_x + kTableChannels;
-        float * bias = weights_y + kTableChannels;
-        for (int k = 0; k < kTableChannels; k++) {
-            const bool output = k < displacements;
-            weights_x[k] = output ? displacement_weights[2 * k] : 0.0f;
-            weights_y[k] = output ? displacement_weights[2 * k + 1] : 0.0f;
-            bias[k] = output ? displacement_bias[k] : 0.0f;
-        }
-        float * grid_x = bias + kTableChannels;
+        float * grid_x = a.template write<Grid<kIndex>>();
         float * grid_y = grid_x + width;
         for (int x = 0; x < width; x++) {
             float g = 2.0f * static_cast<float>(x) + 1.0f;
@@ -454,7 +433,8 @@ struct InputArguments {
     float scale_x;
     float scale_y;
     float inverse;
-    const float * tables;
+    const float * grid;
+    const float * displacement;
     const float * reciprocal_scales;
     const float * offsets;
     uint8_t * codes;
@@ -584,7 +564,7 @@ template <class L, bool kInside, class Emit>
     const int width = a.width;
     const int height = a.height;
     const float * projected_b = a.projected_b;
-    const float * tables = a.tables;
+    const float * tables = a.displacement;
     const auto row_of = [&](int xx, int yy) -> const Vector<float> * {
         if constexpr (!kInside) {
             if (xx < 0 || xx >= width || yy < 0 || yy >= height) return nullptr;
@@ -683,7 +663,7 @@ template <class L>
     const size_t row = static_cast<size_t>(y) * width;
     const float * a_rows = a.projected_a + row * L::kColumns;
     vector::prefetch_to_l2(a_rows, 4096, 4096, (static_cast<uint32_t>(width) * L::kColumns * 4 + 4095) / 4096);
-    const float * grid_x = a.tables + 3 * kTableChannels;
+    const float * grid_x = a.grid;
     const float grid_y = grid_x[width + y];
     const float * states = a.states + row * kStateValues;
     uint8_t * codes = a.codes + row * L::kHidden;
@@ -736,7 +716,7 @@ template <int kIndex>
 struct InputOf {
     static InputArguments of(
         const Refine<Reads<States<kIndex>>, Reads<Projected<kIndex, 0>>, Reads<Projected<kIndex, 1>>,
-                     Reads<Tables<kIndex>>, Writes<HiddenCodes<kIndex, 0>>> & a) {
+                     Reads<Grid<kIndex>>, Writes<HiddenCodes<kIndex, 0>>> & a) {
         const LayerWeights & own = a.refiners[kIndex].own;
         return {a.template read<States<kIndex>>(),
                 a.template read<Projected<kIndex, 0>>(),
@@ -745,8 +725,9 @@ struct InputOf {
                 scale_width(a, kIndex),
                 static_cast<float>(a.width) / kAnchor,
                 static_cast<float>(a.height) / kAnchor,
-                1.0f / sqrtf(static_cast<float>(InputShape<kIndex>::kProjections)),
-                a.template read<Tables<kIndex>>(),
+                *own.part<float>(refiner_part::kCorrelationScale),
+                a.template read<Grid<kIndex>>(),
+                own.part<float>(refiner_part::kDisplacementTable),
                 own.part<float>(refiner_part::kInputReciprocalScales),
                 own.part<float>(refiner_part::kInputOffsets),
                 a.template write<HiddenCodes<kIndex, 0>>()};
@@ -855,8 +836,8 @@ struct HiddenBlock {
     using Source = HiddenCodes<kIndex, kBlock % 2 == 0 ? 0 : 2>;
     using Target = HiddenCodes<kIndex, kBlock % 2 == 0 ? 2 : 0>;
     using Entries = schedule::Sequence<
-        schedule::Serial<PackFilter<kIndex, kBlock>>,
-        schedule::Bound<int8_maps::DepthwiseSchedule<kHidden>, DepthwiseOf<kIndex, kBlock>, Source,
+        schedule::Serial<LoadFilter<kIndex, kBlock>>,
+        schedule::Bound<int8_maps::DepthwiseSchedule<kHidden>, DepthwiseOf<kIndex>, Source,
                         HiddenCodes<kIndex, 1>>,
         schedule::Bound<Codes<kHidden, kHidden>, PointwiseOf<kIndex, kBlock>, HiddenCodes<kIndex, 1>, Target>>;
 };
@@ -877,7 +858,7 @@ template <int kIndex>
 using ScaleEntries = schedule::Sequence<
     schedule::Bound<Projection<kIndex>, ProjectionOf<kIndex>, FineFeatures<0, kIndex>, Projected<kIndex, 0>>,
     schedule::Bound<Projection<kIndex>, ProjectionOf<kIndex>, FineFeatures<1, kIndex>, Projected<kIndex, 1>>,
-    schedule::Serial<TablesSetup<kIndex>>, schedule::Bound<InputSchedule<kIndex>, InputOf<kIndex>>,
+    schedule::Serial<GridSetup<kIndex>>, schedule::Bound<InputSchedule<kIndex>, InputOf<kIndex>>,
     HiddenBlocks<kIndex>,
     schedule::Bound<Rows<InputShape<kIndex>::kHidden, rv::kHeadColumns>, HeadOf<kIndex>,
                     typename HiddenBlock<kIndex, rv::kRefinerBlocks - 1>::Target, HeadRows<kIndex>>,

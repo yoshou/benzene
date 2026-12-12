@@ -54,6 +54,7 @@ static_assert(kMergerInputs == kMergerKernel * kMergerStrip && 3 * kMergerKernel
 static_assert(protocol::vggt::kKeptOutputs == dpt_head::kKeptOutputs);
 
 struct GaussianValues : dpt_head::TrunkValues {
+    const _Float16 * pixel_values;
     const uint8_t * image;
     const uint8_t * merger_weights;
     const uint8_t * output_weights;
@@ -71,10 +72,6 @@ struct GaussianLayout {
     }
 };
 
-struct PixelValues : schedule::Tensor<_Float16, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const dpt_head::Geometry &) { return 256 * sizeof(_Float16); }
-};
-
 struct GaussianHidden : dpt_head::Map<ImageGrid, kHeadFeatures> {};
 
 struct GaussianOutput {
@@ -85,14 +82,6 @@ struct GaussianOutput {
 struct HostImage {
     static runtime::Status run(const GaussianValues & a) {
         runtime::invalidate_host_input(a.image, static_cast<size_t>(3) * a.height * a.width);
-        return {};
-    }
-};
-
-struct PixelValueTable {
-    static runtime::Status run(const Gaussian<Writes<PixelValues>> & a) {
-        _Float16 * values = a.write<PixelValues>();
-        for (int u = 0; u < 256; u++) values[u] = static_cast<_Float16>(static_cast<float>(u) / 255.0f);
         return {};
     }
 };
@@ -392,13 +381,13 @@ struct MergerTableOf {
 };
 
 struct MergerResampleOf {
-    static MergerResampleArguments of(const Gaussian<Reads<PixelValues>, Reads<HeadFeatures>, Reads<ColumnSources>,
+    static MergerResampleArguments of(const Gaussian<Reads<HeadFeatures>, Reads<ColumnSources>,
                                                      Reads<ColumnPositionHalves>, Writes<ImageFeatures>> & a) {
         const float * col_pos =
             a.positions != nullptr ? a.positions + dpt_head::position_offset(a, dpt_head::kKeptOutputs) : nullptr;
         const float * row_pos = col_pos != nullptr ? col_pos + static_cast<size_t>(a.width) * 64 : nullptr;
         return {a.image,
-                a.read<PixelValues>(),
+                a.pixel_values,
                 a.merger_weights,
                 a.read<HeadFeatures>(),
                 a.read<ColumnSources>(),
@@ -428,7 +417,7 @@ struct GaussianOutputOf {
 };
 
 using GaussianEntries = schedule::Sequence<
-    dpt_head::TrunkEntries<kKeptOutputWidth>, schedule::Serial<HostImage>, schedule::Serial<PixelValueTable>,
+    dpt_head::TrunkEntries<kKeptOutputWidth>, schedule::Serial<HostImage>,
     schedule::With<MergerTableOf, schedule::Serial<dpt_head::ColumnSourceTable>>,
     schedule::Bound<MergerResampleSchedule, MergerResampleOf>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 3, 3, 1, kHeadFeatures, 8>, FeatureRows, GaussianHiddenOf,
@@ -469,6 +458,7 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     values.norm_beta = own.part<float>(head_part::kNormBeta);
     values.positions = arguments.position_tables;
     values.image = arguments.image;
+    values.pixel_values = own.part<_Float16>(head_part::kPixelValues);
     values.merger_weights = own.part<uint8_t>(head_part::kMergerWeights);
     values.output_weights = own.part<uint8_t>(head_part::kOutputWeights);
     values.out = arguments.out;

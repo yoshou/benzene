@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from benzene.kernels.gemm_fp16 import gemm_fp16_stream
-from benzene.kernels.gemm_w8a8 import gemm_w8a8_stream, int8_codes
+from benzene.kernels.gemm_w8a8 import fp16_scales, gemm_w8a8_stream, int8_codes
 from benzene.model_file import pack_parts
 
 from ..vggt.device_layout import Layout
@@ -91,9 +91,9 @@ class AbotReconLayout(Layout):
                            fc1, fc1_s, t(pre + "mlp.fc1.bias"),
                            fc2, fc2_s, t(pre + "mlp.fc2.bias") * ls2,
                            t(pre + "norm1.weight") * i_qkv, t(pre + "norm1.bias") * i_qkv,
-                           self.inv_smooth(recipe, pre + "attn.proj"),
+                           fp16_scales(self.inv_smooth(recipe, pre + "attn.proj")),
                            t(pre + "norm2.weight") * i_fc1, t(pre + "norm2.bias") * i_fc1,
-                           self.inv_smooth(recipe, pre + "mlp.fc2"), qk])
+                           fp16_scales(self.inv_smooth(recipe, pre + "mlp.fc2"), paired=True), qk])
 
     def blob_head_block(self, recipe: str, pre: str) -> tuple[bytes, np.ndarray]:
         """A head decoder's block (pre e.g. 'point_decoder.blocks.2.'): no LayerScale, no QK norm."""
@@ -108,9 +108,10 @@ class AbotReconLayout(Layout):
                            fc1, fc1_s, t(pre + "mlp.fc1.bias"),
                            fc2, fc2_s, t(pre + "mlp.fc2.bias"),
                            t(pre + "norm1.weight") * i_qkv, t(pre + "norm1.bias") * i_qkv,
-                           self.inv_smooth(recipe, pre + "attn.proj"),
+                           fp16_scales(self.inv_smooth(recipe, pre + "attn.proj")),
                            t(pre + "norm2.weight") * i_fc1, t(pre + "norm2.bias") * i_fc1,
-                           self.inv_smooth(recipe, pre + "mlp.fc2"), np.zeros(256, np.float32)])
+                           fp16_scales(self.inv_smooth(recipe, pre + "mlp.fc2"), paired=True),
+                           np.zeros(256, np.float32)])
 
     def blob_head(self, recipe: str, decoder: str, head: str | None) -> tuple[bytes, np.ndarray]:
         """A head decoder's projections (decoder e.g. 'point_decoder', head 'point_head' or None for the camera)."""
@@ -121,7 +122,7 @@ class AbotReconLayout(Layout):
         if head is not None:
             prediction = gemm_fp16_stream(padded(t(head + ".proj.weight")), padded(t(head + ".proj.bias")))
         return pack_parts([projects, projects_s, t(decoder + ".projects.bias"),
-                           self.inv_smooth(recipe, decoder + ".projects"), out, prediction])
+                           fp16_scales(self.inv_smooth(recipe, decoder + ".projects")), out, prediction])
 
     @staticmethod
     def _mlp(t, m: str) -> list:

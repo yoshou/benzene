@@ -74,7 +74,7 @@ struct InputProjection {
         return {values.decoder_rows,
                 nullptr,
                 values.tokens,
-                values.head.part<float>(head_part::kInputInverseScale),
+                values.head.part<_Float16>(head_part::kInputInverseScale),
                 a.write<vt::RowScales>(),
                 values.head.part<uint8_t>(head_part::kInputWeights),
                 values.head.part<float>(head_part::kInputScales),

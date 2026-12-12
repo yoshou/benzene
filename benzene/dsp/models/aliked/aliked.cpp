@@ -51,16 +51,6 @@ constexpr int kDescriptorScratchVectors = 64 * 4;
 constexpr int kSortSlices = 4;
 constexpr int kBands = 4;
 
-struct Block1Conv1Tensor {
-    static constexpr int kChannels = 16;
-    static constexpr size_t kWeightBytes = scalar::round_up<size_t>(kChannels * 9 * 4, vector::kVectorBytes);
-    const int32_t * weights;
-    const float * constants;
-    explicit Block1Conv1Tensor(const uint8_t * tensor)
-        : weights(reinterpret_cast<const int32_t *>(tensor)),
-          constants(reinterpret_cast<const float *>(tensor + kWeightBytes)) {}
-};
-
 struct ScoreHeadTensor {
     const int32_t * weights = nullptr;
     const int32_t * corrections = nullptr;
@@ -86,8 +76,6 @@ struct StageConstants {
     const float * x3_pool_z;
     const float * aggregation_scale[4];
     const float * aggregation_zero[4];
-    const float * score1_selu;
-    const float * score_zero[3];
     const float * patch_r;
     const float * patch_z;
     const float * samples_r;
@@ -105,8 +93,6 @@ struct StageConstants {
             aggregation_scale[k] = v + 256 + 32 * k;
             aggregation_zero[k] = v + 384 + 32 * k;
         }
-        score1_selu = v + 512;
-        for (int k = 0; k < 3; k++) score_zero[k] = v + 832 + 32 * k;
         patch_r = v + 928;
         patch_z = v + 1056;
         samples_r = v + 1184;
@@ -128,29 +114,6 @@ struct SamplePosition {
     float weight[4];
 };
 
-inline SeluVectors splat_selu_constants(const float * constants) {
-    SeluVectors c;
-    c.positive_scale = Vector<float>::splat(constants[0]);
-    c.positive_offset = Vector<float>::splat(constants[1]);
-    c.exponent_scale = Vector<float>::splat(constants[2]);
-    c.exponent_offset = Vector<float>::splat(constants[3]);
-    c.negative_offset = Vector<float>::splat(constants[4]);
-    for (int i = 0; i < 5; i++) c.exponential[i] = Vector<float>::splat(constants[5 + i]);
-    return c;
-}
-
-inline SeluVectors lane_selu_constants(const float * vectors) {
-    const auto lanes = [&](int k) { return vector::load_unaligned(vectors + 32 * k); };
-    SeluVectors c;
-    c.positive_scale = lanes(0);
-    c.positive_offset = lanes(1);
-    c.exponent_scale = lanes(2);
-    c.exponent_offset = lanes(3);
-    c.negative_offset = lanes(4);
-    for (int i = 0; i < 5; i++) c.exponential[i] = lanes(5 + i);
-    return c;
-}
-
 inline Vector<int32_t> selu_codes(Vector<int32_t> accumulators, const SeluVectors & constants) {
     const Vector<float> y = vector::selu_requantize(to_float(accumulators), constants);
     return truncate_to_int32(y);
@@ -164,7 +127,7 @@ inline Vector<uint8_t> pack_codes(Vector<int32_t> v0, Vector<int32_t> v1, Vector
     return pack_to_uint8_saturating(pack_to_int16_saturating(v3, v2), pack_to_int16_saturating(v1, v0));
 }
 
-constexpr int kChannels = Block1Conv1Tensor::kChannels;
+constexpr int kChannels = 16;
 
 struct Block1Job {
     const uint8_t * image;
@@ -586,20 +549,6 @@ void sample_pixel_columns(const DeformableArguments & a, int item) {
     }
 }
 
-void fill_sampling_constants(const uint8_t * padding, int channels, SamplingConstants & constants) {
-    for (int chunk = 0; chunk < channels / 32; chunk++) {
-        alignas(128) int32_t zero_codes[32];
-        alignas(128) float rounding[32];
-        for (int lane = 0; lane < 32; lane++) {
-            const float z = static_cast<float>(padding[32 * chunk + lane]);
-            zero_codes[lane] = static_cast<int32_t>(z);
-            rounding[lane] = z + 0.5f;
-        }
-        constants.zero_codes[chunk] = vector::load(zero_codes);
-        constants.rounding[chunk] = vector::load(rounding);
-    }
-}
-
 constexpr int kPadPixels = 32;
 constexpr int kHalo = 3;
 
@@ -907,12 +856,6 @@ void score_band(const ScoreJob & a, int band, uint8_t * area) {
             score_row(a, rows, a.score_map + static_cast<size_t>(y4) * a.width);
         }
     }
-}
-
-Vector<uint8_t> pad_words(const float * zero_points) {
-    alignas(128) uint8_t bytes[128];
-    for (int i = 0; i < 128; i++) bytes[i] = static_cast<uint8_t>(zero_points[i % 4]);
-    return vector::load(bytes);
 }
 
 constexpr size_t tap_base(int part, int height, int width) {
@@ -1742,9 +1685,11 @@ struct ModelConstants {
     ScoreConstants score;
 };
 
-struct Constants : schedule::Tensor<ModelConstants, schedule::Memory::kDdr> {
-    static constexpr size_t kCount = 1;
-};
+static_assert(sizeof(ModelConstants) == (16 * 10 + 4 * 8 + 10 + 4 + 8 * 10) * vector::kVectorBytes);
+
+const ModelConstants & model_constants(const GraphArguments & a) {
+    return *a.model.part<ModelConstants>(tensor::kModelConstants);
+}
 
 template <int kDivisor, int kChannels, schedule::Memory kMemory = schedule::Memory::kChosen>
 struct Map : schedule::Tensor<uint8_t, kMemory> {
@@ -2095,60 +2040,6 @@ struct ImageOf {
 
 using ImageSchedule = schedule::WorkerPipeline<ImageJob, ImageBands, schedule::FixedUnits<kBands>>;
 
-struct Block1ConstantsSetup {
-    static runtime::Status run(const With<Writes<Constants>> & a) {
-        ModelConstants & constants = *a.write<Constants>();
-        const Block1Conv1Tensor block1(a.model.part<uint8_t>(tensor::kBlock1Conv1));
-        for (int channel = 0; channel < kChannels; channel++) {
-            constants.block1.channels[channel] =
-                splat_selu_constants(block1.constants + convolution_int8::kSeluConstantCount * channel);
-        }
-        return {};
-    }
-};
-
-struct SamplingConstantsSetup {
-    static runtime::Status run(const With<Updates<Constants>> & a) {
-        ModelConstants & constants = *a.write<Constants>();
-        constexpr int kOffsetTensors[4] = {tensor::kBlock3Conv1Offset, tensor::kBlock3Conv2Offset,
-                                           tensor::kBlock4Conv1Offset, tensor::kBlock4Conv2Offset};
-        constexpr int kOffsetChannels[4] = {32, 64, 64, 128};
-        for (int layer = 0; layer < 4; layer++) {
-            fill_sampling_constants(a.model.part<uint8_t>(kOffsetTensors[layer] + 1), kOffsetChannels[layer],
-                                    constants.sampling[layer]);
-        }
-        return {};
-    }
-};
-
-struct ScoreConstantsSetup {
-    static runtime::Status run(const With<Updates<Constants>> & a) {
-        ModelConstants & constants = *a.write<Constants>();
-        const StageConstants stage(a.model.part<uint8_t>(tensor::kStageConstants));
-        ScoreConstants & score = constants.score;
-        score.score1 = lane_selu_constants(stage.score1_selu);
-        float score1_zero_low[4];
-        float score1_zero_high[4];
-        for (int c = 0; c < 4; c++) {
-            score1_zero_low[c] = stage.score_zero[0][c];
-            score1_zero_high[c] = stage.score_zero[0][4 + c];
-        }
-        score.pads[0] = pad_words(score1_zero_low);
-        score.pads[1] = pad_words(score1_zero_high);
-        score.pads[2] = pad_words(stage.score_zero[1]);
-        score.pads[3] = pad_words(stage.score_zero[2]);
-        const ScoreHeadTensor layers[2] = {ScoreHeadTensor(a.model.part<uint8_t>(tensor::kScoreHead2), 4, 2),
-                                           ScoreHeadTensor(a.model.part<uint8_t>(tensor::kScoreHead4), 4, 1)};
-        for (int index = 0; index < 2; index++) {
-            for (int n = 0; n < 4; n++) {
-                score.layers[index][n] =
-                    splat_selu_constants(layers[index].constants + convolution_int8::kSeluConstantCount * n);
-            }
-        }
-        return {};
-    }
-};
-
 struct Block1Rows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static int units(const Block1Job & a) { return a.height; }
@@ -2156,14 +2047,14 @@ struct Block1Rows {
 };
 
 struct Block1Of {
-    static Block1Job of(const With<Reads<Image>, Reads<Constants>, Writes<Block1Mid>> & g) {
+    static Block1Job of(const With<Reads<Image>, Writes<Block1Mid>> & g) {
         const size_t row_bytes = image_row_bytes(g.width);
         return {g.read<Image>() + row_bytes + 128,
                 row_bytes,
                 g.height,
                 g.width,
-                Block1Conv1Tensor(g.model.part<uint8_t>(tensor::kBlock1Conv1)).weights,
-                g.read<Constants>()->block1.channels,
+                g.model.part<int32_t>(tensor::kBlock1Conv1),
+                model_constants(g).block1.channels,
                 g.write<Block1Mid>()};
     }
 };
@@ -2244,13 +2135,13 @@ using SamplingSchedule =
 
 template <class Source, int kDivisor, int kChannels, int kLayer>
 struct DequantizeOf {
-    static DeformableArguments of(const With<Reads<Source>, Reads<Constants>, Writes<Dequantized>> & g) {
+    static DeformableArguments of(const With<Reads<Source>, Writes<Dequantized>> & g) {
         DeformableArguments a{};
         a.input = g.template read<Source>();
         a.height = g.height / kDivisor;
         a.width = g.width / kDivisor;
         a.channels = kChannels;
-        a.constants = &g.template read<Constants>()->sampling[kLayer];
+        a.constants = &model_constants(g).sampling[kLayer];
         a.dequantized = g.template write<Dequantized>();
         return a;
     }
@@ -2269,13 +2160,13 @@ struct PositionOf {
 };
 
 template <int kDivisor, int kChannels, int kLayer, int kColumnStride>
-DeformableArguments sampling_values(const GraphArguments & g, const ModelConstants * constants,
-                                    const float * dequantized, const uint8_t * tables, uint8_t * columns) {
+DeformableArguments sampling_values(const GraphArguments & g, const float * dequantized,
+                                    const uint8_t * tables, uint8_t * columns) {
     DeformableArguments a{};
     a.height = g.height / kDivisor;
     a.width = g.width / kDivisor;
     a.channels = kChannels;
-    a.constants = &constants->sampling[kLayer];
+    a.constants = &model_constants(g).sampling[kLayer];
     a.dequantized = const_cast<float *>(dequantized);
     a.tables = const_cast<uint8_t *>(tables);
     a.columns = columns;
@@ -2291,10 +2182,9 @@ template <int kDivisor, int kChannels, int kLayer, int kColumnStride>
 struct SamplingOf {
     static_assert(kColumnStride == column_stride(kChannels, 0), "deformable column stride");
     static DeformableArguments of(
-        const With<Reads<Dequantized>, Reads<Tables>, Reads<Constants>, Writes<Columns>> & g) {
+        const With<Reads<Dequantized>, Reads<Tables>, Writes<Columns>> & g) {
         return sampling_values<kDivisor, kChannels, kLayer, kColumnStride>(
-            g, g.template read<Constants>(), g.template read<Dequantized>(), g.template read<Tables>(),
-            g.template write<Columns>());
+            g, g.template read<Dequantized>(), g.template read<Tables>(), g.template write<Columns>());
     }
 };
 
@@ -2302,10 +2192,9 @@ template <class Residual, int kDivisor, int kChannels, int kResidualChannels, in
 struct ResidualSamplingOf {
     static_assert(kColumnStride == column_stride(kChannels, kResidualChannels), "deformable column stride");
     static DeformableArguments of(
-        const With<Reads<Dequantized>, Reads<Tables>, Reads<Constants>, Reads<Residual>, Writes<Columns>> & g) {
+        const With<Reads<Dequantized>, Reads<Tables>, Reads<Residual>, Writes<Columns>> & g) {
         DeformableArguments a = sampling_values<kDivisor, kChannels, kLayer, kColumnStride>(
-            g, g.template read<Constants>(), g.template read<Dequantized>(), g.template read<Tables>(),
-            g.template write<Columns>());
+            g, g.template read<Dequantized>(), g.template read<Tables>(), g.template write<Columns>());
         a.residual = g.template read<Residual>();
         a.residual_channels = kResidualChannels;
         return a;
@@ -2346,7 +2235,7 @@ struct ScoreBands {
 
 struct ScoreOf {
     static ScoreJob of(const With<Reads<Part<0>>, Reads<Part<1>>, Reads<Part<2>>, Reads<Part<3>>, Reads<TapIndices>,
-                                  Reads<TapWeights>, Reads<WeightLanes>, Reads<Constants>, Writes<ScoreMap>> & g) {
+                                  Reads<TapWeights>, Reads<WeightLanes>, Writes<ScoreMap>> & g) {
         ScoreJob job;
         job.height = g.height;
         job.width = g.width;
@@ -2365,7 +2254,7 @@ struct ScoreOf {
         job.layers[0] = ScoreHeadTensor(g.model.part<uint8_t>(tensor::kScoreHead2), 4, 2);
         job.layers[1] = ScoreHeadTensor(g.model.part<uint8_t>(tensor::kScoreHead4), 4, 1);
         job.layers[2] = ScoreHeadTensor(g.model.part<uint8_t>(tensor::kScoreHead6), 1, 1);
-        job.constants = &g.read<Constants>()->score;
+        job.constants = &model_constants(g).score;
         job.score_map = g.write<ScoreMap>();
         return job;
     }
@@ -2775,7 +2664,7 @@ using PartRows = Rows<Shape<32, 1, 32, kRowBlocks>, RowsOf<tensor::kScoreHead0Pa
 using AlikedGraph = schedule::Graph<
     GraphArguments, GraphLayout,
     schedule::Sequence<
-        schedule::Serial<ImageArrival>, schedule::Bound<ImageSchedule, ImageOf>, schedule::Serial<Block1ConstantsSetup>,
+        schedule::Serial<ImageArrival>, schedule::Bound<ImageSchedule, ImageOf>,
         schedule::Bound<Block1Schedule, Block1Of>,
         SeluLayer<Shape<32, 9, 32, 8>, tensor::kBlock1Conv2, 1, Block1Mid, X1>,
         SeluLayer<Shape<32, 1, 32, 8>, tensor::kConv1, 1, X1, Aggregation<0>>, PartRows<0, 8>,
@@ -2784,7 +2673,7 @@ using AlikedGraph = schedule::Graph<
               CodesIntoUses, 64>,
         SeluLayer<Shape<64, 9, 32, 8, 16>, tensor::kBlock2Conv2, 2, Block2Concatenated, X2>,
         SeluLayer<Shape<32, 1, 32, 8>, tensor::kConv2, 2, X2, Aggregation<1>>, PartRows<1, 8>,
-        schedule::Bound<PoolSchedule, Pool2Of>, schedule::Serial<SamplingConstantsSetup>,
+        schedule::Bound<PoolSchedule, Pool2Of>,
         Deformable<X2Pool, Block3Mid, 8, 32, 384, 64, tensor::kBlock3Conv1Offset, tensor::kBlock3Conv1, 0,
                    schedule::Bound<SamplingSchedule<1, 0>, SamplingOf<8, 32, 0, 384>>>,
         Deformable<Block3Mid, X3, 8, 64, 640, 64, tensor::kBlock3Conv2Offset, tensor::kBlock3Conv2, 1,
@@ -2796,7 +2685,7 @@ using AlikedGraph = schedule::Graph<
         Deformable<Block4Mid, X4, 32, 128, 1280, 128, tensor::kBlock4Conv2Offset, tensor::kBlock4Conv2, 3,
                    schedule::Bound<SamplingSchedule<4, 2>, ResidualSamplingOf<X3Pool, 32, 128, 64, 3, 1280>>>,
         SeluLayer<Shape<128, 1, 32, 1>, tensor::kConv4, 32, X4, Aggregation<3>>, PartRows<3, 1>,
-        schedule::Bound<TapSchedule, TapOf>, schedule::Serial<ScoreConstantsSetup>,
+        schedule::Bound<TapSchedule, TapOf>,
         schedule::Bound<ScoreSchedule, ScoreOf>, schedule::Serial<NmsCopy>,
         schedule::Bound<PassSchedule<kInitialMask>, InitialMaskOf>, SuppressionRound, SuppressionRound,
         schedule::Bound<CandidateSchedule, FirstCandidatesOf>,

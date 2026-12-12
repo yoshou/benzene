@@ -48,7 +48,7 @@ ANYSPLAT = Layout(ckpt, _rec)
 def blob_gaussian_head() -> tuple[bytes, np.ndarray]:
     """norm weight / bias; input_merger.0 with K = (window row, strip value): per window row the 3 x 7 weights in
     (channel, column) order, zero-padded to MERGER_STRIP; output_conv2.2 with its columns zero-padded to
-    OUTPUT_CHANNELS."""
+    OUTPUT_CHANNELS; byte-to-fp16 pixel table."""
     p = "gaussian_param_head."
     w = ckpt(p + "input_merger.0.weight")  # [128, 3, 7, 7]
     merger = np.zeros((128, MERGER_KERNEL, MERGER_STRIP), np.float32)
@@ -57,6 +57,7 @@ def blob_gaussian_head() -> tuple[bytes, np.ndarray]:
     out = np.pad(ckpt(p + "scratch.output_conv2.2.weight").reshape(RAW_CHANNELS, 128),
                  ((0, OUTPUT_CHANNELS - RAW_CHANNELS), (0, 0)))
     out_bias = np.pad(ckpt(p + "scratch.output_conv2.2.bias"), (0, OUTPUT_CHANNELS - RAW_CHANNELS))
+    pixels = (np.arange(256, dtype=np.float32) / 255).astype(np.float16)
     return pack_parts([ckpt(p + "norm.weight"), ckpt(p + "norm.bias"),
                        gemm_fp16_stream(np.ascontiguousarray(merger), ckpt(p + "input_merger.0.bias")),
-                       gemm_fp16_stream(np.ascontiguousarray(out), out_bias)])
+                       gemm_fp16_stream(np.ascontiguousarray(out), out_bias), pixels.tobytes()])

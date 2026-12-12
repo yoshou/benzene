@@ -16,10 +16,11 @@ q | k | v fused); the final norm, the axial RoPE as cos / sin per position and g
 image embedding's and a memory's position encodings, maskmem_tpos_enc, no_mem_embed, obj_ptr_tpos_proj (fp32).
 Mask decoder (sam2::decoder_layer_part, mask_decoder_part, mask_head_part): the two-way layers (the image tokens'
 projections as streams, the output tokens' as fp32 matrices), the final attention, the output tokens, the upscaling
-ConvTransposes (columns (tap, channel)), the prompt encoder's tables and its mask path (fp32), the heads' MLPs.
-Memory encoder (sam2::memory_encoder_part): the mask downsampler (its 3x3 stride-2 convolutions 1 -> 4 -> 16 -> 64 as
-fp32 with their LayerNorm2d, then a stream), pix_feat_proj, the fuser's blocks (depthwise 7x7 fp32 [49][256], pwconv2
-with the layer scale multiplied in), out_proj, no_obj_embed_spatial.
+ConvTransposes (columns (tap, channel)), the prompt encoder's tables and its mask path (fp32), the heads' MLPs and
+mask antialias taps.
+Memory encoder (sam2::memory_encoder_part): the mask downsampler (fp32 first convolution, fp16 second weights
+with fp32 biases, HMX streams for the third and fourth), pix_feat_proj, the fuser's blocks (fp16 depthwise taps,
+fp32 bias and norm in HVX lane order, pwconv2 with the layer scale multiplied in), out_proj, no_obj_embed_spatial.
 """
 
 from __future__ import annotations
@@ -98,7 +99,11 @@ def transposed_stream(conv) -> bytes:
 
 def convolution_stream(conv) -> bytes:
     """A convolution as a stream with K tap-major (tap, input channel)."""
-    return gemm_fp16_stream(np.ascontiguousarray(convolution_matrix(_np(conv.weight), False)), _np(conv.bias))
+    weights = convolution_matrix(_np(conv.weight), False)
+    # The third downsampler uses five 32-wide K tiles for its 9 x 16 inputs.
+    if weights.shape[1] % 32:
+        weights = np.pad(weights, ((0, 0), (0, -weights.shape[1] % 32)))
+    return gemm_fp16_stream(weights, _np(conv.bias))
 
 
 def token_matrix(module) -> np.ndarray:
@@ -111,11 +116,16 @@ def token_matrix(module) -> np.ndarray:
     return m
 
 
-def small_convolution(conv, norm) -> list[np.ndarray]:
-    """A 3x3 convolution of the mask downsampler as fp32 weights [co][ci][3][3] then biases, its LayerNorm2d gamma |
-    beta."""
-    return [np.concatenate([_np(conv.weight).ravel(), _np(conv.bias)]),
-            np.concatenate([_np(norm.weight), _np(norm.bias)])]
+def downsampler_norm(norm) -> np.ndarray:
+    return np.concatenate([_np(norm.weight), _np(norm.bias)])
+
+
+def fuser_depthwise(block) -> tuple[bytes, np.ndarray]:
+    """The HVX depthwise product splits each group of 64 channels into its even and odd lanes."""
+    taps = _np(block.dwconv.weight).reshape(network.HIDDEN, 49).T
+    params = np.stack([_np(block.dwconv.bias), _np(block.norm.weight), _np(block.norm.bias)])
+    lanes = params.reshape(3, -1, 32, 2).transpose(0, 1, 3, 2)
+    return taps.astype(np.float16).tobytes(), lanes
 
 
 def blob_memory_layer(layer) -> tuple[bytes, np.ndarray]:
@@ -181,25 +191,39 @@ def blob_mask_decoder(model) -> tuple[bytes, np.ndarray]:
                                        _np(scaling[6].bias)])])
 
 
+def mask_antialias_taps() -> bytes:
+    """Fixed 1024-to-256 bilinear mask filter in mask_decoder.cpp AntialiasTaps order."""
+    scale = network.IMAGE_SIZE // network.LOW_RES
+    assert scale == 4 and network.LOW_RES * scale == network.IMAGE_SIZE
+    centers = (np.arange(network.LOW_RES, dtype=np.float32) + 0.5) * scale
+    first = np.maximum(centers - scale + 0.5, 0).astype(np.int32)
+    end = np.minimum(centers + scale + 0.5, network.IMAGE_SIZE).astype(np.int32)
+    indices = first[:, None] + np.arange(2 * scale)
+    distance = (indices.astype(np.float32) + 0.5 - centers[:, None]) / scale
+    weights = np.maximum(1 - np.abs(distance), 0)
+    weights[indices >= end[:, None]] = 0
+    weights /= weights.sum(axis=1, keepdims=True)
+    return first.tobytes() + (end - first).tobytes() + weights.tobytes()
+
+
 def blob_mask_heads(model) -> tuple[bytes, np.ndarray]:
     decoder = model.sam_mask_decoder
     parts = [token_matrix(layer) for mlp in decoder.output_hypernetworks_mlps for layer in mlp.layers]
     for mlp in (decoder.iou_prediction_head, decoder.pred_obj_score_head, model.obj_ptr_proj):
         parts += [token_matrix(layer) for layer in mlp.layers]
-    return pack_parts(parts + [_np(model.no_obj_ptr).ravel()])
+    return pack_parts(parts + [_np(model.no_obj_ptr).ravel(), mask_antialias_taps()])
 
 
 def blob_memory_encoder(model) -> tuple[bytes, np.ndarray]:
     encoder = model.memory_encoder
     down = encoder.mask_downsampler.encoder
-    parts = (small_convolution(down[0], down[1]) + small_convolution(down[3], down[4]) +
-             small_convolution(down[6], down[7]) +
-             [convolution_stream(down[9]), _np(down[10].weight), _np(down[10].bias), linear_stream(down[12]),
-              linear_stream(encoder.pix_feat_proj)])
+    parts = [np.concatenate([_np(down[0].weight).ravel(), _np(down[0].bias)]), downsampler_norm(down[1]),
+             _np(down[3].weight).astype(np.float16).tobytes(), _np(down[3].bias), downsampler_norm(down[4]),
+             convolution_stream(down[6]), downsampler_norm(down[7]),
+             convolution_stream(down[9]), _np(down[10].weight), _np(down[10].bias), linear_stream(down[12]),
+             linear_stream(encoder.pix_feat_proj)]
     for block in encoder.fuser.layers:
-        depthwise = _np(block.dwconv.weight).reshape(block.dwconv.weight.shape[0], -1).T  # [49][256]
         gamma = _np(block.gamma)
         pointwise2 = gemm_fp16_stream(gamma[:, None] * _np(block.pwconv2.weight), gamma * _np(block.pwconv2.bias))
-        parts += [np.concatenate([depthwise.ravel(), _np(block.dwconv.bias)]), _np(block.norm.weight),
-                  _np(block.norm.bias), linear_stream(block.pwconv1), pointwise2]
+        parts += [*fuser_depthwise(block), linear_stream(block.pwconv1), pointwise2]
     return pack_parts(parts + [linear_stream(encoder.out_proj), _np(model.no_obj_embed_spatial).ravel()])

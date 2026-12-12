@@ -7,8 +7,7 @@ Tensors (layer blobs: 4096-aligned parts, benzene.model_file.pack_parts):
                     zero points' -sum(w z) in its store biases): uint8 outputs (m, b) or fp32 rows (S, B; N padded to
                     32); the full-resolution refiners' block1 reads 128 channels (64 + 32, zero weights for the last
                     32), an out convolution has N = split + context padded to 32
-  <conv>.dw         a 5x5 depthwise layer (primitives::depthwise_int8): parts weights int8 [25][C], initial int32
-                    [C], multipliers fp32 [C], biases fp32 [C], zero points uint8 [C]
+  <conv>.dw         a 5x5 depthwise layer in depthwise_int8::PackedFilter order
   <point>.quantizer the codes of an fp32 activation (a refiner's upsampled context, DINOv2's output): R = f32(1 / s),
                     Zq = f32(z + 0.5) fp32 [C] each
   desc.dinov2.<i>   the 24 DINOv2 blocks (protocol vision_transformer::block_part, the VGGT export's layout)
@@ -31,13 +30,14 @@ from __future__ import annotations
 import argparse
 import time
 import types
+from pathlib import Path
 
 import numpy as np
 import torch
 
 from benzene.kernels.convolution_int8 import convolution_int8_stream
 from benzene.kernels.gemm_fp16 import gemm_fp16_stream
-from benzene.kernels.gemm_w8a8 import int8_codes, gemm_w8a8_stream
+from benzene.kernels.gemm_w8a8 import fp16_scales, gemm_w8a8_stream, int8_codes
 from benzene.model_file import Writer, pack_parts
 
 from ..lightglue.export import lightglue_tensors
@@ -93,10 +93,21 @@ def convolution_tensor(record: dict, input_channels: int | None = None) -> bytes
 
 
 def depthwise_tensor(record: dict) -> tuple[bytes, np.ndarray]:
-    codes = numpy(record["codes"]).astype(np.int8).reshape(-1, 25)
-    return pack_parts([np.ascontiguousarray(codes.T).tobytes(), numpy(record["bias2"]).astype(np.int32).tobytes(),
-                       numpy(record["m"]).astype(np.float32), numpy(record["b"]).astype(np.float32),
-                       numpy(record["padding"]).astype(np.uint8).tobytes()])
+    """depthwise_int8::PackedFilter, four output row phases and two groups of four input rows."""
+    codes = numpy(record["codes"]).astype(np.int8).reshape(-1, 5, 5)
+    channels = len(codes)
+    if channels not in (32, 64) and (not channels or channels % 128):
+        raise ValueError(f"unsupported depthwise channel count {channels}")
+    taps = codes.reshape(-1, 32, 5, 5)
+    weights = np.zeros((channels // 32, 4, 8, 5, 32), np.int8)
+    for phase in range(4):
+        weights[:, phase, phase:phase + 5] = taps.transpose(0, 2, 3, 1)
+    # [chunk, phase, group, x, channel, row within a word]
+    words = weights.reshape(-1, 4, 2, 4, 5, 32).transpose(0, 1, 2, 4, 5, 3)
+    padding = numpy(record["padding"]).astype(np.uint8).reshape(channels)
+    parts = [words, numpy(record["bias2"]).astype(np.int32), numpy(record["m"]).astype(np.float32),
+             numpy(record["b"]).astype(np.float32), np.repeat(padding, 4), np.tile(padding, max(1, 128 // channels))]
+    return pack_parts([b"".join(part.tobytes() for part in parts)])
 
 
 def quantizer_tensor(activation: dict) -> tuple[bytes, np.ndarray]:
@@ -168,8 +179,10 @@ def dinov2_block(dinov2, i: int, settings, device: str) -> tuple[bytes, np.ndarr
                        proj, proj_scales, numpy(block.attn.proj.bias) * ls1,
                        fc1, fc1_scales, numpy(block.mlp.fc1.bias),
                        fc2, fc2_scales, numpy(block.mlp.fc2.bias) * ls2,
-                       numpy(block.norm1.weight) * i_qkv, numpy(block.norm1.bias) * i_qkv, inverse_smooth("attn.proj"),
-                       numpy(block.norm2.weight) * i_fc1, numpy(block.norm2.bias) * i_fc1, inverse_smooth("mlp.fc2"),
+                       numpy(block.norm1.weight) * i_qkv, numpy(block.norm1.bias) * i_qkv,
+                       fp16_scales(inverse_smooth("attn.proj")),
+                       numpy(block.norm2.weight) * i_fc1, numpy(block.norm2.bias) * i_fc1,
+                       fp16_scales(inverse_smooth("mlp.fc2"), paired=True),
                        np.zeros(256, np.float32)])
 
 
@@ -207,16 +220,21 @@ def main() -> None:
     t0 = time.time()
     net = load_model(device=args.device)
     records = quantize_dev(net, settings, args.device, verbose=False)
+    MODEL.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(records_on_cpu(records), RECORDS)
+    size, tensors = write_model(net, records, settings, args.device, MODEL)
+    print(f"{MODEL}: {size / 2**20:.1f} MiB, {tensors} tensors ({time.time() - t0:.0f}s)")
+
+
+def write_model(net, records: dict, settings, device: str, path: Path) -> tuple[int, int]:
+    """Pack an existing set of quantized records without rerunning GPTQ."""
     plans = (HookedDetector(net._detector), HookedDescriptor(net._descriptor))
     dinov2 = net._descriptor.encoder.frozen_dinov2.dinov2_vitl14
-    MODEL.parent.mkdir(parents=True, exist_ok=True)
-    path = MODEL
-    torch.save(records_on_cpu(records), RECORDS)  # (the checks' device model: GPTQ may differ between runs)
     writer = Writer(path)
     for name, blob in convolution_tensors(records, plans).items():
         writer.blob(name, blob)
     for i in range(len(dinov2.blocks)):
-        writer.blob(f"desc.dinov2.{i}", dinov2_block(dinov2, i, settings, args.device))
+        writer.blob(f"desc.dinov2.{i}", dinov2_block(dinov2, i, settings, device))
     writer.blob("desc.dinov2.tail", dinov2_tail(dinov2))
     writer.f32("desc.dinov2.positions", numpy(dinov2.pos_embed)[0, 1:].astype(np.float32))
     detector_zero = int(numpy(records["layers"]["det.enc.0"]["padding"])[0])
@@ -230,8 +248,7 @@ def main() -> None:
     header = {"model": "loma_b", "settings": settings.name, "keypoints": settings.keypoints,
               "detector_image_zero": detector_zero, "descriptor_image_zero": descriptor_zero,
               "n_layers": len(net.transformers), "heads": net.transformers[0].self_attn.heads, "dim": 256}
-    size = writer.finish(header)
-    print(f"{path}: {size / 2**20:.1f} MiB, {len(writer.tensors)} tensors ({time.time() - t0:.0f}s)")
+    return writer.finish(header), len(writer.tensors)
 
 
 if __name__ == "__main__":

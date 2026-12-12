@@ -78,45 +78,9 @@ template <int kCount>
     }
 }
 
-struct SecondWeights : schedule::Tensor<_Float16, schedule::Memory::kDdr> {
-    static constexpr size_t kCount = 1024;
-};
-struct ThirdWeights : schedule::Region<Vector<_Float16>, static_cast<size_t>(kThirdNTiles) * (kThirdKTiles + 1) * kVectors> {};
-
-void pack_third_weights(const float * weights, Vector<_Float16> * out) {
-    const float * biases = weights + static_cast<size_t>(64) * 16 * 9;
-    const Vector<_Float16> zero16 = Vector<_Float16>::zero();
-    const Vector<float> ones = Vector<float>::splat(1.0f);
-    for (int cb = 0; cb < kThirdNTiles; cb++) {
-        Vector<_Float16> * block = out + static_cast<size_t>(cb) * (kThirdKTiles + 1) * kVectors;
-        for (int kt = 0; kt < kThirdKTiles; kt++) {
-            Vector<_Float16> * tile = block + static_cast<size_t>(kt) * kVectors;
-            for (int line = 0; line < 16; line++) {
-                const int k0 = 32 * kt + 2 * line;
-                if (k0 >= 144) {
-                    tile[line] = zero16;
-                    continue;
-                }
-                const int tap = k0 / 16;
-                const int ci = k0 % 16;
-                const float * base = weights + (static_cast<size_t>(32 * cb) * 16 + ci) * 9 + tap;
-                alignas(128) float w0[32];
-                alignas(128) float w1[32];
-                for (int c = 0; c < 32; c++) {
-                    w0[c] = base[static_cast<size_t>(c) * 144];
-                    w1[c] = base[static_cast<size_t>(c) * 144 + 9];
-                }
-                tile[line] = to_float16_interleaved(vector::load(w0), vector::load(w1));
-            }
-        }
-        Vector<_Float16> * store_block = block + static_cast<size_t>(kThirdKTiles) * kVectors;
-        store_block[0] = to_float16_interleaved(ones, vector::load_unaligned(biases + 32 * cb));
-        for (int v = 1; v < kVectors; v++) store_block[v] = zero16;
-    }
-}
-
 struct ThirdArguments {
     const _Float16 * input;
+    const uint8_t * weights;
     const float * norm;
     _Float16 * output;
 };
@@ -179,18 +143,8 @@ struct GatherThirdTaps {
     }
 };
 
-struct ThirdMultiply {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-
-    static void run(schedule::In<ThirdTapTiles> input, schedule::HeldIn<ThirdWeights> weights,
-                    schedule::Out<ThirdOutputTiles> output) {
-        tile::clear_fp16_accumulator();
-        for (int cb = 0; cb < kThirdNTiles; cb++) {
-            tile::fp16::multiply(input.data,
-                                 weights.data + static_cast<size_t>(cb) * (kThirdKTiles + 1) * kVectors, kThirdKTiles,
-                                 output.data + static_cast<size_t>(cb) * kVectors);
-        }
-    }
+struct ThirdWeights : gemm_fp16::Weights<kThirdKTiles, kThirdNTiles> {
+    static const uint8_t * source(const ThirdArguments & a) { return a.weights; }
 };
 
 struct NormalizeGeluThird {
@@ -215,7 +169,8 @@ struct NormalizeGeluThird {
 using ThirdStridedSchedule = schedule::Pipeline<
     ThirdArguments,
     schedule::Chain<schedule::Stage<GatherThirdTaps, schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<ThirdMultiply, schedule::OnDriver<0>, schedule::Ring<3>>,
+                    schedule::Stage<gemm_fp16::Multiply<ThirdTapTiles, ThirdWeights, ThirdOutputTiles>,
+                                    schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<NormalizeGeluThird, schedule::OnWorkers<1>>>,
     ThirdBlockUnits>;
 
@@ -451,26 +406,6 @@ struct DepthwiseNorm {
     }
 };
 
-void prepare_depthwise(const float * depthwise, const float * gamma, const float * beta, Vector<_Float16> * weights16,
-                       Vector<float> * parameters) {
-    const Vector<float> * w = vector::vectors(depthwise);
-    for (int tap = 0; tap < kDepthwiseKernel * kDepthwiseKernel; tap++) {
-        for (int group = 0; group < kHiddenTiles / 2; group++) {
-            weights16[tap * 4 + group] =
-                to_float16(w[tap * kHiddenTiles + 2 * group], w[tap * kHiddenTiles + 2 * group + 1]);
-        }
-    }
-    const Vector<float> * sources[3] = {w + kDepthwiseKernel * kDepthwiseKernel * kHiddenTiles, vector::vectors(gamma),
-                                        vector::vectors(beta)};
-    for (int k = 0; k < 3; k++) {
-        for (int group = 0; group < kHiddenTiles / 2; group++) {
-            const VectorPair<float> halves = deinterleave(sources[k][2 * group + 1], sources[k][2 * group]);
-            parameters[k * kHiddenTiles + 2 * group] = halves.low();
-            parameters[k * kHiddenTiles + 2 * group + 1] = halves.high();
-        }
-    }
-}
-
 template <class Input, class Output>
 struct BatchedGelu {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -634,32 +569,6 @@ struct PixelRows : schedule::Tensor<_Float16> {
 template <int kBlock>
 struct FusedRows : schedule::Tensor<_Float16> {
     static constexpr size_t kCount = static_cast<size_t>(kTokens) * kHidden;
-};
-
-struct DepthwiseWeights : schedule::Tensor<Vector<_Float16>> {
-    static constexpr size_t kCount = static_cast<size_t>(kDepthwiseKernel * kDepthwiseKernel) * 4;
-};
-
-struct DepthwiseParameters : schedule::Tensor<Vector<float>> {
-    static constexpr size_t kCount = static_cast<size_t>(3) * kHidden / 32;
-};
-
-struct PrepareSecondWeights {
-    static runtime::Status run(const Encoding<Writes<SecondWeights>> & a) {
-        const float * src = a.encoder.part<float>(encoder_part::kDownsampler2);
-        Vector<_Float16> * dst = vector::vectors(a.write<SecondWeights>());
-        for (int i = 0; i < (16 * 4 * 9) / 64; i++) {
-            dst[i] = to_float16(vector::load(src + 64 * i), vector::load(src + 64 * i + 32));
-        }
-        return {};
-    }
-};
-
-struct PrepareThirdWeights {
-    static runtime::Status run(const Encoding<Writes<ThirdWeights>> & a) {
-        pack_third_weights(a.encoder.part<float>(encoder_part::kDownsampler3), a.write<ThirdWeights>());
-        return {};
-    }
 };
 
 using RowInterpolationUses = Encoding<Reads<LowResLogits>, Writes<InterpolatedRows>>;
@@ -895,7 +804,7 @@ struct SecondStaging : schedule::Staging<Vector<float>, 48> {};
     }
 }
 
-using SecondStridedUses = Encoding<Reads<FirstPlanes>, Reads<SecondWeights>, Writes<SecondRows>>;
+using SecondStridedUses = Encoding<Reads<FirstPlanes>, Writes<SecondRows>>;
 
 struct SecondStrided {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -904,9 +813,10 @@ struct SecondStrided {
         const int groups = kGrid2 / 64;
         const int y = unit.index / groups;
         const int group = unit.index % groups;
-        const float * biases = a.encoder.part<float>(encoder_part::kDownsampler2) + 16 * 4 * 9;
+        const _Float16 * weights = a.encoder.part<_Float16>(encoder_part::kDownsampler2Weights);
+        const float * biases = a.encoder.part<float>(encoder_part::kDownsampler2Bias);
         const float * norm = a.encoder.part<float>(encoder_part::kDownsampler2Norm);
-        second_strided_conv(a.read<FirstPlanes>(), a.read<SecondWeights>(), biases, y, group, staging.data);
+        second_strided_conv(a.read<FirstPlanes>(), weights, biases, y, group, staging.data);
         second_strided_finish(staging.data, norm,
                               a.write<SecondRows>() + (static_cast<size_t>(y) * kGrid2 + 64 * group) * 16);
     }
@@ -917,7 +827,8 @@ using SecondStridedSchedule =
 
 struct ThirdStridedOf {
     static ThirdArguments of(const Encoding<Reads<SecondRows>, Writes<ThirdRows>> & a) {
-        return {a.read<SecondRows>(), a.encoder.part<float>(encoder_part::kDownsampler3Norm), a.write<ThirdRows>()};
+        return {a.read<SecondRows>(), a.encoder.part<uint8_t>(encoder_part::kDownsampler3),
+                a.encoder.part<float>(encoder_part::kDownsampler3Norm), a.write<ThirdRows>()};
     }
 };
 
@@ -950,31 +861,20 @@ constexpr int fuser_part(int block) {
 }
 
 template <int kBlock>
-struct DepthwisePreparation {
-    static runtime::Status run(const Encoding<Writes<DepthwiseWeights>, Writes<DepthwiseParameters>> & a) {
-        prepare_depthwise(a.encoder.part<float>(fuser_part(kBlock)), a.encoder.part<float>(fuser_part(kBlock) + 1),
-                          a.encoder.part<float>(fuser_part(kBlock) + 2), a.write<DepthwiseWeights>(),
-                          a.write<DepthwiseParameters>());
-        return {};
-    }
-};
-
-template <int kBlock>
 using FuserInput = std::conditional_t<kBlock == 0, PixelRows, FusedRows<0>>;
 
 template <int kBlock>
 struct FuserOf {
-    static EncoderArguments of(
-        const Encoding<Reads<FuserInput<kBlock>>, Reads<DepthwiseWeights>, Reads<DepthwiseParameters>,
-                       Writes<FusedRows<kBlock>>> & a) {
+    static EncoderArguments of(const Encoding<Reads<FuserInput<kBlock>>, Writes<FusedRows<kBlock>>> & a) {
+        constexpr int kBase = fuser_part(kBlock);
         EncoderArguments e{};
         e.input = a.template read<FuserInput<kBlock>>();
         e.residual = e.input;
         e.output = a.template write<FusedRows<kBlock>>();
-        e.depthwise16 = reinterpret_cast<const _Float16 *>(a.template read<DepthwiseWeights>());
-        e.depthwise_parameters = reinterpret_cast<const float *>(a.template read<DepthwiseParameters>());
-        e.weights = a.encoder.template part<uint8_t>(fuser_part(kBlock) + 3);
-        e.weights2 = a.encoder.template part<uint8_t>(fuser_part(kBlock) + 4);
+        e.depthwise16 = a.encoder.template part<_Float16>(kBase);
+        e.depthwise_parameters = a.encoder.template part<float>(kBase + 1);
+        e.weights = a.encoder.template part<uint8_t>(kBase + 2);
+        e.weights2 = a.encoder.template part<uint8_t>(kBase + 3);
         return e;
     }
 };
@@ -1003,11 +903,9 @@ using EncodingGraph = schedule::Graph<
     EncodingArguments, EncodingLayout,
     schedule::Sequence<
         schedule::Serial<activations::FillGeluTable<EncodingArguments>>, RowInterpolationSchedule,
-        FirstMaskStridedSchedule, schedule::Serial<PrepareSecondWeights>, SecondStridedSchedule,
-        schedule::Serial<PrepareThirdWeights>, schedule::Bound<ThirdStridedSchedule, ThirdStridedOf>,
+        FirstMaskStridedSchedule, SecondStridedSchedule, schedule::Bound<ThirdStridedSchedule, ThirdStridedOf>,
         schedule::Bound<DownsamplerSchedule, DownsamplerOf>, schedule::Bound<ProjectionSchedule, ProjectionOf>,
-        schedule::Serial<DepthwisePreparation<0>>, schedule::Bound<FuserSchedule, FuserOf<0>>,
-        schedule::Serial<DepthwisePreparation<1>>, schedule::Bound<FuserSchedule, FuserOf<1>>,
+        schedule::Bound<FuserSchedule, FuserOf<0>>, schedule::Bound<FuserSchedule, FuserOf<1>>,
         schedule::Bound<OutputSchedule, OutputOf>, schedule::Serial<HostCopy>>>;
 
 }

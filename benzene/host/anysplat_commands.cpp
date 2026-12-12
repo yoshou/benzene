@@ -153,7 +153,7 @@ struct Fusion {
     size_t frame_pixels;
     const uint32_t * group_starts;
     float * ply;
-    float sh_mask[kShBases];
+    const float * sh_mask;
 };
 
 void fuse_voxels(const Fusion * f, size_t first, size_t end) {
@@ -241,7 +241,8 @@ bool write_ply(const char * directory, float * ply, size_t count, int sh_degree)
 }
 
 bool make_gaussians(const float * pose, const float * depth, const std::vector<_Float16 *> & raw, int frames,
-                    int height, int width, float voxel_size, int sh_degree, const char * directory) {
+                    int height, int width, float voxel_size, int sh_degree, const float * sh_mask,
+                    const char * directory) {
     const double start = now_microseconds();
     const size_t frame_pixels = static_cast<size_t>(height) * width;
     const size_t count = frame_pixels * frames;
@@ -277,11 +278,7 @@ bool make_gaussians(const float * pose, const float * depth, const std::vector<_
         fprintf(stderr, "out of memory\n");
         return false;
     }
-    Fusion fusion{&pixels, raw.data(), frame_pixels, group_starts.data(), ply.get(), {}};
-    for (int degree = 0; degree <= kShDegree; degree++) {
-        for (int k = degree * degree; k < (degree + 1) * (degree + 1); k++)
-            fusion.sh_mask[k] = degree == 0 ? 1.0f : 0.1f * math::powf(0.25f, static_cast<float>(degree));
-    }
+    Fusion fusion{&pixels, raw.data(), frame_pixels, group_starts.data(), ply.get(), sh_mask};
     {
         std::thread threads[kThreads];
         for (int t = 0; t < kThreads; t++)
@@ -324,6 +321,13 @@ int run_anysplat(int argc, char ** argv) {
 
     ModelTable table;
     if (!load_table_of_model(model, &table) || !make_directory(output)) return 1;
+    const TensorRecord * mask = table.find("anysplat.sh_mask");
+    if (mask == nullptr || mask->bytes != kShBases * sizeof(float)) {
+        fprintf(stderr, "missing or invalid anysplat.sh_mask\n");
+        return 1;
+    }
+    const MallocBuffer<float> sh_mask = read_f32_tensor(model, *mask);
+    if (!sh_mask) return 1;
     VggtBundle bundle;
     if (!read_vggt_bundle(argv[3], &bundle)) return 1;
     const int frames = bundle.frames;
@@ -402,7 +406,9 @@ int run_anysplat(int argc, char ** argv) {
 
     const float * last_pose = pose.data() + static_cast<size_t>(protocol::camera_head::kIterations - 1) * frames *
                                                 protocol::camera_head::kPoseValues;
-    return make_gaussians(last_pose, depth, raw, frames, height, width, voxel_size, sh_degree, output) ? 0 : 1;
+    return make_gaussians(last_pose, depth, raw, frames, height, width, voxel_size, sh_degree, sh_mask.get(), output)
+               ? 0
+               : 1;
 }
 
 }

@@ -12,6 +12,7 @@ XFeat, the device recipe (recipes.quantize_dev, device_model.DeviceXFeat), tenso
                        keypoint.3's 65 to 96); the signed inputs (block2.0, heatmap.0) with zero point 128
   xfeat.keypoint.0     its stream (the uint8 constants unused), then fp32 k [64], beta [64], int32 tap sums [64]: the
                        device folds the image normalization in per image
+  xfeat.block1.constants  HVX vectors for the image-independent coefficients of layers 1 .. 3
   xfeat.fusion_scales  fp32 [4][64]: the fusion's k3, k4, k5, then the heatmap head's inverse input scale
 LightGlue (XFeat's LighterGlue), fp16: benzene.models.lightglue.export (96 dimensions, 1 head, 6 layers, input
 projection 64 -> 96).
@@ -106,6 +107,12 @@ def xfeat_tensors(records: dict) -> dict[str, bytes]:
     f = records["fusion"]
     out["xfeat.fusion_scales"] = np.concatenate(
         [f["k3"], f["k4"], f["k5"], records["fusion.2"]["inverse_scale"]]).astype(np.float32).tobytes()
+    # Block1Constants in xfeat.cpp, one HVX vector per coefficient.
+    values = [records[name][key] for name in ("block1.1", "block1.2") for key in ("m", "b")]
+    values += [records["block1.3"][key] for key in ("scale", "bias", "inverse_scale")]
+    constants = np.concatenate(values).astype(np.float32)
+    assert constants.shape == (104,)
+    out["xfeat.block1.constants"] = np.repeat(constants, 32).tobytes()
     return out
 
 

@@ -861,13 +861,7 @@ struct TilePrimitives {
 
             for (int i = 0; i < kOps; i++) {
                 plan.weights[i] = arguments.weights[kWeightIndex[i]].stream;
-                if (!kNeedsFallbackPath[i]) continue;
-                const size_t stride = static_cast<size_t>(kKTiles[i] + 1) * tile_int8::kTileBytes;
-                for (int cb = 0; cb < kOutBlocks[i]; cb++) {
-                    if (!tile_int8::column_block_fits_saturated(plan.weights[i] + cb * stride, kKTiles[i])) {
-                        plan.fp32_mask[i] |= uint32_t{1} << cb;
-                    }
-                }
+                if (kNeedsFallbackPath[i]) plan.fp32_mask[i] = arguments.fp32_masks[kWeightIndex[i]];
             }
             return plan;
         }

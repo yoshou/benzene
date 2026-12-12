@@ -19,6 +19,14 @@ import torch
 SLICE_SCALE = (0x6000, 0x4000, 0x2000, 0x0400)
 
 
+def fp16_scales(scales: np.ndarray, *, paired: bool = False) -> bytes:
+    """HVX inverse smoothing scales. Paired GELU rows use two adjacent lanes per channel."""
+    values = np.asarray(scales, dtype="<f2").reshape(-1)
+    if values.size == 0 or values.size % (32 if paired else 64):
+        raise ValueError("expected complete HVX vectors of smoothing scales")
+    return (np.repeat(values, 2) if paired else values).tobytes()
+
+
 def int8_codes(rec: dict) -> tuple[np.ndarray, np.ndarray]:
     """Cached int8_pc weight record (recipes.quantize_weight) -> (codes int8 [N, K], scales fp32 [N])."""
     w = rec["w"].float()

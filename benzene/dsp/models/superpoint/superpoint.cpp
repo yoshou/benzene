@@ -314,7 +314,8 @@ struct Stage4AndHeads {
                 a.width / 8,
                 {native_weights(a.model, tensor::kConv4a, tensor::kConv4aOutput),
                  native_weights(a.model, tensor::kConv4b, tensor::kConv4bOutput), head, descriptor,
-                 native_weights(a.model, tensor::kDetectorB, tensor::kDetectorBOutput)}};
+                 native_weights(a.model, tensor::kDetectorB, tensor::kDetectorBOutput)},
+                {0, 0, *a.model.part<uint32_t>(tensor::kDetectorAFp32Mask), 0, 0}};
     }
 };
 

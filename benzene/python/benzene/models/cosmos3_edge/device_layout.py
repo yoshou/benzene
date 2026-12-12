@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from benzene.kernels.gemm_w8a8 import int8_codes, gemm_w8a8_stream
+from benzene.kernels.gemm_w8a8 import fp16_scales, gemm_w8a8_stream, int8_codes
 from benzene.kernels.gemv import q4_codes, gemv_q4_stream
 from benzene.model_file import pack_parts
 
@@ -110,7 +110,8 @@ def blob_decoder_layer(recipe: str, pre: str) -> tuple[bytes, np.ndarray]:
     fc2, fc2_s = w8a8_linear(recipe, [pre + "mlp.fc2"])
     g1 = ckpt(pre + "input_layernorm.weight") * inv_smooth(recipe, pre + "self_attn.q_proj")
     g2 = ckpt(pre + "post_attention_layernorm.weight") * inv_smooth(recipe, pre + "mlp.fc1")
-    return pack_parts([qkv, qkv_s, o, o_s, fc1, fc1_s, fc2, fc2_s, g1, inv_smooth(recipe, pre + "self_attn.o_proj"),
+    return pack_parts([qkv, qkv_s, o, o_s, fc1, fc1_s, fc2, fc2_s, g1,
+                       fp16_scales(inv_smooth(recipe, pre + "self_attn.o_proj")),
                        g2, inv_smooth(recipe, pre + "mlp.fc2")])
 
 
@@ -141,9 +142,9 @@ def blob_vision_layer(recipe: str, pre: str) -> tuple[bytes, np.ndarray]:
     return pack_parts([qkv, qkv_s, qkv_b, o, o_s, bias(["self_attn.out_proj"]),
                        fc1, fc1_s, bias(["mlp.fc1"], F), fc2, fc2_s, bias(["mlp.fc2"]),
                        ckpt(pre + "layer_norm1.weight") * i_qkv, ckpt(pre + "layer_norm1.bias") * i_qkv,
-                       inv_smooth(recipe, pre + "self_attn.out_proj"),
+                       fp16_scales(inv_smooth(recipe, pre + "self_attn.out_proj")),
                        ckpt(pre + "layer_norm2.weight") * i_fc1, ckpt(pre + "layer_norm2.bias") * i_fc1,
-                       inv_smooth(recipe, pre + "mlp.fc2", F)])
+                       fp16_scales(inv_smooth(recipe, pre + "mlp.fc2", F), paired=True)])
 
 
 def blob_vision_tail(recipe: str) -> tuple[bytes, np.ndarray]:
@@ -154,7 +155,8 @@ def blob_vision_tail(recipe: str) -> tuple[bytes, np.ndarray]:
     fc2, fc2_s = w8a8_linear(recipe, [pj + "linear_fc2"])
     return pack_parts([ckpt("model.visual.post_layernorm.weight"), ckpt("model.visual.post_layernorm.bias"),
                        np.tile(ckpt(pj + "norm.weight"), 4) * inv1, np.tile(ckpt(pj + "norm.bias"), 4) * inv1,
-                       fc1, fc1_s, ckpt(pj + "linear_fc1.bias"), inv_smooth(recipe, pj + "linear_fc2"),
+                       fc1, fc1_s, ckpt(pj + "linear_fc1.bias"),
+                       fp16_scales(inv_smooth(recipe, pj + "linear_fc2"), paired=True),
                        fc2, fc2_s, ckpt(pj + "linear_fc2.bias")])
 
 

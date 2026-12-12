@@ -317,7 +317,8 @@ concept HiddenLayout = gemm_w8a8::ChunkLayout<L, A> && requires(const A & a) {
     { L::row_scales(a) } -> std::convertible_to<const float *>;
     { L::column_scales(a) } -> std::convertible_to<const float *>;
     { L::bias(a) } -> std::convertible_to<const float *>;
-    { L::smoothing(a) } -> std::convertible_to<const float *>;
+    { L::relu_smoothing(a) } -> std::convertible_to<const float *>;
+    { L::gelu_smoothing(a) } -> std::convertible_to<const _Float16 *>;
 };
 
 template <class L, Activation kActivation>
@@ -358,8 +359,7 @@ struct WriteHidden {
                 }
 #pragma clang loop unroll(full)
                 for (int b = 0; b < L::kGroup; b++) {
-                    const Vector<float> s = vector::load(L::smoothing(a) + column + 32 * b);
-                    const Vector<_Float16> smoothing = to_float16_interleaved(s, s);
+                    const auto smoothing = vector::vectors(L::gelu_smoothing(a))[column_block + b];
 #pragma clang loop unroll(full)
                     for (int pair = 0; pair < 2; pair++) {
                         const Vector<_Float16> y =
@@ -374,7 +374,7 @@ struct WriteHidden {
                     Vector<float> v[4];
                     int8::quad_values(sums + static_cast<size_t>(b) * int8::kSumVectors, quad, row_scales,
                                       vector::load(L::column_scales(a) + column + 32 * b), Vector<float>::zero(), v);
-                    const Vector<float> s = vector::load(L::smoothing(a) + column + 32 * b);
+                    const Vector<float> s = vector::load(L::relu_smoothing(a) + column + 32 * b);
 #pragma clang loop unroll(full)
                     for (int row = 0; row < 4; row++) {
                         const Vector<float> positive = max(v[row], Vector<float>::zero());
@@ -409,7 +409,8 @@ struct GemmArguments {
     float * out;
     int stride;
     Handover handover;
-    const float * smoothing;
+    const float * relu_smoothing;
+    const _Float16 * gelu_smoothing;
 };
 
 template <int kKValue, int kNValue, int kGroupValue, int kSliceBlocksValue, int kChunkBlocksValue>
@@ -427,7 +428,8 @@ struct Gemm {
     static float * out(const GemmArguments & a) { return a.out; }
     static int out_stride(const GemmArguments & a) { return a.stride; }
     static const Handover & handover(const GemmArguments & a) { return a.handover; }
-    static const float * smoothing(const GemmArguments & a) { return a.smoothing; }
+    static const float * relu_smoothing(const GemmArguments & a) { return a.relu_smoothing; }
+    static const _Float16 * gelu_smoothing(const GemmArguments & a) { return a.gelu_smoothing; }
 };
 
 template <class A, class L>
@@ -1643,7 +1645,7 @@ struct OutputOf {
         return {a.read<AttentionRows>(),
                 nullptr,
                 values.tokens,
-                values.layer.part<float>(layer_part::kOutputInverseScale),
+                values.layer.part<_Float16>(layer_part::kOutputInverseScale),
                 a.write<RowScales>(),
                 values.layer.part<uint8_t>(layer_part::kOutputWeights),
                 values.layer.part<float>(layer_part::kOutputScales),
@@ -1681,7 +1683,7 @@ struct Fc1Of {
         fc1.column_scales = values.layer.part<float>(layer_part::kFc1Scales);
         fc1.handover = {a.write<MlpHalves>(), a.write<MlpMaxima>(), kLlmMlpHidden / 32, kMlpGroups,
                         mlp_rows_of(values.tokens)};
-        fc1.smoothing = values.layer.part<float>(layer_part::kFc2InverseScale);
+        fc1.relu_smoothing = values.layer.part<float>(layer_part::kFc2InverseScale);
         return {{a.read<Rows>() + static_cast<size_t>(rows.first) * kLlmHidden, nullptr, rows.rows,
                  RmsNorm{values.layer.part<float>(layer_part::kPostAttentionNormGamma), 1e-5f}, 0, 0, row_scales},
                 fc1,
@@ -1847,7 +1849,11 @@ struct DecodeLayerOf {
 template <int kPart>
 struct PrefetchPart {
     static runtime::Status run(const DecodeLayerValues & a) {
-        prefetch_row_parameters(a.layer.weights.part<float>(kPart));
+        if constexpr (kPart == layer_part::kOutputInverseScale) {
+            vector::prefetch_to_l2(a.layer.weights.part<_Float16>(kPart), 128, 128, kQueryWidth * 2 / 128);
+        } else {
+            prefetch_row_parameters(a.layer.weights.part<float>(kPart));
+        }
         return {};
     }
 };
@@ -1903,7 +1909,7 @@ struct OutputGemv {
         return layer_gemv(values.layer, values.decode_format, layer_part::kOutputWeights, layer_part::kOutputScales,
                           q4_part::kOutput,
                           {gemv::Row::Kind::kHalves, nullptr, nullptr, 0.0f, a.read<HeadRows>(),
-                           values.layer.weights.part<float>(layer_part::kOutputInverseScale)},
+                           values.layer.weights.part<_Float16>(layer_part::kOutputInverseScale)},
                           {a.write<DecodeRow>(), gemv::Epilogue::kAccumulate, nullptr}, kQueryWidth, kLlmHidden,
                           a.write<GemvCodes>());
     }
@@ -2204,7 +2210,7 @@ struct VisionOutputOf {
         return {a.read<VisionAttentionRows>(),
                 nullptr,
                 values.patches,
-                values.layer.part<float>(vision_part::kOutputInverseScale),
+                values.layer.part<_Float16>(vision_part::kOutputInverseScale),
                 a.write<VisionRowScales>(),
                 values.layer.part<uint8_t>(vision_part::kOutputWeights),
                 values.layer.part<float>(vision_part::kOutputScales),
@@ -2251,7 +2257,7 @@ using VisionLayerEntries = schedule::Sequence<
     schedule::With<AttentionPhase, schedule::Repeat<BatchGroups, schedule::With<GroupOf, GroupEntries>>,
                    schedule::Bound<vt::ProjectionSchedule<kVisionHidden, kVisionHidden, true>, VisionOutputOf>>,
     schedule::Serial<
-        vt::MlpTables<kVisionMlpHidden, vision_part::kFc2InverseScale, vector::GeluForm::kTanh, VisionLayerValues>>,
+        vt::LoadMlpTables<kVisionMlpHidden, vision_part::kFc2InverseScale, vector::GeluForm::kTanh, VisionLayerValues>>,
     schedule::Bound<vt::Fc1Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc1Of>,
     schedule::Bound<vt::Fc2Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc2Of>>;
 
@@ -2286,7 +2292,7 @@ struct TailFc1Of {
         fc1.bias = values.tail.part<float>(tail_part::kFc1Bias);
         fc1.handover = {a.write<ProjectorHalves>(), a.write<ProjectorMaxima>(), kProjectorHidden / 32, kProjectorGroups,
                         kProjectorRows};
-        fc1.smoothing = values.tail.part<float>(tail_part::kFc2InverseScale);
+        fc1.gelu_smoothing = values.tail.part<_Float16>(tail_part::kFc2InverseScale);
         return {{a.read<VisionRows>() + static_cast<size_t>(values.first_patch) * kVisionHidden, nullptr, values.tokens,
                  TailNorm{values.tail.part<float>(tail_part::kPostNormGamma),
                           values.tail.part<float>(tail_part::kPostNormBeta),

@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from benzene.kernels.gemm_fp16 import gemm_fp16_stream
-from benzene.kernels.gemm_w8a8 import gemm_w8a8_stream, int8_codes
+from benzene.kernels.gemm_w8a8 import fp16_scales, gemm_w8a8_stream, int8_codes
 from benzene.model_file import pack_parts
 
 from ..vggt.device_layout import Layout
@@ -84,9 +84,9 @@ class HorizonStreamLayout(Layout):
                            fc1, fc1_s, t(pre + "mlp.fc1.bias"),
                            fc2, fc2_s, t(pre + "mlp.fc2.bias") * ls2,
                            t(pre + "norm1.weight") * i_qkv, t(pre + "norm1.bias") * i_qkv,
-                           self.inv_smooth(recipe, pre + "attn.proj"),
+                           fp16_scales(self.inv_smooth(recipe, pre + "attn.proj")),
                            t(pre + "norm2.weight") * i_fc1, t(pre + "norm2.bias") * i_fc1,
-                           self.inv_smooth(recipe, pre + "mlp.fc2"), qk,
+                           fp16_scales(self.inv_smooth(recipe, pre + "mlp.fc2"), paired=True), qk,
                            gate.astype(np.float32), t(pre + "attn.gate_proj.bias")])
 
     @staticmethod
@@ -94,10 +94,6 @@ class HorizonStreamLayout(Layout):
         """A packed blob's parts as bytes again (to extend it)."""
         ends = list(offsets[1:]) + [len(data)]
         return [data[int(a):int(b)] for a, b in zip(offsets, ends)]
-
-    def blob_trunk_block(self, recipe: str, pre: str) -> tuple[bytes, np.ndarray]:
-        """A camera head trunk block: VGGT's block blob (vision_transformer::block_part, no gate)."""
-        return super().blob_block(recipe, pre, False)
 
     def blob_kda(self, recipe: str, pre: str) -> tuple[bytes, np.ndarray]:
         """A KDA block (protocol.h horizonstream::kda_part); pre e.g. 'agg_regator.global_gla_blocks.4.'."""
@@ -120,17 +116,17 @@ class HorizonStreamLayout(Layout):
         low_rank[2 * LOW_RANK : 2 * LOW_RANK + HEADS] = t(g + "b_proj.weight")
         convolutions = np.stack([t(g + f"{n}_conv1d.weight")[:, 0, :].T for n in "qkv"])  # [3][4][1024]
         return pack_parts([t(pre + "norm1.weight"), t(pre + "norm1.bias"),
-                           gemm_w8a8_stream(codes), scales, inverse_smooth,
+                           gemm_w8a8_stream(codes), scales, fp16_scales(inverse_smooth),
                            gemm_fp16_stream(low_rank, np.zeros(LOW_RANK_COLUMNS, np.float32)),
                            gemm_fp16_stream(t(g + "f_proj.1.weight"), np.zeros(1024, np.float32)),
                            gemm_fp16_stream(t(g + "g_proj.1.weight"), t(g + "g_proj.1.bias")),
                            np.ascontiguousarray(convolutions, np.float32),
                            np.exp(t(g + "A_log")).astype(np.float32), t(g + "dt_bias"), t(g + "o_norm.weight"),
-                           o, o_s, self.inv_smooth(recipe, g + "o_proj"),
+                           o, o_s, fp16_scales(self.inv_smooth(recipe, g + "o_proj")),
                            t(pre + "norm2.weight") * i_fc1, t(pre + "norm2.bias") * i_fc1,
                            fc1, fc1_s, t(pre + "mlp.fc1.bias"),
                            fc2, fc2_s, t(pre + "mlp.fc2.bias") * ls2,
-                           self.inv_smooth(recipe, pre + "mlp.fc2")])
+                           fp16_scales(self.inv_smooth(recipe, pre + "mlp.fc2"), paired=True)])
 
     def blob_tail(self) -> tuple[bytes, np.ndarray]:
         """DINOv2 final norm, the metric readout token, the pose tokens [2][32][1024], the DINOv2 patch embedding as the

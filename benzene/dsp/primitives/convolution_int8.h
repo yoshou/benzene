@@ -974,15 +974,6 @@ struct Multiply {
 
     static void run(const A & a, schedule::Unit unit, schedule::In<typename G::Activations> activations,
                     schedule::Resident<Weights> weights, schedule::Out<typename G::Sums> sums) {
-        if constexpr (G::kSaturated) {
-            if (unit.index == 0) {
-                auto * vtcm_weights = const_cast<uint8_t *>(weights.data);
-                for (int cb = 0; cb < L::kColumnBlocks; cb++) {
-                    tile::int8::build_saturated_block(vtcm_weights + static_cast<size_t>(cb) * L::kColumnBlockBytes +
-                                                      static_cast<size_t>(L::kKTiles) * kBytes);
-                }
-            }
-        }
         tile::clear_integer_accumulator();
         const int per_load = tile::tiles_per_load(L::kKTiles);
         const int output_tiles = G::output_tiles(a, unit.index);

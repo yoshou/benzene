@@ -2,7 +2,8 @@ import unittest
 
 import numpy as np
 
-from benzene.kernels.convolution_int8 import convolution_int8_stream, native_output_blocks
+from benzene.kernels.convolution_int8 import (convolution_int8_stream, native_output_blocks,
+                                               saturated_fallback_mask, saturated_stream)
 
 
 class NativeOutputBlocksTest(unittest.TestCase):
@@ -30,6 +31,35 @@ class NativeOutputBlocksTest(unittest.TestCase):
         # Only a dead zero-weight channel can discard an overflowing scale.
         self.assertEqual(words[0, 0, 2], 0)
         self.assertEqual(words[0, 0, 3], 0x7BFF)
+
+    def test_fp32_fallback_mask(self):
+        codes = np.zeros((1024, 35), np.int8)
+        m = np.full(1024, 65504 / 512, np.float32)
+        b = np.zeros_like(m)
+        codes[0, 34] = 1
+        self.assertEqual(saturated_fallback_mask(codes, m, b), 0)
+        m[[0, 32, 65, 1023]] = 128
+        b[32] = -1  # all-zero weights and non-positive bias
+        b[65] = 1
+        codes[1023, 0] = -1
+        self.assertEqual(saturated_fallback_mask(codes, m, b), (1 << 31) | (1 << 2) | 1)
+        with self.assertRaises(ValueError):
+            saturated_fallback_mask(codes[:33], m[:33], b[:33])
+
+    def test_inline_saturated_output(self):
+        codes = np.ones((64, 33), np.int8)
+        stream = convolution_int8_stream(codes, u8=(np.ones(64), np.arange(64)), zero_point=128)
+        blocks = native_output_blocks(stream, 33, 64)
+        packed = saturated_stream(stream, 33, 64, blocks)
+        self.assertEqual(native_output_blocks(packed, 33, 64), blocks)
+        for cb in range(2):
+            start = cb * 3 * 2048
+            store = start + 2 * 2048
+            self.assertEqual(packed[start:store], stream[start:store])
+            self.assertEqual(packed[store:store + 256], blocks[cb * 256:(cb + 1) * 256])
+            self.assertEqual(packed[store + 256:store + 2048], stream[store + 256:store + 2048])
+        with self.assertRaises(ValueError):
+            saturated_stream(stream, 33, 64, blocks[:-1])
 
     def test_fp32_column_order(self):
         scales = np.arange(96, dtype=np.float32)

@@ -17,15 +17,6 @@ namespace benzene::primitives::depthwise_int8 {
 using vector::Vector;
 using vector::VectorPair;
 
-struct Filter {
-    static constexpr int kTaps = 25;
-    const int8_t * weights;
-    const int32_t * initial;
-    const float * multipliers;
-    const float * biases;
-    const uint8_t * padding;
-};
-
 template <int kChannelsValue>
 struct Shape {
     static constexpr int kChannels = kChannelsValue;
@@ -35,7 +26,6 @@ struct Shape {
 
 template <class L, class A>
 concept Layout = std::derived_from<L, Shape<L::kChannels>> && requires(const A & a) {
-    { L::filter(a) } -> std::convertible_to<const Filter &>;
     { L::input(a) } -> std::convertible_to<const uint8_t *>;
     { L::height(a) } -> std::convertible_to<int>;
     { L::width(a) } -> std::convertible_to<int>;
@@ -56,39 +46,6 @@ struct PackedFilter {
 
 template <int kChannels>
 struct PackedFilterRegion : schedule::Region<PackedFilter<kChannels>, 1> {};
-
-template <int kChannels>
-void pack(const Filter & filter, PackedFilter<kChannels> * p) {
-    for (int k = 0; k < PackedFilter<kChannels>::kChunks; k++) {
-        alignas(128) int8_t taps[Filter::kTaps * 32 + 128] = {};
-        for (int tap = 0; tap < Filter::kTaps; tap++)
-            memcpy(taps + 32 * tap, filter.weights + tap * kChannels + 32 * k, 32);
-        for (int j = 0; j < 4; j++) {
-            for (int group = 0; group < 2; group++) {
-                for (int kx = 0; kx < 5; kx++) {
-                    Vector<int8_t> rows[4];
-                    for (int r = 0; r < 4; r++) {
-                        const int dy = group == 0 ? r - j : r + 4 - j;
-                        rows[r] = dy >= 0 && dy <= 4 ? vector::load_unaligned(taps + 32 * (5 * dy + kx))
-                                                     : Vector<int8_t>::zero();
-                    }
-                    Vector<int8_t> words[4];
-                    vector::interleave_four(rows[0], rows[1], rows[2], rows[3], words);
-                    vector::store(p->weights[k][j][group][kx], words[0]);
-                }
-            }
-        }
-        for (int i = 0; i < 32; i++) {
-            p->initial[k][i] = filter.initial[32 * k + i];
-            p->multipliers[k][i] = filter.multipliers[32 * k + i];
-            p->biases[k][i] = filter.biases[32 * k + i];
-            for (int r = 0; r < 4; r++) p->padding[k][4 * i + r] = filter.padding[32 * k + i];
-        }
-    }
-    for (int i = 0; i < (kChannels >= 128 ? kChannels : 128); i++) {
-        p->padding_row[i] = filter.padding[kChannels >= 128 ? i : i % kChannels];
-    }
-}
 
 template <class A, Layout<A> L>
 struct Convolution {

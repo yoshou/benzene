@@ -127,12 +127,6 @@ struct Residual : schedule::Tensor<float> {
     static constexpr size_t bytes(const HeadValues & a) { return token_bytes(a, kHidden, sizeof(float)); }
 };
 
-struct PoseEmbedWeightsT : schedule::Tensor<float> {
-    static constexpr size_t bytes(const HeadValues &) {
-        return static_cast<size_t>(kPoseValues) * kHidden * sizeof(float);
-    }
-};
-
 struct Modulation : schedule::Tensor<float> {
     static constexpr size_t bytes(const HeadValues & a) { return token_bytes(a, 3 * kHidden, sizeof(float)); }
 };
@@ -235,37 +229,6 @@ struct TokenNorm {
 
 using TokenNormSchedule = schedule::WorkerPipeline<TokenNormUses, TokenNorm>;
 
-using PoseEmbedTransposeUses = Head<Writes<PoseEmbedWeightsT>>;
-
-struct PoseEmbedTranspose {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static constexpr int kUnits = 4;
-    static int units(const HeadValues &) { return kUnits; }
-
-    static void run(const PoseEmbedTransposeUses & a, schedule::Unit unit) {
-        constexpr int kVectorsPerUnit = (kHidden / 32) / kUnits;
-        const float * src = a.head.part<float>(camera_part::kPoseEmbedWeights);
-        float * dst = a.write<PoseEmbedWeightsT>();
-        const int first_vector = unit.index * kVectorsPerUnit;
-        for (int b = 0; b < kVectorsPerUnit; b++) {
-            const int vec = first_vector + b;
-            Vector<float> acc[kPoseValues];
-            for (int k = 0; k < kPoseValues; k++) acc[k] = Vector<float>::zero();
-            for (int lane = 0; lane < 32; lane++) {
-                const float * row = src + static_cast<size_t>(32 * vec + lane) * kPoseValues;
-                for (int k = 0; k < kPoseValues; k++) {
-                    acc[k] = vector::slide_down(Vector<float>::splat(row[k]), acc[k], 4);
-                }
-            }
-            for (int k = 0; k < kPoseValues; k++) {
-                vector::store(dst + static_cast<size_t>(k) * kHidden + 32 * vec, acc[k]);
-            }
-        }
-    }
-};
-
-using PoseEmbedTransposeSchedule = schedule::WorkerPipeline<PoseEmbedTransposeUses, PoseEmbedTranspose>;
-
 using ModulateUses = Head<Reads<Modulation>, Reads<NormalizedTokens>, Writes<Residual>>;
 
 struct Modulate {
@@ -330,7 +293,8 @@ struct QuadArguments {
     const float * gamma;
     const float * beta;
     float epsilon;
-    const float * scale;
+    const float * modulation_scale;
+    const _Float16 * scale;
     float * row_scales;
     _Float16 * hidden_rows;
     int count;
@@ -394,7 +358,7 @@ struct PoseEmbedQuads {
         const int rows = quad_rows(a.count, quad);
         const Vector<float> * wt = vector::vectors(a.gamma);
         const Vector<float> * bias = vector::vectors(a.beta);
-        const Vector<float> * inv_scale = vector::vectors(a.scale);
+        const Vector<float> * inv_scale = vector::vectors(a.modulation_scale);
         for (int r = 0; r < rows; r++) {
             const float * prev = a.x + static_cast<size_t>(4 * quad + r) * kPoseValues;
             Vector<float> p[kPoseValues];
@@ -424,12 +388,11 @@ struct ScaledQuads {
                     schedule::HeldOut<RowTilesRegion> tiles) {
         const int quad = unit.index;
         const int rows = quad_rows(a.count, quad);
-        const float * scale = a.scale;
+        const auto * scale = vector::vectors(a.scale);
         for (int r = 0; r < rows; r++) {
             const Vector<_Float16> * in = vector::vectors(a.rows + static_cast<size_t>(4 * quad + r) * kHidden);
             for (int v = 0; v < kHidden / 64; v++) {
-                scratch.data[r * (kHidden / 64) + v] =
-                    in[v] * to_float16(vector::load(scale + 64 * v), vector::load(scale + 64 * v + 32));
+                scratch.data[r * (kHidden / 64) + v] = in[v] * scale[v];
             }
         }
         quantize_scratch<kHidden>(a, quad, rows, scratch.data, tiles.data);
@@ -445,13 +408,12 @@ struct GeluQuads {
                     schedule::HeldOut<RowTilesRegion> tiles) {
         const int quad = unit.index;
         const int rows = quad_rows(a.count, quad);
-        const float * scale = a.scale;
+        const auto * scale = vector::vectors(a.scale);
         for (int v = 0; v < kK / 64; v++) {
             Vector<_Float16> x[4];
             gather_gelu_quad<kK>(a.x, quad, rows, v, table.data, gathered.data, x);
-            const Vector<_Float16> s = to_float16(vector::load(scale + 64 * v), vector::load(scale + 64 * v + 32));
             for (int r = 0; r < rows; r++) {
-                scratch.data[r * (kK / 64) + v] = (gathered.data[r] + max(x[r], Vector<_Float16>::zero())) * s;
+                scratch.data[r * (kK / 64) + v] = (gathered.data[r] + max(x[r], Vector<_Float16>::zero())) * scale[v];
             }
         }
         quantize_scratch<kK>(a, quad, rows, scratch.data, tiles.data);
@@ -525,12 +487,12 @@ struct TrunkNormQuads {
 };
 
 struct PoseEmbedQuadsOf {
-    static QuadArguments of(const Head<Reads<Prediction>, Reads<PoseEmbedWeightsT>, Writes<RowScales>> & a) {
+    static QuadArguments of(const Head<Reads<Prediction>, Writes<RowScales>> & a) {
         QuadArguments q{};
         q.x = a.read<Prediction>();
-        q.gamma = a.read<PoseEmbedWeightsT>();
+        q.gamma = a.head.part<float>(camera_part::kPoseEmbedWeightsT);
         q.beta = a.head.part<float>(camera_part::kPoseEmbedBias);
-        q.scale = a.head.part<float>(camera_part::kModulationInverseScale);
+        q.modulation_scale = a.head.part<float>(camera_part::kModulationInverseScale);
         q.row_scales = a.write<RowScales>();
         q.count = a.count;
         return q;
@@ -541,7 +503,7 @@ struct OutputQuads {
     static QuadArguments of(const Trunk<Reads<AttentionRows>, Writes<RowScales>> & a) {
         QuadArguments q{};
         q.rows = a.read<AttentionRows>();
-        q.scale = a.layer.part<float>(block_part::kOutputInverseScale);
+        q.scale = a.layer.part<_Float16>(block_part::kOutputInverseScale);
         q.row_scales = a.write<RowScales>();
         q.count = a.count;
         return q;
@@ -552,7 +514,7 @@ struct HiddenQuads {
     static QuadArguments of(const Trunk<Reads<Hidden>, Writes<RowScales>> & a) {
         QuadArguments q{};
         q.x = a.read<Hidden>();
-        q.scale = a.layer.part<float>(block_part::kFc2InverseScale);
+        q.scale = a.layer.part<_Float16>(block_part::kFc2InverseScale);
         q.row_scales = a.write<RowScales>();
         q.count = a.count;
         return q;
@@ -954,7 +916,7 @@ using HeadGraph =
     schedule::Graph<HeadValues, HeadLayout,
                     schedule::Sequence<schedule::Serial<activations::FillGeluTable<HeadValues>>,
                                        schedule::Serial<AttentionUnitTable>,
-                                       schedule::Serial<PoseStart>, TokenNormSchedule, PoseEmbedTransposeSchedule,
+                                       schedule::Serial<PoseStart>, TokenNormSchedule,
                                        schedule::Repeat<Iterations, schedule::With<Iteration, IterationEntries>>>>;
 
 }

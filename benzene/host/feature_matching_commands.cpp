@@ -19,6 +19,7 @@ const char * const kSuperPointTensors[protocol::superpoint::tensor::kCount] = {
     "sp.conv4a", "sp.conv4b", "sp.convPaDa", "sp.convPb", "sp.convDb",
     "sp.conv1a.output", "sp.conv1b.output", "sp.conv2a.output", "sp.conv2b.output", "sp.conv3a.output",
     "sp.conv3b.output", "sp.conv4a.output", "sp.conv4b.output", "sp.convPaDa.output", "sp.convPb.output",
+    "sp.convPa.fp32_mask",
 };
 const char * const kXFeatTensors[protocol::xfeat::tensor::kCount] = {
     "xfeat.block1.0",   "xfeat.block1.1",      "xfeat.block1.2",   "xfeat.block1.3",   "xfeat.block2.0",
@@ -26,7 +27,7 @@ const char * const kXFeatTensors[protocol::xfeat::tensor::kCount] = {
     "xfeat.block4.1",   "xfeat.block4.2",      "xfeat.block5.0",   "xfeat.block5.1",   "xfeat.block5.2",
     "xfeat.block5.3",   "xfeat.fusion.0",      "xfeat.fusion.1",   "xfeat.fusion.2",   "xfeat.heatmap.0",
     "xfeat.heatmap.1",  "xfeat.heatmap.2",     "xfeat.keypoint.0", "xfeat.keypoint.1", "xfeat.keypoint.2",
-    "xfeat.keypoint.3", "xfeat.fusion_scales",
+    "xfeat.keypoint.3", "xfeat.fusion_scales", "xfeat.block1.constants",
 };
 const char * const kAlikedTensors[protocol::aliked::tensor::kCount] = {
     "aliked.block1.conv1",
@@ -74,6 +75,7 @@ const char * const kAlikedTensors[protocol::aliked::tensor::kCount] = {
     "aliked.desc.sf.aux",
     "aliked.desc.aggregation",
     "aliked.stages",
+    "aliked.constants",
 };
 
 using ExtractCall = int (*)(remote_handle64, const int32_t *, int, const uint8_t *, int, uint32_t, uint32_t, uint32_t,

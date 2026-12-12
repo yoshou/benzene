@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 from benzene.kernels.gemm_fp16 import convolution_matrix, gemm_fp16_stream
-from benzene.kernels.gemm_w8a8 import int8_codes, gemm_w8a8_stream
+from benzene.kernels.gemm_w8a8 import fp16_scales, gemm_w8a8_stream, int8_codes
 from benzene.model_file import pack_parts
 
 from .paths import MODEL_DIR, OUT_DIR
@@ -76,7 +76,13 @@ class Layout:
         return (1.0 / r["smooth"].float()).numpy().astype(np.float32)
 
     def blob_block(self, recipe: str, pre: str, agg: bool) -> tuple[bytes, np.ndarray]:
-        """One transformer block; pre e.g. 'aggregator.frame_blocks.3.' or 'aggregator.patch_embed.blocks.3.'"""
+        return self._block(recipe, pre, agg, camera=False)
+
+    def blob_trunk_block(self, recipe: str, pre: str) -> tuple[bytes, np.ndarray]:
+        """The camera head uses one scale per channel for its four-row GELU."""
+        return self._block(recipe, pre, False, camera=True)
+
+    def _block(self, recipe: str, pre: str, agg: bool, *, camera: bool) -> tuple[bytes, np.ndarray]:
         t = self.tensor
         ls1, ls2 = t(pre + "ls1.gamma"), t(pre + "ls2.gamma")
         qkv, qkv_s = self.w8a8_linear(recipe, pre + "attn.qkv")
@@ -91,9 +97,9 @@ class Layout:
                            fc1, fc1_s, t(pre + "mlp.fc1.bias"),
                            fc2, fc2_s, t(pre + "mlp.fc2.bias") * ls2,
                            t(pre + "norm1.weight") * i_qkv, t(pre + "norm1.bias") * i_qkv,
-                           self.inv_smooth(recipe, pre + "attn.proj"),
+                           fp16_scales(self.inv_smooth(recipe, pre + "attn.proj")),
                            t(pre + "norm2.weight") * i_fc1, t(pre + "norm2.bias") * i_fc1,
-                           self.inv_smooth(recipe, pre + "mlp.fc2"), qk])
+                           fp16_scales(self.inv_smooth(recipe, pre + "mlp.fc2"), paired=not camera), qk])
 
     def blob_tail(self) -> tuple[bytes, np.ndarray]:
         """DINOv2 final norm, aggregator camera / register tokens, the DINOv2 patch embedding as the fp16 GEMM stream (K
@@ -114,7 +120,8 @@ class Layout:
         pb1, pb1_s = self.w8a8_linear(recipe, ch + "pose_branch.fc1")
         i_pb1 = self.inv_smooth(recipe, ch + "pose_branch.fc1")
         return pack_parts([t(ch + "token_norm.weight"), t(ch + "token_norm.bias"),
-                           t(ch + "embed_pose.weight"), t(ch + "embed_pose.bias"), t(ch + "empty_pose_tokens").reshape(9),
+                           t(ch + "embed_pose.weight").T, t(ch + "embed_pose.bias"),
+                           t(ch + "empty_pose_tokens").reshape(9),
                            mod, mod_s, t(ch + "poseLN_modulation.1.bias"),
                            self.inv_smooth(recipe, ch + "poseLN_modulation.1"),
                            t(ch + "trunk_norm.weight") * i_pb1, t(ch + "trunk_norm.bias") * i_pb1,

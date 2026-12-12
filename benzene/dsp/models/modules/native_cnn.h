@@ -55,6 +55,7 @@ struct TileValues {
     int height;
     int width;
     std::array<Weights, kLayers> weights;
+    std::array<uint32_t, kLayers> fp32_masks{};
 };
 
 struct SingleChannelInput {

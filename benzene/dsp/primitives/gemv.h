@@ -40,7 +40,7 @@ struct Row {
     const float * gamma;
     float epsilon;
     const _Float16 * halves;
-    const float * smoothing;
+    const _Float16 * smoothing;
 };
 
 enum class Epilogue : uint8_t { kStore, kAccumulate, kReluSquared };
@@ -134,8 +134,7 @@ struct Multiply {
         Vector<int16_t> maximum = Vector<int16_t>::zero();
         if (row.kind == Row::Kind::kHalves) {
             for (int v = 0; v < k / 64; v++) {
-                h[v] = vector::vectors(row.halves)[v] *
-                       to_float16(vector::load(row.smoothing + 64 * v), vector::load(row.smoothing + 64 * v + 32));
+                h[v] = vector::vectors(row.halves)[v] * vector::vectors(row.smoothing)[v];
                 maximum = max(maximum, vector::reinterpret<int16_t>(h[v]) & magnitude);
             }
         } else if (row.kind == Row::Kind::kNormalized) {

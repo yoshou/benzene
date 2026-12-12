@@ -20,6 +20,7 @@ order (names in TENSORS; layouts benzene/dsp/models/aliked/aliked.cpp):
                            [N][10] (.6: S, B)
   stage constants          aliked.cpp StageConstants: pools, the aggregations' dequantization, score1's SELU
                            constants and the score head's zero points, desc.patch / desc.samples quantizers
+  constants                expanded HVX vectors for block1, sampling and score layers (ModelConstants)
 LightGlue, fp16: benzene.models.lightglue.export (256 dimensions, 4 heads, 9 layers, input projection 128 -> 256).
 """
 
@@ -40,7 +41,7 @@ from .recipes import ALIKED_RECIPES, DEVICE_LAYERS, DEVICE_RECIPE, apply_recipe,
 from .runner import DETECTION_THRESHOLD, MAX_KPTS, load_models
 
 SELU_KEYS = ("Sp", "Bp", "St", "Bt", "Dn") + tuple(f"Q{i}" for i in range(len(EXP2_F32)))
-# the protocol::aliked::tensor order: (name, kind) with kind "stream", "aux", "hvx" or "stages"
+# the protocol::aliked::tensor order: (name, kind) with kind "stream", "aux", "hvx", "stages" or "constants"
 TENSORS = [
     ("block1.conv1", "hvx"),
     ("block1.conv2", "stream"), ("block1.conv2", "aux"),
@@ -65,7 +66,7 @@ TENSORS = [
     ("desc.offset2", "stream"),
     ("desc.sf", "stream"), ("desc.sf", "aux"),
     ("desc.aggregation", "stream"),
-    ("stages", "stages"),
+    ("stages", "stages"), ("constants", "constants"),
 ]
 DEVICE_CHANNELS = {"image": 1, "block1.mid": 32, "x1": 32, "x1.pool": 32}  # inputs padded on the device
 
@@ -165,12 +166,16 @@ def hmx_tensors(records: dict, name: str) -> tuple[bytes, bytes | None]:
 
 
 # ---------------------------------------------------------------------------------------------- HVX layers
+def selu_constants(layer: dict) -> np.ndarray:
+    return np.stack([numpy(layer[k]) for k in SELU_KEYS], 1).astype(np.float32)
+
+
 def block1_conv1_tensor(records: dict) -> bytes:
     layer = records["layers"]["block1.conv1"]
     codes = numpy(layer["codes"]).astype(np.int64)[:, 0].reshape(16, 9)  # [channel][tap]
     assert np.abs(codes).max() <= 32767
     words = (codes & 0xFFFF) | ((codes & 0xFFFF) << 16)
-    constants = np.stack([numpy(layer[k]) for k in SELU_KEYS], 1).astype(np.float32)  # [channel][10]
+    constants = selu_constants(layer)  # [channel][10]
     return padded(words.astype(np.uint32).tobytes()) + padded(constants.tobytes())
 
 
@@ -185,11 +190,36 @@ def score_head_tensor(records: dict, name: str) -> bytes:
     words = (w[..., 0] & 0xFF) | ((w[..., 1] & 0xFF) << 8) | ((w[..., 2] & 0xFF) << 16) | ((w[..., 3] & 0xFF) << 24)
     corrections = (codes * zero[None, :, None, None]).sum((1, 2, 3)).astype(np.int32)
     if DEVICE_LAYERS[name][2] is not None:
-        constants = np.stack([numpy(layer[k]) for k in SELU_KEYS], 1).astype(np.float32)
+        constants = selu_constants(layer)
     else:
         constants = np.array([numpy(layer["S"])[0], numpy(layer["B"])[0]], np.float32)
     return (padded(words.astype(np.uint32).tobytes()) + padded(corrections.tobytes()) +
             padded(constants.tobytes()))
+
+
+def score1_vectors(records: dict) -> bytes:
+    return b"".join(vector_bytes(np.tile(numpy(records["score1"][key]), 4)) for key in SELU_KEYS)
+
+
+def model_constants(records: dict) -> bytes:
+    """HVX vectors in aliked.cpp ModelConstants order."""
+    def broadcast(name):
+        return np.repeat(selu_constants(records["layers"][name]), 32).tobytes()
+
+    def zero(name):
+        return numpy(records["activations"][name]["zero"])
+
+    out = [broadcast("block1.conv1")]
+    for name in ("block3.conv1.offset", "block3.conv2.offset", "block4.conv1.offset", "block4.conv2.offset"):
+        codes = zero(DEVICE_LAYERS[name][0]).astype(np.int32)
+        out += [vector_bytes(codes, 128, np.int32), vector_bytes(codes + 0.5, 128)]
+    out.append(score1_vectors(records))
+    for pad in (zero("score1")[:4], zero("score1")[4:], zero("score2"), zero("score3")):
+        out.append(np.tile(pad.astype(np.uint8), 32).tobytes())
+    out += [broadcast("score_head.2"), broadcast("score_head.4")]
+    data = b"".join(out)
+    assert len(data) == (16 * 10 + 4 * 8 + 10 + 4 + 8 * 10) * 128
+    return data
 
 
 def stage_constants(records: dict) -> bytes:
@@ -206,9 +236,7 @@ def stage_constants(records: dict) -> bytes:
     for part in ("scale", "zero"):
         for k in range(1, 5):
             out.append(vector_bytes(numpy(activations[f"agg{k}"][part])))
-    score1 = records["score1"]
-    for key in SELU_KEYS:
-        out.append(vector_bytes(np.tile(numpy(score1[key]), 4)))
+    out.append(score1_vectors(records))
     out.append(vector_bytes(np.tile(numpy(activations["score1"]["zero"]), 4)))
     out.append(vector_bytes(np.tile(numpy(activations["score2"]["zero"]), 8)))
     out.append(vector_bytes(np.tile(numpy(activations["score3"]["zero"]), 8)))
@@ -232,6 +260,8 @@ def aliked_tensors(records: dict) -> dict[str, bytes]:
                                             else score_head_tensor(records, name))
         elif kind == "stages":
             out[tensor_name(name, kind)] = stage_constants(records)
+        elif kind == "constants":
+            out[tensor_name(name, kind)] = model_constants(records)
     expected = [tensor_name(n, k) for n, k in TENSORS]
     assert list(out) == expected, set(expected) ^ set(out)
     return out

@@ -86,6 +86,10 @@ bool plan_loma_references(const ModelTable & table, uint64_t base, std::vector<i
             fprintf(stderr, "missing tensor %s\n", name.c_str());
             return false;
         }
+        if (name.ends_with(".dw") && record->part_count != loma::depthwise_part::kCount) {
+            fprintf(stderr, "expected a packed depthwise filter for %s\n", name.c_str());
+            return false;
+        }
         if (record->part_count + 2 > static_cast<uint32_t>(loma::kReferenceStride)) {
             fprintf(stderr, "tensor %s has %u parts (at most %d)\n", name.c_str(), record->part_count,
                     loma::kReferenceStride - 2);

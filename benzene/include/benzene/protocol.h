@@ -164,7 +164,7 @@ enum : int {
     kOutputInverseScale,
     kNorm2Gamma,
     kNorm2Beta,
-    kFc2InverseScale,
+    kFc2InverseScale,  // fp16, each channel repeated twice for paired GELU rows, once for camera quads
     kQkNorm,
     kCount
 };
@@ -250,7 +250,7 @@ namespace camera_part {
 enum : int {
     kTokenNormGamma = 0,
     kTokenNormBeta,
-    kPoseEmbedWeights,
+    kPoseEmbedWeightsT,  // [pose value][hidden]
     kPoseEmbedBias,
     kEmptyPoseTokens,
     kModulationWeights,
@@ -301,7 +301,7 @@ constexpr int kMergerStrip = 64;
 constexpr int kMergerInputs = kMergerKernel * kMergerStrip;
 
 namespace gaussian_head_part {
-enum : int { kNormGamma = 0, kNormBeta, kMergerWeights, kOutputWeights, kCount };
+enum : int { kNormGamma = 0, kNormBeta, kMergerWeights, kOutputWeights, kPixelValues, kCount };
 }
 
 constexpr int kGaussianReferences =
@@ -531,6 +531,7 @@ enum : int {
     kConv4bOutput,
     kDetectorAndDescriptorAOutput,
     kDetectorBOutput,
+    kDetectorAFp32Mask,
     kCount
 };
 }
@@ -572,6 +573,7 @@ enum : int {
     kKeypointLayer2,
     kKeypointLayer3,
     kFusionScales,
+    kBlock1Constants,
     kCount
 };
 }
@@ -631,6 +633,7 @@ enum : int {
     kDescriptorFeaturesAux,
     kDescriptorAggregation,
     kStageConstants,
+    kModelConstants,
     kCount
 };
 }
@@ -762,7 +765,7 @@ namespace convolution_part {
 enum : int { kWeights = 0, kCount };
 }
 namespace depthwise_part {
-enum : int { kWeights = 0, kInitial, kMultipliers, kBiases, kZeroPoints, kCount };
+enum : int { kPackedFilter = 0, kCount };
 }
 namespace quantizer_part {
 enum : int { kReciprocalScales = 0, kOffsets, kCount };
@@ -917,6 +920,7 @@ enum : int {
     kScoreHead = kIouHead + 3,
     kPointerProjection = kScoreHead + 3,
     kNoObjectPointer = kPointerProjection + 3,
+    kAntialiasTaps,
     kCount
 };
 }
@@ -934,7 +938,8 @@ namespace memory_encoder_part {
 enum : int {
     kDownsampler1 = 0,
     kDownsampler1Norm,
-    kDownsampler2,
+    kDownsampler2Weights,
+    kDownsampler2Bias,
     kDownsampler2Norm,
     kDownsampler3,
     kDownsampler3Norm,
@@ -944,13 +949,11 @@ enum : int {
     kDownsamplerOutput,
     kPixelProjection,
     kFuser1Depthwise,
-    kFuser1NormGamma,
-    kFuser1NormBeta,
+    kFuser1DepthwiseParameters,
     kFuser1Pointwise1,
     kFuser1Pointwise2,
     kFuser2Depthwise,
-    kFuser2NormGamma,
-    kFuser2NormBeta,
+    kFuser2DepthwiseParameters,
     kFuser2Pointwise1,
     kFuser2Pointwise2,
     kOutputProjection,
@@ -1026,7 +1029,7 @@ enum : int { kWeights = 0, kCount };
 }
 
 namespace depthwise_part {
-enum : int { kWeights = 0, kInitial, kMultipliers, kBiases, kZeroPoints, kCount };
+enum : int { kPackedFilter = 0, kCount };
 }
 
 namespace image_part {
@@ -1041,7 +1044,7 @@ constexpr int kFineReferences =
     kFineConvolutions * blob_references(fine_part::kCount) + blob_references(image_part::kCount);
 
 namespace refiner_part {
-enum : int { kDisplacementWeights = 0, kDisplacementBias, kInputReciprocalScales, kInputOffsets, kCount };
+enum : int { kDisplacementTable = 0, kCorrelationScale, kInputReciprocalScales, kInputOffsets, kCount };
 }
 
 constexpr int kRefinerReferences =

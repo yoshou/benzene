@@ -173,30 +173,6 @@ inline uint32_t push_packed_weights_with_output(runtime::DmaRing & ring, uint8_t
     return ring.pushed() - 1;
 }
 
-inline bool is_dead_zero_weight_channel(const uint8_t * column_ddr, int k_tiles, int channel) {
-    for (int t = 0; t < k_tiles; t++) {
-        const auto * words = reinterpret_cast<const uint32_t *>(column_ddr + static_cast<size_t>(t) * kTileBytes);
-        for (int g = 0; g < 8; g++) {
-            if (words[g * 32 + channel] != 0) return false;
-        }
-    }
-    return true;
-}
-
-inline bool column_block_fits_saturated(const uint8_t * column_ddr, int k_tiles) {
-    const uint8_t * output_ddr = column_ddr + static_cast<size_t>(k_tiles) * kTileBytes;
-    const auto * tail = reinterpret_cast<const float *>(output_ddr + 1024);
-    const auto * words = reinterpret_cast<const uint32_t *>(output_ddr);
-    for (int c = 0; c < 32; c++) {
-        if (tail[4 * c] * 512.0f > 65504.0f) {
-            const bool dead = tail[128 + 4 * c] <= 0.0f && static_cast<int32_t>(words[32 + c]) == 0 &&
-                              is_dead_zero_weight_channel(column_ddr, k_tiles, c);
-            if (!dead) return false;
-        }
-    }
-    return true;
-}
-
 inline Vector<float> load_output_constant(const uint8_t * stream, int k_tiles, int column_block, int offset_floats) {
     const size_t column_block_bytes = static_cast<size_t>(k_tiles + 1) * kTileBytes;
     const auto * line =

@@ -18,11 +18,10 @@ Contents (tensor names):
                              after). The second part contains the native CNN sat.ub output blocks.
   romav2.fine.image          the image's padding codes: its zero points round(255 mean_c) in a vector's first lanes
   romav2.ref<s>.proj         refiner s's proj (int8, fp32 rows S, B; N padded to 32)
-  romav2.ref<s>.block<j>.dw  block j's 5x5 depthwise layer (primitives::depthwise_int8: weights int8 [25][C], initial
-                             int32 [C], multipliers, biases fp32 [C], zero points uint8 [C])
-  romav2.ref<s>.block<j>.pw  block j's 1x1 convolution (int8, uint8 outputs)
+  romav2.ref<s>.block<j>.dw  block j's 5x5 depthwise layer (depthwise_int8::PackedFilter)
+  romav2.ref<s>.block<j>.pw  block j's 1x1 convolution with inline sat.ub stores
   romav2.ref<s>.head         the warp and confidence heads (int8, fp32 rows; 6 of 32 columns)
-  romav2.ref<s>.own          the displacement embedding (weights [D][2], bias [D]) and the blocks' input quantizer (R =
+  romav2.ref<s>.own          displacement [x, y, bias][128], correlation scale and the blocks' input quantizer (R =
                              f32(1 / s), Zq = f32(z + 0.5) [hidden]) (romav2::refiner_part)
 The CNN records the model file was made from (device_cnn.cnn_records) go to <model>.records.pt (the checks' device
 model).
@@ -39,7 +38,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from benzene.kernels.convolution_int8 import native_output_blocks
+from benzene.kernels.convolution_int8 import native_output_blocks, saturated_stream
 from benzene.model_file import Writer, pack_parts
 
 from ..loma.export_hexmodel import convolution_tensor, depthwise_tensor, numpy
@@ -58,6 +57,16 @@ def image_record(record: dict) -> dict:
             "padding": F.pad(record["padding"], (0, extra))}
 
 
+def saturated_convolution(record: dict, *, native: bool = False) -> tuple[bytes, np.ndarray]:
+    """The pipeline stores sat.ub directly. Native CNN also needs contiguous output blocks."""
+    stream = convolution_tensor(record)
+    codes = record["codes"]
+    K, N = codes[0].numel(), codes.shape[0]
+    output = native_output_blocks(stream, K, N)
+    packed = saturated_stream(stream, K, N, output)
+    return pack_parts([packed, output] if native else [packed])
+
+
 def cnn_tensors(w: Writer, model) -> dict:
     """The CNN tensors of a device recipe's model (device_cnn.DeviceRomaV2) into w; returns its records (CPU)."""
     cnn = model.cnn
@@ -67,10 +76,7 @@ def cnn_tensors(w: Writer, model) -> dict:
     for k in range(len(cnn.fine_pooled)):
         record = layers[f"fine.{k}"]
         record = image_record(record) if record["kind"] == "image" else record
-        stream = convolution_tensor(record)
-        codes = record["codes"]
-        output = native_output_blocks(stream, codes[0].numel(), codes.shape[0])
-        w.blob(f"romav2.fine.{k}", pack_parts([stream, output]))
+        w.blob(f"romav2.fine.{k}", saturated_convolution(record, native=True))
     padding = np.zeros(128, np.uint8)
     padding[:3] = numpy(layers["fine.0"]["padding"])
     w.blob("romav2.fine.image", pack_parts([padding.tobytes()]))
@@ -79,14 +85,18 @@ def cnn_tensors(w: Writer, model) -> dict:
         w.blob(f"romav2.{p}.proj", (convolution_tensor(layers[f"{p}.proj"]), np.array([0], np.int32)))
         for j in range(blocks):
             w.blob(f"romav2.{p}.block{j}.dw", depthwise_tensor(layers[f"{p}.block{j}.dw"]))
-            w.blob(f"romav2.{p}.block{j}.pw", (convolution_tensor(layers[f"{p}.block{j}.pw"]),
-                                               np.array([0], np.int32)))
+            w.blob(f"romav2.{p}.block{j}.pw", saturated_convolution(layers[f"{p}.block{j}.pw"]))
         w.blob(f"romav2.{p}.head", (convolution_tensor(layers[f"{p}.head"]), np.array([0], np.int32)))
         displacement = cnn.displacement[scale]
         R = (1.0 / activations[f"{p}.input"]["scale"].double()).float().numpy()
         Zq = (activations[f"{p}.input"]["zero"].double() + 0.5).float().numpy()
-        w.blob(f"romav2.{p}.own", pack_parts([numpy(displacement.weight).reshape(-1, 2), numpy(displacement.bias),
-                                              R, Zq]))
+        weights = numpy(displacement.weight).reshape(-1, 2)
+        table = np.zeros((3, 128), np.float32)
+        table[:2, :len(weights)] = weights.T
+        table[2, :len(weights)] = numpy(displacement.bias)
+        projections = layers[f"{p}.proj"]["codes"].shape[0]
+        inverse = np.float32(1) / np.sqrt(np.float32(projections))
+        w.blob(f"romav2.{p}.own", pack_parts([table, inverse, R, Zq]))
     return {"layers": layers, "activations": activations}
 
 
