@@ -5,8 +5,6 @@
 #include <cstring>
 
 #include "dsp/runtime/dma_ring.h"
-#include "dsp/runtime/heap.h"
-#include "dsp/runtime/session.h"
 #include "dsp/tile/accumulator.h"
 #include "dsp/tile/int8.h"
 #include "dsp/vector/lane_movement.h"
@@ -199,29 +197,6 @@ inline bool column_block_fits_saturated(const uint8_t * column_ddr, int k_tiles)
     return true;
 }
 
-inline void build_saturated_bias_from_ddr(const uint8_t * column_ddr, int k_tiles, uint8_t * destination_256) {
-    alignas(128) uint8_t block[kTileBytes];
-    memcpy(block, column_ddr + static_cast<size_t>(k_tiles) * kTileBytes, kTileBytes);
-    const auto * tail = reinterpret_cast<const float *>(block + 1024);
-    const auto * initial_words = reinterpret_cast<const uint32_t *>(block);
-    bool dead[32]{};
-    for (int c = 0; c < 32; c++) {
-        if (tail[4 * c] * 512.0f > 65504.0f && tail[128 + 4 * c] <= 0.0f &&
-            static_cast<int32_t>(initial_words[32 + c]) == 0 && is_dead_zero_weight_channel(column_ddr, k_tiles, c)) {
-            dead[c] = true;
-        }
-    }
-    tile::int8::build_saturated_block(block);
-    auto * words = reinterpret_cast<uint32_t *>(block);
-    for (int c = 0; c < 32; c++) {
-        if (dead[c]) {
-            words[c] = 0;
-            words[32 + c] = 0;
-        }
-    }
-    memcpy(destination_256, block, kBiasBlockBytes);
-}
-
 inline Vector<float> load_output_constant(const uint8_t * stream, int k_tiles, int column_block, int offset_floats) {
     const size_t column_block_bytes = static_cast<size_t>(k_tiles + 1) * kTileBytes;
     const auto * line =
@@ -231,120 +206,6 @@ inline Vector<float> load_output_constant(const uint8_t * stream, int k_tiles, i
     const Vector<float> * v = vector::vectors(line);
     return vector::deinterleave(vector::deinterleave(v[3], v[2]).low(), vector::deinterleave(v[1], v[0]).low()).low();
 }
-
-struct SaturatedLayerEntry {
-    const uint8_t * key = nullptr;
-    int k_tiles = 0;
-    int column_blocks = 0;
-    bool allow_fp32_fallback = false;
-    int fp32_count = 0;
-    uint32_t saturated_mask = 0;
-    uint8_t fp32_slot[32]{};
-    runtime::HeapArray<uint8_t> bias_blocks;
-
-    bool is_saturated(int cb) const { return ((saturated_mask >> cb) & 1u) != 0; }
-    const uint8_t * bias() const { return bias_blocks.get(); }
-};
-
-struct Fp32ConstantsEntry {
-    const uint8_t * key = nullptr;
-    int k_tiles = 0;
-    int column_blocks = 0;
-    runtime::HeapArray<Vector<float>> constants;
-};
-
-struct SaturatedBiasCache {
-    static constexpr int kMaximumSaturatedEntries = 64;
-    static constexpr int kMaximumFp32Entries = 16;
-
-    uint64_t generation = 0;
-
-    SaturatedLayerEntry saturated[kMaximumSaturatedEntries];
-    int saturated_count = 0;
-    int saturated_evict = 0;
-
-    Fp32ConstantsEntry fp32[kMaximumFp32Entries];
-    int fp32_count = 0;
-    int fp32_evict = 0;
-
-    void sync_generation(uint64_t current_generation) {
-        if (generation == current_generation) return;
-        generation = current_generation;
-        saturated_count = 0;
-        saturated_evict = 0;
-        fp32_count = 0;
-        fp32_evict = 0;
-    }
-
-    const SaturatedLayerEntry * get_saturated(const uint8_t * ddr_weights, int k_tiles, int column_blocks,
-                                              bool allow_fp32_fallback) {
-        for (int i = 0; i < saturated_count; i++) {
-            const SaturatedLayerEntry & entry = saturated[i];
-            if (entry.key == ddr_weights && entry.k_tiles == k_tiles && entry.column_blocks == column_blocks &&
-                entry.allow_fp32_fallback == allow_fp32_fallback) {
-                return &entry;
-            }
-        }
-        int slot = saturated_count < kMaximumSaturatedEntries ? saturated_count++ : saturated_evict;
-        if (saturated_count == kMaximumSaturatedEntries) {
-            saturated_evict = (saturated_evict + 1) % kMaximumSaturatedEntries;
-        }
-        SaturatedLayerEntry & entry = saturated[slot];
-        if (!runtime::allocate_bytes(entry.bias_blocks, static_cast<size_t>(column_blocks) * kBiasBlockBytes, 256)) {
-            entry.key = nullptr;
-            return nullptr;
-        }
-        entry.key = ddr_weights;
-        entry.k_tiles = k_tiles;
-        entry.column_blocks = column_blocks;
-        entry.allow_fp32_fallback = allow_fp32_fallback;
-        entry.fp32_count = 0;
-        entry.saturated_mask = 0;
-        const size_t source_column_bytes = static_cast<size_t>(k_tiles + 1) * kTileBytes;
-        for (int cb = 0; cb < column_blocks; cb++) {
-            const uint8_t * column_ddr = ddr_weights + static_cast<size_t>(cb) * source_column_bytes;
-            const bool fits = !allow_fp32_fallback || column_block_fits_saturated(column_ddr, k_tiles);
-            if (fits) {
-                entry.saturated_mask |= uint32_t{1} << cb;
-                build_saturated_bias_from_ddr(column_ddr, k_tiles,
-                                              entry.bias_blocks.get() + static_cast<size_t>(cb) * kBiasBlockBytes);
-            } else {
-                entry.fp32_slot[cb] = static_cast<uint8_t>(entry.fp32_count++);
-            }
-        }
-        return &entry;
-    }
-
-    const Vector<float> * get_fp32_constants(const uint8_t * ddr_weights, int k_tiles, int column_blocks) {
-        for (int i = 0; i < fp32_count; i++) {
-            const Fp32ConstantsEntry & entry = fp32[i];
-            if (entry.key == ddr_weights && entry.k_tiles == k_tiles && entry.column_blocks == column_blocks) {
-                return entry.constants.get();
-            }
-        }
-        int slot = fp32_count < kMaximumFp32Entries ? fp32_count++ : fp32_evict;
-        if (fp32_count == kMaximumFp32Entries) {
-            fp32_evict = (fp32_evict + 1) % kMaximumFp32Entries;
-        }
-        Fp32ConstantsEntry & entry = fp32[slot];
-        if (!runtime::allocate(entry.constants, static_cast<size_t>(2 * column_blocks), 128)) {
-            entry.key = nullptr;
-            return nullptr;
-        }
-        entry.key = ddr_weights;
-        entry.k_tiles = k_tiles;
-        entry.column_blocks = column_blocks;
-        const size_t source_column_bytes = static_cast<size_t>(k_tiles + 1) * kTileBytes;
-        for (int cb = 0; cb < column_blocks; cb++) {
-            const auto * base =
-                reinterpret_cast<const float *>(ddr_weights + static_cast<size_t>(cb) * source_column_bytes +
-                                                static_cast<size_t>(k_tiles) * kTileBytes + 1024);
-            entry.constants[2 * cb] = vector::load_unaligned<float>(base);
-            entry.constants[2 * cb + 1] = vector::load_unaligned<float>(base + 32);
-        }
-        return entry.constants.get();
-    }
-};
 
 template <int kKTiles>
 [[gnu::always_inline]] inline void multiply_packed_pair_saturated_tile(const uint8_t * activations,
@@ -444,7 +305,7 @@ template <int kKTiles>
 
 template <int kKTiles>
 [[gnu::always_inline]] inline void multiply_packed_mixed_tile(const uint8_t * activations, const uint8_t * weights,
-                                                              const SaturatedLayerEntry & entry,
+                                                              uint32_t fp32_mask,
                                                               const uint8_t * bias_blocks, int column_blocks,
                                                               uint8_t * saturated_destination, size_t block_stride,
                                                               uint8_t * fp32_sums) {
@@ -460,12 +321,12 @@ template <int kKTiles>
                                              column + static_cast<size_t>(first) * kWeightTileBytes,
                                              static_cast<uint32_t>(count) * kWeightTileBytes - 1);
         }
-        if (entry.is_saturated(cb)) {
+        if ((fp32_mask & (uint32_t{1} << cb)) == 0) {
             tile::load_output_block(bias_blocks + static_cast<size_t>(cb) * kBiasBlockBytes);
             tile::store_uint8_saturated(saturated_destination + static_cast<size_t>(cb) * block_stride);
         } else {
-            tile::int8::store_int32_as_uint8_slices(
-                fp32_sums + static_cast<size_t>(entry.fp32_slot[cb]) * 4 * kTileBytes, column + kOutputOffset);
+            tile::int8::store_int32_as_uint8_slices(fp32_sums, column + kOutputOffset);
+            fp32_sums += 4 * kTileBytes;
         }
     }
 }
@@ -1350,12 +1211,13 @@ template <int kOutBlocks>
 }
 
 template <int kKTiles, int kOutBlocks>
-[[gnu::noinline]] inline void convert_int32_blocks_to_native(const SaturatedLayerEntry & entry,
+[[gnu::noinline]] inline void convert_int32_blocks_to_native(uint32_t fp32_mask,
                                                              const uint8_t * ddr_weights, const Vector<uint8_t> * sums,
                                                              Vector<uint8_t> * destination) {
     for (int cb = 0; cb < kOutBlocks; cb++) {
-        if (entry.is_saturated(cb)) continue;
-        const Vector<uint8_t> * slices = sums + static_cast<size_t>(entry.fp32_slot[cb]) * 4 * kTileVectors;
+        if ((fp32_mask & (uint32_t{1} << cb)) == 0) continue;
+        const Vector<uint8_t> * slices = sums;
+        sums += 4 * kTileVectors;
         Vector<uint8_t> * out = destination + static_cast<size_t>(cb) * kTileVectors;
         const Vector<float> scale = load_output_constant(ddr_weights, kKTiles, cb, 0);
         const Vector<float> bias = load_output_constant(ddr_weights, kKTiles, cb, 128);

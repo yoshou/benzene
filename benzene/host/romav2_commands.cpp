@@ -128,20 +128,21 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * weight
     const DptHeadTensors dpt{"romav2.dpt", "misc", protocol::dpt_head::prediction_part::kCount, dpt_references};
     if (!plan_dpt_heads(table, model, &dpt, 1, kMaximumRanges, &ranges)) return false;
 
-    const TensorRecord * first_cnn = find_layer(table, "romav2.fine.0", convolution_part::kCount);
+    const TensorRecord * first_cnn = find_layer(table, "romav2.fine.0", rv::fine_part::kCount);
     if (first_cnn == nullptr || !add_range(model, first_cnn->offset, 0, kMaximumRanges, &ranges)) return false;
-    const int convolution_stride = protocol::blob_references(convolution_part::kCount);
+    const int fine_stride = protocol::blob_references(rv::fine_part::kCount);
     for (int k = 0; k < rv::kFineConvolutions; k++) {
         char name[48];
         snprintf(name, sizeof name, "romav2.fine.%d", k);
-        if (!blob_reference(table, name, convolution_part::kCount, &ranges, weights->fine + k * convolution_stride)) {
+        if (!blob_reference(table, name, rv::fine_part::kCount, &ranges, weights->fine + k * fine_stride)) {
             return false;
         }
     }
     if (!blob_reference(table, "romav2.fine.image", image_part::kCount, &ranges,
-                        weights->fine + rv::kFineConvolutions * convolution_stride)) {
+                        weights->fine + rv::kFineConvolutions * fine_stride)) {
         return false;
     }
+    const int convolution_stride = protocol::blob_references(convolution_part::kCount);
     const int scales[rv::kRefinerScales] = {4, 2, 1};
     for (int index = 0; index < rv::kRefinerScales; index++) {
         int32_t * at = weights->refine + index * rv::kRefinerReferences;

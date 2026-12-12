@@ -15,7 +15,7 @@ Contents (tensor names):
   romav2.fine.<k>            VGG19-BN's convolution k as an int8 HMX convolution (kernels::convolution_int8 stream: K
                              tap-major k = tap * C + c, the input zero points' -sum(w z) in its store biases, uint8
                              outputs (m, b)); the first reads kImageChannels channels (the image's 3, zero weights
-                             after)
+                             after). The second part contains the native CNN sat.ub output blocks.
   romav2.fine.image          the image's padding codes: its zero points round(255 mean_c) in a vector's first lanes
   romav2.ref<s>.proj         refiner s's proj (int8, fp32 rows S, B; N padded to 32)
   romav2.ref<s>.block<j>.dw  block j's 5x5 depthwise layer (primitives::depthwise_int8: weights int8 [25][C], initial
@@ -39,6 +39,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from benzene.kernels.convolution_int8 import native_output_blocks
 from benzene.model_file import Writer, pack_parts
 
 from ..loma.export_hexmodel import convolution_tensor, depthwise_tensor, numpy
@@ -66,7 +67,10 @@ def cnn_tensors(w: Writer, model) -> dict:
     for k in range(len(cnn.fine_pooled)):
         record = layers[f"fine.{k}"]
         record = image_record(record) if record["kind"] == "image" else record
-        w.blob(f"romav2.fine.{k}", (convolution_tensor(record), np.array([0], np.int32)))
+        stream = convolution_tensor(record)
+        codes = record["codes"]
+        output = native_output_blocks(stream, codes[0].numel(), codes.shape[0])
+        w.blob(f"romav2.fine.{k}", pack_parts([stream, output]))
     padding = np.zeros(128, np.uint8)
     padding[:3] = numpy(layers["fine.0"]["padding"])
     w.blob("romav2.fine.image", pack_parts([padding.tobytes()]))
@@ -86,24 +90,10 @@ def cnn_tensors(w: Writer, model) -> dict:
     return {"layers": layers, "activations": activations}
 
 
-def main() -> None:
-    from .evaluate import SETTINGS, parse_settings
-    from .recipes import RECIPES, load_recipe
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("recipe", nargs="?", default="w8a8_dev")
-    parser.add_argument("--settings", default=None)
-    parser.add_argument("--out", default=str(WORK / "export"))
-    parser.add_argument("--device", default="cuda:0")
-    args = parser.parse_args()
-    settings = parse_settings(args.settings) if args.settings else SETTINGS
-    recipe = RECIPES[args.recipe]
-    assert set(recipe.w8a8) == {"dinov3", "matcher"}, f"{args.recipe}: the device runs both transformers W8A8"
-    model = load_recipe(args.recipe, settings, args.device)  # quantizes (and caches) the layers not cached yet
-    assert recipe.device, f"{args.recipe}: the device runs the CNNs in its arithmetic (a recipe with device=True)"
-    out = Path(args.out)
+def write_model(model, settings, recipe: str, out: Path) -> None:
+    """Pack a quantized DeviceRomaV2, including models built from saved CNN records."""
     out.mkdir(parents=True, exist_ok=True)
-    w = Writer(out / f"romav2-{args.recipe}.hexmodel")
+    w = Writer(out / f"romav2-{recipe}.hexmodel")
     for i in range(layout.DINOV3_BLOCKS):
         w.blob(f"romav2.dinov3.blocks.{i}", layout.blob_dinov3_block(settings, i))
     w.blob("romav2.dinov3.tail", layout.blob_dinov3_tail())
@@ -122,9 +112,27 @@ def main() -> None:
     records = cnn_tensors(w, model)
     torch.save(records, w.path.with_suffix(".records.pt"))
     print("cnn", flush=True)
-    size = w.finish({"model": "RoMa v2", "recipe": args.recipe, "settings": settings.name,
+    size = w.finish({"model": "RoMa v2", "recipe": recipe, "settings": settings.name,
                      "weights": "romav2.0.1.pt"})
     print(f"wrote {w.path} ({size / 2**30:.2f} GiB)")
+
+
+def main() -> None:
+    from .evaluate import SETTINGS, parse_settings
+    from .recipes import RECIPES, load_recipe
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("recipe", nargs="?", default="w8a8_dev")
+    parser.add_argument("--settings", default=None)
+    parser.add_argument("--out", default=str(WORK / "export"))
+    parser.add_argument("--device", default="cuda:0")
+    args = parser.parse_args()
+    settings = parse_settings(args.settings) if args.settings else SETTINGS
+    recipe = RECIPES[args.recipe]
+    assert set(recipe.w8a8) == {"dinov3", "matcher"}, f"{args.recipe}: the device runs both transformers W8A8"
+    model = load_recipe(args.recipe, settings, args.device)  # quantizes (and caches) the layers not cached yet
+    assert recipe.device, f"{args.recipe}: the device runs the CNNs in its arithmetic (a recipe with device=True)"
+    write_model(model, settings, args.recipe, Path(args.out))
 
 
 if __name__ == "__main__":

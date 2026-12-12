@@ -35,7 +35,6 @@ class Session {
     }
     uint8_t * model_base(int slot) const { return shared_->model_base[slot]; }
     uint32_t model_bytes(int slot) const { return shared_->model_bytes[slot]; }
-    uint64_t model_generation() const { return shared_->model_generation; }
 
     Session with_vtcm_bytes(uint32_t bytes) const {
         Session limited(*this);
@@ -54,7 +53,6 @@ class Session {
         uint32_t compute_resource = 0;
         uint8_t * model_base[kModelSlots] = {};
         uint32_t model_bytes[kModelSlots] = {};
-        uint64_t model_generation = 0;
         States * states = nullptr;
     };
 

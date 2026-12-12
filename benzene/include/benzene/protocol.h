@@ -508,7 +508,7 @@ namespace superpoint {
 
 constexpr int kDescriptorDimensions = 256;
 
-namespace convolution {
+namespace tensor {
 enum : int {
     kConv1a = 0,
     kConv1b,
@@ -521,11 +521,21 @@ enum : int {
     kDetectorAndDescriptorA,
     kDetectorB,
     kDescriptorB,
+    kConv1aOutput,
+    kConv1bOutput,
+    kConv2aOutput,
+    kConv2bOutput,
+    kConv3aOutput,
+    kConv3bOutput,
+    kConv4aOutput,
+    kConv4bOutput,
+    kDetectorAndDescriptorAOutput,
+    kDetectorBOutput,
     kCount
 };
 }
 
-constexpr int kReferences = 1 + convolution::kCount;
+constexpr int kReferences = 1 + tensor::kCount;
 
 }
 
@@ -1023,8 +1033,12 @@ namespace image_part {
 enum : int { kPadding = 0, kCount };
 }
 
+namespace fine_part {
+enum : int { kWeights = 0, kOutput, kCount };
+}
+
 constexpr int kFineReferences =
-    kFineConvolutions * blob_references(convolution_part::kCount) + blob_references(image_part::kCount);
+    kFineConvolutions * blob_references(fine_part::kCount) + blob_references(image_part::kCount);
 
 namespace refiner_part {
 enum : int { kDisplacementWeights = 0, kDisplacementBias, kInputReciprocalScales, kInputOffsets, kCount };

@@ -19,7 +19,7 @@ namespace benzene::models::romav2 {
 namespace {
 
 namespace rv = protocol::romav2;
-namespace convolution_part = protocol::romav2::convolution_part;
+namespace fine_part = protocol::romav2::fine_part;
 namespace image_part = protocol::romav2::image_part;
 namespace convolution_int8 = kernels::convolution_int8;
 namespace native_int8 = tile::native_int8;
@@ -54,19 +54,12 @@ runtime::Status allocate_fine(State * state, int height, int width) {
     return {};
 }
 
-runtime::Result<const uint8_t *> weights_of(const runtime::Session & session, const int32_t * references, int index) {
-    const runtime::Result<LayerWeights> layer =
-        layer_in_model(session, references + index * protocol::blob_references(convolution_part::kCount));
-    if (!layer) return std::unexpected(layer.error());
-    return layer->part<uint8_t>(convolution_part::kWeights);
-}
-
 struct FineValues {
     int height;
     int width;
     const uint8_t * image;
     const uint8_t * padding_codes;
-    const uint8_t * weights[rv::kFineConvolutions];
+    native_cnn::Weights weights[rv::kFineConvolutions];
     uint8_t * maps;
     uint8_t * host_maps;
 };
@@ -178,14 +171,14 @@ struct QuarterBackbone {
 
 struct ImageConvolutionOf {
     static ImageConvolutionValues of(const FineValues & a) {
-        return {{a.height, a.width, a.weights[0]}, a.padding_codes};
+        return {{a.height, a.width, a.weights[0].stream}, a.padding_codes};
     }
 };
 
 template <int kLayer, int kScale>
 struct ConvolutionOf {
     static ConvolutionValues of(const FineValues & a) {
-        return {a.height / kScale, a.width / kScale, a.weights[kLayer]};
+        return {a.height / kScale, a.width / kScale, a.weights[kLayer].stream};
     }
 };
 
@@ -232,11 +225,6 @@ using SmallFineEntries =
 using FineGraph = schedule::Graph<FineValues, FineLayout, FineEntries>;
 using SmallFineGraph = schedule::Graph<FineValues, FineLayout, SmallFineEntries>;
 
-bool fits_native_fine(const runtime::Session & session, const FineValues & a) {
-    return a.height >= 16 && a.width >= 128 && a.height % 16 == 0 && a.width % 16 == 0 &&
-           FineGraph::fits_vtcm(session, a);
-}
-
 }
 
 size_t fine_map_offset(int pixels, int scale_index) {
@@ -262,13 +250,13 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     }
 
     FineValues values{};
+    constexpr int kStride = protocol::blob_references(fine_part::kCount);
     for (int k = 0; k < rv::kFineConvolutions; k++) {
-        const runtime::Result<const uint8_t *> w = weights_of(session, a.references, k);
-        if (!w) return std::unexpected(w.error());
-        values.weights[k] = *w;
+        const auto layer = layer_in_model(session, a.references + k * kStride);
+        if (!layer) return std::unexpected(layer.error());
+        values.weights[k] = {layer->part<uint8_t>(fine_part::kWeights), layer->part<uint8_t>(fine_part::kOutput)};
     }
-    const runtime::Result<LayerWeights> image = layer_in_model(
-        session, a.references + rv::kFineConvolutions * protocol::blob_references(convolution_part::kCount));
+    const auto image = layer_in_model(session, a.references + rv::kFineConvolutions * kStride);
     if (!image) return std::unexpected(image.error());
 
     if (const runtime::Status allocated = allocate_fine(state, a.height, a.width); !allocated) return allocated;
@@ -279,8 +267,8 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     values.padding_codes = image->part<uint8_t>(image_part::kPadding);
     values.maps = state->fine[a.slot].get();
     values.host_maps = a.maps;
-    const runtime::Status status =
-        fits_native_fine(session, values) ? FineGraph::run(use, values) : SmallFineGraph::run(use, values);
+    const runtime::Status status = a.width < 128 ? SmallFineGraph::run(use, values)
+                                                : FineGraph::run_or<SmallFineGraph>(use, values);
     if (!status) return status;
     state->fine_ready[a.slot] = true;
     return {};

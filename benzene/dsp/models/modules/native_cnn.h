@@ -37,11 +37,16 @@ struct Tap {
 
 struct NoPadding {};
 
+struct Weights {
+    const uint8_t * stream;
+    const uint8_t * output;
+};
+
 template <int kLayers, bool kHasPadding = false, class Tag = void>
 struct RowValues {
     int height;
     int width;
-    std::array<const uint8_t *, kLayers> weights;
+    std::array<Weights, kLayers> weights;
     [[no_unique_address]] std::conditional_t<kHasPadding, const uint8_t *, NoPadding> padding_codes{};
 };
 
@@ -49,7 +54,7 @@ template <int kLayers, class Tag = void>
 struct TileValues {
     int height;
     int width;
-    std::array<const uint8_t *, kLayers> weights;
+    std::array<Weights, kLayers> weights;
 };
 
 struct SingleChannelInput {

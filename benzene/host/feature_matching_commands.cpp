@@ -14,9 +14,11 @@
 namespace benzene::host {
 namespace {
 
-const char * const kSuperPointTensors[protocol::superpoint::convolution::kCount] = {
+const char * const kSuperPointTensors[protocol::superpoint::tensor::kCount] = {
     "sp.conv1a", "sp.conv1b", "sp.conv2a",   "sp.conv2b", "sp.conv3a", "sp.conv3b",
     "sp.conv4a", "sp.conv4b", "sp.convPaDa", "sp.convPb", "sp.convDb",
+    "sp.conv1a.output", "sp.conv1b.output", "sp.conv2a.output", "sp.conv2b.output", "sp.conv3a.output",
+    "sp.conv3b.output", "sp.conv4a.output", "sp.conv4b.output", "sp.convPaDa.output", "sp.convPb.output",
 };
 const char * const kXFeatTensors[protocol::xfeat::tensor::kCount] = {
     "xfeat.block1.0",   "xfeat.block1.1",      "xfeat.block1.2",   "xfeat.block1.3",   "xfeat.block2.0",
@@ -101,7 +103,7 @@ const Extractor kSuperPoint{
     .output_extension = "sp",
     .model = protocol::lightglue::Model::kSuperPoint,
     .tensors = kSuperPointTensors,
-    .tensor_count = protocol::superpoint::convolution::kCount,
+    .tensor_count = protocol::superpoint::tensor::kCount,
     .descriptor_dimensions = protocol::superpoint::kDescriptorDimensions,
     .default_threshold = 0.0005f,
     .adaptive_depth_confidence = 0.95f,

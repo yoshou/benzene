@@ -27,7 +27,7 @@
 namespace benzene::models::superpoint {
 namespace {
 
-namespace convolution = protocol::superpoint::convolution;
+namespace tensor = protocol::superpoint::tensor;
 using vector::Mask;
 using vector::Vector;
 using vector::VectorPair;
@@ -233,7 +233,7 @@ struct ConvolutionOf {
 struct CompactConvolution {
     static ConvolutionValues of(const With<Reads<SelectedCounts>> & graph) {
         return {(graph.read<SelectedCounts>()->cells + kCompactWidth - 1) / kCompactWidth, kCompactWidth,
-                graph.model.part<uint8_t>(convolution::kDescriptorB)};
+                graph.model.part<uint8_t>(tensor::kDescriptorB)};
     }
 };
 
@@ -243,6 +243,10 @@ using Shape = convolution_int8::Shape<kChannels, kTaps, 1, kColumns, kPool, kRow
 template <class S, int kConvolution, int kDivisor, class Source, class Maps>
 using Codes = schedule::Bound<int8_maps::SaturatedCodesEntry<CodesUses, int8_maps::Layout<S>>,
                               ConvolutionOf<kConvolution, kDivisor>, Source, Maps>;
+
+native_cnn::Weights native_weights(const LayerWeights & model, int stream, int output) {
+    return {model.part<uint8_t>(stream), model.part<uint8_t>(output)};
+}
 
 using StemValues = native_cnn::RowValues<4>;
 using StemUses = schedule::Placed<StemValues, Reads<native_cnn::Input>, Writes<native_cnn::Output>>;
@@ -255,8 +259,10 @@ struct StemBackbone {
     static StemValues of(const GraphArguments & a) {
         return {a.height,
                 a.width,
-                {a.model.part<uint8_t>(convolution::kConv1a), a.model.part<uint8_t>(convolution::kConv1b),
-                 a.model.part<uint8_t>(convolution::kConv2a), a.model.part<uint8_t>(convolution::kConv2b)}};
+                {native_weights(a.model, tensor::kConv1a, tensor::kConv1aOutput),
+                 native_weights(a.model, tensor::kConv1b, tensor::kConv1bOutput),
+                 native_weights(a.model, tensor::kConv2a, tensor::kConv2aOutput),
+                 native_weights(a.model, tensor::kConv2b, tensor::kConv2bOutput)}};
     }
 };
 
@@ -270,7 +276,8 @@ struct Stage3Backbone {
     static Stage3Values of(const GraphArguments & a) {
         return {a.height / 4,
                 a.width / 4,
-                {a.model.part<uint8_t>(convolution::kConv3a), a.model.part<uint8_t>(convolution::kConv3b)}};
+                {native_weights(a.model, tensor::kConv3a, tensor::kConv3aOutput),
+                 native_weights(a.model, tensor::kConv3b, tensor::kConv3bOutput)}};
     }
 };
 
@@ -299,12 +306,15 @@ using Stage4HeadsSchedule = native_cnn::TileGraph<
 
 struct Stage4AndHeads {
     static Stage4Values of(const GraphArguments & a) {
-        const uint8_t * head_a = a.model.part<uint8_t>(convolution::kDetectorAndDescriptorA);
+        const auto head = native_weights(a.model, tensor::kDetectorAndDescriptorA, tensor::kDetectorAndDescriptorAOutput);
+        constexpr int kDetectorBlocks = 256 / 32;
+        const native_cnn::Weights descriptor{head.stream + kDetectorBlocks * 37 * native_int8::kTileBytes,
+                                             head.output + kDetectorBlocks * native_int8::kBiasBlockBytes};
         return {a.height / 8,
                 a.width / 8,
-                {a.model.part<uint8_t>(convolution::kConv4a), a.model.part<uint8_t>(convolution::kConv4b), head_a,
-                 head_a + static_cast<size_t>(8 * 37) * native_int8::kTileBytes,
-                 a.model.part<uint8_t>(convolution::kDetectorB)}};
+                {native_weights(a.model, tensor::kConv4a, tensor::kConv4aOutput),
+                 native_weights(a.model, tensor::kConv4b, tensor::kConv4bOutput), head, descriptor,
+                 native_weights(a.model, tensor::kDetectorB, tensor::kDetectorBOutput)}};
     }
 };
 
@@ -331,7 +341,7 @@ struct HeadA : convolution_int8::Shape<128, 9, 1, 512, false, 1> {
     static int width(const GraphArguments & a) { return a.width / 8; }
     static Vector<uint8_t> padding(const GraphArguments &, int) { return Vector<uint8_t>::zero(); }
     static const uint8_t * stream(const GraphArguments & a) {
-        return a.model.part<uint8_t>(convolution::kDetectorAndDescriptorA);
+        return a.model.part<uint8_t>(tensor::kDetectorAndDescriptorA);
     }
     static uint8_t * descriptors(const HeadUses & a) { return a.write<DescriptorMap>(); }
 };
@@ -339,7 +349,7 @@ struct HeadA : convolution_int8::Shape<128, 9, 1, 512, false, 1> {
 struct HeadB : convolution_int8::Shape<256, 1, 1, 96, false, 1> {
     static int height(const GraphArguments & a) { return a.height / 8; }
     static int width(const GraphArguments & a) { return a.width / 8; }
-    static const uint8_t * stream(const GraphArguments & a) { return a.model.part<uint8_t>(convolution::kDetectorB); }
+    static const uint8_t * stream(const GraphArguments & a) { return a.model.part<uint8_t>(tensor::kDetectorB); }
     static float * out(const HeadUses & a) { return a.write<Logits>(); }
     static int out_stride(const GraphArguments &) { return 96; }
     static int out_columns(const GraphArguments &) { return 96; }
@@ -1032,20 +1042,15 @@ using SuperpointGraph = schedule::Graph<
 using SmallSuperpointGraph =
     schedule::Graph<GraphArguments, GraphLayout,
                     schedule::Sequence<schedule::Serial<ImageCopy>,
-                                       Codes<Shape<1, 9, 64, false, 16>, convolution::kConv1a, 1, Image, Map1a>,
-                                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv1b, 1, Map1a, Map1b>,
-                                       Codes<Shape<64, 9, 64, false, 8, 16>, convolution::kConv2a, 2, Map1b, Map2a>,
-                                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv2b, 2, Map2a, Map2b>,
-                                       Codes<Shape<64, 9, 128, false, 4, 16>, convolution::kConv3a, 4, Map2b, Map3a>,
-                                       Codes<Shape<128, 9, 128, true, 4>, convolution::kConv3b, 4, Map3a, Map3b>,
-                                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4a, 8, Map3b, Map4a>,
-                                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>,
+                                       Codes<Shape<1, 9, 64, false, 16>, tensor::kConv1a, 1, Image, Map1a>,
+                                       Codes<Shape<64, 9, 64, true, 8, 16>, tensor::kConv1b, 1, Map1a, Map1b>,
+                                       Codes<Shape<64, 9, 64, false, 8, 16>, tensor::kConv2a, 2, Map1b, Map2a>,
+                                       Codes<Shape<64, 9, 64, true, 8, 16>, tensor::kConv2b, 2, Map2a, Map2b>,
+                                       Codes<Shape<64, 9, 128, false, 4, 16>, tensor::kConv3a, 4, Map2b, Map3a>,
+                                       Codes<Shape<128, 9, 128, true, 4>, tensor::kConv3b, 4, Map3a, Map3b>,
+                                       Codes<Shape<128, 9, 128, false, 1>, tensor::kConv4a, 8, Map3b, Map4a>,
+                                       Codes<Shape<128, 9, 128, false, 1>, tensor::kConv4b, 8, Map4a, Map4b>,
                                        HeadsSchedule, PostprocessEntries<DescriptorMap, Logits, false>>>;
-
-bool fits_native_schedule(const runtime::Session & session, const GraphArguments & a) {
-    return a.height >= 16 && a.width >= 128 && a.height % 8 == 0 && a.width % 8 == 0 &&
-           SuperpointGraph::fits_vtcm(session, a);
-}
 
 }
 
@@ -1077,8 +1082,8 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.scores,
                                          arguments.descriptors,
                                          arguments.count};
-    return fits_native_schedule(session, graph_arguments) ? SuperpointGraph::run(use, graph_arguments)
-                                                          : SmallSuperpointGraph::run(use, graph_arguments);
+    if (width < 128) return SmallSuperpointGraph::run(use, graph_arguments);
+    return SuperpointGraph::run_or<SmallSuperpointGraph>(use, graph_arguments);
 }
 
 }

@@ -71,6 +71,51 @@ def convolution_int8_stream(codes: np.ndarray, u8: tuple | None = None, f32: tup
     return data
 
 
+def _native_bias_block(codes: np.ndarray, base: np.ndarray, m: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Match the HMX rounding in tile::int8::build_saturated_block for one channel block."""
+    zero = np.clip(b, 0, 255).astype(np.uint32)
+    scaled = m * np.float32(512)
+    overflow = scaled > 65504
+    dead = overflow & (b <= 0) & (base == 0) & ~codes.any(axis=1)
+    scale = np.clip(scaled, 0, 65504).astype(np.float16)
+    bits = scale.view(np.uint16).astype(np.uint32)
+    effective = scale.astype(np.float32) / 512
+    delta = np.divide(b - zero.astype(np.float32), effective, out=np.zeros_like(b), where=effective > 0)
+    delta = np.clip(delta, -2e9, 2e9)
+    rounded = (delta + np.copysign(np.float32(0.5), delta)).astype(np.int64)
+    # The device adds a half-step correction for representable small scales.
+    exponent = (bits >> 10) & 31
+    small = (exponent > 0) & (exponent < 20)
+    rounded[small] += 1 << (19 - exponent[small])
+    bias = np.clip(base.view(np.int32).astype(np.int64) + rounded, -(1 << 31), (1 << 31) - 1)
+    block = np.empty((2, 32), dtype="<u4")
+    block[0] = np.where(dead, 0, (zero << 23) | bits)
+    block[1] = np.where(dead, 0, bias).astype(np.uint32)
+    return block
+
+
+def native_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -> bytes:
+    """Native CNN output tensor in column order, 256 bytes per 32 channels.
+
+    A sat.ub block holds 32 scale/zero-point words followed by 32 adjusted int32 biases.
+    An fp32 block holds 32 scales and 32 biases. The original convolution stream remains
+    available for int32 accumulation and for schedules that consume the full stream.
+    """
+    if K <= 0 or N <= 0 or N % 32 or len(stream) < convolution_int8_stream_bytes(K, N):
+        raise ValueError("invalid convolution stream dimensions")
+    codes, scales, biases = read_convolution_int8_stream(stream, K, N, u8=not fp32)
+    if fp32:
+        return np.stack((scales.reshape(-1, 32), biases.reshape(-1, 32)), axis=1).tobytes()
+    column_bytes = convolution_int8_stream_bytes(K, 32)
+    blocks = []
+    for cb in range(N // 32):
+        sl = slice(cb * 32, (cb + 1) * 32)
+        # The first accumulator slice contains the input zero-point correction.
+        base = np.frombuffer(stream, "<u4", count=32, offset=(cb + 1) * column_bytes - TILE_BYTES + 128)
+        blocks.append(_native_bias_block(codes[sl], base, scales[sl], biases[sl]))
+    return np.stack(blocks).tobytes()
+
+
 def read_convolution_int8_stream(stream: bytes, K: int, N: int, u8: bool):
     """Codes [N, K] (device K order) and (m, b) / (scale, bias) of a convolution_int8 weight stream (inverse of
     convolution_int8_stream)."""
