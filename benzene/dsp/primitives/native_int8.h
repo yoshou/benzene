@@ -86,8 +86,8 @@ struct RowPrimitives {
     struct PlanOf {
         static runtime::Result<Plan> prepare(runtime::Session &, const Arguments & arguments) {
             constexpr int kMinHeightDivisor = 2 * kInputScale[kLayers - 1];
-            if (arguments.height < kMinHeightDivisor || arguments.width < 4 * kFinalScale ||
-                arguments.height % kMinHeightDivisor != 0 || arguments.width % kFinalScale != 0) {
+            if (arguments.height < kMinHeightDivisor || arguments.width < Topology::kWidthDivisor ||
+                arguments.height % kMinHeightDivisor != 0 || arguments.width % Topology::kWidthDivisor != 0) {
                 return std::unexpected(runtime::Error::kBadParameter);
             }
 

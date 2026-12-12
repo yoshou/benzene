@@ -240,6 +240,14 @@ struct RowTopology {
 
     static constexpr int kFinalScale = kOutputScale[kLayers - 1];
 
+    static constexpr int kWidthDivisor = [] {
+        int divisor = kFinalScale;
+        for (int i = 0; i + 1 < kLayers; i++) {
+            if (kPool[i] && 8 * kInputScale[i] > divisor) divisor = 8 * kInputScale[i];
+        }
+        return divisor;
+    }();
+
     static constexpr std::array<int, kLayers> kInBlocks = [] {
         std::array<int, kLayers> blocks{};
         for (int i = 0; i < kLayers; i++) blocks[i] = kInChannels[i] == 1 ? 0 : kInChannels[i] / 32;

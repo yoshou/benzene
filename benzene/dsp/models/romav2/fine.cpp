@@ -267,8 +267,7 @@ runtime::Status run_fine(runtime::Session & session, const FineArguments & a) {
     values.padding_codes = image->part<uint8_t>(image_part::kPadding);
     values.maps = state->fine[a.slot].get();
     values.host_maps = a.maps;
-    const runtime::Status status = a.width < 128 ? SmallFineGraph::run(use, values)
-                                                : FineGraph::run_or<SmallFineGraph>(use, values);
+    const runtime::Status status = FineGraph::run_or<SmallFineGraph>(use, values);
     if (!status) return status;
     state->fine_ready[a.slot] = true;
     return {};

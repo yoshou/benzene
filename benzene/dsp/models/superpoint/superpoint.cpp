@@ -1082,7 +1082,6 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.scores,
                                          arguments.descriptors,
                                          arguments.count};
-    if (width < 128) return SmallSuperpointGraph::run(use, graph_arguments);
     return SuperpointGraph::run_or<SmallSuperpointGraph>(use, graph_arguments);
 }
 
