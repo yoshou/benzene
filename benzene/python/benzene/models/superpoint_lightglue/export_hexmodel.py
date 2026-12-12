@@ -8,7 +8,7 @@ SuperPoint, int8 (recipe "dev", recipes.quantize_sp_dev): one weight stream per 
 (N = 512: two output maps of 256 channels), convPb padded to 96 columns. A uint8 output carries its consumer's
 calibrated per-channel input scale (m = s_acc / s_y, b = bias / s_y + 0.5); the 1x1 heads put out fp32 (s_acc, bias).
 Each native CNN convolution also has a <name>.output tensor of HMX output blocks or fp32 scale/bias pairs.
-Backbone streams include inline sat.ub stores. sp.convPa.fp32_mask selects FP32 detector blocks.
+Backbone streams include inline sat.ub stores.
 LightGlue, fp16: benzene.models.lightglue.export (256 dimensions, 4 heads of 64, 9 layers, no input projection).
 """
 
@@ -19,8 +19,7 @@ import time
 
 import numpy as np
 
-from benzene.kernels.convolution_int8 import (convolution_int8_stream, native_output_blocks,
-                                              saturated_fallback_mask, saturated_stream)
+from benzene.kernels.convolution_int8 import convolution_int8_stream, native_output_blocks, saturated_stream
 
 from ..lightglue.export import write_model_file
 from .paths import WORK
@@ -62,9 +61,6 @@ def sp_streams(records: dict, sp) -> dict[str, tuple[bytes, dict]]:
         if name in SP_LAYERS:
             out[f"sp.{name}"] = (saturated_stream(stream, **shape, output=output), shape)
         out[f"sp.{name}.output"] = (output, dict(N=shape["N"]))
-    detector = slice(0, len(pa["codes"]))
-    mask = saturated_fallback_mask(codes[detector], m[detector], b[detector])
-    out["sp.convPa.fp32_mask"] = (mask.to_bytes(4, "little"), {})
     return out
 
 

@@ -173,16 +173,6 @@ inline uint32_t push_packed_weights_with_output(runtime::DmaRing & ring, uint8_t
     return ring.pushed() - 1;
 }
 
-inline Vector<float> load_output_constant(const uint8_t * stream, int k_tiles, int column_block, int offset_floats) {
-    const size_t column_block_bytes = static_cast<size_t>(k_tiles + 1) * kTileBytes;
-    const auto * line =
-        reinterpret_cast<const float *>(stream + static_cast<size_t>(column_block) * column_block_bytes +
-                                        static_cast<size_t>(k_tiles) * kTileBytes + 1024) +
-        offset_floats;
-    const Vector<float> * v = vector::vectors(line);
-    return vector::deinterleave(vector::deinterleave(v[3], v[2]).low(), vector::deinterleave(v[1], v[0]).low()).low();
-}
-
 template <int kKTiles>
 [[gnu::always_inline]] inline void multiply_packed_pair_saturated_tile(const uint8_t * activations,
                                                                        const uint8_t * weights0,
@@ -276,34 +266,6 @@ template <int kKTiles>
         }
         tile::int8::store_int32_as_uint8_slices(destination_sums + static_cast<size_t>(cb) * 4 * kTileBytes,
                                                 column + kOutputOffset);
-    }
-}
-
-template <int kKTiles>
-[[gnu::always_inline]] inline void multiply_packed_mixed_tile(const uint8_t * activations, const uint8_t * weights,
-                                                              uint32_t fp32_mask,
-                                                              const uint8_t * bias_blocks, int column_blocks,
-                                                              uint8_t * saturated_destination, size_t block_stride,
-                                                              uint8_t * fp32_sums) {
-    constexpr size_t kColumnBytes = packed_column_block_bytes<kKTiles>();
-    constexpr size_t kOutputOffset = packed_weight_column_bytes<kKTiles>();
-    constexpr int kPerLoad = tile::tiles_per_load(kKTiles);
-    for (int cb = 0; cb < column_blocks; cb++) {
-        const uint8_t * column = weights + static_cast<size_t>(cb) * kColumnBytes;
-        for (int first = 0; first < kKTiles; first += kPerLoad) {
-            const int count = kKTiles - first < kPerLoad ? kKTiles - first : kPerLoad;
-            tile::multiply_uint8_int8_packed(activations + static_cast<size_t>(first) * kTileBytes,
-                                             static_cast<uint32_t>(count) * kTileBytes - 1,
-                                             column + static_cast<size_t>(first) * kWeightTileBytes,
-                                             static_cast<uint32_t>(count) * kWeightTileBytes - 1);
-        }
-        if ((fp32_mask & (uint32_t{1} << cb)) == 0) {
-            tile::load_output_block(bias_blocks + static_cast<size_t>(cb) * kBiasBlockBytes);
-            tile::store_uint8_saturated(saturated_destination + static_cast<size_t>(cb) * block_stride);
-        } else {
-            tile::int8::store_int32_as_uint8_slices(fp32_sums, column + kOutputOffset);
-            fp32_sums += 4 * kTileBytes;
-        }
     }
 }
 
@@ -1182,27 +1144,6 @@ template <int kOutBlocks>
                 if (valid > 1) vector::store(pixel_rows + kOutChannels + 32 * cb, rows[1] * scale + bias);
                 if (valid > 2) vector::store(pixel_rows + 2 * kOutChannels + 32 * cb, rows[2] * scale + bias);
             }
-        }
-    }
-}
-
-template <int kKTiles, int kOutBlocks>
-[[gnu::noinline]] inline void convert_int32_blocks_to_native(uint32_t fp32_mask,
-                                                             const uint8_t * ddr_weights, const Vector<uint8_t> * sums,
-                                                             Vector<uint8_t> * destination) {
-    for (int cb = 0; cb < kOutBlocks; cb++) {
-        if ((fp32_mask & (uint32_t{1} << cb)) == 0) continue;
-        const Vector<uint8_t> * slices = sums;
-        sums += 4 * kTileVectors;
-        Vector<uint8_t> * out = destination + static_cast<size_t>(cb) * kTileVectors;
-        const Vector<float> scale = load_output_constant(ddr_weights, kKTiles, cb, 0);
-        const Vector<float> bias = load_output_constant(ddr_weights, kKTiles, cb, 128);
-        for (int quad = 0; quad < 16; quad++) {
-            Vector<float> rows[4];
-            tile::int8::quad_sums(slices, quad, rows);
-#pragma clang loop unroll(full)
-            for (int r = 0; r < 4; r++) rows[r] = rows[r] * scale + bias;
-            out[quad] = tile::int8::line_of_rows(rows);
         }
     }
 }

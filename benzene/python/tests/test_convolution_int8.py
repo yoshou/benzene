@@ -2,8 +2,7 @@ import unittest
 
 import numpy as np
 
-from benzene.kernels.convolution_int8 import (convolution_int8_stream, native_output_blocks,
-                                               saturated_fallback_mask, saturated_stream)
+from benzene.kernels.convolution_int8 import convolution_int8_stream, native_output_blocks, saturated_stream
 
 
 class NativeOutputBlocksTest(unittest.TestCase):
@@ -18,7 +17,7 @@ class NativeOutputBlocksTest(unittest.TestCase):
         b = np.zeros(64, np.float32)
         b[0], b[32] = 7.5, -0.5
         m[1], b[1] = 1 / 512, 2
-        m[2:4] = 128
+        m[2], m[3] = 128, 65504 / 512
         codes[3, 0] = 1
         stream = convolution_int8_stream(codes, u8=(m, b), zero_point=zero_points)
         result = native_output_blocks(stream, 33, 64)
@@ -32,19 +31,17 @@ class NativeOutputBlocksTest(unittest.TestCase):
         self.assertEqual(words[0, 0, 2], 0)
         self.assertEqual(words[0, 0, 3], 0x7BFF)
 
-    def test_fp32_fallback_mask(self):
-        codes = np.zeros((1024, 35), np.int8)
-        m = np.full(1024, 65504 / 512, np.float32)
+    def test_saturated_scale_overflow(self):
+        codes = np.zeros((64, 35), np.int8)
+        m = np.ones(64, np.float32)
         b = np.zeros_like(m)
-        codes[0, 34] = 1
-        self.assertEqual(saturated_fallback_mask(codes, m, b), 0)
-        m[[0, 32, 65, 1023]] = 128
-        b[32] = -1  # all-zero weights and non-positive bias
-        b[65] = 1
-        codes[1023, 0] = -1
-        self.assertEqual(saturated_fallback_mask(codes, m, b), (1 << 31) | (1 << 2) | 1)
-        with self.assertRaises(ValueError):
-            saturated_fallback_mask(codes[:33], m[:33], b[:33])
+        m[33] = 128
+        for weight, bias in ((1, 0), (0, 1)):
+            with self.subTest(weight=weight, bias=bias):
+                codes[33, 34], b[33] = weight, bias
+                stream = convolution_int8_stream(codes, u8=(m, b))
+                with self.assertRaisesRegex(ValueError, r"HMX sat.ub scale out of range at output channel 33"):
+                    native_output_blocks(stream, 35, 64)
 
     def test_inline_saturated_output(self):
         codes = np.ones((64, 33), np.int8)

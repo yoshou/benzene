@@ -19,7 +19,6 @@ const char * const kSuperPointTensors[protocol::superpoint::tensor::kCount] = {
     "sp.conv4a", "sp.conv4b", "sp.convPaDa", "sp.convPb", "sp.convDb",
     "sp.conv1a.output", "sp.conv1b.output", "sp.conv2a.output", "sp.conv2b.output", "sp.conv3a.output",
     "sp.conv3b.output", "sp.conv4a.output", "sp.conv4b.output", "sp.convPaDa.output", "sp.convPb.output",
-    "sp.convPa.fp32_mask",
 };
 const char * const kXFeatTensors[protocol::xfeat::tensor::kCount] = {
     "xfeat.block1.0",   "xfeat.block1.1",      "xfeat.block1.2",   "xfeat.block1.3",   "xfeat.block2.0",

@@ -72,29 +72,9 @@ def convolution_int8_stream(codes: np.ndarray, u8: tuple | None = None, f32: tup
     return data
 
 
-def _saturation_limits(codes: np.ndarray, m: np.ndarray, b: np.ndarray):
-    scaled = m * np.float32(512)
-    overflow = scaled > 65504
-    # All-zero weights also imply a zero input zero-point correction.
-    dead = overflow & (b <= 0) & ~codes.any(axis=1)
-    return scaled, overflow, dead
-
-
-def saturated_fallback_mask(codes: np.ndarray, m: np.ndarray, b: np.ndarray) -> int:
-    """One FP32 fallback bit per 32 channels whose live scales exceed HMX sat.ub range."""
-    if (codes.ndim != 2 or not 0 < len(codes) <= 1024 or len(codes) % 32
-            or m.shape != b.shape or m.shape != (len(codes),)):
-        raise ValueError("expected up to 32 blocks of 32 output channels")
-    _, overflow, dead = _saturation_limits(codes, m, b)
-    fallback = (overflow & ~dead).reshape(-1, 32).any(axis=1)
-    return sum(1 << i for i, needed in enumerate(fallback) if needed)
-
-
-def _native_bias_block(codes: np.ndarray, base: np.ndarray, m: np.ndarray, b: np.ndarray) -> np.ndarray:
+def _native_bias_block(base: np.ndarray, scale: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Encode the HMX sat.ub scale and rounded bias for one channel block."""
     zero = np.clip(b, 0, 255).astype(np.uint32)
-    scaled, _, dead = _saturation_limits(codes, m, b)
-    scale = np.clip(scaled, 0, 65504).astype(np.float16)
     bits = scale.view(np.uint16).astype(np.uint32)
     effective = scale.astype(np.float32) / 512
     delta = np.divide(b - zero.astype(np.float32), effective, out=np.zeros_like(b), where=effective > 0)
@@ -106,8 +86,8 @@ def _native_bias_block(codes: np.ndarray, base: np.ndarray, m: np.ndarray, b: np
     rounded[small] += 1 << (19 - exponent[small])
     bias = np.clip(base.view(np.int32).astype(np.int64) + rounded, -(1 << 31), (1 << 31) - 1)
     block = np.empty((2, 32), dtype="<u4")
-    block[0] = np.where(dead, 0, (zero << 23) | bits)
-    block[1] = np.where(dead, 0, bias).astype(np.uint32)
+    block[0] = (zero << 23) | bits
+    block[1] = bias.astype(np.uint32)
     return block
 
 
@@ -122,6 +102,16 @@ def native_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -
     codes, scales, biases = read_convolution_int8_stream(stream, K, N, u8=not fp32)
     if fp32:
         return np.stack((scales.reshape(-1, 32), biases.reshape(-1, 32)), axis=1).tobytes()
+    scaled = scales * np.float32(512)
+    # Zero weights and non-positive bias give a constant zero output with no zero-point correction.
+    overflow = scaled > np.finfo(np.float16).max
+    dead = overflow & (biases <= 0) & ~codes.any(axis=1)
+    invalid = np.flatnonzero(~np.isfinite(scaled) | (scaled < 0) | (overflow & ~dead))
+    if invalid.size:
+        i = invalid[0]
+        raise ValueError(f"HMX sat.ub scale out of range at output channel {i}: {scaled[i]}")
+    scaled[dead] = 0
+    scale = scaled.astype(np.float16)
     column_bytes = convolution_int8_stream_bytes(K, 32)
     blocks = []
     for cb in range(N // 32):
@@ -129,7 +119,7 @@ def native_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -
         # Every accumulator slice carries the same correction. Slot zero may contain a sat.ub store.
         offset = (cb + 1) * column_bytes - TILE_BYTES + STORE_BYTES
         base = np.frombuffer(stream, "<u4", count=32, offset=offset + 128)
-        blocks.append(_native_bias_block(codes[sl], base, scales[sl], biases[sl]))
+        blocks.append(_native_bias_block(base, scale[sl], biases[sl]))
     return np.stack(blocks).tobytes()
 
 

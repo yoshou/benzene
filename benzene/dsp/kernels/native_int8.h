@@ -189,18 +189,12 @@ class TileSchedule {
     static constexpr auto kOutputKind = Topology::kOutputKind;
     static constexpr auto kNeedsInternalMap = Topology::kNeedsInternalMap;
     static constexpr auto kTileDirectOutput = Topology::kTileDirectOutput;
-    static constexpr auto kNeedsFallbackPath = Topology::kNeedsFallbackPath;
-    static constexpr auto kFallbackParentOf = Topology::kFallbackParentOf;
     static constexpr auto kStepOf = Topology::kStepOf;
 
     template <int kStep>
     struct PrepTag {};
     template <int kStep>
     struct HmxTag {};
-    template <int kOp>
-    struct ConvertFallbackTag {};
-    template <int kOp>
-    struct FallbackHmxTag {};
     template <int kOp>
     struct WriteOutTag {};
 
@@ -231,19 +225,14 @@ class TileSchedule {
     static auto step_weights(std::integer_sequence<int, kOp...>) ->
         typename detail::Apply<typename detail::Join<StepOpWeight<kStep, kOp>...>::Type, schedule::UsesWeights>::Type;
 
+    template <int kOp>
+    static constexpr bool kNeedsWriteOut =
+        kOutputKind[kOp] == TileOutputKind::kFp32 || kOutputKind[kOp] == TileOutputKind::kHwc;
+
     template <int kStep, int kOp>
     using StepOpBackDep = std::conditional_t<
-        (kStepOf[kOp] != kStep), detail::TypeList<>,
-        std::conditional_t<
-            (kOutputKind[kOp] == TileOutputKind::kFp32 || kOutputKind[kOp] == TileOutputKind::kHwc),
-            std::conditional_t<
-                (kFallbackParentOf[kOp] >= 0),
-                detail::TypeList<schedule::When<typename Primitives::template FallbackInactive<kFallbackParentOf[kOp]>,
-                                                schedule::RingFree<WriteOutTag<kOp>, kRingDepth>>,
-                                 schedule::When<typename Primitives::template FallbackActive<kFallbackParentOf[kOp]>,
-                                                schedule::RingFree<FallbackHmxTag<kOp>, kRingDepth>>>,
-                detail::TypeList<schedule::RingFree<WriteOutTag<kOp>, kRingDepth>>>,
-            detail::TypeList<>>>;
+        kStepOf[kOp] == kStep && kNeedsWriteOut<kOp>,
+        detail::TypeList<schedule::RingFree<WriteOutTag<kOp>, kRingDepth>>, detail::TypeList<>>;
 
     template <int kStep, int... kOp>
     static auto step_deps(std::integer_sequence<int, kOp...>) -> typename detail::Apply<
@@ -257,44 +246,11 @@ class TileSchedule {
                                decltype(step_weights<kStep>(std::make_integer_sequence<int, kOps>{}))>;
 
     template <int kOp>
-    using ConvertNodeList = std::conditional_t<
-        kNeedsFallbackPath[kOp],
-        detail::TypeList<schedule::DataflowNode<
-            ConvertFallbackTag<kOp>, typename Primitives::template ConvertFallback<kOp>,
-            schedule::OnWorkers<kSteps + kOp>, schedule::Needs<schedule::Exact<HmxTag<kStepOf[kOp]>>>>>,
-        detail::TypeList<>>;
-
-    template <int kOp>
-    using FallbackHmxBackDeps =
-        std::conditional_t<(kOutputKind[kOp] == TileOutputKind::kFp32 || kOutputKind[kOp] == TileOutputKind::kHwc),
-                           detail::TypeList<schedule::RingFree<WriteOutTag<kOp>, kRingDepth>>, detail::TypeList<>>;
-
-    template <int kOp>
-    using FallbackHmxNodeList = std::conditional_t<
-        (kFallbackParentOf[kOp] >= 0),
-        detail::TypeList<schedule::DataflowNode<
-            FallbackHmxTag<kOp>, typename Primitives::template FallbackHmx<kOp>, schedule::OnDriver<kSteps + kOp>,
-            typename detail::Apply<
-                typename detail::Join<detail::TypeList<schedule::Exact<ConvertFallbackTag<kFallbackParentOf[kOp]>>>,
-                                      FallbackHmxBackDeps<kOp>>::Type,
-                schedule::Needs>::Type,
-            schedule::UsesWeights<typename Primitives::template OpWeight<kOp>>>>,
-        detail::TypeList<>>;
-
-    template <int kOp>
-    using WriteOutDeps = std::conditional_t<
-        (kFallbackParentOf[kOp] >= 0),
-        schedule::Needs<schedule::When<typename Primitives::template FallbackInactive<kFallbackParentOf[kOp]>,
-                                       schedule::Exact<HmxTag<kStepOf[kOp]>>>,
-                        schedule::When<typename Primitives::template FallbackActive<kFallbackParentOf[kOp]>,
-                                       schedule::Exact<FallbackHmxTag<kOp>>>>,
-        schedule::Needs<schedule::Exact<HmxTag<kStepOf[kOp]>>>>;
-
-    template <int kOp>
     using WriteOutNodeList = std::conditional_t<
-        (kOutputKind[kOp] == TileOutputKind::kFp32 || kOutputKind[kOp] == TileOutputKind::kHwc),
-        detail::TypeList<schedule::DataflowNode<WriteOutTag<kOp>, typename Primitives::template WriteOut<kOp>,
-                                                schedule::OnWorkers<2 * kSteps + kOps + kOp>, WriteOutDeps<kOp>>>,
+        kNeedsWriteOut<kOp>,
+        detail::TypeList<schedule::DataflowNode<
+            WriteOutTag<kOp>, typename Primitives::template WriteOut<kOp>, schedule::OnWorkers<kSteps + kOp>,
+            schedule::Needs<schedule::Exact<HmxTag<kStepOf[kOp]>>>>>,
         detail::TypeList<>>;
 
     template <int kOp>
@@ -303,8 +259,6 @@ class TileSchedule {
                            detail::TypeList<>>,
         std::conditional_t<kTileDirectOutput[kOp],
                            detail::TypeList<typename Primitives::template TileDirectBuffer<kOp>>, detail::TypeList<>>,
-        std::conditional_t<kNeedsFallbackPath[kOp],
-                           detail::TypeList<typename Primitives::template FallbackSumBuffer<kOp>>, detail::TypeList<>>,
         std::conditional_t<(kOutputKind[kOp] == TileOutputKind::kFp32),
                            detail::TypeList<typename Primitives::template Fp32SumBuffer<kOp>>, detail::TypeList<>>,
         std::conditional_t<(kOutputKind[kOp] == TileOutputKind::kHwc),
@@ -314,8 +268,8 @@ class TileSchedule {
     template <int... kStep, int... kOp>
     static auto build_nodes(std::integer_sequence<int, kStep...>, std::integer_sequence<int, kOp...>) ->
         typename detail::Apply<
-            typename detail::Join<detail::TypeList<PrepNode<kStep>..., HmxNode<kStep>...>, ConvertNodeList<kOp>...,
-                                  FallbackHmxNodeList<kOp>..., WriteOutNodeList<kOp>...>::Type,
+            typename detail::Join<detail::TypeList<PrepNode<kStep>..., HmxNode<kStep>...>,
+                                  WriteOutNodeList<kOp>...>::Type,
             schedule::NodeList>::Type;
 
     template <int... kStep, int... kOp>

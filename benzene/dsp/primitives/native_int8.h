@@ -822,14 +822,6 @@ struct TilePrimitives {
     static constexpr auto kNeedsInternalMap = Topology::kNeedsInternalMap;
     static constexpr auto kTileDirectOutput = Topology::kTileDirectOutput;
     static constexpr auto kFusedToParent = Topology::kFusedToParent;
-    static constexpr auto kNeedsFallbackPath = Topology::kNeedsFallbackPath;
-    static_assert([] {
-        for (int i = 0; i < kOps; i++) {
-            if (kNeedsFallbackPath[i] && kOutBlocks[i] > 32) return false;
-        }
-        return true;
-    }(), "the FP32 fallback mask has one bit per output block");
-    static constexpr auto kFallbackParentOf = Topology::kFallbackParentOf;
     static constexpr auto kStepOf = Topology::kStepOf;
 
     struct Plan {
@@ -841,7 +833,6 @@ struct TilePrimitives {
         int plane_quads;
         int tiles;
         std::array<const uint8_t *, kOps> weights;
-        std::array<uint32_t, kOps> fp32_mask{};
     };
 
     struct PlanOf {
@@ -859,10 +850,7 @@ struct TilePrimitives {
                       tile_int8::tile_count_of(arguments.height, arguments.width),
                       {}};
 
-            for (int i = 0; i < kOps; i++) {
-                plan.weights[i] = arguments.weights[kWeightIndex[i]].stream;
-                if (kNeedsFallbackPath[i]) plan.fp32_mask[i] = arguments.fp32_masks[kWeightIndex[i]];
-            }
+            for (int i = 0; i < kOps; i++) plan.weights[i] = arguments.weights[kWeightIndex[i]].stream;
             return plan;
         }
 
@@ -872,7 +860,7 @@ struct TilePrimitives {
     template <int kOp>
     struct OpWeight {
         static size_t bytes(const Arguments &) {
-            if constexpr (kOutputKind[kOp] == TileOutputKind::kFp32 || kNeedsFallbackPath[kOp]) {
+            if constexpr (kOutputKind[kOp] == TileOutputKind::kFp32) {
                 return tile_int8::packed_weight_stream_bytes<kKTiles[kOp], kOutBlocks[kOp]>();
             } else {
                 return tile_int8::packed_weights_only_bytes<kKTiles[kOp], kOutBlocks[kOp]>();
@@ -882,13 +870,6 @@ struct TilePrimitives {
             if constexpr (kOutputKind[kOp] == TileOutputKind::kFp32) {
                 return tile_int8::push_packed_weights_with_output<kKTiles[kOp], kOutBlocks[kOp]>(ring, destination,
                                                                                                  plan.weights[kOp]);
-            } else if constexpr (kNeedsFallbackPath[kOp]) {
-                if (plan.fp32_mask[kOp] != 0) {
-                    return tile_int8::push_packed_weights_with_output<kKTiles[kOp], kOutBlocks[kOp]>(ring, destination,
-                                                                                                     plan.weights[kOp]);
-                }
-                return tile_int8::push_packed_weights_only<kKTiles[kOp], kOutBlocks[kOp]>(ring, destination,
-                                                                                          plan.weights[kOp]);
             } else {
                 return tile_int8::push_packed_weights_only<kKTiles[kOp], kOutBlocks[kOp]>(ring, destination,
                                                                                           plan.weights[kOp]);
@@ -925,15 +906,7 @@ struct TilePrimitives {
     template <int kOp>
     struct TileDirectBuffer {
         static size_t bytes(const Arguments &) {
-            constexpr int kSlots = kNeedsFallbackPath[kOp] ? kRingDepth : 1;
-            return static_cast<size_t>(kSlots) * static_cast<size_t>(kOutBlocks[kOp]) * tile_int8::kTileBytes;
-        }
-    };
-
-    template <int kOp>
-    struct FallbackSumBuffer {
-        static size_t bytes(const Arguments &) {
-            return static_cast<size_t>(kRingDepth) * static_cast<size_t>(kOutBlocks[kOp]) * 4 * tile_int8::kTileBytes;
+            return static_cast<size_t>(kOutBlocks[kOp]) * tile_int8::kTileBytes;
         }
     };
 
@@ -955,16 +928,6 @@ struct TilePrimitives {
         static int needed(const Plan & plan, int unit) {
             return tile_int8::needed_producer_tiles(unit, plan.height, plan.row_quads);
         }
-    };
-
-    template <int kOp>
-    struct FallbackActive {
-        static bool active(const Plan & plan) { return plan.fp32_mask[kOp] != 0; }
-    };
-
-    template <int kOp>
-    struct FallbackInactive {
-        static bool active(const Plan & plan) { return plan.fp32_mask[kOp] == 0; }
     };
 
     template <int kStep>
@@ -1034,20 +997,7 @@ struct TilePrimitives {
                                                           plane_bytes);
         } else {
             static_assert(kTileDirectOutput[kOp]);
-            constexpr size_t kTileGroupBytes = static_cast<size_t>(kBlocks) * tile_int8::kTileBytes;
             const uint8_t * bias = ctx.template buffer<BiasBuffer>() + kBiasOffset[kOp];
-            if constexpr (kNeedsFallbackPath[kOp]) {
-                if (plan.fp32_mask[kOp] != 0) {
-                    uint8_t * destination = ctx.template buffer<TileDirectBuffer<kOp>>() +
-                                            static_cast<size_t>(unit % kRingDepth) * kTileGroupBytes;
-                    uint8_t * sums = ctx.template buffer<FallbackSumBuffer<kOp>>() +
-                                     static_cast<size_t>(unit % kRingDepth) * static_cast<size_t>(kBlocks) * 4 *
-                                         tile_int8::kTileBytes;
-                    tile_int8::multiply_packed_mixed_tile<kK>(activations, weights, plan.fp32_mask[kOp], bias, kBlocks,
-                                                              destination, tile_int8::kTileBytes, sums);
-                    return;
-                }
-            }
             uint8_t * destination = ctx.template buffer<TileDirectBuffer<kOp>>();
             tile_int8::multiply_packed_saturated_tile<kK>(activations, weights, bias, kBlocks, destination,
                                                           tile_int8::kTileBytes);
@@ -1065,9 +1015,6 @@ struct TilePrimitives {
                     run_op_hmx<kOp>(plan, ctx, step_act, unit);
                 } else {
                     constexpr int kParent = kSourceOp[kOp];
-                    if constexpr (kNeedsFallbackPath[kParent]) {
-                        if (plan.fp32_mask[kParent] != 0) return;
-                    }
                     const uint8_t * parent_tile = ctx.template buffer<TileDirectBuffer<kParent>>();
                     run_op_hmx<kOp>(plan, ctx, parent_tile, unit);
                 }
@@ -1088,37 +1035,6 @@ struct TilePrimitives {
             const uint8_t * step_act =
                 ctx.template buffer<ActRingBuffer<kStep>>() + static_cast<size_t>(unit % kRingDepth) * kUnitBytes;
             run_all(plan, ctx, step_act, unit, std::make_integer_sequence<int, kOps>{});
-        }
-    };
-
-    template <int kOp>
-    struct ConvertFallback {
-        static int units(const Plan & plan) { return plan.fp32_mask[kOp] != 0 ? plan.tiles : 0; }
-
-        template <class Ctx>
-        static void run(const Plan & plan, const Ctx & ctx, int unit) {
-            constexpr size_t kSumVectors = static_cast<size_t>(kOutBlocks[kOp]) * 4 * tile_int8::kTileVectors;
-            constexpr size_t kTileVectorsTotal = static_cast<size_t>(kOutBlocks[kOp]) * tile_int8::kTileVectors;
-            const Vector<uint8_t> * sums =
-                ctx.template vectors<FallbackSumBuffer<kOp>>() + static_cast<size_t>(unit % kRingDepth) * kSumVectors;
-            Vector<uint8_t> * destination = ctx.template vectors<TileDirectBuffer<kOp>>() +
-                                            static_cast<size_t>(unit % kRingDepth) * kTileVectorsTotal;
-            tile_int8::convert_int32_blocks_to_native<kKTiles[kOp], kOutBlocks[kOp]>(
-                plan.fp32_mask[kOp], plan.weights[kOp], sums, destination);
-        }
-    };
-
-    template <int kOp>
-    struct FallbackHmx {
-        static int units(const Plan & plan) { return plan.fp32_mask[kFallbackParentOf[kOp]] != 0 ? plan.tiles : 0; }
-
-        template <class Ctx>
-        static void run(const Plan & plan, const Ctx & ctx, int unit) {
-            constexpr int kParent = kFallbackParentOf[kOp];
-            constexpr size_t kTileGroupBytes = static_cast<size_t>(kOutBlocks[kParent]) * tile_int8::kTileBytes;
-            const uint8_t * activations = ctx.template buffer<TileDirectBuffer<kParent>>() +
-                                          static_cast<size_t>(unit % kRingDepth) * kTileGroupBytes;
-            run_op_hmx<kOp>(plan, ctx, activations, unit);
         }
     };
 

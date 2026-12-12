@@ -55,7 +55,6 @@ struct TileValues {
     int height;
     int width;
     std::array<Weights, kLayers> weights;
-    std::array<uint32_t, kLayers> fp32_masks{};
 };
 
 struct SingleChannelInput {
@@ -122,8 +121,6 @@ template <class PortType>
 struct ToFp32 {
     using Port = PortType;
 };
-
-struct AllowFp32Fallback {};
 
 namespace detail {
 
@@ -333,7 +330,6 @@ struct TileConv3x3 {
     static constexpr int kWeightIndex = kWeightIndexValue;
     static constexpr TileOutputKind kOutputKind = detail::FindTileOut<Options...>::kKind;
     using OutputPort = typename detail::FindTileOut<Options...>::Port;
-    static constexpr bool kAllowFp32Fallback = (std::is_same_v<Options, AllowFp32Fallback> || ...);
 };
 
 template <class TagType, class SourceTagType, int kOutChannelsValue, int kWeightIndexValue, class... Options>
@@ -346,7 +342,6 @@ struct TileConv1x1 {
     static constexpr int kWeightIndex = kWeightIndexValue;
     static constexpr TileOutputKind kOutputKind = detail::FindTileOut<Options...>::kKind;
     using OutputPort = typename detail::FindTileOut<Options...>::Port;
-    static constexpr bool kAllowFp32Fallback = (std::is_same_v<Options, AllowFp32Fallback> || ...);
 };
 
 template <class ArgumentsType, int kRingDepthValue, class InputSpec, class... Ops>
@@ -376,7 +371,6 @@ struct TileTopology {
     static constexpr std::array<int, kOps> kOutChannels = {Ops::kOutChannels...};
     static constexpr std::array<int, kOps> kWeightIndex = {Ops::kWeightIndex...};
     static constexpr std::array<TileOutputKind, kOps> kOutputKind = {Ops::kOutputKind...};
-    static constexpr std::array<bool, kOps> kAllowFallback = {Ops::kAllowFp32Fallback...};
 
     static constexpr bool kValidTopology = [] {
         for (int i = 0; i < kOps; i++) {
@@ -458,20 +452,6 @@ struct TileTopology {
             fused[i] = kKernel[i] == 1 && kSourceOp[i] >= 0 && kTileDirectOutput[kSourceOp[i]];
         }
         return fused;
-    }();
-
-    static constexpr std::array<bool, kOps> kNeedsFallbackPath = [] {
-        std::array<bool, kOps> fb{};
-        for (int i = 0; i < kOps; i++) fb[i] = kTileDirectOutput[i] && kAllowFallback[i];
-        return fb;
-    }();
-
-    static constexpr std::array<int, kOps> kFallbackParentOf = [] {
-        std::array<int, kOps> parent{};
-        for (int i = 0; i < kOps; i++) {
-            parent[i] = kFusedToParent[i] && kNeedsFallbackPath[kSourceOp[i]] ? kSourceOp[i] : -1;
-        }
-        return parent;
     }();
 
     static constexpr auto kPrepTable = [] {

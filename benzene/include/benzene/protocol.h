@@ -531,7 +531,6 @@ enum : int {
     kConv4bOutput,
     kDetectorAndDescriptorAOutput,
     kDetectorBOutput,
-    kDetectorAFp32Mask,
     kCount
 };
 }

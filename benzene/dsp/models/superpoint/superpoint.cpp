@@ -300,7 +300,7 @@ using Stage4Uses =
 using Stage4HeadsSchedule = native_cnn::TileGraph<
     Stage4Uses, 3, native_cnn::TileInput<Stage4InputTag, 128, native_cnn::Input>,
     native_cnn::TileConv3x3<Conv4aTag, Stage4InputTag, 128, 0>, native_cnn::TileConv3x3<Conv4bTag, Conv4aTag, 128, 1>,
-    native_cnn::TileConv3x3<ConvPaTag, Conv4bTag, 256, 2, native_cnn::AllowFp32Fallback>,
+    native_cnn::TileConv3x3<ConvPaTag, Conv4bTag, 256, 2>,
     native_cnn::TileConv3x3<ConvDaTag, Conv4bTag, 256, 3, native_cnn::ToNative<Stage4DescriptorPort>>,
     native_cnn::TileConv1x1<ConvPbTag, ConvPaTag, 96, 4, native_cnn::ToFp32<Stage4LogitsPort>>>::Schedule;
 
@@ -314,8 +314,7 @@ struct Stage4AndHeads {
                 a.width / 8,
                 {native_weights(a.model, tensor::kConv4a, tensor::kConv4aOutput),
                  native_weights(a.model, tensor::kConv4b, tensor::kConv4bOutput), head, descriptor,
-                 native_weights(a.model, tensor::kDetectorB, tensor::kDetectorBOutput)},
-                {0, 0, *a.model.part<uint32_t>(tensor::kDetectorAFp32Mask), 0, 0}};
+                 native_weights(a.model, tensor::kDetectorB, tensor::kDetectorBOutput)}};
     }
 };
 
