@@ -4,11 +4,11 @@
 #include <concepts>
 #include <cstring>
 
-#include "dsp/models/modules/feature_slots.h"
-#include "dsp/models/modules/horizontal_band.h"
-#include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/cell_heatmap.h"
+#include "dsp/models/modules/feature_slots.h"
 #include "dsp/models/modules/int8_maps.h"
+#include "dsp/models/modules/layer_weights.h"
+#include "dsp/models/superpoint/native_cnn.h"
 #include "dsp/primitives/convolution_int8.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/status.h"
@@ -38,7 +38,6 @@ constexpr int kBorder = 4;
 constexpr int kBands = runtime::kHvxThreads;
 constexpr int kLocateItemKeypoints = 32;
 constexpr int kRingRows = 10;
-constexpr int kStemBandRows = 20;
 
 struct GraphArguments {
     LayerWeights model;
@@ -76,8 +75,30 @@ constexpr size_t band_capacity(const GraphArguments & a) {
     return pixel_count(a) / kBands;
 }
 
-struct Image : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
+struct Image : schedule::Tensor<uint8_t> {
     static constexpr size_t bytes(const GraphArguments & a) { return pixel_count(a) + 256; }
+};
+
+struct NativeImage : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
+    static constexpr size_t bytes(const GraphArguments & a) { return pixel_count(a) + 256; }
+};
+
+struct NativeMap2b : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return native_cnn::native_map_bytes(a.height / 4, a.width / 4, 64);
+    }
+};
+
+struct NativeMap3b : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return native_cnn::native_map_bytes(a.height / 8, a.width / 8, 128);
+    }
+};
+
+struct NativeDescriptorMap : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
+    static constexpr size_t bytes(const GraphArguments & a) {
+        return native_cnn::native_map_bytes(a.height / 8, a.width / 8, 256);
+    }
 };
 
 template <int kDivisor, int kChannels>
@@ -98,6 +119,10 @@ struct Map4b : Map<8, 128> {};
 struct DescriptorMap : Map<8, 256> {};
 
 struct Logits : schedule::Tensor<float> {
+    static constexpr size_t bytes(const GraphArguments & a) { return (cell_count(a) * 96 + 128) * sizeof(float); }
+};
+
+struct NativeLogits : schedule::Tensor<float, schedule::Memory::kVtcm> {
     static constexpr size_t bytes(const GraphArguments & a) { return (cell_count(a) * 96 + 128) * sizeof(float); }
 };
 
@@ -217,37 +242,48 @@ template <class S, int kConvolution, int kDivisor, class Source, class Maps>
 using Codes = schedule::Bound<int8_maps::SaturatedCodesEntry<CodesUses, int8_maps::Layout<S>>,
                               ConvolutionOf<kConvolution, kDivisor>, Source, Maps>;
 
-using BandFirstCodes =
-    int8_maps::SaturatedCodesEntry<int8_maps::BandUses<>, int8_maps::BandLayout<Shape<1, 9, 64, false, 16>>>;
-
-template <bool kPool, int kStripRows = 16>
-using BandCodes = int8_maps::SaturatedStripCodesSchedule<int8_maps::BandUses<>,
-                                                         int8_maps::BandLayout<Shape<64, 9, 64, kPool, 8, kStripRows>>>;
-
-template <int kConvolution>
-struct BandConvolutionOf {
-    static int8_maps::BandValues of(const GraphArguments & a, const horizontal_band::Window & window) {
-        return int8_maps::band_values(window, a.model.part<uint8_t>(kConvolution));
+struct StemBackbone {
+    static runtime::Status run(runtime::Session & session, const With<Reads<NativeImage>, Writes<NativeMap2b>> & a) {
+        return native_cnn::run_stem(
+            session, a.read<NativeImage>(), a.write<NativeMap2b>(), a.height, a.width,
+            a.model.part<uint8_t>(convolution::kConv1a), a.model.part<uint8_t>(convolution::kConv1b),
+            a.model.part<uint8_t>(convolution::kConv2a), a.model.part<uint8_t>(convolution::kConv2b));
     }
 };
 
-using StemBand = horizontal_band::Chain<
-    GraphArguments, Image, Map2b, 1, kStemBandRows,
-    horizontal_band::Stage<BandFirstCodes, BandConvolutionOf<convolution::kConv1a>, 64>,
-    horizontal_band::Stage<BandCodes<true, 16>, BandConvolutionOf<convolution::kConv1b>, 64, 1, 2>,
-    horizontal_band::Stage<BandCodes<false, 8>, BandConvolutionOf<convolution::kConv2a>, 64>,
-    horizontal_band::Stage<BandCodes<true, 8>, BandConvolutionOf<convolution::kConv2b>, 64, 1, 2>>;
+struct Stage3Backbone {
+    static runtime::Status run(runtime::Session & session, const With<Reads<NativeMap2b>, Writes<NativeMap3b>> & a) {
+        return native_cnn::run_stage3(session, a.read<NativeMap2b>(), a.write<NativeMap3b>(), a.height, a.width,
+                                      a.model.part<uint8_t>(convolution::kConv3a),
+                                      a.model.part<uint8_t>(convolution::kConv3b));
+    }
+};
+
+struct Stage4AndHeads {
+    static runtime::Status run(runtime::Session & session,
+                               const With<Reads<NativeMap3b>, Writes<NativeDescriptorMap>, Writes<NativeLogits>> & a) {
+        return native_cnn::run_stage4_heads(
+            session, a.read<NativeMap3b>(), a.write<NativeDescriptorMap>(), a.write<NativeLogits>(), a.height, a.width,
+            a.model.part<uint8_t>(convolution::kConv4a), a.model.part<uint8_t>(convolution::kConv4b),
+            a.model.part<uint8_t>(convolution::kDetectorAndDescriptorA),
+            a.model.part<uint8_t>(convolution::kDetectorB));
+    }
+};
 
 using DescriptorRows =
     schedule::Bound<int8_maps::RowsSchedule<RowsUses, int8_maps::Layout<Shape<256, 1, 256, false, 1>>>,
                     CompactConvolution, CompactRows, CellDescriptors>;
 
-struct ImageCopy {
-    static runtime::Status run(runtime::Session & session, const With<Writes<Image>> & a) {
+template <class ImageTensor>
+struct ImageCopyOf {
+    static runtime::Status run(runtime::Session & session, const With<Writes<ImageTensor>> & a) {
         runtime::invalidate_host_input(a.image, pixel_count(a));
-        return runtime::copy_memory_parallel(session, a.write<Image>(), a.image, pixel_count(a));
+        return runtime::copy_memory_parallel(session, a.template write<ImageTensor>(), a.image, pixel_count(a));
     }
 };
+
+using ImageCopy = ImageCopyOf<Image>;
+using NativeImageCopy = ImageCopyOf<NativeImage>;
 
 using HeadUses = With<Reads<Map4b>, Writes<DescriptorMap>, Writes<Logits>>;
 
@@ -831,24 +867,37 @@ struct CellCompaction {
     }
 };
 
-using CompactUses = With<Reads<SelectedCounts>, Reads<DescriptorMap>, Reads<RowCells>, Writes<CompactRows>>;
+template <class DescriptorTensor>
+using CompactUsesOf = With<Reads<SelectedCounts>, Reads<DescriptorTensor>, Reads<RowCells>, Writes<CompactRows>>;
 
-struct CompactRowBlocks {
+template <class DescriptorTensor, bool kNativeLayout>
+struct CompactRowBlocksOf {
+    using Uses = CompactUsesOf<DescriptorTensor>;
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const CompactUses & a) {
-        return (a.read<SelectedCounts>()->cells + kCompactWidth - 1) / kCompactWidth;
+    static int units(const Uses & a) {
+        return (a.template read<SelectedCounts>()->cells + kCompactWidth - 1) / kCompactWidth;
     }
-    static void run(const CompactUses & a, schedule::Unit unit) {
-        const int compact_cells = a.read<SelectedCounts>()->cells;
-        const uint8_t * map = a.read<DescriptorMap>();
-        const int * row_cells = a.read<RowCells>();
-        uint8_t * rows = a.write<CompactRows>();
+    static void run(const Uses & a, schedule::Unit unit) {
+        const int compact_cells = a.template read<SelectedCounts>()->cells;
+        const uint8_t * map = a.template read<DescriptorTensor>();
+        const int * row_cells = a.template read<RowCells>();
+        uint8_t * rows = a.template write<CompactRows>();
+        const int width3 = a.width / 8;
+        const int row_quads3 = native_cnn::row_quads_of(width3);
+        const int plane_quads3 = native_cnn::plane_quads_of(a.height / 8, width3);
+        const Vector<uint8_t> * native_map =
+            kNativeLayout ? vector::vectors(native_cnn::align_tile_pointer(map)) : nullptr;
         for (int row = kCompactWidth * unit.index; row < kCompactWidth * (unit.index + 1); row++) {
             auto * destination = vector::vectors(rows + static_cast<size_t>(row) * 256);
             if (row < compact_cells) {
-                const auto * source = vector::vectors(map + static_cast<size_t>(row_cells[row]) * 256);
-                destination[0] = source[0];
-                destination[1] = source[1];
+                if constexpr (kNativeLayout) {
+                    native_cnn::extract_native_descriptor_cell(native_map, width3, row_quads3, plane_quads3,
+                                                               row_cells[row], destination);
+                } else {
+                    const auto * source = vector::vectors(map + static_cast<size_t>(row_cells[row]) * 256);
+                    destination[0] = source[0];
+                    destination[1] = source[1];
+                }
             } else {
                 destination[0] = Vector<uint8_t>::zero();
                 destination[1] = Vector<uint8_t>::zero();
@@ -857,7 +906,9 @@ struct CompactRowBlocks {
     }
 };
 
-using CompactSchedule = schedule::WorkerPipeline<CompactUses, CompactRowBlocks>;
+template <class DescriptorTensor, bool kNativeLayout>
+using CompactScheduleOf =
+    schedule::WorkerPipeline<CompactUsesOf<DescriptorTensor>, CompactRowBlocksOf<DescriptorTensor, kNativeLayout>>;
 
 using NormalizeUses = With<Reads<SelectedCounts>, Updates<CellDescriptors>>;
 
@@ -922,30 +973,34 @@ struct DescriptorCopy {
     }
 };
 
-using TailEntries =
-    schedule::Sequence<Codes<Shape<64, 9, 128, false, 4, 16>, convolution::kConv3a, 4, Map2b, Map3a>,
-                       Codes<Shape<128, 9, 128, true, 4>, convolution::kConv3b, 4, Map3a, Map3b>,
-                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4a, 8, Map3b, Map4a>,
-                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>, HeadsSchedule,
-                       schedule::Bound<cell_heatmap::Schedule, HeatmapOf, Logits, Heatmap>,
+template <class DescriptorTensor, class LogitsTensor, bool kNativeLayout>
+using PostprocessEntries =
+    schedule::Sequence<schedule::Bound<cell_heatmap::Schedule, HeatmapOf, LogitsTensor, Heatmap>,
                        NmsSchedule<InitialMaximaUses, InitialMaximaLayout>,
                        NmsSchedule<SuppressionUses, SuppressionLayout>, NmsSchedule<NewMaximaUses, NewMaximaLayout>,
                        NmsSchedule<SuppressionUses, SuppressionLayout>, NmsSchedule<NewMaximaUses, NewMaximaLayout>,
                        CandidateSchedule, schedule::Serial<KeypointSelection>, CornerSchedule,
-                       schedule::Serial<CellCompaction>, CompactSchedule, DescriptorRows, NormalizeSchedule,
-                       SampleSchedule, schedule::Serial<DescriptorCopy>>;
+                       schedule::Serial<CellCompaction>, CompactScheduleOf<DescriptorTensor, kNativeLayout>,
+                       DescriptorRows, NormalizeSchedule, SampleSchedule, schedule::Serial<DescriptorCopy>>;
 
 using SuperpointGraph =
     schedule::Graph<GraphArguments, GraphLayout,
-                    schedule::Sequence<schedule::Serial<ImageCopy>, StemBand::Entries, TailEntries>>;
+                    schedule::Sequence<schedule::Serial<NativeImageCopy>, schedule::Serial<StemBackbone>,
+                                       schedule::Serial<Stage3Backbone>, schedule::Serial<Stage4AndHeads>,
+                                       PostprocessEntries<NativeDescriptorMap, NativeLogits, true>>>;
 
-using SmallSuperpointGraph = schedule::Graph<
-    GraphArguments, GraphLayout,
-    schedule::Sequence<schedule::Serial<ImageCopy>,
-                       Codes<Shape<1, 9, 64, false, 16>, convolution::kConv1a, 1, Image, Map1a>,
-                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv1b, 1, Map1a, Map1b>,
-                       Codes<Shape<64, 9, 64, false, 8, 16>, convolution::kConv2a, 2, Map1b, Map2a>,
-                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv2b, 2, Map2a, Map2b>, TailEntries>>;
+using SmallSuperpointGraph =
+    schedule::Graph<GraphArguments, GraphLayout,
+                    schedule::Sequence<schedule::Serial<ImageCopy>,
+                                       Codes<Shape<1, 9, 64, false, 16>, convolution::kConv1a, 1, Image, Map1a>,
+                                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv1b, 1, Map1a, Map1b>,
+                                       Codes<Shape<64, 9, 64, false, 8, 16>, convolution::kConv2a, 2, Map1b, Map2a>,
+                                       Codes<Shape<64, 9, 64, true, 8, 16>, convolution::kConv2b, 2, Map2a, Map2b>,
+                                       Codes<Shape<64, 9, 128, false, 4, 16>, convolution::kConv3a, 4, Map2b, Map3a>,
+                                       Codes<Shape<128, 9, 128, true, 4>, convolution::kConv3b, 4, Map3a, Map3b>,
+                                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4a, 8, Map3b, Map4a>,
+                                       Codes<Shape<128, 9, 128, false, 1>, convolution::kConv4b, 8, Map4a, Map4b>,
+                                       HeadsSchedule, PostprocessEntries<DescriptorMap, Logits, false>>>;
 
 }
 
@@ -977,7 +1032,9 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.scores,
                                          arguments.descriptors,
                                          arguments.count};
-    return width >= 128 ? SuperpointGraph::run(use, graph_arguments) : SmallSuperpointGraph::run(use, graph_arguments);
+    return native_cnn::fits_native_vtcm(height, width, session.vtcm_bytes())
+               ? SuperpointGraph::run(use, graph_arguments)
+               : SmallSuperpointGraph::run(use, graph_arguments);
 }
 
 }
