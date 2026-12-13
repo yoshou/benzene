@@ -4,11 +4,11 @@
 #include <concepts>
 #include <cstring>
 
+#include "dsp/kernels/native_int8.h"
 #include "dsp/models/modules/cell_heatmap.h"
 #include "dsp/models/modules/feature_slots.h"
 #include "dsp/models/modules/int8_maps.h"
 #include "dsp/models/modules/layer_weights.h"
-#include "dsp/models/modules/native_cnn.h"
 #include "dsp/primitives/convolution_int8.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/status.h"
@@ -31,6 +31,7 @@ using vector::Mask;
 using vector::Vector;
 using vector::VectorPair;
 namespace convolution_int8 = primitives::convolution_int8;
+namespace native = kernels::native_int8;
 namespace native_int8 = tile::native_int8;
 
 constexpr int kCompactWidth = 64;
@@ -75,8 +76,9 @@ constexpr size_t band_capacity(const GraphArguments & a) {
     return pixel_count(a) / kBands;
 }
 
-struct NativeImage : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const GraphArguments & a) { return pixel_count(a) + 256; }
+struct NativeImage {
+    using Element = uint8_t;
+    static const uint8_t * address(const GraphArguments & a) { return a.image; }
 };
 
 struct NativeMap2b : schedule::Tensor<uint8_t> {
@@ -202,16 +204,25 @@ struct CompactConvolution {
     }
 };
 
-native_cnn::Weights native_weights(const LayerWeights & model, int stream, int output) {
+native::Weights native_weights(const LayerWeights & model, int stream, int output) {
     return {model.part<uint8_t>(stream), model.part<uint8_t>(output)};
 }
 
-using StemValues = native_cnn::RowValues<4>;
-using StemUses = schedule::Placed<StemValues, Reads<native_cnn::Input>, Writes<native_cnn::Output>>;
-using StemSchedule = native_cnn::RowGraph<StemUses, native_cnn::SingleChannelInput, native_cnn::NativeOutput,
-                                          native_cnn::RowConfig<16, 4, false, true>, native_cnn::RowConv3x3<64>,
-                                          native_cnn::RowConv3x3<64, native_cnn::Pool2x2>, native_cnn::RowConv3x3<64>,
-                                          native_cnn::RowConv3x3<64, native_cnn::Pool2x2>>::Schedule;
+using StemValues = native::RowValues<4>;
+using StemUses = schedule::Placed<StemValues, Reads<NativeImage>, Writes<NativeMap2b>>;
+using Gray = native::Rows<1, 8>;
+using Conv1a = native::Rows<64, 8>;
+using Pool1 = native::PooledRows<64, 16, 2>;
+using Conv2a = native::Rows<64, 16, 2>;
+using Pool2 = native::RowResult<NativeMap2b, 64, true>;
+using FirstConv = native::ConvolveGray<StemUses, 0, Gray, Conv1a>;
+using SecondConv = native::MultiplyRows<StemUses, 1, Conv1a, Pool1, 4>;
+using StemSchedule = native::RowGraph<
+    StemUses, 2, 8, native::Read<StemUses, NativeImage, Gray, schedule::Boost<100, FirstConv, 2>>,
+    schedule::Node<FirstConv, schedule::OnDriver<0>, schedule::Boost<100, SecondConv, 3>>,
+    schedule::Node<native::Shift<StemUses, Gray, Conv1a>, schedule::OnWorkers<2>, schedule::Boost<99, SecondConv, 2>>,
+    native::Convolution<StemUses, 1, Conv1a, Pool1>, native::Convolution<StemUses, 2, Pool1, Conv2a>,
+    native::Convolution<StemUses, 3, Conv2a, Pool2>>;
 
 struct StemBackbone {
     static StemValues of(const GraphArguments & a) {
@@ -224,11 +235,14 @@ struct StemBackbone {
     }
 };
 
-using Stage3Values = native_cnn::RowValues<2>;
-using Stage3Uses = schedule::Placed<Stage3Values, Reads<native_cnn::Input>, Writes<native_cnn::Output>>;
-using Stage3Schedule = native_cnn::RowGraph<Stage3Uses, native_cnn::NativeInput<64>, native_cnn::NativeOutput,
-                                            native_cnn::RowConfig<16, 4, true, false>, native_cnn::RowConv3x3<128>,
-                                            native_cnn::RowConv3x3<128, native_cnn::Pool2x2>>::Schedule;
+using Stage3Values = native::RowValues<2>;
+using Stage3Uses = schedule::Placed<Stage3Values, Reads<NativeMap2b>, Writes<NativeMap3b>>;
+using Stage3Input = native::Rows<64, 16, 1, true>;
+using Conv3a = native::Rows<128, 16, 1, true>;
+using Pool3 = native::RowResult<NativeMap3b, 128, true>;
+using Stage3Schedule = native::RowGraph<Stage3Uses, 1, 2, native::Read<Stage3Uses, NativeMap2b, Stage3Input>,
+                                        native::Convolution<Stage3Uses, 0, Stage3Input, Conv3a>,
+                                        native::Convolution<Stage3Uses, 1, Conv3a, Pool3>>;
 
 struct Stage3Backbone {
     static Stage3Values of(const GraphArguments & a) {
@@ -239,12 +253,6 @@ struct Stage3Backbone {
     }
 };
 
-struct Stage4InputTag {};
-struct Conv4aTag {};
-struct Conv4bTag {};
-struct ConvPaTag {};
-struct ConvDaTag {};
-struct ConvPbTag {};
 struct Stage4InputPort : schedule::PagedPort {
     using Element = uint8_t;
 };
@@ -255,22 +263,34 @@ struct Stage4LogitsPort {
     using Element = float;
 };
 
-using Stage4Values = native_cnn::TileValues<5>;
+using Stage4Values = native::TileValues<5, 3>;
 using Stage4Uses =
     schedule::Placed<Stage4Values, Reads<Stage4InputPort>, Writes<Stage4DescriptorPort>, Writes<Stage4LogitsPort>>;
-using Stage4HeadsSchedule = native_cnn::TileGraph<
-    Stage4Uses, 3, native_cnn::TileInput<Stage4InputTag, 128, Stage4InputPort>,
-    native_cnn::TileConv3x3<Conv4aTag, Stage4InputTag, 128, 0>, native_cnn::TileConv3x3<Conv4bTag, Conv4aTag, 128, 1>,
-    native_cnn::TileConv3x3<ConvPaTag, Conv4bTag, 256, 2>,
-    native_cnn::TileConv3x3<ConvDaTag, Conv4bTag, 256, 3, native_cnn::ToNative<Stage4DescriptorPort>>,
-    native_cnn::TileConv1x1<ConvPbTag, ConvPaTag, 96, 4, native_cnn::ToFp32<Stage4LogitsPort>>>::Schedule;
+using Stage4Input = native::ReadMap<Stage4InputPort, 128>;
+struct Conv4a : native::Map<128> {};
+struct Conv4b : native::Map<128> {};
+using Detector = native::Tile<256>;
+using Descriptor = native::WriteMap<Stage4Uses, Stage4DescriptorPort, 256>;
+using Logits = native::Scores<Stage4Uses, 96, 4>;
+using Heads = schedule::Fuse<native::Multiply<Stage4Uses, 2, native::Packed<Stage4Uses, Conv4b>, Detector>,
+                             native::Multiply<Stage4Uses, 3, native::Packed<Stage4Uses, Conv4b>, Descriptor>,
+                             native::Accumulate<Stage4Uses, 4, Detector, Logits>>;
+using Stage4HeadsSchedule = native::TileGraph<
+    Stage4Uses, native::Load<Stage4Uses, Stage4Input>,
+    native::Tiles<Stage4Uses, 0, Stage4Input,
+                  native::Multiply<Stage4Uses, 0, native::Packed<Stage4Uses, Stage4Input>, Conv4a>>,
+    native::Tiles<Stage4Uses, 1, Conv4a, native::Multiply<Stage4Uses, 1, native::Packed<Stage4Uses, Conv4a>, Conv4b>>,
+    native::Tiles<Stage4Uses, 2, Conv4b, Heads>,
+    schedule::Node<native::Store<Stage4Uses, Descriptor>, schedule::OnWorkers<6>>,
+    schedule::Node<native::WriteScores<Stage4Uses, Logits, Stage4LogitsPort>, schedule::OnWorkers<7>>>;
 
 struct Stage4AndHeads {
     static Stage4Values of(const GraphArguments & a) {
-        const auto head = native_weights(a.model, tensor::kDetectorAndDescriptorA, tensor::kDetectorAndDescriptorAOutput);
+        const auto head =
+            native_weights(a.model, tensor::kDetectorAndDescriptorA, tensor::kDetectorAndDescriptorAOutput);
         constexpr int kDetectorBlocks = 256 / 32;
-        const native_cnn::Weights descriptor{head.stream + kDetectorBlocks * 37 * native_int8::kTileBytes,
-                                             head.output + kDetectorBlocks * native_int8::kBiasBlockBytes};
+        const native::Weights descriptor{head.stream + kDetectorBlocks * 37 * native_int8::kTileBytes,
+                                         head.output + kDetectorBlocks * native_int8::kBiasBlockBytes};
         return {a.height / 8,
                 a.width / 8,
                 {native_weights(a.model, tensor::kConv4a, tensor::kConv4aOutput),
@@ -282,13 +302,6 @@ struct Stage4AndHeads {
 using DescriptorLayout = int8_maps::Layout<convolution_int8::Shape<256, 1, 1, 256, false, 1>>;
 using DescriptorRows = schedule::Bound<int8_maps::RowsSchedule<RowsUses, DescriptorLayout>, CompactConvolution,
                                        CompactRows, CellDescriptors>;
-
-struct ImageCopy {
-    static runtime::Status run(runtime::Session & session, const With<Writes<NativeImage>> & a) {
-        runtime::invalidate_host_input(a.image, pixel_count(a));
-        return runtime::copy_memory_parallel(session, a.write<NativeImage>(), a.image, pixel_count(a));
-    }
-};
 
 struct HeatmapOf {
     static cell_heatmap::Values of(const GraphArguments & a) { return {a.height, a.width}; }
@@ -887,13 +900,13 @@ using PostprocessEntries =
                        schedule::Serial<CellCompaction>, CompactSchedule, DescriptorRows, NormalizeSchedule,
                        SampleSchedule, schedule::Serial<DescriptorCopy>>;
 
-using SuperpointGraph = schedule::Graph<
-    GraphArguments, GraphLayout,
-    schedule::Sequence<
-        schedule::Serial<ImageCopy>, schedule::Bound<StemSchedule, StemBackbone, NativeImage, NativeMap2b>,
-        schedule::Bound<Stage3Schedule, Stage3Backbone, NativeMap2b, NativeMap3b>,
-        schedule::Bound<Stage4HeadsSchedule, Stage4AndHeads, NativeMap3b, NativeDescriptorMap, NativeLogits>,
-        PostprocessEntries>>;
+using SuperpointGraph =
+    schedule::Graph<GraphArguments, GraphLayout,
+                    schedule::Sequence<schedule::Bound<StemSchedule, StemBackbone, NativeImage, NativeMap2b>,
+                                       schedule::Bound<Stage3Schedule, Stage3Backbone, NativeMap2b, NativeMap3b>,
+                                       schedule::Bound<Stage4HeadsSchedule, Stage4AndHeads, NativeMap3b,
+                                                       NativeDescriptorMap, NativeLogits>,
+                                       PostprocessEntries>>;
 }
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {
@@ -903,7 +916,11 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const int width = arguments.width;
     const int max_keypoints = arguments.max_keypoints;
     Features * features = feature_slot(session, arguments.slot);
-    if (height % 8 != 0 || width % 8 != 0 || height < 16 || width < 16 || max_keypoints < 1 || features == nullptr) {
+    constexpr size_t kRowBytes = kCompactWidth * 256 * sizeof(float);
+    constexpr size_t kMaxPixels = (SIZE_MAX - kRowBytes - schedule::kRegionAlignment) / (256 * sizeof(float) / 64);
+    if (height % 8 != 0 || width % 8 != 0 || height < 16 || width < 16 || max_keypoints < 1 || features == nullptr ||
+        arguments.image == nullptr || static_cast<size_t>(width) > kMaxPixels / height ||
+        max_keypoints > INT_MAX / protocol::superpoint::kDescriptorDimensions) {
         return std::unexpected(runtime::Error::kBadParameter);
     }
     const runtime::Result<LayerWeights> model =
@@ -924,6 +941,7 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                          arguments.scores,
                                          arguments.descriptors,
                                          arguments.count};
+    runtime::invalidate_host_input(arguments.image, pixel_count(graph_arguments));
     return SuperpointGraph::run(use, graph_arguments);
 }
 

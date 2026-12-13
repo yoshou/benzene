@@ -1,333 +1,113 @@
 #pragma once
 
-#include <type_traits>
-#include <utility>
-
 #include "dsp/primitives/native_int8.h"
 #include "dsp/schedule/dataflow.h"
 
 namespace benzene::kernels::native_int8 {
 
-namespace detail {
+namespace ops = primitives::native_int8;
+using ops::Accumulate;
+using ops::ConvolveGray;
+using ops::HwcRows;
+using ops::InputPort;
+using ops::Map;
+using ops::MapLayout;
+using ops::Multiply;
+using ops::OutputLayout;
+using ops::Packed;
+using ops::PooledRows;
+using ops::ReadMap;
+using ops::ReadMapLayout;
+using ops::ResultLayout;
+using ops::RowArguments;
+using ops::RowResult;
+using ops::Rows;
+using ops::RowsLayout;
+using ops::RowValues;
+using ops::Scores;
+using ops::Shape;
+using ops::Shift;
+using ops::Store;
+using ops::Tile;
+using ops::TileArguments;
+using ops::TileValues;
+using ops::Weights;
+using ops::WriteHwc;
+using ops::WriteMap;
+using ops::WriteScores;
 
-template <class... Ts>
-struct TypeList {};
+template <class A, InputPort<A> Port, RowsLayout<A> I, class... Options>
+using Read = schedule::Node<ops::ReadRows<A, Port, I>, schedule::OnWorkers<0>, Options...>;
 
-template <class A, class B>
-struct Cat;
-template <class... As, class... Bs>
-struct Cat<TypeList<As...>, TypeList<Bs...>> {
-    using Type = TypeList<As..., Bs...>;
+template <class A, class I, class O, int kDepth>
+struct OutputOf {
+    using Product = O;
+    template <class Tap, class... Extra>
+    using Finish = ops::Shift<A, I, O, Tap, Extra...>;
 };
 
-template <class... Lists>
-struct Join;
-template <>
-struct Join<> {
-    using Type = TypeList<>;
-};
-template <class First, class... Rest>
-struct Join<First, Rest...> {
-    using Type = typename Cat<First, typename Join<Rest...>::Type>::Type;
+template <class A, class I, ops::PoolLayout<A, I> O, int kDepth>
+struct OutputOf<A, I, O, kDepth> {
+    using Product = ops::Accumulated<I, O, kDepth>;
+    template <class Tap, class... Extra>
+    using Finish = ops::Pool<A, I, O, kDepth, Tap, Extra...>;
 };
 
-template <class ListType, template <class...> class Target>
-struct Apply;
-template <class... Ts, template <class...> class Target>
-struct Apply<TypeList<Ts...>, Target> {
-    using Type = Target<Ts...>;
+template <class A, class I, ResultLayout<A> O, int kDepth>
+struct OutputOf<A, I, O, kDepth> {
+    using Product = ops::Accumulated<I, O, kDepth>;
+    template <class Tap, class... Extra>
+    using Finish = ops::WriteRows<A, I, O, kDepth, Tap, Extra...>;
 };
 
-}
-
-template <class Topology>
-class RowSchedule {
-    using Primitives = primitives::native_int8::RowPrimitives<Topology>;
-    using Arguments = typename Topology::Arguments;
-
-    static constexpr int kLayers = Topology::kLayers;
-    static constexpr int kRingRows = Topology::kRingRows;
-    static constexpr int kSumRing = Topology::kSumRing;
-    static constexpr bool kSingleChannelInput = Topology::kSingleChannelInput;
-    static constexpr bool kHasPadding = Topology::kHasPadding;
-    static constexpr bool kLookahead = Topology::kLookahead;
-    static constexpr auto kPool = Topology::kPool;
-    static constexpr auto kAllowHybrid = Topology::kAllowHybrid;
-
-    struct InputPrepTag {};
-    template <int kLayer>
-    struct PackTailTag {};
-    template <int kLayer>
-    struct ConvTag {};
-    template <int kLayer>
-    struct PostTag {};
-
-    using InputPrepDeps =
-        std::conditional_t<kSingleChannelInput, schedule::Needs<schedule::RingFree<ConvTag<0>, kSumRing>>,
-                           schedule::Needs<schedule::RowRingFree<ConvTag<0>, kRingRows / 2, 1, 1>>>;
-
-    using InputPrepBoosts =
-        std::conditional_t<kLookahead, schedule::Boosts<schedule::Boost<100, ConvTag<0>, 2>>, schedule::Boosts<>>;
-
-    using InputPrepNode = schedule::DataflowNode<InputPrepTag, typename Primitives::InputPrep, schedule::OnWorkers<0>,
-                                                 InputPrepDeps, schedule::UsesWeights<>, InputPrepBoosts>;
-
-    template <int kLayer>
-    static constexpr bool kPrevLayerPool = kLayer > 0 ? kPool[kLayer - 1] : false;
-
-    template <int kLayer>
-    using PackTailForwardDep = std::conditional_t<
-        kLayer == 0, schedule::Stencil<InputPrepTag, 1, 1>,
-        std::conditional_t<kPrevLayerPool<kLayer>, schedule::Downsample<PostTag<kLayer - 1>, 2, 1, 1>,
-                           schedule::Stencil<PostTag<kLayer - 1>, 1, 1>>>;
-
-    template <int kLayer>
-    using PackTailNodeList = std::conditional_t<
-        kAllowHybrid[kLayer],
-        detail::TypeList<schedule::DataflowNode<
-            PackTailTag<kLayer>, typename Primitives::template PackTail<kLayer>, schedule::OnWorkers<4 * kLayer + 1>,
-            schedule::Needs<PackTailForwardDep<kLayer>, schedule::RingFree<ConvTag<kLayer>, kSumRing>>>>,
-        detail::TypeList<>>;
-
-    template <int kLayer>
-    using ConvForwardDeps = std::conditional_t<
-        kLayer == 0 && kSingleChannelInput, detail::TypeList<schedule::Exact<InputPrepTag>>,
-        std::conditional_t<kAllowHybrid[kLayer],
-                           detail::TypeList<PackTailForwardDep<kLayer>,
-                                            schedule::When<typename Primitives::template HasHalfTailCondition<kLayer>,
-                                                           schedule::Exact<PackTailTag<kLayer>>>>,
-                           detail::TypeList<PackTailForwardDep<kLayer>>>>;
-
-    template <int kLayer>
-    using ConvBackDeps = std::conditional_t<
-        kLayer + 1 < kLayers && !kPool[kLayer],
-        std::conditional_t<kAllowHybrid[kLayer],
-                           detail::TypeList<schedule::RowRingFree<ConvTag<kLayer + 1>, kRingRows / 2, 1, 1>,
-                                            schedule::When<typename Primitives::template HasHalfTailCondition<kLayer>,
-                                                           schedule::RingFree<PostTag<kLayer>, kSumRing>>>,
-                           detail::TypeList<schedule::RowRingFree<ConvTag<kLayer + 1>, kRingRows / 2, 1, 1>>>,
-        detail::TypeList<schedule::RingFree<PostTag<kLayer>, kSumRing>>>;
-
-    template <int kLayer>
-    using ConvBoosts = std::conditional_t<(kLayer == 0 && kLookahead && kLayers > 1),
-                                          schedule::Boosts<schedule::Boost<100, ConvTag<1>, 3>>, schedule::Boosts<>>;
-
-    template <int kLayer>
-    using ConvDeps = typename detail::Apply<typename detail::Join<ConvForwardDeps<kLayer>, ConvBackDeps<kLayer>>::Type,
-                                            schedule::Needs>::Type;
-
-    template <int kLayer>
-    using ConvNode = schedule::DataflowNode<
-        ConvTag<kLayer>, typename Primitives::template Conv<kLayer>, schedule::OnDriver<kLayer>, ConvDeps<kLayer>,
-        schedule::UsesWeights<typename Primitives::template LayerWeight<kLayer>>, ConvBoosts<kLayer>>;
-
-    template <int kLayer>
-    using PostDeps = std::conditional_t<
-        (kLayer + 1 < kLayers && kPool[kLayer]),
-        schedule::Needs<schedule::Exact<ConvTag<kLayer>>, schedule::RowRingFree<ConvTag<kLayer + 1>, kRingRows, 1, 2>>,
-        schedule::Needs<schedule::Exact<ConvTag<kLayer>>>>;
-
-    template <int kLayer>
-    using PostBoosts = std::conditional_t<(kLayer == 0 && kLookahead && kLayers > 1 && !kPool[0]),
-                                          schedule::Boosts<schedule::Boost<99, ConvTag<1>, 2>>, schedule::Boosts<>>;
-
-    template <int kLayer>
-    using PostNode = schedule::DataflowNode<PostTag<kLayer>, typename Primitives::template Post<kLayer>,
-                                            schedule::OnWorkers<4 * kLayer + 2>, PostDeps<kLayer>,
-                                            schedule::UsesWeights<>, PostBoosts<kLayer>>;
-
-    template <int kLayer>
-    using LayerNodes =
-        typename detail::Join<PackTailNodeList<kLayer>, detail::TypeList<ConvNode<kLayer>, PostNode<kLayer>>>::Type;
-
-    template <int kLayer>
-    using LayerBuffers = typename detail::Join<
-        std::conditional_t<(kLayer + 1 < kLayers),
-                           detail::TypeList<typename Primitives::template RingOutBuffer<kLayer>>, detail::TypeList<>>,
-        std::conditional_t<(kPool[kLayer] || kLayer == kLayers - 1),
-                           detail::TypeList<typename Primitives::template SumBuffer<kLayer>>, detail::TypeList<>>,
-        std::conditional_t<kAllowHybrid[kLayer],
-                           detail::TypeList<typename Primitives::template TailActBuffer<kLayer>,
-                                            typename Primitives::template TailSumBuffer<kLayer>>,
-                           detail::TypeList<>>>::Type;
-
-    template <int... kLayer>
-    static auto build_nodes(std::integer_sequence<int, kLayer...>) ->
-        typename detail::Apply<typename detail::Join<detail::TypeList<InputPrepNode>, LayerNodes<kLayer>...>::Type,
-                               schedule::NodeList>::Type;
-
-    template <int... kLayer>
-    static auto build_buffers(std::integer_sequence<int, kLayer...>) -> typename detail::Apply<
-        typename detail::Join<detail::TypeList<typename Primitives::BiasBuffer, typename Primitives::ZeroRowBuffer>,
-                              std::conditional_t<kHasPadding, detail::TypeList<typename Primitives::PaddingRowBuffer>,
-                                                 detail::TypeList<>>,
-                              detail::TypeList<typename Primitives::InputBuffer>, LayerBuffers<kLayer>...>::Type,
-        schedule::BufferList>::Type;
-
-    template <int... kLayer>
-    static auto build_weights(std::integer_sequence<int, kLayer...>)
-        -> schedule::WeightList<typename Primitives::template LayerWeight<kLayer>...>;
-
-    using Nodes = decltype(build_nodes(std::make_integer_sequence<int, kLayers>{}));
-    using Buffers = decltype(build_buffers(std::make_integer_sequence<int, kLayers>{}));
-    using Weights = decltype(build_weights(std::make_integer_sequence<int, kLayers>{}));
-
-  public:
-    using Schedule = schedule::Dataflow<Arguments, typename Primitives::PlanOf, Nodes, Buffers, Weights>;
+template <class A, int kWeight, class I, class O, bool kGray = I::kGray>
+struct MultiplyOf {
+    using Type = ops::ConvolveRows<A, kWeight, I, O>;
 };
 
-template <class Topology>
-class TileSchedule {
-    using Primitives = primitives::native_int8::TilePrimitives<Topology>;
-    using Arguments = typename Topology::Arguments;
-    using TileOutputKind = primitives::native_int8::TileOutputKind;
-
-    static constexpr int kOps = Topology::kOps;
-    static constexpr int kRingDepth = Topology::kRingDepth;
-    static constexpr int kSteps = Topology::kSteps;
-    static constexpr auto kPrepGroups = Topology::kPrepGroups;
-    static constexpr auto kOutputKind = Topology::kOutputKind;
-    static constexpr auto kNeedsInternalMap = Topology::kNeedsInternalMap;
-    static constexpr auto kTileDirectOutput = Topology::kTileDirectOutput;
-    static constexpr auto kStepOf = Topology::kStepOf;
-
-    template <int kStep>
-    struct PrepTag {};
-    template <int kStep>
-    struct HmxTag {};
-    template <int kOp>
-    struct WriteOutTag {};
-
-    template <int kStep>
-    static constexpr int kProducerStepOf =
-        kPrepGroups[kStep].source_op >= 0 ? kStepOf[kPrepGroups[kStep].source_op] : 0;
-
-    using Load = typename Primitives::Load;
-
-    template <int kStep>
-    using InputBackDep =
-        std::conditional_t<(kPrepGroups[kStep].source_op < 0),
-                           detail::TypeList<schedule::Prefix<HmxTag<kStep>, typename Primitives::ReuseMap>>,
-                           detail::TypeList<>>;
-
-    template <int... kStep>
-    static auto input_deps(std::integer_sequence<int, kStep...>) ->
-        typename detail::Apply<typename detail::Join<InputBackDep<kStep>...>::Type, schedule::Needs>::Type;
-
-    using FillNode = typename Load::template Node<decltype(input_deps(std::make_integer_sequence<int, kSteps>{})), -1>;
-
-    template <int kStep>
-    using PrepDeps = std::conditional_t<
-        (kPrepGroups[kStep].source_op < 0),
-        schedule::Needs<typename Load::Ready, schedule::RingFree<HmxTag<kStep>, kRingDepth>>,
-        std::conditional_t<
-            (kPrepGroups[kStep].kernel == 3),
-            schedule::Needs<schedule::Prefix<HmxTag<kProducerStepOf<kStep>>, typename Primitives::MapWindow>,
-                            schedule::RingFree<HmxTag<kStep>, kRingDepth>>,
-            schedule::Needs<schedule::Exact<HmxTag<kProducerStepOf<kStep>>>,
-                            schedule::RingFree<HmxTag<kStep>, kRingDepth>>>>;
-
-    template <int kStep>
-    using PrepNode = schedule::DataflowNode<PrepTag<kStep>, typename Primitives::template Prep<kStep>,
-                                            schedule::OnWorkers<kStep>, PrepDeps<kStep>>;
-
-    template <int kStep, int kOp>
-    using StepOpWeight =
-        std::conditional_t<(kStepOf[kOp] == kStep), detail::TypeList<typename Primitives::template OpWeight<kOp>>,
-                           detail::TypeList<>>;
-
-    template <int kStep, int... kOp>
-    static auto step_weights(std::integer_sequence<int, kOp...>) ->
-        typename detail::Apply<typename detail::Join<StepOpWeight<kStep, kOp>...>::Type, schedule::UsesWeights>::Type;
-
-    template <int kOp>
-    static constexpr bool kNeedsWriteOut =
-        kOutputKind[kOp] == TileOutputKind::kFp32 || kOutputKind[kOp] == TileOutputKind::kHwc;
-
-    template <int kOp>
-    using Store = typename Primitives::template Store<kOp>;
-
-    template <int kStep, int kOp>
-    using StepOpBackDep = std::conditional_t<
-        kStepOf[kOp] != kStep, detail::TypeList<>,
-        std::conditional_t<kNeedsWriteOut<kOp>, detail::TypeList<schedule::RingFree<WriteOutTag<kOp>, kRingDepth>>,
-                           std::conditional_t<kOutputKind[kOp] == TileOutputKind::kNative,
-                                              detail::TypeList<typename Store<kOp>::Reuse>, detail::TypeList<>>>>;
-
-    template <int kStep, int kNext>
-    using MapBackDep =
-        std::conditional_t<kPrepGroups[kNext].source_op >= 0 && kProducerStepOf<kNext> == kStep &&
-                               kNeedsInternalMap[kPrepGroups[kNext].source_op],
-                           detail::TypeList<schedule::Prefix<HmxTag<kNext>, typename Primitives::ReuseMap>>,
-                           detail::TypeList<>>;
-
-    template <int kStep, int... kOp, int... kNext>
-    static auto step_deps(std::integer_sequence<int, kOp...>, std::integer_sequence<int, kNext...>) ->
-        typename detail::Apply<typename detail::Join<detail::TypeList<schedule::Exact<PrepTag<kStep>>>,
-                                                     StepOpBackDep<kStep, kOp>..., MapBackDep<kStep, kNext>...>::Type,
-                               schedule::Needs>::Type;
-
-    template <int kStep>
-    using HmxNode =
-        schedule::DataflowNode<HmxTag<kStep>, typename Primitives::template Hmx<kStep>, schedule::OnDriver<kStep>,
-                               decltype(step_deps<kStep>(std::make_integer_sequence<int, kOps>{},
-                                                         std::make_integer_sequence<int, kSteps>{})),
-                               decltype(step_weights<kStep>(std::make_integer_sequence<int, kOps>{}))>;
-
-    template <int kOp>
-    using SpillNodeList =
-        std::conditional_t<kOutputKind[kOp] == TileOutputKind::kNative,
-                           detail::TypeList<typename Store<kOp>::template Node<HmxTag<kStepOf[kOp]>, kSteps + kOp>>,
-                           detail::TypeList<>>;
-
-    template <int kOp>
-    using WriteOutNodeList = std::conditional_t<
-        kNeedsWriteOut<kOp>,
-        detail::TypeList<schedule::DataflowNode<
-            WriteOutTag<kOp>, typename Primitives::template WriteOut<kOp>, schedule::OnWorkers<kSteps + kOp>,
-            schedule::Needs<schedule::Exact<HmxTag<kStepOf[kOp]>>>>>,
-        detail::TypeList<>>;
-
-    template <int kOp>
-    using OpBuffers = typename detail::Join<
-        std::conditional_t<kOutputKind[kOp] == TileOutputKind::kNative, detail::TypeList<Store<kOp>>,
-                           detail::TypeList<>>,
-        std::conditional_t<kNeedsInternalMap[kOp], detail::TypeList<typename Primitives::template MapBuffer<kOp>>,
-                           detail::TypeList<>>,
-        std::conditional_t<kTileDirectOutput[kOp],
-                           detail::TypeList<typename Primitives::template TileDirectBuffer<kOp>>, detail::TypeList<>>,
-        std::conditional_t<(kOutputKind[kOp] == TileOutputKind::kFp32),
-                           detail::TypeList<typename Primitives::template Fp32SumBuffer<kOp>>, detail::TypeList<>>,
-        std::conditional_t<(kOutputKind[kOp] == TileOutputKind::kHwc),
-                           detail::TypeList<typename Primitives::template HwcTileBuffer<kOp>>,
-                           detail::TypeList<>>>::Type;
-
-    template <int... kStep, int... kOp>
-    static auto build_nodes(std::integer_sequence<int, kStep...>, std::integer_sequence<int, kOp...>) ->
-        typename detail::Apply<typename detail::Join<detail::TypeList<FillNode, PrepNode<kStep>..., HmxNode<kStep>...>,
-                                                     SpillNodeList<kOp>..., WriteOutNodeList<kOp>...>::Type,
-                               schedule::NodeList>::Type;
-
-    template <int... kStep, int... kOp>
-    static auto build_buffers(std::integer_sequence<int, kStep...>, std::integer_sequence<int, kOp...>) ->
-        typename detail::Apply<
-            typename detail::Join<detail::TypeList<typename Primitives::BiasBuffer, Load,
-                                                   typename Primitives::template ActRingBuffer<kStep>...>,
-                                  OpBuffers<kOp>...>::Type,
-            schedule::BufferList>::Type;
-
-    template <int... kOp>
-    static auto build_weights(std::integer_sequence<int, kOp...>)
-        -> schedule::WeightList<typename Primitives::template OpWeight<kOp>...>;
-
-    using Nodes =
-        decltype(build_nodes(std::make_integer_sequence<int, kSteps>{}, std::make_integer_sequence<int, kOps>{}));
-    using Buffers =
-        decltype(build_buffers(std::make_integer_sequence<int, kSteps>{}, std::make_integer_sequence<int, kOps>{}));
-    using Weights = decltype(build_weights(std::make_integer_sequence<int, kOps>{}));
-
-  public:
-    using Schedule = schedule::Dataflow<Arguments, typename Primitives::PlanOf, Nodes, Buffers, Weights>;
+template <class A, int kWeight, class I, class O>
+struct MultiplyOf<A, kWeight, I, O, true> {
+    using Type = ops::ConvolveGray<A, kWeight, I, O>;
 };
+
+template <class A, int kWeight, RowsLayout<A> I, OutputLayout<A, I> O, int kDepth>
+using MultiplyRows = typename MultiplyOf<A, kWeight, I, typename OutputOf<A, I, O, kDepth>::Product>::Type;
+
+template <class A, int kWeight, class I, class O, int kDepth, class Tap, bool kHybrid = I::kHybrid>
+struct ConvolutionOf {
+    using Finish = typename OutputOf<A, I, O, kDepth>::template Finish<Tap>;
+    using Type = schedule::Chain<schedule::Node<MultiplyRows<A, kWeight, I, O, kDepth>, schedule::OnDriver<kWeight>>,
+                                 schedule::Node<Finish, schedule::OnWorkers<4 * kWeight + 2>>>;
+};
+
+template <class A, int kWeight, class I, class O, int kDepth, class Tap>
+struct ConvolutionOf<A, kWeight, I, O, kDepth, Tap, true> {
+    using Input = ops::Tail<I, O, kDepth, true>;
+    using Output = ops::Tail<I, O, kDepth, false>;
+    using Multiply =
+        schedule::Fuse<MultiplyRows<A, kWeight, I, O, kDepth>, ops::ConvolveTail<A, kWeight, I, O, kDepth>>;
+    using Finish =
+        typename OutputOf<A, I, O, kDepth>::template Finish<Tap, schedule::When<ops::HasTail<I>, schedule::In<Output>>>;
+    using Type = schedule::Chain<schedule::Node<ops::GatherTail<A, I, Input>, schedule::OnWorkers<4 * kWeight + 1>>,
+                                 schedule::Node<Multiply, schedule::OnDriver<kWeight>>,
+                                 schedule::Node<Finish, schedule::OnWorkers<4 * kWeight + 2>>>;
+};
+
+template <class A, int kWeight, RowsLayout<A> I, OutputLayout<A, I> O, int kDepth = 4, ops::TapPort<A> Tap = void>
+    requires ops::Weighted<A, kWeight> && (kDepth > 0)
+using Convolution = typename ConvolutionOf<A, kWeight, I, O, kDepth, Tap>::Type;
+
+template <RowArguments A, int kScale, int kWidthMultiple, class... Nodes>
+using RowGraph = schedule::Dataflow<A, schedule::Chain<Nodes...>, ops::RowWindow<kScale, kWidthMultiple>>;
+
+template <TileArguments A, class... Nodes>
+using TileGraph = schedule::Dataflow<A, schedule::Chain<Nodes...>, ops::TileWindow>;
+
+template <class A, ReadMapLayout<A> I>
+using Load = schedule::Node<ops::Load<A, I>, schedule::OnWorkers<-1>>;
+
+template <class A, int kPriority, MapLayout<A> I, class F, int kKernel = 3>
+using Tiles = schedule::Chain<schedule::Node<ops::Gather<A, I, kKernel>, schedule::OnWorkers<kPriority>>,
+                              schedule::Node<F, schedule::OnDriver<kPriority>>>;
 
 }

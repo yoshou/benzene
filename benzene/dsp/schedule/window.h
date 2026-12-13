@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace benzene::schedule {
 
@@ -31,17 +32,21 @@ struct Partition {
 template <class Policy, class A, class Bytes>
 constexpr Partition partition(const A & a, size_t budget, Bytes bytes) {
     const size_t whole = bytes(a);
+    if (whole == SIZE_MAX) return {0, whole};
     if constexpr (requires { Policy::kWindowQuantum; }) {
         if (whole > budget) {
             constexpr int q = Policy::kWindowQuantum;
             static_assert(q > 0);
             const int extent = Policy::extent(a);
+            if (extent <= 0) return {0, SIZE_MAX};
             for (int step = (extent - 1) / q * q; step >= q; step -= q) {
                 size_t peak = 0;
-                for (int first = 0; first < extent; first += step) {
+                for (int first = 0; first < extent;) {
                     const size_t need = bytes(Policy::window(a, first, step));
+                    if (need == SIZE_MAX) return {0, need};
                     if (need > peak) peak = need;
-                    if (peak > budget) break;
+                    if (peak > budget || extent - first <= step) break;
+                    first += step;
                 }
                 if (peak <= budget) return {step, peak};
             }

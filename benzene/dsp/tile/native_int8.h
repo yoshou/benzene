@@ -410,9 +410,13 @@ inline void pack_single_channel_row(const uint8_t * image, int height, int width
 
     const auto load_chunk = [&] [[gnu::always_inline]] (const uint8_t * row, int offset) {
         if (aligned) return vector::load<uint8_t>(row + offset);
-        Vector<uint8_t> loaded = vector::load_unaligned<uint8_t>(row + offset);
-        if (width - offset < 128) loaded = vector::select(Mask::first_bytes(width - offset), loaded, zero);
-        return loaded;
+        const int remaining = width - offset;
+        if (remaining >= 128) return vector::load_unaligned<uint8_t>(row + offset);
+        if (width >= 128)
+            return vector::slide_down(zero, vector::load_unaligned<uint8_t>(row + width - 128), 128 - remaining);
+        alignas(128) uint8_t tail[128]{};
+        memcpy(tail, row, width);
+        return vector::load<uint8_t>(tail);
     };
 
     Vector<uint8_t> previous[3] = {zero, zero, zero};

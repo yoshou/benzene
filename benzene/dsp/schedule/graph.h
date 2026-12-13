@@ -43,7 +43,7 @@ struct Tensor {
     static constexpr Memory kMemory = kMemoryValue;
 };
 
-template <class Arguments, class PlanOf, class Nodes, class Buffers, class Weights>
+template <class Arguments, class Nodes, class Policy>
 class Dataflow;
 
 namespace detail {
@@ -115,9 +115,10 @@ struct Placed : A {
     [[no_unique_address]] std::conditional_t<kTracksPlacement, uint64_t, NoPlacement> resident{};
 
     template <class T>
+        requires(std::is_base_of_v<PagedPort, T> &&
+                 detail::contains<T>(detail::List<typename detail::EdgeTensor<Edges>::Type...>{}))
     [[gnu::always_inline]] bool in_vtcm() const {
         constexpr int index = detail::index_of<T>(detail::List<typename detail::EdgeTensor<Edges>::Type...>{});
-        static_assert(std::is_base_of_v<PagedPort, T> && index >= 0);
         return arena::member(resident, index);
     }
 
@@ -258,9 +259,9 @@ struct FirstStage<Pipeline<Arguments, Chain<Stage<Primitive, Options...>, Stages
 };
 template <class P, class U>
 struct FirstStage<Counted<P, U>> : FirstStage<P> {};
-template <class Arguments, class PlanOf, class Nodes, class Buffers, class Weights>
-struct FirstStage<Dataflow<Arguments, PlanOf, Nodes, Buffers, Weights>> {
-    using Type = PlanOf;
+template <class Arguments, class Nodes, class Policy>
+struct FirstStage<Dataflow<Arguments, Nodes, Policy>> {
+    using Type = typename Dataflow<Arguments, Nodes, Policy>::First;
 };
 
 template <class P, class N>
@@ -382,9 +383,20 @@ template <class N, class C, class... I>
     }
 }
 
+template <class C, class A, class... Ts>
+[[gnu::always_inline]] inline void track_placement(const C & context, A & a, List<Ts...>) {
+    if constexpr (A::kTracksPlacement) {
+        static_assert(sizeof...(Ts) <= 64);
+        int index = 0;
+        ((a.resident |= uint64_t{context.template in_vtcm<Ts>()} << index++), ...);
+    }
+}
+
 template <class C, class N, class... Edges, class... I>
 [[gnu::always_inline]] inline Placed<N, Edges...> placed(const C & context, const Placed<N, Edges...> *, I... indices) {
-    return Placed<N, Edges...>{values<N>(context, indices...), {context.slot(static_cast<const Edges *>(nullptr))...}};
+    Placed<N, Edges...> result{values<N>(context, indices...), {context.slot(static_cast<const Edges *>(nullptr))...}};
+    track_placement(context, result, List<typename EdgeTensor<Edges>::Type...>{});
+    return result;
 }
 
 template <class C, class X, class... I>
@@ -392,12 +404,12 @@ template <class C, class X, class... I>
     return values<X>(context, indices...);
 }
 
-template <class P, class C>
+template <class P, int kLeaf, class C>
 [[gnu::always_inline]] inline size_t pipeline_bytes(const typename P::ArgumentsType & arguments, const C & context) {
     if constexpr (P::kOptionalStages > 0) {
         return P::vtcm_bytes(arguments, P::stages(arguments));
     } else if constexpr (requires { typename P::PlanProvider; }) {
-        return P::vtcm_bytes(arguments, context.vtcm_budget());
+        return P::vtcm_bytes(arguments, context.template vtcm_budget<kLeaf>());
     } else {
         return P::vtcm_bytes(arguments);
     }
@@ -437,7 +449,7 @@ template <class P, class C, class... Rs, class... Ws>
 [[gnu::always_inline]] inline runtime::Status run_pipeline(runtime::Session & session,
                                                            const typename P::ArgumentsType & arguments,
                                                            const C & context, List<Rs...>, List<Ws...>) {
-    if constexpr (sizeof...(Rs) + sizeof...(Ws) == 0) {
+    if constexpr (sizeof...(Rs) + sizeof...(Ws) == 0 || requires { typename P::PlanProvider; }) {
         if constexpr (P::kOptionalStages > 0) {
             return P::run(session, arguments, P::units(arguments), P::stages(arguments));
         } else {
@@ -506,7 +518,7 @@ struct Entry {
         if constexpr (kFixedNeeds) {
             context.template need<kLeaf>(bytes, E::kFixedVtcmBytes);
         } else {
-            context.template need<kLeaf>(bytes, pipeline_bytes<E>(arguments(context, indices...), context));
+            context.template need<kLeaf>(bytes, pipeline_bytes<E, kLeaf>(arguments(context, indices...), context));
         }
     }
 };
@@ -588,11 +600,7 @@ struct Entry<Bound<P, V, Ts...>> {
             return call(context, &V::of, indices...);
         } else {
             Arguments result{call(context, &V::of, indices...), {context.template address<Ts>()...}};
-            if constexpr (Arguments::kTracksPlacement) {
-                static_assert(sizeof...(Ts) <= 64);
-                int index = 0;
-                ((result.resident |= uint64_t{context.template in_vtcm<Ts>()} << index++), ...);
-            }
+            track_placement(context, result, List<Ts...>{});
             return result;
         }
     }
@@ -610,7 +618,7 @@ struct Entry<Bound<P, V, Ts...>> {
         if constexpr (kFixedNeeds) {
             context.template need<kLeaf>(bytes, P::kFixedVtcmBytes);
         } else {
-            context.template need<kLeaf>(bytes, pipeline_bytes<P>(arguments(context, indices...), context));
+            context.template need<kLeaf>(bytes, pipeline_bytes<P, kLeaf>(arguments(context, indices...), context));
         }
     }
 };
@@ -774,7 +782,10 @@ struct Scoped {
     void start(runtime::Session & session, const StreamFeed<W> & feed) const {
         outer.template start<W>(session, feed);
     }
-    [[gnu::always_inline]] size_t vtcm_budget() const { return outer.vtcm_budget(); }
+    template <int kLeaf>
+    [[gnu::always_inline]] size_t vtcm_budget() const {
+        return outer.template vtcm_budget<kLeaf>();
+    }
     [[gnu::always_inline]] runtime::Session & session_at(int leaf) const { return outer.session_at(leaf); }
     [[gnu::always_inline]] const runtime::Marks & marks() const { return outer.marks(); }
     template <int kLeaf>
@@ -1534,7 +1545,7 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
             marks.finish(false);
             return std::unexpected(runtime::Error::kNoMemory);
         }
-        need_all(a, bases, sizes, opened, total, needs);
+        need_all(a, bases, sizes, opened, total, before, needs);
         Placement placement{};
         planned = planned && place_again_as_planned(a, tensor_bytes.data(), needs, before, total, placement, extents);
         if (!(planned ? settle_elastic(top, placement, bases, sizes)
@@ -1548,8 +1559,9 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
         open_streams(bases, streams.states, StreamTensors{});
         marks.end(1);
 
-        const Step step =
-            Root::run(Context{a, below.data(), bases, sizes, opened, marks, total, placement.in_vtcm}, 0, 2);
+        const Step step = Root::run(
+            Context{a, below.data(), bases, sizes, opened, marks, total, placement.in_vtcm, placement.end.data()}, 0,
+            2);
         if constexpr (kStreams > 0) close_streams(session, streams.states);
         marks.finish(step.has_value());
         if (!step) return std::unexpected(step.error());
@@ -1636,9 +1648,16 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
         StreamStore<StreamTensors> * streams;
         [[no_unique_address]] runtime::Marks measured;
         size_t total;
-        [[gnu::always_inline]] size_t vtcm_budget() const { return total; }
-
-        uint64_t resident = 0;
+        uint64_t resident;
+        const size_t * ends;
+        template <int kLeaf>
+        [[gnu::always_inline]] size_t vtcm_budget() const {
+            constexpr auto kRequired = kClasses.sets[kClasses.of[kLeaf]] & kPinnedSet & ~kElasticSet;
+            if constexpr (!kRequired)
+                return total;
+            else
+                return total - arena::highest_end(kRequired, ends);
+        }
 
         template <class T>
         [[gnu::always_inline]] bool in_vtcm() const {
@@ -1943,8 +1962,10 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
     }
 
     [[gnu::noinline]] static void need_all(const A & a, uint8_t * const * bases, const size_t * sizes,
-                                           StreamStore<StreamTensors> * opened, size_t total, size_t * needs) {
-        Root::template need<0>(Context{a, nullptr, bases, sizes, opened, {}, total}, needs);
+                                           StreamStore<StreamTensors> * opened, size_t total,
+                                           const Placement & placement, size_t * needs) {
+        Root::template need<0>(
+            Context{a, nullptr, bases, sizes, opened, {}, total, placement.in_vtcm, placement.end.data()}, needs);
     }
 
     [[gnu::noinline, gnu::cold]] static bool place_again_by_fit(const A & a, GraphMemory & kept, uintptr_t top,
@@ -1953,17 +1974,27 @@ class Graph<A, L, Sequence<Es...>, List<Ts...>, List<Gs...>> {
                                                                 Placement & at, arena::Stacks & stacks,
                                                                 size_t * extents, uint8_t ** bases, size_t * sizes,
                                                                 StreamStore<StreamTensors> * opened) {
+        auto fits = [&](const Placement & measured) {
+            if (at.in_vtcm == measured.in_vtcm) return true;
+            size_t actual[kClassCount]{};
+            need_all(a, bases, sizes, opened, total, at, actual);
+            if (arena::extents_fit(kClasses.sets.data(), actual, kClassCount, at.end.data(), total, extents))
+                return true;
+            const Placement current = at;
+            at.in_vtcm = 0;
+            need_all(a, bases, sizes, opened, total, at, actual);
+            return place_by_fit(a, kept, top, total, tensor_bytes, actual, &current, at, stacks, extents, bases, sizes);
+        };
         if (place_by_fit(a, kept, top, total, tensor_bytes, needs, nullptr, at, stacks, extents, bases, sizes)) {
-            if (((at.in_vtcm ^ before.in_vtcm) & ~kElasticSet) == 0) return true;
+            if (at.in_vtcm == before.in_vtcm) return true;
             const Placement grown = at;
             size_t grown_needs[kClassCount] = {};
-            need_all(a, bases, sizes, opened, total, grown_needs);
-            if (place_by_fit(a, kept, top, total, tensor_bytes, grown_needs, &grown, at, stacks, extents, bases,
-                             sizes)) {
-                return true;
-            }
+            need_all(a, bases, sizes, opened, total, grown, grown_needs);
+            if (place_by_fit(a, kept, top, total, tensor_bytes, grown_needs, &grown, at, stacks, extents, bases, sizes))
+                return fits(grown);
         }
-        return place_by_fit(a, kept, top, total, tensor_bytes, needs, &before, at, stacks, extents, bases, sizes);
+        return place_by_fit(a, kept, top, total, tensor_bytes, needs, &before, at, stacks, extents, bases, sizes) &&
+               fits(before);
     }
 };
 
