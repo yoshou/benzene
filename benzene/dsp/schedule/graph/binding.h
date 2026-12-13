@@ -63,6 +63,10 @@ struct ValueEdges {
 template <class N>
 struct ValueEdges<N, true> : EdgesOf<N> {};
 
+template <class Arguments>
+using ArgumentEdges = typename Concat<typename PlacedEdges<Arguments>::Type,
+                                      typename ValueEdges<typename PlacedEdges<Arguments>::Values>::Type>::Type;
+
 template <class C, class N, class... Edges, class... I>
 [[gnu::always_inline]] inline Placed<N, Edges...> placed(const C & context, const Placed<N, Edges...> *, I... indices);
 template <class C, class X, class... I>

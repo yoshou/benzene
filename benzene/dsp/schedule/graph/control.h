@@ -1,5 +1,7 @@
 #pragma once
 
+#include <concepts>
+#include <type_traits>
 #include <utility>
 
 #include "dsp/schedule/graph/nodes.h"
@@ -19,15 +21,52 @@ concept GraphEntry = Schedule<E> || detail::kNode<E> || detail::kControl<E>;
 template <GraphEntry... Entries>
 struct Sequence {};
 
-template <class V, GraphEntry... Entries>
+template <class V>
+concept Providing = requires {
+    detail::first_parameter(&V::of);
+    requires !std::is_void_v<decltype(detail::returned(&V::of))>;
+} && (!requires { &V::plan; } || requires {
+    { detail::returned(&V::plan) } -> std::same_as<decltype(detail::returned(&V::of))>;
+    requires detail::GraphEdges<decltype(detail::first_parameter(&V::plan))>::kSizes;
+});
+
+template <Providing V, GraphEntry... Entries>
 struct With {};
 
-template <class R, GraphEntry... Entries>
+template <class R>
+concept Counting = requires {
+    { detail::returned(&R::count) } -> std::same_as<int>;
+    requires detail::GraphEdges<decltype(detail::first_parameter(&R::count))>::kSizes;
+};
+
+template <Counting R, GraphEntry... Entries>
 struct Repeat {};
 
 struct InputCondition {};
 
+template <class T>
+concept ConditionResult = std::same_as<T, bool> || std::same_as<T, runtime::Result<bool>>;
+
+template <class C>
+concept ReadingInputs = requires(const decltype(detail::parameter(&C::usable)) & a) {
+    { C::usable(a) } -> std::same_as<bool>;
+    requires detail::size(detail::ArgumentEdges<decltype(detail::parameter(&C::usable))>{}) == 0;
+};
+
+template <class C>
+concept Choosing = (requires(const decltype(detail::parameter(&C::usable)) & a) {
+    { C::usable(a) } -> ConditionResult;
+} || requires(runtime::Session & session, const decltype(detail::parameter(&C::usable)) & a) {
+    { C::usable(session, a) } -> ConditionResult;
+}) && (!std::derived_from<C, InputCondition> || ReadingInputs<C>);
+
+template <class C, class P>
+concept ChoosingFor = Bindable<P> && requires(const typename detail::BoundArguments<P>::Type & a) {
+    { C::usable(a) } -> ConditionResult;
+};
+
 template <class C, GraphEntry First, GraphEntry Second>
+    requires Choosing<C> || ChoosingFor<C, First>
 struct Either {};
 
 namespace detail {
@@ -296,7 +335,6 @@ struct Entry<Repeat<R, Es...>> {
     static constexpr int kNodes = 1 + Body::kNodes;
     static constexpr bool kFixedNeeds = Body::kFixedNeeds;
     static_assert(kLeaves > 0, "a repeated sequence has entries");
-    static_assert(GraphEdges<decltype(first_parameter(&R::count))>::kSizes, "a count reads no tensor, only sizes");
 
     template <class V>
     static constexpr void visit(V & visitor, int leaf) {
@@ -411,7 +449,7 @@ struct ConditionAlone {
     static constexpr bool kFromInput = std::is_base_of_v<InputCondition, C>;
     using Arguments = decltype(parameter(&C::usable));
     using Computed = ValueEdges<typename PlacedEdges<Arguments>::Values>;
-    using Edges = typename Concat<typename PlacedEdges<Arguments>::Type, typename Computed::Type>::Type;
+    using Edges = ArgumentEdges<Arguments>;
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
 
     template <class N>
@@ -420,8 +458,6 @@ struct ConditionAlone {
     }
     template <class Context, class... I>
     static bool selected(const Context & context, I... indices) {
-        static_assert(size(Edges{}) == 0, "an input condition reads only graph inputs");
-        static_assert(std::is_same_v<decltype(C::usable(std::declval<const Arguments &>())), bool>);
         return C::usable(placed(context, static_cast<const Arguments *>(nullptr), indices...));
     }
     template <class B, class N>

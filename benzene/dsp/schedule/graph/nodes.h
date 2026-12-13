@@ -150,7 +150,7 @@ template <class F>
 struct Entry<Serial<F>> {
     using Arguments = decltype(parameter(&F::run));
     using Computed = ValueEdges<typename PlacedEdges<Arguments>::Values>;
-    using Edges = typename Concat<typename PlacedEdges<Arguments>::Type, typename Computed::Type>::Type;
+    using Edges = ArgumentEdges<Arguments>;
     using Held = List<>;
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
     static constexpr int kLeaves = 1;
@@ -241,7 +241,7 @@ template <class C>
 struct Entry<Break<C>> {
     using Arguments = decltype(parameter(&C::taken));
     using Computed = ValueEdges<typename PlacedEdges<Arguments>::Values>;
-    using Edges = typename Concat<typename PlacedEdges<Arguments>::Type, typename Computed::Type>::Type;
+    using Edges = ArgumentEdges<Arguments>;
     using Held = List<>;
     using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
     static constexpr int kLeaves = 1;
