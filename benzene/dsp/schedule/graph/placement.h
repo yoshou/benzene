@@ -17,6 +17,45 @@ struct GraphMemory {
     int reach = 0;
 };
 
+template <class T>
+consteval bool counted() {
+    if constexpr (requires { T::kCount; }) {
+        return T::kCount > 0;
+    } else {
+        return false;
+    }
+}
+
+template <class T, class A, class L>
+concept Elastic = requires(const A & a, size_t room) { L::bytes(a, static_cast<const T *>(nullptr), room); };
+
+template <class W, class A, class L>
+concept SlottedIn = IsStream<W>::value &&
+                    (kSizedInType<W> || requires(const A & a) { W::slots(a); } ||
+                     requires(const A & a) { L::slots(a, static_cast<const W *>(nullptr)); });
+
+template <class T, class A, class L>
+concept MeasuredIn = !IsStream<T>::value &&
+                     (counted<T>() || requires(const A & a) { T::bytes(a); } ||
+                      requires(const A & a) { L::bytes(a, static_cast<const T *>(nullptr)); });
+
+template <class T, class A, class L>
+concept SizedIn = Elastic<T, A, L> || SlottedIn<T, A, L> || MeasuredIn<T, A, L>;
+
+struct NoTensor {};
+
+template <class A, class L, class Tensors>
+struct Unsized {
+    using Type = NoTensor;
+};
+template <class A, class L, class T, class... Ts>
+struct Unsized<A, L, List<T, Ts...>> : Unsized<A, L, List<Ts...>> {};
+template <class A, class L, class T, class... Ts>
+    requires(!SizedIn<T, A, L>)
+struct Unsized<A, L, List<T, Ts...>> {
+    using Type = T;
+};
+
 template <class A, class L, class Root, class PlacedList, class GivenList>
 class GraphPlacement;
 
@@ -52,17 +91,7 @@ class GraphPlacement<A, L, Root, List<Ts...>, List<Gs...>> {
         }
     }();
     template <class T>
-    static constexpr bool kElastic =
-        requires(const A & a, size_t room) { L::bytes(a, static_cast<const T *>(nullptr), room); };
-
-    template <class T>
-    static consteval bool counted() {
-        if constexpr (requires { T::kCount; }) {
-            return T::kCount > 0;
-        } else {
-            return false;
-        }
-    }
+    static constexpr bool kElastic = Elastic<T, A, L>;
 
     using StreamTensors = typename Filter<IsStream, List<Ts...>>::Type;
     static constexpr int kStreams = size(StreamTensors{});

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <tuple>
 
 #include "dsp/runtime/measurement.h"
@@ -162,19 +163,34 @@ class Graph : public GraphPlacement<A, L, Entry<S>, PlacedList, GivenList> {
     };
 };
 
-template <class A, class L, class S>
-struct GraphOf;
-template <class A, class L, class... Es>
-struct GraphOf<A, L, Sequence<Es...>> {
-    using Tensors = typename Deduplicate<List<>, typename Entry<Sequence<Es...>>::Uses>::Type;
-    using Type = Graph<A, L, Sequence<Es...>, typename Filter<GivenAs<A, false>::template Test, Tensors>::Type,
-                       typename Filter<GivenAs<A, true>::template Test, Tensors>::Type>;
-};
+template <class S>
+constexpr bool kSequence = false;
+template <class... Es>
+constexpr bool kSequence<Sequence<Es...>> = true;
+
+template <class S>
+using GraphTensors = typename Deduplicate<List<>, typename Entry<S>::Uses>::Type;
+template <class A, class S>
+using PlacedTensors = typename Filter<GivenAs<A, false>::template Test, GraphTensors<S>>::Type;
+template <class A, class S>
+using GivenTensors = typename Filter<GivenAs<A, true>::template Test, GraphTensors<S>>::Type;
 
 }
 
-template <class A, class L, class S>
-using Graph = typename detail::GraphOf<A, L, S>::Type;
+template <class L, class A>
+concept LayoutOf = requires {
+    { L::planned() } -> std::same_as<A>;
+};
+
+template <class S>
+concept EntrySequence = detail::kSequence<S>;
+
+template <class L, class A, class S>
+concept Sizing = std::same_as<typename detail::Unsized<A, L, detail::PlacedTensors<A, S>>::Type, detail::NoTensor>;
+
+template <class A, LayoutOf<A> L, EntrySequence S>
+    requires Sizing<L, A, S>
+using Graph = detail::Graph<A, L, S, detail::PlacedTensors<A, S>, detail::GivenTensors<A, S>>;
 
 using GraphUse = detail::GraphUse;
 
