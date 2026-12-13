@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "dsp/schedule/arena.h"
+#include "dsp/schedule/graph/arena.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::schedule {
@@ -32,9 +32,6 @@ struct Tensor {
     using Element = T;
     static constexpr Memory kMemory = kMemoryValue;
 };
-
-template <class Arguments, class Nodes, class Policy>
-class Dataflow;
 
 namespace detail {
 
@@ -130,37 +127,5 @@ struct Placed : A {
         return reinterpret_cast<uintptr_t>(addresses[detail::index_of<Sized<R>>(detail::List<Edges...>{})]);
     }
 };
-
-template <class... Entries>
-struct Sequence {};
-
-struct InputCondition {};
-
-template <class C, class First, class Second>
-struct Either {};
-
-template <class R, class... Entries>
-struct Repeat {};
-
-template <class C>
-struct Break {};
-
-template <class F>
-struct Serial {};
-
-template <class V, class... Entries>
-struct With {};
-
-template <class P, class V, class... Ts>
-struct Bound {};
-
-template <class W>
-struct StreamFeed {
-    typename W::Source source;
-    int segments;
-};
-
-template <class W, class V>
-struct Start {};
 
 }

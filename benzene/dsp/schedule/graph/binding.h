@@ -2,7 +2,7 @@
 
 #include <type_traits>
 
-#include "dsp/schedule/graph_names.h"
+#include "dsp/schedule/graph/names.h"
 
 namespace benzene::schedule::detail {
 

@@ -3,7 +3,7 @@
 #include <tuple>
 
 #include "dsp/runtime/measurement.h"
-#include "dsp/schedule/placement.h"
+#include "dsp/schedule/graph/placement.h"
 
 namespace benzene::schedule {
 

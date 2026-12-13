@@ -4,7 +4,14 @@
 #include <string_view>
 
 #include "dsp/runtime/measurement.h"
-#include "dsp/schedule/graph_types.h"
+#include "dsp/schedule/graph/tensors.h"
+
+namespace benzene::schedule {
+
+template <class Arguments, class Nodes, class Policy>
+class Dataflow;
+
+}
 
 namespace benzene::schedule::detail {
 

@@ -6,7 +6,7 @@
 #include <utility>
 
 #include "dsp/runtime/heap.h"
-#include "dsp/schedule/liveness.h"
+#include "dsp/schedule/graph/liveness.h"
 #include "dsp/schedule/vtcm_layout.h"
 
 namespace benzene::schedule::detail {
