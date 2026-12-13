@@ -8,8 +8,8 @@
 #include <cstring>
 #include <type_traits>
 
-#include "dsp/schedule/dependency.h"
-#include "dsp/schedule/window.h"
+#include "dsp/schedule/dataflow/buffers.h"
+#include "dsp/schedule/dataflow/window.h"
 #include "dsp/tile/accumulator.h"
 #include "dsp/tile/native_int8.h"
 
