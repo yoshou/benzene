@@ -6,13 +6,6 @@
 #include "dsp/runtime/measurement.h"
 #include "dsp/schedule/graph/tensors.h"
 
-namespace benzene::schedule {
-
-template <class Arguments, class Nodes, class Policy>
-class Dataflow;
-
-}
-
 namespace benzene::schedule::detail {
 
 void type_name_not_found();
@@ -82,22 +75,9 @@ constexpr void put_tensors(N & names, List<Ts...>) {
     }
 }
 
-template <class P>
-struct FirstStage;
-template <class Arguments, class Primitive, class... Options, class... Stages, class DriverOrder, class WorkerOrder>
-struct FirstStage<Pipeline<Arguments, Chain<Stage<Primitive, Options...>, Stages...>, DriverOrder, WorkerOrder>> {
-    using Type = Primitive;
-};
-template <class P, class U>
-struct FirstStage<Counted<P, U>> : FirstStage<P> {};
-template <class Arguments, class Nodes, class Policy>
-struct FirstStage<Dataflow<Arguments, Nodes, Policy>> {
-    using Type = typename Dataflow<Arguments, Nodes, Policy>::First;
-};
-
 template <class P, class N>
 constexpr void put_pipeline(N & names) {
-    put_name(names, raw_name<typename FirstStage<P>::Type>(), false);
+    put_name(names, raw_name<typename P::First>(), false);
 }
 
 struct NameCount {

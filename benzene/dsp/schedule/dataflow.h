@@ -30,6 +30,10 @@ class DataflowExecutor<A, Policy, List<Ns...>> {
   public:
     using First = typename At<0, typename NodeAt<0>::Primitives>::Type;
     using ArgumentsType = A;
+    using HeldList = List<>;
+    using HeldInList = List<>;
+    using HeldOutList = List<>;
+    using StreamedRegions = List<>;
     static constexpr int kNodes = sizeof...(Ns);
     static constexpr int kWeights = size(Weights{});
     static constexpr int kBuffers = size(Buffers{});
@@ -127,7 +131,14 @@ class DataflowExecutor<A, Policy, List<Ns...>> {
         if constexpr (requires { a.units(); }) return a.units();
         return 1;
     }
-    static runtime::Status run(runtime::Session & session, const A & a) { return run(session, a, units(a)); }
+    [[gnu::always_inline]] static runtime::Status run(runtime::Session & session, const A & a) {
+        return run(session, a, units(a));
+    }
+    template <class F>
+        requires F::kIsFrame
+    static runtime::Status run(F & frame, const A & a) {
+        return run(frame.session(), a);
+    }
     static runtime::Status run(runtime::Session & session, const A & a, int count) {
         if (!valid_count(count) || !valid_shape(a)) return std::unexpected(runtime::Error::kBadParameter);
         if constexpr (requires { a.units(); }) {

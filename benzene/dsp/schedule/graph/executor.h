@@ -8,15 +8,22 @@
 
 namespace benzene::schedule {
 
-template <class Arguments, class Nodes, class Policy>
-class Dataflow;
-
 template <class P>
 concept Schedule = requires(runtime::Session & session, const typename P::ArgumentsType & a) {
-    { P::units(a) } -> std::same_as<int>;
-    { P::run(session, a, P::units(a)) } -> std::same_as<runtime::Status>;
+    typename P::First;
+    typename P::HeldList;
+    typename P::HeldInList;
+    typename P::HeldOutList;
+    typename P::StreamedRegions;
     { P::kVtcmBytesFixed } -> std::convertible_to<bool>;
     { P::kFixedVtcmBytes } -> std::convertible_to<size_t>;
+    { P::vtcm_bytes(a) } -> std::same_as<size_t>;
+    { P::run(session, a) } -> std::same_as<runtime::Status>;
+};
+
+template <class P>
+concept ElasticSchedule = Schedule<P> && requires(const typename P::ArgumentsType & a, size_t room) {
+    { P::vtcm_bytes(a, room) } -> std::same_as<size_t>;
 };
 
 }
@@ -72,20 +79,11 @@ struct Executor {
     using Edges = typename HeldEdges<P, Held>::Type;
 
     template <int kLeaf, class C>
-    [[gnu::always_inline]] static size_t need(const Arguments & arguments, const C &) {
-        if constexpr (P::kOptionalStages > 0) {
-            return P::vtcm_bytes(arguments, P::stages(arguments));
+    [[gnu::always_inline]] static size_t need(const Arguments & arguments, const C & context) {
+        if constexpr (ElasticSchedule<P>) {
+            return P::vtcm_bytes(arguments, context.template vtcm_budget<kLeaf>());
         } else {
             return P::vtcm_bytes(arguments);
-        }
-    }
-
-    template <class F>
-    [[gnu::always_inline]] static runtime::Status dispatch(F & frame, const Arguments & arguments) {
-        if constexpr (P::kOptionalStages > 0) {
-            return P::run(frame, arguments, P::units(arguments), P::stages(arguments));
-        } else {
-            return P::run(frame, arguments, P::units(arguments));
         }
     }
 
@@ -93,11 +91,11 @@ struct Executor {
     [[gnu::always_inline]] static runtime::Status run(runtime::Session & session, const Arguments & arguments,
                                                       const C & context, List<Rs...>, List<Ws...>) {
         if constexpr (sizeof...(Rs) + sizeof...(Ws) == 0) {
-            return dispatch(session, arguments);
+            return P::run(session, arguments);
         } else {
             FrameView<List<Rs...>, List<Ws...>> view{
                 &session, {context.template address<Rs>()...}, {&context.template stream<Ws>()...}};
-            return dispatch(view, arguments);
+            return P::run(view, arguments);
         }
     }
 
@@ -105,23 +103,6 @@ struct Executor {
     [[gnu::always_inline]] static runtime::Status run(runtime::Session & session, const Arguments & arguments,
                                                       const C & context) {
         return run(session, arguments, context, typename P::HeldList{}, FrameStreams<Streamed, C>{});
-    }
-};
-
-template <class A, class Nodes, class Policy>
-struct Executor<Dataflow<A, Nodes, Policy>> {
-    using P = Dataflow<A, Nodes, Policy>;
-    using Held = List<>;
-    using Edges = List<>;
-
-    template <int kLeaf, class C>
-    [[gnu::always_inline]] static size_t need(const A & arguments, const C & context) {
-        return P::vtcm_bytes(arguments, context.template vtcm_budget<kLeaf>());
-    }
-
-    template <class C>
-    [[gnu::always_inline]] static runtime::Status run(runtime::Session & session, const A & arguments, const C &) {
-        return P::run(session, arguments, P::units(arguments));
     }
 };
 

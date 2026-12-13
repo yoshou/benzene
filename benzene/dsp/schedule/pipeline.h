@@ -57,6 +57,13 @@ struct NoFrame {
     static constexpr bool kHolds = false;
 };
 
+template <class S>
+struct StagePrimitive;
+template <class Primitive, class... Options>
+struct StagePrimitive<Stage<Primitive, Options...>> {
+    using Type = Primitive;
+};
+
 template <bool kDriver, class... Stages>
 consteval auto priority_order() {
     constexpr bool on_driver[] = {Stages::kOnDriver...};
@@ -836,6 +843,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
 
   public:
     using ArgumentsType = Arguments;
+    using First = typename StagePrimitive<StageAt<0>>::Type;
     using HeldList = HeldRegions;
     using HeldInList = HeldInRegions;
     using HeldOutList = HeldOutRegions;
@@ -855,11 +863,21 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
 
 template <class P, class U>
 struct Counted : P {
-    static int units(const typename P::ArgumentsType & a) { return U::units(a); }
-    static int stages(const typename P::ArgumentsType & a)
-        requires(P::kOptionalStages > 0)
-    {
-        return U::stages(a);
+    [[gnu::always_inline]] static size_t vtcm_bytes(const typename P::ArgumentsType & a) {
+        if constexpr (P::kOptionalStages > 0) {
+            return P::vtcm_bytes(a, U::stages(a));
+        } else {
+            return P::vtcm_bytes(a);
+        }
+    }
+
+    template <class F>
+    [[gnu::always_inline]] static runtime::Status run(F & frame, const typename P::ArgumentsType & a) {
+        if constexpr (P::kOptionalStages > 0) {
+            return P::run(frame, a, U::units(a), U::stages(a));
+        } else {
+            return P::run(frame, a, U::units(a));
+        }
     }
 };
 
