@@ -10,9 +10,28 @@
 namespace benzene::schedule {
 
 template <class F>
+concept Runnable = requires {
+    detail::parameter(&F::run);
+    { detail::returned(&F::run) } -> std::same_as<runtime::Status>;
+};
+
+template <Runnable F>
 struct Serial {};
 
-template <class P, class V, class... Ts>
+template <class P>
+concept Bindable = requires { typename detail::BoundArguments<P>::Type; };
+
+template <class V, class P>
+concept Supplying = requires {
+    { detail::returned(&V::of) } -> std::same_as<detail::BoundValues<P>>;
+};
+
+template <class P, class... Ts>
+concept PortTensors = (detail::size(detail::BoundPorts<P>{}) == sizeof...(Ts)) &&
+                      detail::kPortElements<detail::BoundPorts<P>, Ts...>;
+
+template <Bindable P, Supplying<P> V, class... Ts>
+    requires PortTensors<P, Ts...>
 struct Bound {};
 
 template <class W>
@@ -26,10 +45,18 @@ concept Feeding = requires {
     { detail::returned(&V::of) } -> std::same_as<StreamFeed<W>>;
 };
 
-template <class W, Feeding<W> V>
+template <class W>
+concept StreamTensor = detail::IsStream<W>::value;
+
+template <StreamTensor W, Feeding<W> V>
 struct Start {};
 
 template <class C>
+concept BreakCondition = requires(const decltype(detail::parameter(&C::taken)) & a) {
+    { C::taken(a) } -> std::same_as<bool>;
+};
+
+template <BreakCondition C>
 struct Break {};
 
 }
@@ -155,7 +182,6 @@ struct Entry<Serial<F>> {
 
 template <class W, class V>
 struct Entry<Start<W, V>> {
-    static_assert(IsStream<W>::value, "a stream starts");
     using Edges = typename Concat<typename EdgesOf<V>::Type, List<Writes<W>>>::Type;
     using Held = List<W>;
     using Uses = typename Concat<typename EdgesOf<V>::Tensors, Held>::Type;

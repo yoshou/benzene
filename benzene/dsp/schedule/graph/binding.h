@@ -153,18 +153,31 @@ struct EdgeTo<Updates<Port>, T> {
     using Type = Updates<T>;
 };
 
+template <class P>
+struct BoundArguments {};
+template <class P>
+    requires requires { typename P::ArgumentsType; }
+struct BoundArguments<P> {
+    using Type = typename P::ArgumentsType;
+};
+
+template <class P>
+using BoundValues = typename PlacedEdges<typename BoundArguments<P>::Type>::Values;
+template <class P>
+using BoundPorts = typename PlacedEdges<typename BoundArguments<P>::Type>::Type;
+
+template <class Ports, class... Ts>
+constexpr bool kPortElements = false;
+template <class... Edges, class... Ts>
+constexpr bool kPortElements<List<Edges...>, Ts...> =
+    (std::is_same_v<typename EdgeTensor<Edges>::Type::Element, typename Ts::Element> && ...);
+
 template <class Arguments, class... Ts>
 struct BoundEdges {
-    static_assert(sizeof...(Ts) == 0, "a pipeline without ports takes no tensor");
-    using Values = Arguments;
     using Type = List<>;
 };
 template <class N, class... Edges, class... Ts>
 struct BoundEdges<Placed<N, Edges...>, Ts...> {
-    using Values = N;
-    static_assert(sizeof...(Edges) == sizeof...(Ts), "one tensor for each port of the pipeline");
-    static_assert((std::is_same_v<typename EdgeTensor<Edges>::Type::Element, typename Ts::Element> && ...),
-                  "a port takes a tensor of its element");
     using Type = List<typename EdgeTo<Edges, Ts>::Type...>;
 };
 
@@ -181,10 +194,7 @@ struct PortBinding {
     }
     template <class C, class... I>
     [[gnu::always_inline]] static Arguments arguments(const C & context, I... indices) {
-        using Values = typename BoundEdges<Arguments, Ts...>::Values;
-        static_assert(std::is_same_v<decltype(binding<V>(context, indices...)), Values>,
-                      "the values the pipeline reads");
-        if constexpr (std::is_same_v<Values, Arguments>) {
+        if constexpr (std::is_same_v<BoundValues<P>, Arguments>) {
             return binding<V>(context, indices...);
         } else {
             Arguments result{binding<V>(context, indices...), {}};

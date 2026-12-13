@@ -435,6 +435,9 @@ struct ConditionOn {
 template <class C, class First, class Second>
 struct Entry<Either<C, First, Second>> : EitherOf<ConditionAlone<C>, Entry<First>, Entry<Second>> {};
 
+template <class C, class First, class Second>
+struct BoundArguments<Either<C, First, Second>> : BoundArguments<First> {};
+
 template <class C, class First, class Second, class V, class... Ts>
 struct Entry<Bound<Either<C, First, Second>, V, Ts...>>
     : EitherOf<ConditionOn<C, Entry<Bound<First, V, Ts...>>>, Entry<Bound<First, V, Ts...>>,
