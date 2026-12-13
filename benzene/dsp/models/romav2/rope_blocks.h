@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-#include "dsp/models/modules/vision_transformer.h"
+#include "dsp/models/modules/vision_transformer/block.h"
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/graph.h"
 

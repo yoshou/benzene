@@ -3,12 +3,15 @@
 #include <cstdint>
 
 #include "dsp/models/modules/layer_weights.h"
-#include "dsp/models/modules/dpt_head.h"
-#include "dsp/models/modules/vision_transformer.h"
+#include "dsp/models/modules/dpt_head/prediction.h"
+#include "dsp/models/modules/dpt_head/trunk.h"
+#include "dsp/models/modules/vision_transformer/block.h"
+#include "dsp/models/modules/vision_transformer/half_rows.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/rope_blocks.h"
 #include "dsp/models/romav2/state.h"
-#include "dsp/primitives/attention.h"
+#include "dsp/primitives/attention/scores.h"
+#include "dsp/primitives/attention/values.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/attention.h"

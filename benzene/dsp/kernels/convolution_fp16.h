@@ -2,7 +2,9 @@
 
 #include <cstddef>
 
-#include "dsp/primitives/convolution_fp16.h"
+#include "dsp/primitives/convolution_fp16/im2col.h"
+#include "dsp/primitives/convolution_fp16/multiply.h"
+#include "dsp/primitives/convolution_fp16/write.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::kernels::convolution_fp16 {

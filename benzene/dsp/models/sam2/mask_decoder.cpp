@@ -10,8 +10,9 @@
 #include "dsp/models/sam2/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
-#include "dsp/primitives/activations.h"
-#include "dsp/primitives/attention.h"
+#include "dsp/primitives/attention/scores.h"
+#include "dsp/primitives/attention/softmax.h"
+#include "dsp/primitives/attention/values.h"
 #include "dsp/primitives/gemm_fp16.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/heap.h"
@@ -33,7 +34,6 @@
 namespace benzene::models::sam2 {
 namespace {
 
-namespace activations = primitives::activations;
 namespace attention = primitives::attention;
 namespace decoder_part = protocol::sam2::mask_decoder_part;
 namespace fp16 = tile::fp16;

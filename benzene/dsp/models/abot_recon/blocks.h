@@ -4,7 +4,7 @@
 
 #include "dsp/models/abot_recon/state.h"
 #include "dsp/models/modules/segment_attention.h"
-#include "dsp/models/modules/vision_transformer.h"
+#include "dsp/models/modules/vision_transformer/mlp.h"
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/graph.h"
 

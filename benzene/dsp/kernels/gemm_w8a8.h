@@ -2,7 +2,8 @@
 
 #include <cstddef>
 
-#include "dsp/primitives/gemm_w8a8.h"
+#include "dsp/primitives/gemm_w8a8/multiply.h"
+#include "dsp/primitives/gemm_w8a8/write.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::kernels::gemm_w8a8 {

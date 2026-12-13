@@ -5,8 +5,10 @@
 #include <cstdint>
 
 #include "dsp/models/modules/layer_weights.h"
-#include "dsp/primitives/activations.h"
-#include "dsp/primitives/attention.h"
+#include "dsp/primitives/activations/gelu.h"
+#include "dsp/primitives/attention/scores.h"
+#include "dsp/primitives/attention/softmax.h"
+#include "dsp/primitives/attention/values.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/attention.h"

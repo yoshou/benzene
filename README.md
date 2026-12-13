@@ -66,6 +66,12 @@ Each layer builds strictly on the layers before it:
 | `models` | Model-specific execution graphs (every RPC compute entry is a `schedule::Graph`) |
 | `rpc` | FastRPC entrypoints implementing `benzene/benzene.idl` |
 
+Primitive headers are organized by operation. Related operations share a directory, such as
+`primitives/attention/` for score calculation, softmax, and value aggregation. Each model or shared module
+defines one `schedule::Graph` per source file. Reusable subgraphs and tensor layouts live in headers next
+to their callers. For example, `models/loma/loma.cpp` runs the graphs in `detector.cpp` and `descriptor.cpp`,
+which both use `refiner.h` and `context.h`.
+
 ### Building and deploying
 
 ```bash

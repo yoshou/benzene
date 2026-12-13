@@ -3,7 +3,9 @@
 #include <cstdint>
 
 #include "dsp/models/modules/layer_weights.h"
-#include "dsp/models/modules/vision_transformer.h"
+#include "dsp/models/modules/vision_transformer/block.h"
+#include "dsp/models/modules/vision_transformer/embedding.h"
+#include "dsp/models/modules/vision_transformer/half_rows.h"
 #include "dsp/models/romav2/romav2.h"
 #include "dsp/models/romav2/rope_blocks.h"
 #include "dsp/models/romav2/state.h"

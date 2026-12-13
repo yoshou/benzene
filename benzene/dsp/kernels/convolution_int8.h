@@ -2,7 +2,12 @@
 
 #include <cstddef>
 
-#include "dsp/primitives/convolution_int8.h"
+#include "dsp/primitives/convolution_int8/im2col.h"
+#include "dsp/primitives/convolution_int8/multiply.h"
+#include "dsp/primitives/convolution_int8/requantization.h"
+#include "dsp/primitives/convolution_int8/tiling.h"
+#include "dsp/primitives/convolution_int8/write_codes.h"
+#include "dsp/primitives/convolution_int8/write_rows.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::kernels::convolution_int8 {

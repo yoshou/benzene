@@ -13,7 +13,7 @@
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/models/modules/feature_slots.h"
 #include "dsp/models/modules/layer_weights.h"
-#include "dsp/models/modules/int8_maps.h"
+#include "dsp/models/modules/int8_maps/convolution.h"
 #include "dsp/models/modules/score_sort.h"
 #include "dsp/runtime/cache.h"
 #include "dsp/runtime/status.h"

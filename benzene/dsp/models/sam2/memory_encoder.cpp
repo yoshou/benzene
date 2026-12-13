@@ -9,7 +9,7 @@
 #include "dsp/models/sam2/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
-#include "dsp/primitives/activations.h"
+#include "dsp/primitives/activations/gelu.h"
 #include "dsp/primitives/gemm_fp16.h"
 #include "dsp/scalar/bilinear.h"
 #include "dsp/schedule/graph.h"

@@ -37,7 +37,7 @@ from .paths import DATA_DIR
 from .runner import PIXEL_KEYS, load_processor
 
 # The device's vision encoder runs an image or a video frame as at most 2048 patches of 16 x 16 pixels
-# (dsp/models/cosmos3_edge/cosmos3_edge.cpp, kGroupPatches); the evaluation resizes every image to that budget.
+# (dsp/models/cosmos3_edge/vision_encoder.cpp, kGroupPatches). Evaluation resizes every image to that budget.
 DEVICE_IMAGE_MAX_PIXELS = 2048 * 16 * 16
 IMAGE_MIN_PIXELS = 256 * 256  # the checkpoint processor's default
 

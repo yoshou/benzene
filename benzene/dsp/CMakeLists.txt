@@ -27,19 +27,29 @@ set(VECTOR_SOURCES
     vector/gelu_table.cpp
     vector/quantization.cpp)
 set(MODEL_SOURCES
+    models/abot_recon/camera_head.cpp
     models/abot_recon/decoder.cpp
-    models/abot_recon/heads.cpp
+    models/abot_recon/point_head.cpp
     models/aliked/aliked.cpp
     models/anysplat/anysplat.cpp
-    models/cosmos3_edge/cosmos3_edge.cpp
+    models/cosmos3_edge/decode_step.cpp
+    models/cosmos3_edge/kv_cache.cpp
+    models/cosmos3_edge/prefill.cpp
+    models/cosmos3_edge/vision_encoder.cpp
     models/horizonstream/aggregator.cpp
-    models/horizonstream/heads.cpp
+    models/horizonstream/camera_head.cpp
+    models/horizonstream/dpt_head.cpp
+    models/horizonstream/metric_scale.cpp
     models/lightglue/layer_norm_gelu.cpp
     models/lightglue/lightglue.cpp
+    models/loma/descriptor.cpp
+    models/loma/detector.cpp
     models/loma/loma.cpp
     models/modules/camera_head.cpp
     models/modules/cell_heatmap.cpp
     models/modules/dpt_head.cpp
+    models/modules/dpt_head/prediction.cpp
+    models/modules/dpt_head/prediction_w8a8.cpp
     models/modules/feature_slots.cpp
     models/modules/vision_transformer.cpp
     models/romav2/features.cpp
@@ -51,7 +61,9 @@ set(MODEL_SOURCES
     models/sam2/memory_attention.cpp
     models/sam2/memory_encoder.cpp
     models/superpoint/superpoint.cpp
-    models/vggt/vggt.cpp
+    models/vggt/aggregator.cpp
+    models/vggt/camera_head.cpp
+    models/vggt/dpt_head.cpp
     models/xfeat/xfeat.cpp)
 set(RPC_SOURCES
     rpc/abot_recon_calls.cpp

@@ -8,6 +8,8 @@
 
 namespace benzene::models::cosmos3_edge {
 
+constexpr int kMaximumLayers = 64;
+
 struct PrefillArguments {
     const int32_t * references = nullptr;
     int layers = 0;
