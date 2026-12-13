@@ -59,6 +59,20 @@ concept BreakCondition = requires(const decltype(detail::parameter(&C::taken)) &
 template <BreakCondition C>
 struct Break {};
 
+namespace detail {
+
+template <class E>
+constexpr bool kNode = false;
+template <class F>
+constexpr bool kNode<Serial<F>> = true;
+template <class P, class V, class... Ts>
+constexpr bool kNode<Bound<P, V, Ts...>> = true;
+template <class W, class V>
+constexpr bool kNode<Start<W, V>> = true;
+template <class C>
+constexpr bool kNode<Break<C>> = true;
+
+}
 }
 
 namespace benzene::schedule::detail {

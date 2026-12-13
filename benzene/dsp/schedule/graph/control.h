@@ -6,19 +6,50 @@
 
 namespace benzene::schedule {
 
-template <class... Entries>
+namespace detail {
+
+template <class E>
+constexpr bool kControl = false;
+
+}
+
+template <class E>
+concept GraphEntry = Schedule<E> || detail::kNode<E> || detail::kControl<E>;
+
+template <GraphEntry... Entries>
 struct Sequence {};
 
-template <class V, class... Entries>
+template <class V, GraphEntry... Entries>
 struct With {};
 
-template <class R, class... Entries>
+template <class R, GraphEntry... Entries>
 struct Repeat {};
 
 struct InputCondition {};
 
-template <class C, class First, class Second>
+template <class C, GraphEntry First, GraphEntry Second>
 struct Either {};
+
+namespace detail {
+
+template <class... Es>
+constexpr bool kControl<Sequence<Es...>> = true;
+template <class V, class... Es>
+constexpr bool kControl<With<V, Es...>> = true;
+template <class R, class... Es>
+constexpr bool kControl<Repeat<R, Es...>> = true;
+template <class C, class First, class Second>
+constexpr bool kControl<Either<C, First, Second>> = true;
+
+template <class S>
+constexpr bool kSequence = false;
+template <class... Es>
+constexpr bool kSequence<Sequence<Es...>> = true;
+
+}
+
+template <class S>
+concept EntrySequence = detail::kSequence<S>;
 
 }
 

@@ -164,11 +164,6 @@ class Graph : public GraphPlacement<A, L, Entry<S>, PlacedList, GivenList> {
 };
 
 template <class S>
-constexpr bool kSequence = false;
-template <class... Es>
-constexpr bool kSequence<Sequence<Es...>> = true;
-
-template <class S>
 using GraphTensors = typename Deduplicate<List<>, typename Entry<S>::Uses>::Type;
 template <class A, class S>
 using PlacedTensors = typename Filter<GivenAs<A, false>::template Test, GraphTensors<S>>::Type;
@@ -181,9 +176,6 @@ template <class L, class A>
 concept LayoutOf = requires {
     { L::planned() } -> std::same_as<A>;
 };
-
-template <class S>
-concept EntrySequence = detail::kSequence<S>;
 
 template <class L, class A, class S>
 concept Sizing = std::same_as<typename detail::Unsized<A, L, detail::PlacedTensors<A, S>>::Type, detail::NoTensor>;

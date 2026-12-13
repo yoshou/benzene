@@ -2,6 +2,7 @@
 
 #include <type_traits>
 
+#include "dsp/schedule/graph/executor.h"
 #include "dsp/schedule/graph/names.h"
 
 namespace benzene::schedule::detail {
@@ -155,8 +156,7 @@ struct EdgeTo<Updates<Port>, T> {
 
 template <class P>
 struct BoundArguments {};
-template <class P>
-    requires requires { typename P::ArgumentsType; }
+template <Schedule P>
 struct BoundArguments<P> {
     using Type = typename P::ArgumentsType;
 };

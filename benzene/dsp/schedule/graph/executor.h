@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <concepts>
 #include <type_traits>
 
 #include "dsp/schedule/graph/tensors.h"
@@ -9,6 +10,14 @@ namespace benzene::schedule {
 
 template <class Arguments, class Nodes, class Policy>
 class Dataflow;
+
+template <class P>
+concept Schedule = requires(runtime::Session & session, const typename P::ArgumentsType & a) {
+    { P::units(a) } -> std::same_as<int>;
+    { P::run(session, a, P::units(a)) } -> std::same_as<runtime::Status>;
+    { P::kVtcmBytesFixed } -> std::convertible_to<bool>;
+    { P::kFixedVtcmBytes } -> std::convertible_to<size_t>;
+};
 
 }
 
