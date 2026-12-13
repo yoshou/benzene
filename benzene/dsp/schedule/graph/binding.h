@@ -35,6 +35,9 @@ Arguments parameter(R (*)(runtime::Session &, const Arguments &));
 template <class R, class X, class... Ps>
 X first_parameter(R (*)(const X &, Ps...));
 
+template <class R, class... Ps>
+R returned(R (*)(Ps...));
+
 template <class X>
 struct GraphEdges {
     using Type = List<>;

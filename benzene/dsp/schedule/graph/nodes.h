@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <utility>
 
 #include "dsp/runtime/status.h"
@@ -20,7 +21,12 @@ struct StreamFeed {
     int segments;
 };
 
-template <class W, class V>
+template <class V, class W>
+concept Feeding = requires {
+    { detail::returned(&V::of) } -> std::same_as<StreamFeed<W>>;
+};
+
+template <class W, Feeding<W> V>
 struct Start {};
 
 template <class C>
@@ -178,11 +184,9 @@ struct Entry<Start<W, V>> {
     }
     template <class C, class... I>
     [[gnu::always_inline]] static Step run(const C & context, int leaf, int node, I... indices) {
-        static_assert(std::is_same_v<decltype(call(context, &V::of, indices...)), StreamFeed<W>>,
-                      "the feed of the stream");
         context.marks().begin(node);
         runtime::Session & session = context.session_at(leaf);
-        const auto feed = call(context, &V::of, indices...);
+        const StreamFeed<W> feed = call(context, &V::of, indices...);
         if (feed.segments < 0) return std::unexpected(runtime::Error::kBadParameter);
         context.template start<W>(session, feed);
         context.marks().end(node);
