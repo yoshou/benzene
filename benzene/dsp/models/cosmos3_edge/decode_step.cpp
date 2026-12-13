@@ -411,27 +411,24 @@ struct DecodeStepLayout {
 };
 
 struct DecodeInputs {
-    static runtime::Status run(const Decode<Writes<DecodeRow>, Writes<TokenRope>> & a) {
+    static void run(const Decode<Writes<DecodeRow>, Writes<TokenRope>> & a) {
         Vector<float> * x = vector::vectors(a.write<DecodeRow>());
         for (int v = 0; v < kLlmHidden / 32; v++) x[v] = vector::load_unaligned(a.x + 32 * v);
         Vector<float> * rope = vector::vectors(a.write<TokenRope>());
         for (int v = 0; v < kRopeValuesPerToken / 32; v++) rope[v] = vector::load_unaligned(a.rope + 32 * v);
-        return {};
     }
 };
 
 struct PrefetchFirst {
-    static runtime::Status run(const DecodeStepValues & a) {
+    static void run(const DecodeStepValues & a) {
         prefetch_row_parameters(a.layer_count > 0 ? a.layers[0].weights.part<float>(layer_part::kInputNormGamma)
                                                   : a.head_gamma);
-        return {};
     }
 };
 
 struct ClearCodes {
-    static runtime::Status run(const Decode<Writes<GemvCodes>> & a) {
+    static void run(const Decode<Writes<GemvCodes>> & a) {
         a.write<GemvCodes>()->ready.store(0, std::memory_order_relaxed);
-        return {};
     }
 };
 
@@ -463,20 +460,18 @@ struct DecodeLayerOf {
 
 template <int kPart>
 struct PrefetchPart {
-    static runtime::Status run(const DecodeLayerValues & a) {
+    static void run(const DecodeLayerValues & a) {
         if constexpr (kPart == layer_part::kOutputInverseScale) {
             vector::prefetch_to_l2(a.layer.weights.part<_Float16>(kPart), 128, 128, kQueryWidth * 2 / 128);
         } else {
             prefetch_row_parameters(a.layer.weights.part<float>(kPart));
         }
-        return {};
     }
 };
 
 struct PrefetchNext {
-    static runtime::Status run(const DecodeLayerValues & a) {
+    static void run(const DecodeLayerValues & a) {
         prefetch_row_parameters(a.next_gamma);
-        return {};
     }
 };
 
@@ -499,7 +494,7 @@ struct QkvGemv : LayerGemvPlan<kLlmHidden> {
 };
 
 struct RopeAppend {
-    static runtime::Status run(const DecodeLayer<Updates<QkvRow>, Reads<TokenRope>> & a) {
+    static void run(const DecodeLayer<Updates<QkvRow>, Reads<TokenRope>> & a) {
         const DecodeLayerValues & values = a;
         float * qkv = a.write<QkvRow>();
         const float * rope = a.read<TokenRope>();
@@ -507,7 +502,6 @@ struct RopeAppend {
         for (int h = 0; h < kKvHeads; h++) rotate_head(qkv + kQueryWidth + h * kHeadDimensions, rope);
         append_to_cache(values.cache_keys, values.cache_values, values.cache->capacity, values.position,
                         qkv + kQueryWidth, qkv + kQueryWidth + kKvWidth);
-        return {};
     }
 };
 
@@ -520,9 +514,8 @@ struct DecodeAttentionOf {
 };
 
 struct MergeChunks {
-    static runtime::Status run(const DecodeLayer<Reads<Partials>, Writes<HeadRows>> & a) {
+    static void run(const DecodeLayer<Reads<Partials>, Writes<HeadRows>> & a) {
         merge_chunks(a.read<Partials>(), a.chunks, a.write<HeadRows>());
-        return {};
     }
 };
 

@@ -1264,9 +1264,8 @@ struct LateralRows : schedule::Tensor<_Float16> {
 };
 
 struct ImageArrival {
-    static runtime::Status run(const EncoderArguments & a) {
+    static void run(const EncoderArguments & a) {
         runtime::invalidate_host_input(a.image, static_cast<size_t>(kImageSize) * kImageSize * 3);
-        return {};
     }
 };
 

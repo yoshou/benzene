@@ -10,9 +10,10 @@
 namespace benzene::schedule {
 
 template <class F>
-concept Runnable = requires {
-    detail::parameter(&F::run);
-    { detail::returned(&F::run) } -> std::same_as<runtime::Status>;
+concept Runnable = requires(const decltype(detail::parameter(&F::run)) & a) {
+    { F::run(a) } -> std::same_as<void>;
+} || requires(runtime::Session & session, const decltype(detail::parameter(&F::run)) & a) {
+    { F::run(session, a) } -> std::same_as<runtime::Status>;
 };
 
 template <Runnable F>
@@ -185,9 +186,9 @@ struct Entry<Serial<F>> {
             context.marks().end(node);
             return step;
         } else {
-            const Step step = step_of(F::run(arguments));
+            F::run(arguments);
             context.marks().end(node);
-            return step;
+            return Flow::kNext;
         }
     }
     template <int kLeaf, class C, class... I>

@@ -1988,9 +1988,8 @@ struct AggregationOf {
 };
 
 struct ImageArrival {
-    static runtime::Status run(const GraphArguments & a) {
+    static void run(const GraphArguments & a) {
         runtime::invalidate_host_input(a.image, static_cast<size_t>(a.height) * a.width);
-        return {};
     }
 };
 
@@ -2378,13 +2377,12 @@ struct NoCandidates {
 };
 
 struct MeanThreshold {
-    static runtime::Status run(const With<Reads<ScoreMap>, Writes<Threshold>> & a) {
+    static void run(const With<Reads<ScoreMap>, Writes<Threshold>> & a) {
         const int pixels = a.height * a.width;
         const float * score_map = a.read<ScoreMap>();
         double sum = 0.0;
         for (int i = 0; i < pixels; i++) sum += static_cast<double>(score_map[i]);
         *a.write<Threshold>() = static_cast<float>(sum / static_cast<double>(pixels));
-        return {};
     }
 };
 
@@ -2403,7 +2401,7 @@ struct SortOf {
 };
 
 struct KeypointMerge {
-    static runtime::Status run(
+    static void run(
         const With<Reads<CandidateCounts>, Reads<SortedBands>, Reads<CandidateScores>, Reads<CandidatePositions>,
                    Reads<SortScores>, Reads<SortPositions>, Writes<SelectedPositions>, Writes<SelectedKeypoints>> & a) {
         int32_t * out = a.write<SelectedPositions>();
@@ -2411,7 +2409,6 @@ struct KeypointMerge {
             a.read<SortedBands>(), a.read<CandidateCounts>(), a.max_keypoints,
             [&](int index, float, int32_t position) { out[index] = position; });
         *a.write<SelectedKeypoints>() = Selection{count};
-        return {};
     }
 };
 
@@ -2438,12 +2435,11 @@ struct RefinementOf {
 using RefinementSchedule = schedule::WorkerPipeline<RefinementJob, RefinedKeypoints>;
 
 struct KeypointOutputs {
-    static runtime::Status run(const With<Reads<SelectedKeypoints>, Reads<Keypoints>, Reads<KeypointScores>> & a) {
+    static void run(const With<Reads<SelectedKeypoints>, Reads<Keypoints>, Reads<KeypointScores>> & a) {
         const int count = a.read<SelectedKeypoints>()->count;
         *a.count = static_cast<uint32_t>(count);
         memcpy(a.keypoints, a.read<Keypoints>(), static_cast<size_t>(count) * 8);
         memcpy(a.scores, a.read<KeypointScores>(), static_cast<size_t>(count) * 4);
-        return {};
     }
 };
 
@@ -2492,11 +2488,10 @@ struct SmallMapOf {
 using SmallMapSchedule = schedule::WorkerPipeline<SmallMapJob, SmallMapRows>;
 
 struct PatchTail {
-    static runtime::Status run(const With<Reads<SelectedKeypoints>, Writes<Patches>> & a) {
+    static void run(const With<Reads<SelectedKeypoints>, Writes<Patches>> & a) {
         const int count = a.read<SelectedKeypoints>()->count;
         memset(a.write<Patches>() + static_cast<size_t>(count) * kPatchBytes, 0,
                static_cast<size_t>(keypoint_rows(*a.read<SelectedKeypoints>()) - count) * kPatchBytes);
-        return {};
     }
 };
 
@@ -2528,11 +2523,10 @@ struct PatchOf {
 using PatchSchedule = schedule::WorkerPipeline<PatchJob, PatchItems>;
 
 struct SampleTail {
-    static runtime::Status run(const With<Reads<SelectedKeypoints>, Writes<Samples>> & a) {
+    static void run(const With<Reads<SelectedKeypoints>, Writes<Samples>> & a) {
         const int count = a.read<SelectedKeypoints>()->count;
         memset(a.write<Samples>() + static_cast<size_t>(count) * kSamples * 128, 0,
                static_cast<size_t>(keypoint_rows(*a.read<SelectedKeypoints>()) - count) * kSamples * 128);
-        return {};
     }
 };
 
@@ -2566,7 +2560,7 @@ struct PlanOf {
 using PlanSchedule = schedule::WorkerPipeline<PlanJob, PlannedSlices, schedule::FixedUnits<kSortSlices>>;
 
 struct RowPrefix {
-    static runtime::Status run(const With<Updates<RowCounts>> & a) {
+    static void run(const With<Updates<RowCounts>> & a) {
         int * row_counts = a.write<RowCounts>();
         int place = 0;
         for (int row = 0; row <= a.height; row++) {
@@ -2577,7 +2571,6 @@ struct RowPrefix {
                 place += samples;
             }
         }
-        return {};
     }
 };
 

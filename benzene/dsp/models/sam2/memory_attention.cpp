@@ -688,7 +688,7 @@ struct WithoutMemories {
 };
 
 struct PointerSetup {
-    static runtime::Status run(const Conditioning<Updates<Bank>, Writes<PointerPositions>> & a) {
+    static void run(const Conditioning<Updates<Bank>, Writes<PointerPositions>> & a) {
         _Float16 * pointer_rows = a.write<Bank>() + static_cast<size_t>(a.bank->slots) * kTokens * kMemoryDimensions;
         float * positions = a.write<PointerPositions>();
         for (int p = 0; p < a.pointer_count; p++) {
@@ -701,7 +701,6 @@ struct PointerSetup {
                              a.own.part<float>(attention_part::kPointerPositionBias), a.pointer_distances[p],
                              a.distance_scale, positions + p * kMemoryDimensions);
         }
-        return {};
     }
 };
 

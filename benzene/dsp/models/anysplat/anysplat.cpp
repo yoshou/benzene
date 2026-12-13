@@ -80,9 +80,8 @@ struct GaussianOutput {
 };
 
 struct HostImage {
-    static runtime::Status run(const GaussianValues & a) {
+    static void run(const GaussianValues & a) {
         runtime::invalidate_host_input(a.image, static_cast<size_t>(3) * a.height * a.width);
-        return {};
     }
 };
 

@@ -1129,9 +1129,8 @@ struct CellRowUnits {
 };
 
 struct ImageArrival {
-    static runtime::Status run(const GraphArguments & a) {
+    static void run(const GraphArguments & a) {
         runtime::invalidate_host_input(a.image, static_cast<size_t>(a.height) * a.width);
-        return {};
     }
 };
 
@@ -1178,7 +1177,7 @@ ImageNormalization image_normalization(const ImageSums & sums, int height, int w
 }
 
 struct ScalingSetup {
-    static runtime::Status run(const With<Reads<BandSums>, Writes<Scaling>> & a) {
+    static void run(const With<Reads<BandSums>, Writes<Scaling>> & a) {
         const ImageNormalization normalization = image_normalization(*a.read<BandSums>(), a.height, a.width);
         ImageScaling & scaling = *a.write<Scaling>();
 
@@ -1221,7 +1220,6 @@ struct ScalingSetup {
                 scaling.keypoint_biases[n] = constants[64 + n] - scaled_shift;
             }
         }
-        return {};
     }
 };
 
@@ -1436,7 +1434,7 @@ struct SortOf {
 };
 
 struct KeypointMerge {
-    static runtime::Status run(
+    static void run(
         const With<Reads<CandidateCounts>, Reads<SortedBands>, Reads<CandidateScores>, Reads<CandidatePositions>,
                    Reads<ScratchScores>, Reads<ScratchPositions>, Writes<SelectedCount>, Writes<Keypoints>> & a) {
         float * keypoints = a.write<Keypoints>();
@@ -1450,7 +1448,6 @@ struct KeypointMerge {
         memcpy(a.keypoints, keypoints, static_cast<size_t>(count) * 8);
         *a.count = static_cast<uint32_t>(count);
         *a.write<SelectedCount>() = count;
-        return {};
     }
 };
 

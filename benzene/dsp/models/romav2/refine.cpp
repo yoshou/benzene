@@ -248,14 +248,13 @@ bool doubled_columns(const BilinearTap * taps, int inputs, int outputs) {
 
 template <int kIndex>
 struct ResampleSetup {
-    static runtime::Status run(const Refine<Writes<ResampleTaps<kIndex>>, Writes<ResampleForm<kIndex>>> & a) {
+    static void run(const Refine<Writes<ResampleTaps<kIndex>>, Writes<ResampleForm<kIndex>>> & a) {
         const int input_width = scale_width(a, kIndex - 1);
         const int width = scale_width(a, kIndex);
         BilinearTap * taps = a.template write<ResampleTaps<kIndex>>();
         scalar::bilinear_taps(input_width, width, taps);
         scalar::bilinear_taps(scale_height(a, kIndex - 1), scale_height(a, kIndex), taps + width);
         *a.template write<ResampleForm<kIndex>>() = doubled_columns(taps, input_width, width) ? 1 : 0;
-        return {};
     }
 };
 
@@ -397,16 +396,15 @@ struct LoadFilter {
     static constexpr int kChannels = InputShape<kIndex>::kHidden;
     using Region = depthwise_int8::PackedFilterRegion<kChannels>;
 
-    static runtime::Status run(const Refine<Writes<Region>> & a) {
+    static void run(const Refine<Writes<Region>> & a) {
         memcpy(a.template write<Region>(), a.refiners[kIndex].depthwise[kBlock],
                sizeof(depthwise_int8::PackedFilter<kChannels>));
-        return {};
     }
 };
 
 template <int kIndex>
 struct GridSetup {
-    static runtime::Status run(const Refine<Writes<Grid<kIndex>>> & a) {
+    static void run(const Refine<Writes<Grid<kIndex>>> & a) {
         const int height = scale_height(a, kIndex);
         const int width = scale_width(a, kIndex);
         float * grid_x = a.template write<Grid<kIndex>>();
@@ -421,7 +419,6 @@ struct GridSetup {
             g = g / static_cast<float>(height);
             grid_y[y] = g - 1.0f;
         }
-        return {};
     }
 };
 

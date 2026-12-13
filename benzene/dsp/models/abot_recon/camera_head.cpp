@@ -212,9 +212,8 @@ void normalize_input(const CameraValues & values, const float * x, int n, float 
 
 template <class W, int kFirst, class In, int kIn>
 struct Normalize {
-    static runtime::Status run(const Camera<Reads<In>, Writes<NormalizedInput>> & a) {
+    static void run(const Camera<Reads<In>, Writes<NormalizedInput>> & a) {
         normalize_input<W, kFirst>(a, a.template read<In>(), kIn, a.template write<NormalizedInput>());
-        return {};
     }
 };
 
@@ -229,9 +228,8 @@ using NormMlpEntries =
     schedule::Sequence<schedule::Serial<Normalize<W, kFirst, In, kIn>>, MlpRows<W, kFirst, Out, kIn>>;
 
 struct ClearDescriptor {
-    static runtime::Status run(const Camera<Writes<Descriptor>> & a) {
+    static void run(const Camera<Writes<Descriptor>> & a) {
         memset(a.write<Descriptor>(), 0, kDescriptor * sizeof(float));
-        return {};
     }
 };
 
@@ -248,30 +246,27 @@ struct RegisterOf {
 };
 
 struct NormalizeRegister {
-    static runtime::Status run(
+    static void run(
         const schedule::Placed<RegisterValues, Reads<CameraTokens>, Writes<NormalizedInput>> & a) {
         const RegisterValues & values = a;
         normalize_input<CameraWeights, camera_part::kDescriptorNormGamma>(
             values, a.read<CameraTokens>() + static_cast<size_t>(values.token) * kCameraWidth, kCameraWidth,
             a.write<NormalizedInput>());
-        return {};
     }
 };
 
 struct AddDescribed {
-    static runtime::Status run(const Camera<Reads<Described>, Updates<Descriptor>> & a) {
+    static void run(const Camera<Reads<Described>, Updates<Descriptor>> & a) {
         const float * described = a.read<Described>();
         float * descriptor = a.write<Descriptor>();
         for (int i = 0; i < kDescriptor; i++) descriptor[i] += described[i];
-        return {};
     }
 };
 
 struct AverageDescriptor {
-    static runtime::Status run(const Camera<Updates<Descriptor>> & a) {
+    static void run(const Camera<Updates<Descriptor>> & a) {
         float * descriptor = a.write<Descriptor>();
         for (int i = 0; i < kDescriptor; i++) descriptor[i] /= static_cast<float>(kRegisterTokens);
-        return {};
     }
 };
 
@@ -312,31 +307,28 @@ struct Seen {
 };
 
 struct IdentityPose {
-    static runtime::Status run(const Camera<Writes<Pose>> & a) {
+    static void run(const Camera<Writes<Pose>> & a) {
         constexpr float kIdentity[protocol::abot_recon::kPoseValues] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
         memcpy(a.write<Pose>(), kIdentity, sizeof(kIdentity));
-        return {};
     }
 };
 
 struct DescriptorPairs {
-    static runtime::Status run(const Camera<Reads<Descriptor>, Writes<PairFeatures>> & a) {
+    static void run(const Camera<Reads<Descriptor>, Writes<PairFeatures>> & a) {
         const CameraValues & values = a;
         pair_features(values.state->previous_descriptor, a.read<Descriptor>(), kDescriptor, a.write<PairFeatures>());
-        return {};
     }
 };
 
 struct MeanPairs {
-    static runtime::Status run(const Camera<Reads<TokenMean>, Writes<FramePair>> & a) {
+    static void run(const Camera<Reads<TokenMean>, Writes<FramePair>> & a) {
         const CameraValues & values = a;
         pair_features(values.state->previous_mean, a.read<TokenMean>(), kCameraWidth, a.write<FramePair>());
-        return {};
     }
 };
 
 struct KeyQueryRows {
-    static runtime::Status run(const Camera<Reads<QueryProjection>, Writes<KeyQueries>, Writes<ScoreConstants>> & a) {
+    static void run(const Camera<Reads<QueryProjection>, Writes<KeyQueries>, Writes<ScoreConstants>> & a) {
         const CameraValues & values = a;
         const float * q = a.read<QueryProjection>();
         float * key_queries = a.write<KeyQueries>();
@@ -360,7 +352,6 @@ struct KeyQueryRows {
                 constants[2 * h + role] = c;
             }
         }
-        return {};
     }
 };
 
@@ -433,7 +424,7 @@ using SumSchedule =
     schedule::WorkerPipeline<SumUses, WeightedTokens, schedule::FixedUnits<kRefinerHeads * (kDescriptor / 32)>>;
 
 struct ScoreSoftmax {
-    static runtime::Status run(const Camera<Updates<Scores>, Writes<RoleWeights>> & a) {
+    static void run(const Camera<Updates<Scores>, Writes<RoleWeights>> & a) {
         const CameraValues & values = a;
         const int patches = values.patch_rows * values.patch_columns;
         const int tokens = 2 * patches;
@@ -456,12 +447,11 @@ struct ScoreSoftmax {
             role_weights[2 * h] = static_cast<float>(roles[0]);
             role_weights[2 * h + 1] = static_cast<float>(roles[1]);
         }
-        return {};
     }
 };
 
 struct HeadValueRows {
-    static runtime::Status run(const Camera<Reads<WeightedSums>, Reads<RoleWeights>, Writes<HeadOutputs>> & a) {
+    static void run(const Camera<Reads<WeightedSums>, Reads<RoleWeights>, Writes<HeadOutputs>> & a) {
         const CameraValues & values = a;
         const float * sums = a.read<WeightedSums>();
         const float * role_weights = a.read<RoleWeights>();
@@ -479,12 +469,11 @@ struct HeadValueRows {
                                  role_weights[2 * h + 1] * value_bias[kDescriptor + row];
             }
         }
-        return {};
     }
 };
 
 struct FuseInputs {
-    static runtime::Status run(
+    static void run(
         const Camera<Reads<DescriptorFeature>, Reads<Query>, Reads<Attended>, Writes<FuseInput>> & a) {
         const CameraValues & values = a;
         const float * query = a.read<Query>();
@@ -497,12 +486,11 @@ struct FuseInputs {
                              vector::vectors(values.refiner.part<float>(refiner_part::kFrameNormGamma)),
                              vector::vectors(values.refiner.part<float>(refiner_part::kFrameNormBeta)), 1e-5f,
                              kDescriptor / 32);
-        return {};
     }
 };
 
 struct TemporalResidual {
-    static runtime::Status run(const Camera<Reads<Fused>, Writes<Residual>> & a) {
+    static void run(const Camera<Reads<Fused>, Writes<Residual>> & a) {
         const CameraValues & values = a;
         CameraState & camera = *values.state;
         const int fused_count = camera.frames;
@@ -535,7 +523,6 @@ struct TemporalResidual {
             for (int c = 0; c < kDescriptor; c++) s += out[i * kDescriptor + c] * hidden[c];
             residual[i] = protocol::abot_recon::kRefinerMaximumRadians * tanhf(s);
         }
-        return {};
     }
 };
 
@@ -573,7 +560,7 @@ void rotation_from_quaternion(const float * q, float * R) {
 }
 
 struct ComposePose {
-    static runtime::Status run(const Camera<Reads<PoseHidden>, Reads<Residual>, Writes<Pose>> & a) {
+    static void run(const Camera<Reads<PoseHidden>, Reads<Residual>, Writes<Pose>> & a) {
         const CameraValues & values = a;
         const float * hidden = a.read<PoseHidden>();
         float translation[3];
@@ -605,7 +592,6 @@ struct ComposePose {
             }
             pose[4 * i + 3] = translation[i];
         }
-        return {};
     }
 };
 

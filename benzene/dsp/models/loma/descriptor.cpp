@@ -576,14 +576,13 @@ SampleTapRows sample_tap_rows(const DescriptorArguments & a, const BilinearTap *
 }
 
 struct SampleTapsSetup {
-    static runtime::Status run(const Descriptor<Writes<SampleTaps>> & a) {
+    static void run(const Descriptor<Writes<SampleTaps>> & a) {
         const SampleTapRows taps = sample_tap_rows(a, a.write<SampleTaps>());
         const int h2 = a.height / 2, w2 = a.width / 2, h4 = h2 / 2, w4 = w2 / 2;
         bilinear_taps(h2, a.height, taps.rows21);
         bilinear_taps(w2, a.width, taps.columns21);
         bilinear_taps(h4, h2, taps.rows42);
         bilinear_taps(w4, w2, taps.columns42);
-        return {};
     }
 };
 
@@ -606,13 +605,12 @@ struct SampleOf {
 
 template <int kScale>
 struct DescriptionTaps {
-    static runtime::Status run(const Descriptor<Writes<ScaleTaps>> & a) {
+    static void run(const Descriptor<Writes<ScaleTaps>> & a) {
         const Size previous = DescriptorScale<kScale - 1>::size(a);
         const Size size = DescriptorScale<kScale>::size(a);
         BilinearTap * taps = a.write<ScaleTaps>();
         bilinear_taps(previous.width, size.width, taps);
         bilinear_taps(previous.height, size.height, taps + size.width);
-        return {};
     }
 };
 
@@ -671,9 +669,8 @@ using DescriptorScales = schedule::Sequence<
     SparseDeltas<4, FullPixels, kCorners, CornerRows>>;
 
 struct CombinePrefetch {
-    static runtime::Status run(const Descriptor<Reads<SparseRows>> & a) {
+    static void run(const Descriptor<Reads<SparseRows>> & a) {
         vector::prefetch_to_l2(a.read<SparseRows>(), 4096, 4096, kCorners * kSources * kDimensions * 4 / 4096);
-        return {};
     }
 };
 

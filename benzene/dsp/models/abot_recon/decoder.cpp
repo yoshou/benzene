@@ -151,7 +151,7 @@ struct OutputRows {
 };
 
 struct RopePositionTable {
-    static runtime::Status run(const Frame<Writes<RopePositions>> & a) {
+    static void run(const Frame<Writes<RopePositions>> & a) {
         int16_t * positions = a.write<RopePositions>();
         for (int row = 0; row < a.frame_layout_rows; row++) {
             int16_t * position = positions + static_cast<size_t>(row) * kRopeAxes;
@@ -168,7 +168,6 @@ struct RopePositionTable {
                 position[2] = static_cast<int16_t>(kRegisterTokens + patch % a.patch_columns);
             }
         }
-        return {};
     }
 };
 
@@ -186,10 +185,9 @@ struct Dinov2Of {
 };
 
 struct RegisterTokens {
-    static runtime::Status run(const Frame<Updates<vt::Tokens<kHidden>>> & a) {
+    static void run(const Frame<Updates<vt::Tokens<kHidden>>> & a) {
         memcpy(a.write<vt::Tokens<kHidden>>(), a.tail.part<float>(tail_part::kRegisterTokens),
                static_cast<size_t>(kRegisterTokens) * kHidden * sizeof(float));
-        return {};
     }
 };
 

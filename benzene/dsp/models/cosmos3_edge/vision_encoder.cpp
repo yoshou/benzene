@@ -507,12 +507,11 @@ struct VisionEncoderLayout {
 };
 
 struct VisionGroupTables {
-    static runtime::Status run(const Vision<Writes<GroupTables>> & a) {
+    static void run(const Vision<Writes<GroupTables>> & a) {
         GroupTable * tables = a.write<GroupTables>();
         for (int group = 0; group < a.group_count; group++) {
             fill_group_table(a.plan->groups[group], a.image_offsets, tables[group]);
         }
-        return {};
     }
 };
 

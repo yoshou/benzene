@@ -54,7 +54,7 @@ using RangesOf = RangeTable<S::kMaximumRanges>;
 
 template <Segmenting S>
 struct Tables {
-    static runtime::Status run(
+    static void run(
         const schedule::Placed<Planned<S>, schedule::Writes<SegmentsOf<S>>, schedule::Writes<RangesOf<S>>,
                                schedule::Writes<UnitBlocks>> & a) {
         const Plan & plan = a.plan;
@@ -73,7 +73,6 @@ struct Tables {
                 }
             }
         }
-        return {};
     }
 };
 

@@ -322,30 +322,27 @@ struct OutputProjectionOf {
 };
 
 struct LoadCarried {
-    static runtime::Status run(const schedule::Placed<LayerValues, Writes<ProjectionRows>> & a) {
+    static void run(const schedule::Placed<LayerValues, Writes<ProjectionRows>> & a) {
         const LayerValues & values = a;
         memcpy(a.template write<ProjectionRows>(), values.carried_projections,
                static_cast<size_t>(kCarried) * kKdaProjections * sizeof(float));
-        return {};
     }
 };
 
 struct CarryProjections {
-    static runtime::Status run(const schedule::Placed<ChunkValues, Updates<ProjectionRows>> & a) {
+    static void run(const schedule::Placed<ChunkValues, Updates<ProjectionRows>> & a) {
         const ChunkValues & values = a;
         float * projections = a.template write<ProjectionRows>();
         memmove(projections, projections + static_cast<size_t>(values.rows) * kKdaProjections,
                 static_cast<size_t>(kCarried) * kKdaProjections * sizeof(float));
-        return {};
     }
 };
 
 struct StoreCarried {
-    static runtime::Status run(const schedule::Placed<LayerValues, Reads<ProjectionRows>> & a) {
+    static void run(const schedule::Placed<LayerValues, Reads<ProjectionRows>> & a) {
         const LayerValues & values = a;
         memcpy(values.carried_projections, a.template read<ProjectionRows>(),
                static_cast<size_t>(kCarried) * kKdaProjections * sizeof(float));
-        return {};
     }
 };
 

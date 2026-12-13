@@ -13,7 +13,7 @@ struct RopeBlockValues : vision_transformer::BlockValues {
 };
 
 struct FramePositionTable {
-    static runtime::Status run(const schedule::Placed<vision_transformer::Geometry,
+    static void run(const schedule::Placed<vision_transformer::Geometry,
                                                       schedule::Writes<vision_transformer::FramePositions>> & a) {
         int16_t * positions = a.write<vision_transformer::FramePositions>();
         for (int row = 0; row < a.frame_layout_rows; row++) {
@@ -22,7 +22,6 @@ struct FramePositionTable {
             positions[2 * row] = static_cast<int16_t>(patch < 0 ? 0 : 1 + patch / a.patch_columns);
             positions[2 * row + 1] = static_cast<int16_t>(patch < 0 ? 0 : 1 + a.patch_rows + patch % a.patch_columns);
         }
-        return {};
     }
 };
 

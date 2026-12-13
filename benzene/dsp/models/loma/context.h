@@ -226,13 +226,12 @@ ContextArguments context_arguments(const typename S::Arguments & a, const float 
 
 template <class S, class Next>
 struct ContextTaps {
-    static runtime::Status run(const schedule::Placed<typename S::Arguments, Writes<ScaleTaps>> & a) {
+    static void run(const schedule::Placed<typename S::Arguments, Writes<ScaleTaps>> & a) {
         const Size size = S::size(a);
         const Size next = Next::size(a);
         BilinearTap * taps = a.template write<ScaleTaps>();
         bilinear_taps(size.width, next.width, taps);
         bilinear_taps(size.height, next.height, taps + next.width);
-        return {};
     }
 };
 

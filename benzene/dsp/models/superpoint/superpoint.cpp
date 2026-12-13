@@ -680,7 +680,7 @@ using CandidateSchedule = schedule::WorkerPipeline<CandidateUses, CandidateBands
 }
 
 struct KeypointSelection {
-    static runtime::Status run(const With<Reads<CandidateScores>, Reads<CandidateIndices>, Reads<CandidateCounts>,
+    static void run(const With<Reads<CandidateScores>, Reads<CandidateIndices>, Reads<CandidateCounts>,
                                           Writes<GatheredScores>, Writes<SelectedCounts>, Writes<Keypoints>> & a) {
         const size_t capacity = band_capacity(a);
         const float * candidate_scores = a.read<CandidateScores>();
@@ -728,7 +728,6 @@ struct KeypointSelection {
         memcpy(a.keypoints, keypoints, static_cast<size_t>(count) * 8);
         *a.count = static_cast<uint32_t>(count);
         *a.write<SelectedCounts>() = Counts{count, 0};
-        return {};
     }
 };
 
@@ -775,7 +774,7 @@ struct CornerItems {
 using CornerSchedule = schedule::WorkerPipeline<CornerUses, CornerItems>;
 
 struct CellCompaction {
-    static runtime::Status run(
+    static void run(
         const With<Reads<KeypointCorners>, Updates<SelectedCounts>, Writes<CellRows>, Writes<RowCells>> & a) {
         Counts & counts = *a.write<SelectedCounts>();
         const Corners * corners = a.read<KeypointCorners>();
@@ -794,7 +793,6 @@ struct CellCompaction {
             }
         }
         counts.cells = compact_cells;
-        return {};
     }
 };
 

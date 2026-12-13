@@ -891,11 +891,10 @@ struct OutputOf {
 };
 
 struct HostCopy {
-    static runtime::Status run(const Encoding<Reads<BankSlot>> & a) {
+    static void run(const Encoding<Reads<BankSlot>> & a) {
         if (a.host_features != nullptr) {
             memcpy(a.host_features, a.read<BankSlot>(), sizeof(_Float16) * kTokens * kMemoryDimensions);
         }
-        return {};
     }
 };
 

@@ -2046,10 +2046,9 @@ using DescriptorRowsSchedule =
 
 template <class Shape>
 struct ClearTokenColumns {
-    static runtime::Status run(const Match<schedule::Writes<TokenRows>> & a) {
+    static void run(const Match<schedule::Writes<TokenRows>> & a) {
         zero_rows(a.template write<TokenRows>(), Shape::kTokenRowStride, 0, a.state->rows, Shape::kDimensions / 64,
                   Shape::kTokenRowStride / 64);
-        return {};
     }
 };
 
@@ -2072,14 +2071,13 @@ struct InputProjection {
 
 template <class Shape>
 struct ClearTokenPadding {
-    static runtime::Status run(const Match<schedule::Updates<TokenRows>> & a) {
+    static void run(const Match<schedule::Updates<TokenRows>> & a) {
         const MatchState & state = *a.state;
         _Float16 * tokens = a.template write<TokenRows>();
         zero_rows(tokens, Shape::kTokenRowStride, state.first_image_tokens, state.second_image_first_row, 0,
                   Shape::kTokenRowStride / 64);
         zero_rows(tokens, Shape::kTokenRowStride, state.second_image_first_row + state.second_image_tokens, state.rows,
                   0, Shape::kTokenRowStride / 64);
-        return {};
     }
 };
 
@@ -2094,7 +2092,7 @@ using InputEntries = std::conditional_t<
 
 template <class Shape>
 struct RotarySetup {
-    static runtime::Status run(const Match<schedule::Writes<RotaryFrequencies>, schedule::Writes<TableRows>,
+    static void run(const Match<schedule::Writes<RotaryFrequencies>, schedule::Writes<TableRows>,
                                            schedule::Writes<FirstKeypoints>, schedule::Writes<SecondKeypoints>> & a) {
         memcpy(a.template write<RotaryFrequencies>(),
                a.weights.template part<uint8_t>(protocol::lightglue::positional_encoding_reference(Shape::kLayers)),
@@ -2108,7 +2106,6 @@ struct RotarySetup {
         for (int i = 0; i < rows; i++) table_rows[i] = i;
         for (int i = 0; i < first_image_keypoints; i++) first_keypoints[i] = i;
         for (int i = 0; i < second_image_keypoints; i++) second_keypoints[i] = i;
-        return {};
     }
 };
 
@@ -2169,7 +2166,7 @@ struct FirstProjection {
 
 template <class Shape>
 struct ZeroAttentionPadding {
-    static runtime::Status run(const Layer<schedule::Updates<AttentionRows<Shape>>> & a) {
+    static void run(const Layer<schedule::Updates<AttentionRows<Shape>>> & a) {
         const MatchState & state = *a.state;
         _Float16 * queries = a.template write<AttentionRows<Shape>>();
         _Float16 * keys = MatchLayout<Shape>::keys(a, queries);
@@ -2180,7 +2177,6 @@ struct ZeroAttentionPadding {
             zero_rows(rows, Shape::kAttentionRowStride, state.second_image_first_row + state.second_image_tokens,
                       state.rows, 0, Shape::kAttentionRowStride / 64);
         }
-        return {};
     }
 };
 
@@ -2363,10 +2359,9 @@ using AttentionEntry = std::conditional_t<
 
 template <class Shape, int kBlock>
 struct CopyLayerNorm {
-    static runtime::Status run(const Layer<schedule::Writes<LayerNormParameters>> & a) {
+    static void run(const Layer<schedule::Writes<LayerNormParameters>> & a) {
         memcpy(a.template write<LayerNormParameters>(), block_part(a.weights, a.layer, kBlock, part::kLayerNorm),
                4 * Shape::kDimensions * 4);
-        return {};
     }
 };
 
@@ -2419,7 +2414,7 @@ struct Pruning {
 
 template <class Shape>
 struct CopyHeadParameters {
-    static runtime::Status run(const Layer<schedule::Writes<HeadParameters>> & a) {
+    static void run(const Layer<schedule::Writes<HeadParameters>> & a) {
         float * parameters = a.template write<HeadParameters>();
         if (a.call->depth_confidence > 0) {
             copy_head_parameters<Shape>(parameters,
@@ -2431,7 +2426,6 @@ struct CopyHeadParameters {
                 parameters + matchability_parameters<Shape>(),
                 a.weights.template part<uint8_t>(protocol::lightglue::matchability_reference(Shape::kLayers, a.layer)));
         }
-        return {};
     }
 };
 
@@ -2453,7 +2447,7 @@ using HeadSchedule = schedule::WorkerPipeline<HeadUses, HeadRowBlocks<Shape>, Ro
 
 template <class Shape>
 struct PruneTokens {
-    static runtime::Status run(const Layer<schedule::Reads<ConfidenceLogits>, schedule::Reads<MatchabilityLogits>,
+    static void run(const Layer<schedule::Reads<ConfidenceLogits>, schedule::Reads<MatchabilityLogits>,
                                            schedule::Updates<TableRows>, schedule::Updates<FirstKeypoints>,
                                            schedule::Updates<SecondKeypoints>, schedule::Writes<SourceRows>> & a) {
         const float depth_confidence = a.call->depth_confidence;
@@ -2480,7 +2474,7 @@ struct PruneTokens {
                 state.last_layer = a.layer;
             }
         }
-        if (state.last_layer == a.layer || !(width_confidence > 0)) return {};
+        if (state.last_layer == a.layer || !(width_confidence > 0)) return;
 
         const float confidence_limit = sigmoid_threshold_logit(layer_threshold, 1);
         const float matchability_limit =
@@ -2492,7 +2486,7 @@ struct PruneTokens {
         const int kept1 = keep_tokens(table_rows, a.template write<SecondKeypoints>(), source_rows, confidence_logits,
                                       matchability_logits, confidence_limit, matchability_limit, depth_confidence > 0,
                                       n0p, n1, kept0_padded);
-        if (kept0 == n0 && kept1 == n1) return {};
+        if (kept0 == n0 && kept1 == n1) return;
 
         const int zero_table_row = MatchLayout<Shape>::rows(a);
         state.first_image_tokens = kept0;
@@ -2508,7 +2502,6 @@ struct PruneTokens {
             table_rows[row] = zero_table_row;
         }
         state.moved = true;
-        return {};
     }
 };
 
@@ -2548,12 +2541,11 @@ struct LayersDone {
 };
 
 struct ClearMatches {
-    static runtime::Status run(const MatchArguments & a) {
+    static void run(const MatchArguments & a) {
         for (int i = 0; i < a.first_image_keypoints; i++) {
             a.call->matches[i] = -1;
             a.call->match_scores[i] = 0.0f;
         }
-        return {};
     }
 };
 
@@ -2565,12 +2557,11 @@ struct TokensLeft {
 
 template <class Shape>
 struct ClearProjectedColumns {
-    static runtime::Status run(const Match<schedule::Writes<ProjectedRows>> & a) {
+    static void run(const Match<schedule::Writes<ProjectedRows>> & a) {
         if constexpr (Shape::kTokenRowStride > Shape::kDimensions) {
             zero_rows(a.template write<ProjectedRows>(), Shape::kTokenRowStride, 0, a.state->rows,
                       Shape::kDimensions / 64, Shape::kTokenRowStride / 64);
         }
-        return {};
     }
 };
 
@@ -2592,11 +2583,10 @@ struct FinalProjection {
 
 template <class Shape>
 struct CopyMatchabilityParameters {
-    static runtime::Status run(const Match<schedule::Writes<HeadParameters>> & a) {
+    static void run(const Match<schedule::Writes<HeadParameters>> & a) {
         copy_head_parameters<Shape>(a.template write<HeadParameters>(),
                                     a.weights.template part<uint8_t>(protocol::lightglue::matchability_reference(
                                         Shape::kLayers, a.state->last_layer)));
-        return {};
     }
 };
 
@@ -2621,9 +2611,8 @@ template <class Shape>
 using MatchabilitySchedule = schedule::WorkerPipeline<MatchabilityUses, MatchabilityRowBlocks<Shape>, RowBlockUnits>;
 
 struct ZeroLogSigmoids {
-    static runtime::Status run(const Match<schedule::Writes<LogSigmoids>> & a) {
+    static void run(const Match<schedule::Writes<LogSigmoids>> & a) {
         memset(a.write<LogSigmoids>(), 0, static_cast<size_t>(a.state->rows) * 4);
-        return {};
     }
 };
 
@@ -2714,7 +2703,7 @@ struct ColumnLsePass {
 };
 
 struct AssignmentTerms {
-    static runtime::Status run(
+    static void run(
         const Match<schedule::Reads<LogSigmoids>, schedule::Reads<RowLse>, schedule::Reads<ColumnLse>,
                     schedule::Writes<RowTerms>, schedule::Writes<ColumnTerms>> & a) {
         const MatchState & state = *a.state;
@@ -2729,7 +2718,6 @@ struct AssignmentTerms {
         float * row_terms = a.write<RowTerms>();
         for (int k = 0; k < n1p; k++) column_terms[k] = k < n1 ? log_sigmoids[n0p + k] - column_lse[k] : 0.0f;
         for (int i = 0; i < n0; i++) row_terms[i] = log_sigmoids[i] - row_lse[i];
-        return {};
     }
 };
 

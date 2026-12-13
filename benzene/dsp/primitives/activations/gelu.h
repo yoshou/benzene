@@ -13,9 +13,8 @@ struct GeluTable : schedule::Region<_Float16, vector::kGeluTableEntries> {};
 
 template <class Values, vector::GeluForm kForm = vector::GeluForm::kErf, class Table = GeluTable>
 struct FillGeluTable {
-    static runtime::Status run(const schedule::Placed<Values, schedule::Writes<Table>> & a) {
+    static void run(const schedule::Placed<Values, schedule::Writes<Table>> & a) {
         vector::place_gelu_table(a.template write<Table>(), kForm);
-        return {};
     }
 };
 

@@ -280,7 +280,7 @@ concept MlpParts = requires {
 template <int kMlpWidth, int kInverseScalePart, vector::GeluForm kGeluForm = vector::GeluForm::kErf,
           class Values = BlockValues>
 struct LoadMlpTables {
-    static runtime::Status run(
+    static void run(
         const schedule::Placed<Values, schedule::Writes<activations::GeluTable>,
                                schedule::Writes<Smoothing<kMlpWidth>>> & a) {
         const Values & values = a;
@@ -288,7 +288,6 @@ struct LoadMlpTables {
         const auto * scales = vector::vectors(values.layer.template part<_Float16>(kInverseScalePart));
         auto * smoothing = a.template write<Smoothing<kMlpWidth>>();
         for (int block = 0; block < kMlpWidth / 32; block++) smoothing[block] = scales[block];
-        return {};
     }
 };
 

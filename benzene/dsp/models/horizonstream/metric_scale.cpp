@@ -46,7 +46,7 @@ struct Hidden2 : schedule::Tensor<float, schedule::Memory::kVtcm> {
 };
 
 struct MetricScale {
-    static runtime::Status run(
+    static void run(
         const schedule::Placed<MetricScaleValues, schedule::Writes<Mean>, schedule::Writes<Hidden1>,
                                schedule::Writes<Hidden2>> & a) {
         float * mean = a.write<Mean>();
@@ -61,7 +61,6 @@ struct MetricScale {
         linear(a.head.part<float>(metric_part::kWeights3), a.head.part<float>(metric_part::kBias3), hidden2,
                kMetricHidden2, 1, false, &logit);
         *a.scale = expf(logit);
-        return {};
     }
 };
 

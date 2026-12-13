@@ -243,11 +243,10 @@ template <int kChannels, int kBlock>
 struct LoadFilter {
     using Region = depthwise_int8::PackedFilterRegion<kChannels>;
 
-    static runtime::Status run(const schedule::Placed<RefinerValues, Writes<Region>> & r) {
+    static void run(const schedule::Placed<RefinerValues, Writes<Region>> & r) {
         using Filter = depthwise_int8::PackedFilter<kChannels>;
         const auto & layer = r.weights[refiner_part::depthwise(kBlock)];
         memcpy(r.template write<Region>(), layer.template part<Filter>(depthwise_part::kPackedFilter), sizeof(Filter));
-        return {};
     }
 };
 

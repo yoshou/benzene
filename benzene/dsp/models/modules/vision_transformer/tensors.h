@@ -95,7 +95,7 @@ struct GlobalPositions : schedule::Tensor<int16_t, schedule::Memory::kDdr> {
 };
 
 struct FrameRowTables {
-    static runtime::Status run(
+    static void run(
         const schedule::Placed<Geometry, schedule::Writes<FrameRows>, schedule::Writes<TokenFrameRows>> & a) {
         int * frame_rows = a.write<FrameRows>();
         int * token_frame_rows = a.write<TokenFrameRows>();
@@ -108,7 +108,6 @@ struct FrameRowTables {
                 token_frame_rows[frame * a.tokens_per_frame + token] = frame * a.padded_frame_tokens + token;
             }
         }
-        return {};
     }
 };
 
@@ -119,10 +118,9 @@ inline void write_rope_position(int16_t * positions, int row, int token, const G
 }
 
 struct GlobalRowTable {
-    static runtime::Status run(const schedule::Placed<Geometry, schedule::Writes<GlobalRows>> & a) {
+    static void run(const schedule::Placed<Geometry, schedule::Writes<GlobalRows>> & a) {
         int * global_rows = a.write<GlobalRows>();
         for (int row = 0; row < a.global_layout_rows; row++) global_rows[row] = row < a.tokens ? row : -1;
-        return {};
     }
 };
 
@@ -134,21 +132,19 @@ inline void fill_frame_positions(int16_t * frame_positions, const Geometry & a) 
 }
 
 struct FramePositionTable {
-    static runtime::Status run(const schedule::Placed<Geometry, schedule::Writes<FramePositions>> & a) {
+    static void run(const schedule::Placed<Geometry, schedule::Writes<FramePositions>> & a) {
         fill_frame_positions(a.write<FramePositions>(), a);
-        return {};
     }
 };
 
 struct RopePositionTables {
-    static runtime::Status run(
+    static void run(
         const schedule::Placed<Geometry, schedule::Writes<FramePositions>, schedule::Writes<GlobalPositions>> & a) {
         int16_t * global_positions = a.write<GlobalPositions>();
         for (int row = 0; row < a.global_layout_rows; row++) {
             write_rope_position(global_positions, row, row < a.tokens ? row % a.tokens_per_frame : 0, a);
         }
         fill_frame_positions(a.write<FramePositions>(), a);
-        return {};
     }
 };
 

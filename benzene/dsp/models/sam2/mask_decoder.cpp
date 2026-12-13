@@ -1345,30 +1345,27 @@ struct HeadPart {
 };
 
 struct TokenSetup {
-    static runtime::Status run(const Decoder<Writes<TokenRows>, Writes<TokenPositions>> & a) {
+    static void run(const Decoder<Writes<TokenRows>, Writes<TokenPositions>> & a) {
         float * tokens = a.write<TokenRows>();
         const int count = make_tokens(a.decoder, a.points, a.labels, a.point_count, tokens);
         memcpy(a.write<TokenPositions>(), tokens, sizeof(float) * count * kHidden);
-        return {};
     }
 };
 
 struct MaskArrival {
-    static runtime::Status run(const DecoderArguments & a) {
+    static void run(const DecoderArguments & a) {
         runtime::invalidate_host_input(a.mask, static_cast<size_t>(kImageSize) * kImageSize);
-        return {};
     }
 };
 
 struct SumTokens {
-    static runtime::Status run(const Decoder<Reads<TokenRows>, Reads<TokenPositions>, Writes<TokenSums>> & a) {
+    static void run(const Decoder<Reads<TokenRows>, Reads<TokenPositions>, Writes<TokenSums>> & a) {
         add_rows(a.read<TokenRows>(), a.read<TokenPositions>(), a.write<TokenSums>(), token_count(a));
-        return {};
     }
 };
 
 struct SelfAttentionInputs {
-    static runtime::Status run(
+    static void run(
         const Decoder<Reads<TokenQueryRows>, Reads<TokenKeyRows>, Reads<TokenValueRows>, Writes<TokenQueryHalves>,
                       Writes<TokenKeyHalves>, Writes<TokenValueHalves>, Writes<TokenKeys>, Writes<TokenValues>> & a) {
         const int count = token_count(a);
@@ -1377,47 +1374,42 @@ struct SelfAttentionInputs {
         to_f16_rows(a.read<TokenValueRows>(), a.write<TokenValueHalves>(), count * kHidden);
         token_keys<kHidden / kHeads, kHidden>(a.write<TokenKeyHalves>(), a.write<TokenValueHalves>(), count,
                                               a.write<TokenKeys>(), a.write<TokenValues>());
-        return {};
     }
 };
 
 struct TokenToImageQueries {
-    static runtime::Status run(const Decoder<Reads<TokenQueryRows>, Writes<TokenQueryHalves>> & a) {
+    static void run(const Decoder<Reads<TokenQueryRows>, Writes<TokenQueryHalves>> & a) {
         to_f16_rows(a.read<TokenQueryRows>(), a.write<TokenQueryHalves>(), token_count(a) * kInternal);
-        return {};
     }
 };
 
 struct ImageToTokenInputs {
-    static runtime::Status run(const Decoder<Reads<TokenKeyRows>, Reads<TokenValueRows>, Writes<TokenKeyHalves>,
+    static void run(const Decoder<Reads<TokenKeyRows>, Reads<TokenValueRows>, Writes<TokenKeyHalves>,
                                              Writes<TokenValueHalves>, Writes<TokenKeys>, Writes<TokenValues>> & a) {
         const int count = token_count(a);
         to_f16_rows(a.read<TokenKeyRows>(), a.write<TokenKeyHalves>(), count * kInternal);
         to_f16_rows(a.read<TokenValueRows>(), a.write<TokenValueHalves>(), count * kInternal);
         token_keys<kHeadDimensions, kInternal>(a.write<TokenKeyHalves>(), a.write<TokenValueHalves>(), count,
                                                a.write<TokenKeys>(), a.write<TokenValues>());
-        return {};
     }
 };
 
 template <int kWidth>
 struct WidenOutputs {
-    static runtime::Status run(const Decoder<Reads<TokenOutputHalves>, Writes<AttendedRows>> & a) {
+    static void run(const Decoder<Reads<TokenOutputHalves>, Writes<AttendedRows>> & a) {
         to_f32_rows(a.read<TokenOutputHalves>(), a.write<AttendedRows>(), token_count(a) * kWidth);
-        return {};
     }
 };
 
 template <class Gamma, class Beta>
 struct NormalizeTokens {
-    static runtime::Status run(const Decoder<Updates<TokenRows>> & a) {
+    static void run(const Decoder<Updates<TokenRows>> & a) {
         normalize_tokens(a.write<TokenRows>(), token_count(a), Gamma::floats(a), Beta::floats(a));
-        return {};
     }
 };
 
 struct Choose {
-    static runtime::Status run(const Decoder<Reads<TokenRows>, Updates<IouScores>, Reads<ObjectScores>,
+    static void run(const Decoder<Reads<TokenRows>, Updates<IouScores>, Reads<ObjectScores>,
                                              Writes<ChosenTokenRow>, Writes<ChoiceRecord>> & a) {
         float * iou = a.write<IouScores>();
         for (int m = 0; m < kMaskTokens; m++) iou[m] = 1.0f / (1.0f + expf(-iou[m]));
@@ -1428,12 +1420,11 @@ struct Choose {
         }
         memcpy(a.write<ChosenTokenRow>(), a.read<TokenRows>() + (2 + chosen) * kHidden, sizeof(float) * kHidden);
         *a.write<ChoiceRecord>() = {chosen, a.read<ObjectScores>()[0]};
-        return {};
     }
 };
 
 struct MaskAppearance {
-    static runtime::Status run(const Decoder<Reads<PromptMask>, Updates<ChoiceRecord>> & a) {
+    static void run(const Decoder<Reads<PromptMask>, Updates<ChoiceRecord>> & a) {
         const Vector<uint8_t> * mask = vector::vectors(a.read<PromptMask>());
         bool appearing = false;
         constexpr int kTotalVectors = kImageSize * kImageSize / 128;
@@ -1443,12 +1434,11 @@ struct MaskAppearance {
             appearing = vector::extract_word(vector::or_to_all_lanes(vector::reinterpret<uint32_t>(acc)), 0) != 0;
         }
         a.write<ChoiceRecord>()->object_score = appearing ? 10.0f : -10.0f;
-        return {};
     }
 };
 
 struct HostOutputs {
-    static runtime::Status run(
+    static void run(
         const Decoder<Reads<PointerRow>, Reads<IouScores>, Reads<ChoiceRecord>, Reads<LowResLogits>> & a) {
         const Choice choice = *a.read<ChoiceRecord>();
         const float * pointer = a.read<PointerRow>();
@@ -1463,7 +1453,6 @@ struct HostOutputs {
         *a.chosen = choice.mask;
         *a.object_score = choice.object_score;
         a.decoded->object_score = choice.object_score;
-        return {};
     }
 };
 

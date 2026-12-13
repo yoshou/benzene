@@ -660,12 +660,11 @@ struct MaximumOf {
 };
 
 struct SoftmaxMaximum {
-    static runtime::Status run(const Detector<Reads<RowMaxima>, Writes<Softmax>> & a) {
+    static void run(const Detector<Reads<RowMaxima>, Writes<Softmax>> & a) {
         const float * row_maxima = a.read<RowMaxima>();
         float maximum = row_maxima[0];
         for (int y = 1; y < a.height; y++) maximum = row_maxima[y] > maximum ? row_maxima[y] : maximum;
         a.write<Softmax>()->maximum = maximum;
-        return {};
     }
 };
 
@@ -678,12 +677,11 @@ struct ExponentialOf {
 };
 
 struct SoftmaxTotal {
-    static runtime::Status run(const Detector<Reads<RowTotals>, Updates<Softmax>> & a) {
+    static void run(const Detector<Reads<RowTotals>, Updates<Softmax>> & a) {
         const float * row_totals = a.read<RowTotals>();
         double total = 0.0;
         for (int y = 0; y < a.height; y++) total += static_cast<double>(row_totals[y]);
         a.write<Softmax>()->total = static_cast<float>(total);
-        return {};
     }
 };
 
@@ -702,7 +700,7 @@ struct NmsOf {
 };
 
 struct KeypointSelection {
-    static runtime::Status run(
+    static void run(
         const Detector<Reads<Histograms>, Reads<Largest>, Reads<RowLists>, Reads<RowCounts>, Reads<Candidates>,
                        Writes<SelectedKeys>, Writes<Chosen>, Writes<ChosenValues>> & a) {
         const size_t P = pixels(a.height, a.width, 1);
@@ -755,7 +753,6 @@ struct KeypointSelection {
                 values[n++] = 0.0f;
             }
         }
-        return {};
     }
 };
 

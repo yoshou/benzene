@@ -221,7 +221,7 @@ struct PoseRows {
 };
 
 struct LayoutTables {
-    static runtime::Status run(const Frames<Writes<LayoutTokens>, Writes<TokenRows>, Writes<RopePositions>> & a) {
+    static void run(const Frames<Writes<LayoutTokens>, Writes<TokenRows>, Writes<RopePositions>> & a) {
         int * layout_tokens = a.write<LayoutTokens>();
         int * token_rows = a.write<TokenRows>();
         int16_t * rope_positions = a.write<RopePositions>();
@@ -246,7 +246,6 @@ struct LayoutTables {
                 position[2] = static_cast<int16_t>(rotated ? patch % a.patch_columns + 1 : 0);
             }
         }
-        return {};
     }
 };
 
@@ -513,11 +512,10 @@ constexpr GateParts gate_parts(const SegmentValues & v) {
 
 template <bool kGlobal>
 struct GateTables {
-    static runtime::Status run(const Layer<Writes<GateSegments>> & a) {
+    static void run(const Layer<Writes<GateSegments>> & a) {
         const SegmentValues v = segment_values(a);
         GateTableSink sink(a.write<GateSegments>(), shared_gates<kGlobal>(v));
         layer_segments<kGlobal>(v, sink);
-        return {};
     }
 };
 
@@ -768,7 +766,7 @@ struct PoseOf {
 
 template <int kHalf>
 struct ReadoutSum {
-    static runtime::Status run(const Layer<Reads<AggregatorTokens>> & a) {
+    static void run(const Layer<Reads<AggregatorTokens>> & a) {
         const LayerValues & values = a;
         float * sum = values.readout_sum + kHalf * kHidden;
         for (int f = 0; f < values.frames; f++) {
@@ -776,7 +774,6 @@ struct ReadoutSum {
                 a.read<AggregatorTokens>() + static_cast<size_t>(f) * values.tokens_per_frame * kHidden;
             for (int c = 0; c < kHidden; c++) sum[c] += readout[c];
         }
-        return {};
     }
 };
 

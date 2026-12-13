@@ -182,21 +182,19 @@ struct Prediction : schedule::Tensor<float, schedule::Memory::kDdr> {
 };
 
 struct AttentionUnitTable {
-    static runtime::Status run(const Head<Writes<AttentionUnits>> & a) {
+    static void run(const Head<Writes<AttentionUnits>> & a) {
         AttentionUnit * units = a.write<AttentionUnits>();
         attention_units(a, [units](int index, const AttentionUnit & unit) { units[index] = unit; });
-        return {};
     }
 };
 
 struct PoseStart {
-    static runtime::Status run(const Head<Writes<Prediction>> & a) {
+    static void run(const Head<Writes<Prediction>> & a) {
         const float * empty = a.head.part<float>(camera_part::kEmptyPoseTokens);
         float * prediction = a.write<Prediction>();
         for (int s = 0; s < a.count; s++) {
             for (int k = 0; k < kPoseValues; k++) prediction[s * kPoseValues + k] = empty[k];
         }
-        return {};
     }
 };
 

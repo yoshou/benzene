@@ -167,7 +167,7 @@ using ResampleSchedule =
                              OutputRowUnits>;
 
 struct ColumnSourceTable {
-    static runtime::Status run(const ResampleArguments & a) {
+    static void run(const ResampleArguments & a) {
         for (int ox = 0; ox < a.output_columns; ox++) {
             const float fx = a.output_columns > 1 ? static_cast<float>(ox) * static_cast<float>(a.input_columns - 1) /
                                                         static_cast<float>(a.output_columns - 1)
@@ -185,7 +185,6 @@ struct ColumnSourceTable {
                 dst[ox] = to_float16(vector::load_unaligned(table), vector::load_unaligned(table + 32));
             }
         }
-        return {};
     }
 };
 
