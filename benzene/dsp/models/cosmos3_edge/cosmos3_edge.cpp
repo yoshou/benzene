@@ -1865,7 +1865,15 @@ struct PrefetchNext {
     }
 };
 
-struct QkvGemv {
+template <int kWidth>
+struct LayerGemvPlan {
+    static gemv::CodesArguments plan(const DecodeLayerValues & a) {
+        const auto format = a.layer.blob_4bit != nullptr ? a.decode_format : gemv::Format::kInt8;
+        return {{.format = format, .k = kWidth}, nullptr};
+    }
+};
+
+struct QkvGemv : LayerGemvPlan<kLlmHidden> {
     static gemv::CodesArguments of(const DecodeLayer<Reads<DecodeRow>, Writes<QkvRow>, Updates<GemvCodes>> & a) {
         const DecodeLayerValues & values = a;
         return layer_gemv(
@@ -1903,7 +1911,7 @@ struct MergeChunks {
     }
 };
 
-struct OutputGemv {
+struct OutputGemv : LayerGemvPlan<kQueryWidth> {
     static gemv::CodesArguments of(const DecodeLayer<Reads<HeadRows>, Updates<DecodeRow>, Updates<GemvCodes>> & a) {
         const DecodeLayerValues & values = a;
         return layer_gemv(values.layer, values.decode_format, layer_part::kOutputWeights, layer_part::kOutputScales,
@@ -1915,7 +1923,7 @@ struct OutputGemv {
     }
 };
 
-struct Fc1Gemv {
+struct Fc1Gemv : LayerGemvPlan<kLlmHidden> {
     static gemv::CodesArguments of(const DecodeLayer<Reads<DecodeRow>, Writes<MlpRow>, Updates<GemvCodes>> & a) {
         const DecodeLayerValues & values = a;
         return layer_gemv(
@@ -1927,7 +1935,7 @@ struct Fc1Gemv {
     }
 };
 
-struct Fc2Gemv {
+struct Fc2Gemv : LayerGemvPlan<kLlmMlpHidden> {
     static gemv::CodesArguments of(const DecodeLayer<Reads<MlpRow>, Updates<DecodeRow>, Updates<GemvCodes>> & a) {
         const DecodeLayerValues & values = a;
         return layer_gemv(values.layer, values.decode_format, layer_part::kFc2Weights, layer_part::kFc2Scales,
@@ -1938,6 +1946,9 @@ struct Fc2Gemv {
 };
 
 struct HeadGemv {
+    static gemv::CodesArguments plan(const DecodeStepValues & a) {
+        return {{.format = a.decode_format, .k = kLlmHidden}, nullptr};
+    }
     static gemv::CodesArguments of(const Decode<Reads<DecodeRow>, Writes<Logits>, Updates<GemvCodes>> & a) {
         const DecodeStepValues & values = a;
         return {{values.decode_format,

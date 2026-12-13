@@ -535,12 +535,16 @@ struct DptTokenRows {
 using DptTokenSchedule = schedule::WorkerPipeline<DptTokenUses, DptTokenRows>;
 
 struct TrunkOf {
+    static dpt_head::TrunkValues plan(const MatchValues & a) {
+        dpt_head::TrunkValues values{};
+        static_cast<dpt_head::Geometry &>(values) = a;
+        return values;
+    }
     static dpt_head::TrunkValues of(const Match<Reads<DptTokens>> & a) {
         const _Float16 * first = a.read<DptTokens>();
         const _Float16 * second = first + static_cast<size_t>(a.tokens_per_frame) * rv::kDinov3Hidden;
         const LayerWeights & misc = a.head->parts[convolution::kCount];
-        dpt_head::TrunkValues values{};
-        static_cast<dpt_head::Geometry &>(values) = a;
+        auto values = plan(a);
         values.head = a.head;
         values.kept[0] = first;
         values.kept[1] = first;
@@ -554,7 +558,7 @@ struct TrunkOf {
     }
 };
 
-struct CoarseImageOf {
+struct CoarseImageOf : dpt_head::ImagePlan {
     static dpt_head::ResampleArguments of(
         const dpt_head::Trunk<Reads<dpt_head::HeadFeatures>, Writes<dpt_head::ImageFeatures>,
                               Writes<dpt_head::ColumnSources>> & a) {

@@ -533,6 +533,9 @@ using ResampleEntries = schedule::With<Of, schedule::Serial<ColumnSourceTable>, 
 
 template <int kLayer>
 struct UpsampleOf {
+    static ResampleArguments plan(const TrunkValues & a) {
+        return {.input_columns = LayerGrid<kLayer>::columns(a)};
+    }
     static ResampleArguments of(
         const Trunk<Reads<Refined<kLayer>>, Writes<Upsampled<kLayer>>, Writes<ColumnSources>> & a) {
         const TrunkValues & values = a;
@@ -609,7 +612,13 @@ inline ResampleArguments image_resample(const TrunkValues & a, const _Float16 * 
             column_position_halves};
 }
 
-struct ImageOf {
+struct ImagePlan {
+    static ResampleArguments plan(const TrunkValues & a) {
+        return {.input_columns = PathGrid<1>::columns(a)};
+    }
+};
+
+struct ImageOf : ImagePlan {
     static ResampleArguments of(
         const Trunk<Reads<HeadFeatures>, Writes<ImageFeatures>, Writes<ColumnSources>, Writes<ColumnPositionHalves>> & a) {
         return image_resample(a, a.read<HeadFeatures>(), a.write<ImageFeatures>(), a.write<ColumnSources>(),
@@ -617,7 +626,7 @@ struct ImageOf {
     }
 };
 
-struct ImageSumOf {
+struct ImageSumOf : ImagePlan {
     static ResampleArguments of(const Trunk<Reads<HeadFeatures>, Updates<ImageFeatures>, Writes<ColumnSources>,
                                             Writes<ColumnPositionHalves>> & a) {
         return image_resample(a, a.read<HeadFeatures>(), a.write<ImageFeatures>(), a.write<ColumnSources>(),

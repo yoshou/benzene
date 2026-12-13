@@ -2148,14 +2148,16 @@ using RotarySchedule = schedule::WorkerPipeline<RotaryUses, RotaryRowBlocks<V>, 
 
 template <class Shape>
 struct FirstProjection {
+    static BlockPipelineArguments plan(const MatchArguments &) {
+        return {.projection_blocks = 3 * Shape::kTiles};
+    }
     static BlockPipelineArguments of(
         const Match<schedule::Reads<TokenRows>, schedule::Writes<AttentionRows<Shape>>> & a) {
         _Float16 * queries = a.template write<AttentionRows<Shape>>();
-        BlockPipelineArguments projection{};
+        auto projection = plan(a);
         projection.token_rows = const_cast<_Float16 *>(a.template read<TokenRows>());
         projection.rows = a.state->rows;
         projection.weights[3] = block_part(a.weights, 0, 0, part::kQkv);
-        projection.projection_blocks = 3 * Shape::kTiles;
         projection.projection_rows[0] = queries;
         projection.projection_rows[1] = MatchLayout<Shape>::keys(a, queries);
         projection.projection_rows[2] = MatchLayout<Shape>::values(a, queries);
@@ -2368,24 +2370,28 @@ struct CopyLayerNorm {
 
 template <class Shape, int kBlock>
 struct OutputAndFfn {
+    static BlockPipelineArguments plan(const LayerArguments & a) {
+        BlockPipelineArguments pipeline{};
+        if (kBlock == 0 || a.layer + 1 < Shape::kLayers) {
+            pipeline.weights[3] = block_part(a.weights, a.layer + kBlock, kBlock ^ 1, part::kQkv);
+        }
+        pipeline.projection_blocks = (kBlock != 0 ? 3 : 2) * Shape::kTiles;
+        return pipeline;
+    }
     static BlockPipelineArguments of(const Layer<schedule::Updates<TokenRows>, schedule::Updates<AttentionRows<Shape>>,
                                                  schedule::Reads<LayerNormParameters>> & a) {
         const MatchState & state = *a.state;
         _Float16 * queries = a.template write<AttentionRows<Shape>>();
         _Float16 * keys = MatchLayout<Shape>::keys(a, queries);
         _Float16 * values = MatchLayout<Shape>::values(a, queries);
-        const bool next_projections = kBlock == 0 || a.layer + 1 < Shape::kLayers;
-        BlockPipelineArguments pipeline;
+        auto pipeline = plan(a);
         pipeline.attention_output = keys;
         pipeline.token_rows = a.template write<TokenRows>();
         pipeline.rows = state.rows;
         pipeline.weights[0] = block_part(a.weights, a.layer, kBlock, part::kOutput);
         pipeline.weights[1] = block_part(a.weights, a.layer, kBlock, part::kFfn1);
         pipeline.weights[2] = block_part(a.weights, a.layer, kBlock, part::kFfn2);
-        pipeline.weights[3] =
-            next_projections ? block_part(a.weights, a.layer + kBlock, kBlock ^ 1, part::kQkv) : nullptr;
         pipeline.layer_norm = a.template read<LayerNormParameters>();
-        pipeline.projection_blocks = (kBlock != 0 ? 3 : 2) * Shape::kTiles;
         pipeline.projection_rows[0] = queries;
         pipeline.projection_rows[1] = kBlock != 0 ? keys : values;
         pipeline.projection_rows[2] = values;

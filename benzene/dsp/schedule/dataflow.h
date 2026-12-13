@@ -179,12 +179,6 @@ class DataflowExecutor<A, Policy, List<Ns...>> {
   public:
     using First = typename At<0, typename NodeAt<0>::Primitives>::Type;
     using ArgumentsType = A;
-    using PlanProvider = Policy;
-    using HeldList = List<>;
-    using HeldInList = List<>;
-    using HeldOutList = List<>;
-    using StreamedRegions = List<>;
-    static constexpr int kOptionalStages = 0;
     static constexpr int kNodes = sizeof...(Ns);
     static constexpr int kWeights = size(Weights{});
     static constexpr int kBuffers = size(Buffers{});

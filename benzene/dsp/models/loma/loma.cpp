@@ -1709,7 +1709,14 @@ struct ContextTaps {
 };
 
 template <class S, class Next>
-struct ContextInPlace {
+struct ContextPlan {
+    static ContextArguments plan(const typename S::Arguments & a) {
+        return {.channels = S::kContext, .output_width = Next::size(a).width};
+    }
+};
+
+template <class S, class Next>
+struct ContextInPlace : ContextPlan<S, Next> {
     static ContextArguments of(const schedule::Placed<typename S::Arguments, Reads<ContextRows>, Reads<ScaleTaps>,
                                                       Updates<typename Next::Source>> & a) {
         return context_arguments<S, Next>(a, a.template read<ContextRows>(), a.template read<ScaleTaps>(), nullptr,
@@ -1718,7 +1725,7 @@ struct ContextInPlace {
 };
 
 template <class S, class Next, class Feature>
-struct ContextWithFeature {
+struct ContextWithFeature : ContextPlan<S, Next> {
     static ContextArguments of(const schedule::Placed<typename S::Arguments, Reads<ContextRows>, Reads<ScaleTaps>,
                                                       Reads<Feature>, Writes<typename Next::Source>> & a) {
         return context_arguments<S, Next>(a, a.template read<ContextRows>(), a.template read<ScaleTaps>(),

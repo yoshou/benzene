@@ -268,7 +268,8 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
                       "weights have only the functions of their feed");
         static_assert(size(SizedStagings{}) == 0 || !kAnyBounded, "a size known at run time: weights' or a staging's");
 
-        if (units < 0 || stages < kAlwaysStages || stages > kStages || !streams_fit(arguments, stages, Streams{})) {
+        if (units < 0 || units > INT_MAX - 31 || ((units > (INT_MAX - runtime::kHvxThreads) / Stages::kParts) || ...) ||
+            stages < kAlwaysStages || stages > kStages || !streams_fit(arguments, stages, Streams{})) {
             return std::unexpected(runtime::Error::kBadParameter);
         }
         if (vtcm_bytes(arguments, stages) > session.vtcm_bytes()) return std::unexpected(runtime::Error::kNoMemory);
@@ -286,6 +287,9 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         const int stride = finished_stride(units);
         int * finished = nullptr;
         if constexpr (kWorkerStages > 0 && kChained) {
+            if (static_cast<size_t>(stride) > SIZE_MAX / sizeof(int) / kWorkerStages) {
+                return std::unexpected(runtime::Error::kNoMemory);
+            }
             finished = resources->finished.reserve(static_cast<size_t>(kWorkerStages) * stride);
             if (finished == nullptr) return std::unexpected(runtime::Error::kNoMemory);
         }
@@ -316,6 +320,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         if constexpr (size(typename F::StreamList{}) > 0) {
             for (int s = 0; s < size(typename F::StreamList{}); s++) state.streams[s] = frame.streams()[s];
         }
+        if (!valid_streams<F>(state, StreamedList{})) return std::unexpected(runtime::Error::kBadParameter);
         clear_padding(state, Buffers{});
 
         if constexpr (kDriverless && size(typename F::StreamList{}) == 0) {
@@ -514,6 +519,25 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return *run.streams[index_of<W>(typename F::StreamList{})];
     }
 
+    template <class F, class W>
+    static bool valid_stream(const Run & run) {
+        if (first_user<Streamed<W>>(Uses{}) >= run.stages) return true;
+        const StreamState & s = stream_state<F, W>(run);
+        if (s.source == nullptr || s.slots <= 0 || s.slot_bytes == 0) return false;
+        int previous = s.released;
+        for (int unit = 0; unit < run.units; unit++) {
+            const int segment = W::segment(*run.arguments, unit);
+            if (segment < previous || segment >= s.segments) return false;
+            previous = segment;
+        }
+        return true;
+    }
+
+    template <class F, class... Ws>
+    static bool valid_streams(const Run & run, List<Ws...>) {
+        return (valid_stream<F, Ws>(run) && ...);
+    }
+
     template <class F, int kStage, class P>
     [[gnu::always_inline]] static decltype(auto) bind(const Run & run, DriverState * state, int unit, int part,
                                                       int thread) {
@@ -616,13 +640,13 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
 
     template <class W>
     static void refill(const Run & run, const DriverState & state, StreamState & s) {
-        if (state.progressive.pending()) return;
+        if (s.source == nullptr || state.progressive.pending()) return;
         runtime::DmaRing & ring = *run.driver_ring;
         const auto & source = *static_cast<const typename W::Source *>(s.source);
         ring.set_bypass(W::kBypass);
         const int ahead = contains<W>(StreamedList{}) ? s.slots : 1;
 #pragma clang loop vectorize(disable) unroll(disable)
-        while (s.pushed < s.segments && s.pushed < s.released + ahead) {
+        while (s.pushed < s.segments && s.pushed - s.released < ahead) {
             const int slot = slot_of(s, s.pushed);
             uint8_t * base = s.base + static_cast<size_t>(slot) * s.slot_bytes;
             const int transfers = W::transfers(source, s.pushed);
@@ -741,7 +765,13 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         DriverState state;
         clear(state, std::make_integer_sequence<int, kStages>{});
         push_weights(run, state, Streams{});
-        if constexpr (size(StreamedList{}) > 0) release_all<F>(run, state, StreamedList{});
+        if constexpr (size(StreamedList{}) > 0) {
+            while (state.progressive.pending()) {
+                ring.pop();
+                state.progressive.top_up();
+            }
+            release_all<F>(run, state, StreamedList{});
+        }
         refill_all<F>(run, state, typename F::StreamList{});
 
         while (((state.next[kDriverOrder] < units_of<kDriverOrder>(run)) || ... || false)) {

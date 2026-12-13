@@ -1584,7 +1584,7 @@ struct SecondUpscalingOf {
     }
 };
 
-struct MaskPrompted {
+struct MaskPrompted : schedule::InputCondition {
     static bool usable(const DecoderArguments & a) { return a.mask_prompt; }
 };
 

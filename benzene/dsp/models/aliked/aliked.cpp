@@ -2234,6 +2234,7 @@ struct ScoreBands {
 };
 
 struct ScoreOf {
+    static ScoreJob plan(const GraphArguments & g) { return {.height = g.height, .width = g.width}; }
     static ScoreJob of(const With<Reads<Part<0>>, Reads<Part<1>>, Reads<Part<2>>, Reads<Part<3>>, Reads<TapIndices>,
                                   Reads<TapWeights>, Reads<WeightLanes>, Writes<ScoreMap>> & g) {
         ScoreJob job;
@@ -2289,7 +2290,11 @@ struct PassBands {
 template <int kKind>
 using PassSchedule = schedule::WorkerPipeline<NmsPass, PassBands<kKind>, schedule::FixedUnits<kBands>>;
 
-struct InitialMaskOf {
+struct NmsPlan {
+    static NmsPass plan(const GraphArguments & g) { return {.height = g.height, .width = g.width}; }
+};
+
+struct InitialMaskOf : NmsPlan {
     static NmsPass of(const With<Reads<NmsScores>, Reads<ScoreMap>, Writes<DetectionMap<1>>> & g) {
         return {nms_scores(g, g.read<NmsScores>(), g.read<ScoreMap>()),
                 g.write<DetectionMap<1>>(),
@@ -2300,7 +2305,7 @@ struct InitialMaskOf {
     }
 };
 
-struct SuppressionOf {
+struct SuppressionOf : NmsPlan {
     static NmsPass of(const With<Reads<NmsScores>, Reads<ScoreMap>, Reads<DetectionMap<1>>, Writes<DetectionMap<2>>,
                                  Writes<DetectionMap<3>>> & g) {
         return {nms_scores(g, g.read<NmsScores>(), g.read<ScoreMap>()),
@@ -2312,7 +2317,7 @@ struct SuppressionOf {
     }
 };
 
-struct MaskUpdateOf {
+struct MaskUpdateOf : NmsPlan {
     static NmsPass of(const With<Updates<DetectionMap<1>>, Reads<DetectionMap<2>>, Reads<DetectionMap<3>>> & g) {
         return {nullptr,
                 g.write<DetectionMap<1>>(),
