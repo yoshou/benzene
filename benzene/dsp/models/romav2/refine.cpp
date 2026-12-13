@@ -867,8 +867,9 @@ using ResampleEntries =
     schedule::Sequence<schedule::Serial<ResampleSetup<kIndex>>, schedule::Bound<ResampleSchedule, ResampleOf<kIndex>>>;
 
 using RefineEntries =
-    schedule::Sequence<CoarseSchedule, ScaleEntries<0>, ResampleEntries<1>, ScaleEntries<1>, ResampleEntries<2>,
-                       ScaleEntries<2>, OutputSchedule>;
+    schedule::Sequence<schedule::Bound<CoarseSchedule, schedule::Value<RefineValues>, Coarse, States<0>>,
+                       ScaleEntries<0>, ResampleEntries<1>, ScaleEntries<1>, ResampleEntries<2>, ScaleEntries<2>,
+                       schedule::Bound<OutputSchedule, schedule::Value<RefineValues>, States<rv::kRefinerScales - 1>>>;
 
 using RefineGraph = schedule::Graph<RefineValues, RefineLayout, RefineEntries>;
 

@@ -894,7 +894,9 @@ using LayerEntries =
 template <int... kLayer>
 schedule::Sequence<LayerEntries<kLayer>...> layer_entries(std::integer_sequence<int, kLayer...>);
 
-using MemoryEntries = schedule::Sequence<schedule::Serial<PointerSetup>, MemoryInputSchedule,
+using MemoryEntries = schedule::Sequence<schedule::Serial<PointerSetup>,
+                                         schedule::Bound<MemoryInputSchedule, schedule::Value<ConditioningArguments>,
+                                                         Bank, PointerPositions, KeyInputs, ValueRows>,
                                          decltype(layer_entries(std::make_integer_sequence<int, kMemoryLayers>{}))>;
 
 struct HostCopy {
@@ -907,8 +909,11 @@ struct HostCopy {
 
 using ConditioningGraph = schedule::Graph<
     ConditioningArguments, ConditioningLayout,
-    schedule::Sequence<schedule::Either<WithoutMemories, NoMemorySchedule, MemoryEntries>, schedule::Serial<HostCopy>>>;
-
+    schedule::Sequence<schedule::Either<WithoutMemories,
+                                        schedule::Bound<NoMemorySchedule, schedule::Value<ConditioningArguments>,
+                                                        Embedding, ConditionedRows>,
+                                        MemoryEntries>,
+                       schedule::Serial<HostCopy>>>;
 }
 
 runtime::Status allocate_memory_bank(runtime::Session & session, int slots) {

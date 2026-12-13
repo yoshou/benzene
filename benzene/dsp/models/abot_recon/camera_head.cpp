@@ -618,7 +618,10 @@ using RefinerEntries = schedule::Sequence<
     schedule::Bound<DenseSchedule,
                     DenseOf<RefinerWeights, refiner_part::kAttentionQueryWeights, refiner_part::kAttentionQueryBias,
                             Query, QueryProjection, kDescriptor, kDescriptor, false>>,
-    schedule::Serial<KeyQueryRows>, ScoreSchedule, schedule::Serial<ScoreSoftmax>, SumSchedule,
+    schedule::Serial<KeyQueryRows>,
+    schedule::Bound<ScoreSchedule, schedule::Value<CameraValues>, CameraTokens, KeyQueries, ScoreConstants, Scores>,
+    schedule::Serial<ScoreSoftmax>,
+    schedule::Bound<SumSchedule, schedule::Value<CameraValues>, CameraTokens, Scores, WeightedSums>,
     schedule::Serial<HeadValueRows>,
     schedule::Bound<DenseSchedule,
                     DenseOf<RefinerWeights, refiner_part::kAttentionOutputWeights, refiner_part::kAttentionOutputBias,
@@ -638,15 +641,17 @@ using PoseEntries = schedule::Sequence<
 using CameraGraph = schedule::Graph<
     CameraValues, CameraLayout,
     schedule::Sequence<
-        schedule::Serial<vt::FrameRowTables>, schedule::Serial<vt::FramePositionTable>, HeadDecoderEntries<kCameraWidth>,
-        FloatSchedule, schedule::Serial<ClearDescriptor>,
+        schedule::Serial<vt::FrameRowTables>, schedule::Serial<vt::FramePositionTable>,
+        HeadDecoderEntries<kCameraWidth>,
+        schedule::Bound<FloatSchedule, schedule::Value<CameraValues>, HeadOutputRows<kCameraWidth>, CameraTokens>,
+        schedule::Serial<ClearDescriptor>,
         schedule::Repeat<Registers, schedule::With<RegisterOf, schedule::Serial<NormalizeRegister>,
                                                    MlpRows<CameraWeights, camera_part::kDescriptorNormGamma, Described,
                                                            kCameraWidth>,
                                                    schedule::Serial<AddDescribed>>>,
-        schedule::Serial<AverageDescriptor>, MeanSchedule,
+        schedule::Serial<AverageDescriptor>,
+        schedule::Bound<MeanSchedule, schedule::Value<CameraValues>, CameraTokens, TokenMean>,
         schedule::Either<Seen, PoseEntries, schedule::Serial<IdentityPose>>, schedule::Serial<FinishCamera>>>;
-
 }
 
 runtime::Status run_camera_head(runtime::Session & session, const CameraHeadArguments & a) {

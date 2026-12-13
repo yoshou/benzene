@@ -617,16 +617,19 @@ using MatchEntries = schedule::Sequence<
     schedule::Bound<vision_transformer::ProjectionSchedule<rv::kFeatureWidth, kNarrowWidth, false>, ProjectorOf>,
     schedule::Repeat<MatcherPairs, schedule::With<PairBlock<0>, vision_transformer::BlockEntries<GlobalForm>>,
                      schedule::With<PairBlock<1>, vision_transformer::BlockEntries<WithinForm>>>,
-    FinalNormSchedule,
+    schedule::Bound<FinalNormSchedule, schedule::Value<MatchValues>, Tokens<kNarrowWidth>, MatcherRows>,
     schedule::Bound<vision_transformer::ProjectionSchedule<kNarrowWidth, rv::kMatchWidth, false>, MatchedOf>,
     schedule::Bound<TileSchedule<TileKind::kQueries, true>, QueryTilesOf>,
     schedule::Bound<TileSchedule<TileKind::kKeys, true>, KeyTilesOf>,
-    schedule::Bound<TileSchedule<TileKind::kValues, false>, ValueTilesOf>, MatchAttentionEntries, DptTokenSchedule,
+    schedule::Bound<TileSchedule<TileKind::kValues, false>, ValueTilesOf>, MatchAttentionEntries,
+    schedule::Bound<DptTokenSchedule, schedule::Value<MatchValues>, PairFeatures, MatchedRows, MatchEmbedding,
+                    DptTokens>,
     schedule::With<TrunkOf, dpt_head::TrunkEntries<rv::kDinov3Hidden>,
                    dpt_head::ResampleEntries<dpt_head::kHeadFeatures, CoarseImageOf>,
                    schedule::Bound<dpt_head::FusedLastSchedule<false>, CoarseOf>>,
     schedule::Serial<HostCoarse>,
-    schedule::Either<HostMatching, schedule::Bound<vision_transformer::HalfRowsSchedule<rv::kMatchWidth, 16>, HalfRowOf>,
+    schedule::Either<HostMatching,
+                     schedule::Bound<vision_transformer::HalfRowsSchedule<rv::kMatchWidth, 16>, HalfRowOf>,
                      schedule::Sequence<>>>;
 
 using MatchGraph = schedule::Graph<MatchValues, MatchLayout, MatchEntries>;

@@ -110,7 +110,7 @@ using PointHeadEntries = schedule::With<
     fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, padded_columns(kChannels), 4, false, true>,
                                   conv::ToF32Rows<padded_columns(kChannels)>, PredictionOf<kChannels>,
                                   HeadOutputRows<kHidden>, PredictionRows<kChannels>>,
-    PixelSchedule<kChannels>>;
+    schedule::Bound<PixelSchedule<kChannels>, schedule::Value<PredictionValues>, PredictionRows<kChannels>>>;
 
 using PointGraph =
     schedule::Graph<PointValues, PointLayout,

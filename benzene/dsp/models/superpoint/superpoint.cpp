@@ -889,14 +889,30 @@ struct DescriptorCopy {
     }
 };
 
-using PostprocessEntries =
-    schedule::Sequence<schedule::Bound<cell_heatmap::Schedule, HeatmapOf, NativeLogits, Heatmap>,
-                       NmsSchedule<InitialMaximaUses, InitialMaximaLayout>,
-                       NmsSchedule<SuppressionUses, SuppressionLayout>, NmsSchedule<NewMaximaUses, NewMaximaLayout>,
-                       NmsSchedule<SuppressionUses, SuppressionLayout>, NmsSchedule<NewMaximaUses, NewMaximaLayout>,
-                       CandidateSchedule, schedule::Serial<KeypointSelection>, CornerSchedule,
-                       schedule::Serial<CellCompaction>, CompactSchedule, DescriptorRows, NormalizeSchedule,
-                       SampleSchedule, schedule::Serial<DescriptorCopy>>;
+using PostprocessEntries = schedule::Sequence<
+    schedule::Bound<cell_heatmap::Schedule, HeatmapOf, NativeLogits, Heatmap>,
+    schedule::Bound<NmsSchedule<InitialMaximaUses, InitialMaximaLayout>, schedule::Value<GraphArguments>, Heatmap,
+                    Maxima>,
+    schedule::Bound<NmsSchedule<SuppressionUses, SuppressionLayout>, schedule::Value<GraphArguments>, Heatmap, Maxima,
+                    Suppressed, Pooled>,
+    schedule::Bound<NmsSchedule<NewMaximaUses, NewMaximaLayout>, schedule::Value<GraphArguments>, Suppressed, Pooled,
+                    Maxima>,
+    schedule::Bound<NmsSchedule<SuppressionUses, SuppressionLayout>, schedule::Value<GraphArguments>, Heatmap, Maxima,
+                    Suppressed, Pooled>,
+    schedule::Bound<NmsSchedule<NewMaximaUses, NewMaximaLayout>, schedule::Value<GraphArguments>, Suppressed, Pooled,
+                    Maxima>,
+    schedule::Bound<CandidateSchedule, schedule::Value<GraphArguments>, Heatmap, Maxima, CandidateScores,
+                    CandidateIndices, CandidateCounts, CandidateRows>,
+    schedule::Serial<KeypointSelection>,
+    schedule::Bound<CornerSchedule, schedule::Value<GraphArguments>, SelectedCounts, Keypoints, KeypointCorners>,
+    schedule::Serial<CellCompaction>,
+    schedule::Bound<CompactSchedule, schedule::Value<GraphArguments>, SelectedCounts, NativeDescriptorMap, RowCells,
+                    CompactRows>,
+    DescriptorRows,
+    schedule::Bound<NormalizeSchedule, schedule::Value<GraphArguments>, SelectedCounts, CellDescriptors>,
+    schedule::Bound<SampleSchedule, schedule::Value<GraphArguments>, SelectedCounts, KeypointCorners, CellRows,
+                    CellDescriptors, Descriptors>,
+    schedule::Serial<DescriptorCopy>>;
 
 using SuperpointGraph =
     schedule::Graph<GraphArguments, GraphLayout,

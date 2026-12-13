@@ -901,12 +901,14 @@ struct HostCopy {
 using EncodingGraph = schedule::Graph<
     EncodingArguments, EncodingLayout,
     schedule::Sequence<
-        schedule::Serial<activations::FillGeluTable<EncodingArguments>>, RowInterpolationSchedule,
-        FirstMaskStridedSchedule, SecondStridedSchedule, schedule::Bound<ThirdStridedSchedule, ThirdStridedOf>,
-        schedule::Bound<DownsamplerSchedule, DownsamplerOf>, schedule::Bound<ProjectionSchedule, ProjectionOf>,
-        schedule::Bound<FuserSchedule, FuserOf<0>>, schedule::Bound<FuserSchedule, FuserOf<1>>,
-        schedule::Bound<OutputSchedule, OutputOf>, schedule::Serial<HostCopy>>>;
-
+        schedule::Serial<activations::FillGeluTable<EncodingArguments>>,
+        schedule::Bound<RowInterpolationSchedule, schedule::Value<EncodingArguments>, LowResLogits, InterpolatedRows>,
+        schedule::Bound<FirstMaskStridedSchedule, schedule::Value<EncodingArguments>, InterpolatedRows, FirstPlanes>,
+        schedule::Bound<SecondStridedSchedule, schedule::Value<EncodingArguments>, FirstPlanes, SecondRows>,
+        schedule::Bound<ThirdStridedSchedule, ThirdStridedOf>, schedule::Bound<DownsamplerSchedule, DownsamplerOf>,
+        schedule::Bound<ProjectionSchedule, ProjectionOf>, schedule::Bound<FuserSchedule, FuserOf<0>>,
+        schedule::Bound<FuserSchedule, FuserOf<1>>, schedule::Bound<OutputSchedule, OutputOf>,
+        schedule::Serial<HostCopy>>>;
 }
 
 runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncoderArguments & a) {

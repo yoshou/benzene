@@ -125,24 +125,6 @@ template <class C, class X, class... I>
     return values<X>(context, indices...);
 }
 
-template <class P>
-struct DirectBinding {
-    using Arguments = typename P::ArgumentsType;
-    using Computed = ValueEdges<typename PlacedEdges<Arguments>::Values>;
-    using Named = typename Concat<typename PlacedEdges<Arguments>::Type, typename Computed::Type>::Type;
-    using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
-
-    template <class N>
-    static constexpr void label(N & names) {
-        put_pipeline<P>(names);
-        put_tensors(names, typename PlacedEdges<Arguments>::Tensors{});
-    }
-    template <class C, class... I>
-    [[gnu::always_inline]] static Arguments arguments(const C & context, I... indices) {
-        return placed(context, static_cast<const Arguments *>(nullptr), indices...);
-    }
-};
-
 template <class Edge, class T>
 struct EdgeTo;
 template <class Port, class T>
@@ -185,6 +167,9 @@ struct BoundEdges<Placed<N, Edges...>, Ts...> {
     using Type = List<typename EdgeTo<Edges, Ts>::Type...>;
 };
 
+template <class V>
+constexpr bool kPassing = false;
+
 template <class P, class V, class... Ts>
 struct PortBinding {
     using Arguments = typename P::ArgumentsType;
@@ -193,15 +178,29 @@ struct PortBinding {
 
     template <class N>
     static constexpr void label(N & names) {
-        put_type<V>(names);
+        if constexpr (kPassing<V>) {
+            put_pipeline<P>(names);
+        } else {
+            put_type<V>(names);
+        }
         put_tensors(names, List<Ts...>{});
+    }
+    template <class C, class... I>
+    [[gnu::always_inline]] static BoundValues<P> supplied(const C & context, I... indices) {
+        if constexpr (kPassing<V>) {
+            static_assert(std::is_base_of_v<BoundValues<P>, std::remove_cvref_t<decltype(context.a)>>,
+                          "Value passes the values of the enclosing scope");
+            return V::of(context.a);
+        } else {
+            return binding<V>(context, indices...);
+        }
     }
     template <class C, class... I>
     [[gnu::always_inline]] static Arguments arguments(const C & context, I... indices) {
         if constexpr (std::is_same_v<BoundValues<P>, Arguments>) {
-            return binding<V>(context, indices...);
+            return supplied(context, indices...);
         } else {
-            Arguments result{binding<V>(context, indices...), {}};
+            Arguments result{supplied(context, indices...), {}};
             if constexpr (!C::kPlanning) {
                 int index = 0;
                 ((result.addresses[index++] = context.template address<Ts>()), ...);

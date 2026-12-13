@@ -35,6 +35,11 @@ template <Bindable P, Supplying<P> V, class... Ts>
     requires PortTensors<P, Ts...>
 struct Bound {};
 
+template <class N>
+struct Value {
+    [[gnu::always_inline]] static N of(const N & a) { return a; }
+};
+
 template <class W>
 struct StreamFeed {
     typename W::Source source;
@@ -140,8 +145,11 @@ struct ExecutionEntry : Binding {
     }
 };
 
-template <class P>
-struct Entry : ExecutionEntry<P, DirectBinding<P>> {};
+template <class N>
+constexpr bool kPassing<Value<N>> = true;
+
+template <class E>
+struct Entry;
 
 template <class P, class V, class... Ts>
 struct Entry<Bound<P, V, Ts...>> : ExecutionEntry<P, PortBinding<P, V, Ts...>> {};

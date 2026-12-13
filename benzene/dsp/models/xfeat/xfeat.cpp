@@ -1490,8 +1490,12 @@ struct DescriptorCopy {
 using XfeatGraph = schedule::Graph<
     GraphArguments, GraphLayout,
     schedule::Sequence<
-        schedule::Serial<ImageArrival>, ImageSchedule, SumSchedule, schedule::Serial<ScalingSetup>, Layer0Schedule,
-        Layer1Schedule, Layer2Schedule, Layer3Schedule,
+        schedule::Serial<ImageArrival>, schedule::Bound<ImageSchedule, schedule::Value<GraphArguments>, Image>,
+        schedule::Bound<SumSchedule, schedule::Value<GraphArguments>, Image, BandSums>, schedule::Serial<ScalingSetup>,
+        schedule::Bound<Layer0Schedule, schedule::Value<GraphArguments>, Image, Scaling, Block1First>,
+        schedule::Bound<Layer1Schedule, schedule::Value<GraphArguments>, Block1First, Block1Second>,
+        schedule::Bound<Layer2Schedule, schedule::Value<GraphArguments>, Block1Second, Block1Third>,
+        schedule::Bound<Layer3Schedule, schedule::Value<GraphArguments>, Block1Third, Image, Scaling, Block2Input>,
         Codes<Block2Shape, tensor::kBlock2Layer0, 4, Block2Input, Block2First, 128>,
         Codes<Block2Shape, tensor::kBlock2Layer1, 4, Block2First, Block2Second>,
         Codes<Shape<32, 9, 2, 64, 1>, tensor::kBlock3Layer0, 4, Block2Second, Block3First>,
@@ -1503,20 +1507,29 @@ using XfeatGraph = schedule::Graph<
         Codes<Shape<64, 9, 2, 128, 1>, tensor::kBlock5Layer0, 16, X4, Block5First>,
         Codes<Block5Shape, tensor::kBlock5Layer1, 32, Block5First, Block5Second>,
         Codes<Block5Shape, tensor::kBlock5Layer2, 32, Block5Second, Block5Third>,
-        Codes<Shape<128, 1, 1, 64, 1>, tensor::kBlock5Layer3, 32, Block5Third, X5>, FusionSchedule,
+        Codes<Shape<128, 1, 1, 64, 1>, tensor::kBlock5Layer3, 32, Block5Third, X5>,
+        schedule::Bound<FusionSchedule, schedule::Value<GraphArguments>, X3, X4, X5, FusionInput>,
         Codes<Block3Shape, tensor::kFusionLayer0, 8, FusionInput, FusionFirst>,
         Codes<Block3Shape, tensor::kFusionLayer1, 8, FusionFirst, FusionSecond>,
-        Rows<PointwiseShape, tensor::kFusionLayer2, FusionSecond, DescriptorMap>, HeatmapInputSchedule,
-        SpaceToDepthSchedule, Codes<PointwiseShape, tensor::kHeatmapLayer0, 8, HeatmapInput, HeatmapFirst, 128>,
+        Rows<PointwiseShape, tensor::kFusionLayer2, FusionSecond, DescriptorMap>,
+        schedule::Bound<HeatmapInputSchedule, schedule::Value<GraphArguments>, DescriptorMap, HeatmapInput>,
+        schedule::Bound<SpaceToDepthSchedule, schedule::Value<GraphArguments>, Image, KeypointInput>,
+        Codes<PointwiseShape, tensor::kHeatmapLayer0, 8, HeatmapInput, HeatmapFirst, 128>,
         Codes<PointwiseShape, tensor::kHeatmapLayer1, 8, HeatmapFirst, HeatmapSecond>,
         Rows<Shape<64, 1, 1, kReliabilityColumns, 1>, tensor::kHeatmapLayer2, HeatmapSecond, ReliabilityRows>,
         KeypointLayer0, Codes<PointwiseShape, tensor::kKeypointLayer1, 8, KeypointFirst, KeypointSecond>,
         Codes<PointwiseShape, tensor::kKeypointLayer2, 8, KeypointSecond, KeypointThird>,
         Rows<Shape<64, 1, 1, kLogitColumns, 1>, tensor::kKeypointLayer3, KeypointThird, Logits>,
-        schedule::Bound<cell_heatmap::Schedule, HeatmapOf, Logits, Heatmap>, ReliabilitySchedule, TapSchedule,
-        CandidateSchedule, schedule::Bound<score_sort::SortSchedule<kBands>, SortOf>, schedule::Serial<KeypointMerge>,
-        NormalizeSchedule, SampleSchedule, schedule::Serial<DescriptorCopy>>>;
-
+        schedule::Bound<cell_heatmap::Schedule, HeatmapOf, Logits, Heatmap>,
+        schedule::Bound<ReliabilitySchedule, schedule::Value<GraphArguments>, ReliabilityRows, Reliability>,
+        schedule::Bound<TapSchedule, schedule::Value<GraphArguments>, ColumnTaps, RowTaps>,
+        schedule::Bound<CandidateSchedule, schedule::Value<GraphArguments>, Heatmap, Reliability, ColumnTaps, RowTaps,
+                        RowValues, CandidateScores, CandidatePositions, CandidateCounts>,
+        schedule::Bound<score_sort::SortSchedule<kBands>, SortOf>, schedule::Serial<KeypointMerge>,
+        schedule::Bound<NormalizeSchedule, schedule::Value<GraphArguments>, DescriptorMap>,
+        schedule::Bound<SampleSchedule, schedule::Value<GraphArguments>, SelectedCount, DescriptorMap, Keypoints,
+                        ColumnTaps, RowTaps, Descriptors>,
+        schedule::Serial<DescriptorCopy>>>;
 }
 
 runtime::Status run(runtime::Session & session, const Arguments & arguments) {

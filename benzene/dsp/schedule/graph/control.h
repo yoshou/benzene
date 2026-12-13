@@ -16,7 +16,7 @@ constexpr bool kControl = false;
 }
 
 template <class E>
-concept GraphEntry = Schedule<E> || detail::kNode<E> || detail::kControl<E>;
+concept GraphEntry = detail::kNode<E> || detail::kControl<E>;
 
 template <GraphEntry... Entries>
 struct Sequence {};
@@ -65,8 +65,9 @@ concept ChoosingFor = Bindable<P> && requires(const typename detail::BoundArgume
     { C::usable(a) } -> ConditionResult;
 };
 
-template <class C, GraphEntry First, GraphEntry Second>
-    requires Choosing<C> || ChoosingFor<C, First>
+template <class C, class First, class Second>
+    requires(GraphEntry<First> && GraphEntry<Second> && Choosing<C>) ||
+            (Bindable<First> && Bindable<Second> && ChoosingFor<C, First>)
 struct Either {};
 
 namespace detail {
@@ -78,7 +79,7 @@ constexpr bool kControl<With<V, Es...>> = true;
 template <class R, class... Es>
 constexpr bool kControl<Repeat<R, Es...>> = true;
 template <class C, class First, class Second>
-constexpr bool kControl<Either<C, First, Second>> = true;
+constexpr bool kControl<Either<C, First, Second>> = GraphEntry<First> && GraphEntry<Second>;
 
 template <class S>
 constexpr bool kSequence = false;

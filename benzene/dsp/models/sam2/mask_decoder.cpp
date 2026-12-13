@@ -1664,12 +1664,19 @@ struct HyperChoice<kMaskTokens - 1> {
     using Type = HyperHead<kMaskTokens - 1>;
 };
 
-using MaskSourceEntries =
-    schedule::Sequence<schedule::Serial<MaskArrival>, DownsampleSchedule, FirstScalingSchedule, SecondScalingSchedule,
-                       schedule::Bound<MatrixSchedule, MaskDenseOf>, MaskSourceSchedule>;
+using MaskSourceEntries = schedule::Sequence<
+    schedule::Serial<MaskArrival>,
+    schedule::Bound<DownsampleSchedule, schedule::Value<DecoderArguments>, PromptMask, DownsampledMask>,
+    schedule::Bound<FirstScalingSchedule, schedule::Value<DecoderArguments>, DownsampledMask, FirstScaledMask>,
+    schedule::Bound<SecondScalingSchedule, schedule::Value<DecoderArguments>, FirstScaledMask, SecondScaledMask>,
+    schedule::Bound<MatrixSchedule, MaskDenseOf>,
+    schedule::Bound<MaskSourceSchedule, schedule::Value<DecoderArguments>, ImageEmbedding, DenseRows, KeyHalves,
+                    PositionedKeyHalves>>;
 
-using MaskHeadEntries = schedule::Sequence<schedule::Serial<MaskAppearance>,
-                                           AntialiasRowsSchedule, AntialiasColumnsSchedule>;
+using MaskHeadEntries = schedule::Sequence<
+    schedule::Serial<MaskAppearance>,
+    schedule::Bound<AntialiasRowsSchedule, schedule::Value<DecoderArguments>, PromptMask, AntialiasRows>,
+    schedule::Bound<AntialiasColumnsSchedule, schedule::Value<DecoderArguments>, AntialiasRows, LowResLogits>>;
 
 using PointHeadEntries =
     schedule::Sequence<typename HyperChoice<0>::Type, schedule::Bound<FirstUpscalingSchedule, FirstUpscalingOf>,
@@ -1677,14 +1684,16 @@ using PointHeadEntries =
 
 using DecoderGraph = schedule::Graph<
     DecoderArguments, DecoderLayout,
-    schedule::Sequence<
-        schedule::Serial<TokenSetup>, schedule::Either<MaskPrompted, MaskSourceEntries, PointSourceSchedule>,
-        decltype(layer_entries(std::make_integer_sequence<int, kDecoderLayers>{})), FinalEntries,
-        HeadEntries<head_part::kIouHead, TokenRows, 1, IouScores, 32>,
-        HeadEntries<head_part::kScoreHead, TokenRows, 0, ObjectScores, 32>, schedule::Serial<Choose>,
-        HeadEntries<head_part::kPointerProjection, ChosenTokenRow, 0, PointerRow, kHidden>,
-        schedule::Either<MaskPrompted, MaskHeadEntries, PointHeadEntries>, schedule::Serial<HostOutputs>>>;
-
+    schedule::Sequence<schedule::Serial<TokenSetup>,
+                       schedule::Either<MaskPrompted, MaskSourceEntries,
+                                        schedule::Bound<PointSourceSchedule, schedule::Value<DecoderArguments>,
+                                                        ImageEmbedding, KeyHalves, PositionedKeyHalves>>,
+                       decltype(layer_entries(std::make_integer_sequence<int, kDecoderLayers>{})), FinalEntries,
+                       HeadEntries<head_part::kIouHead, TokenRows, 1, IouScores, 32>,
+                       HeadEntries<head_part::kScoreHead, TokenRows, 0, ObjectScores, 32>, schedule::Serial<Choose>,
+                       HeadEntries<head_part::kPointerProjection, ChosenTokenRow, 0, PointerRow, kHidden>,
+                       schedule::Either<MaskPrompted, MaskHeadEntries, PointHeadEntries>,
+                       schedule::Serial<HostOutputs>>>;
 }
 
 runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderArguments & a) {

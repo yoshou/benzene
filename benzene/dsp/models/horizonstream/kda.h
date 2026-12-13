@@ -362,18 +362,19 @@ template <class X>
 using Entries = schedule::Sequence<
     schedule::Serial<LoadCarried>,
     schedule::Repeat<
-        Chunks, schedule::With<
-                    ChunkOf, NormSchedule<X>,
-                    schedule::Bound<vt::ProjectionSchedule<kHidden, kKdaProjections, false>, ProjectionOf>,
-                    RowsGemmEntries<kHidden, kLowRankColumns, kda_part::kLowRankWeights, NormalizedRows, LowRankRows>,
-                    SplitSchedule,
-                    RowsGemmEntries<kLowRank, kHidden, kda_part::kDecayWeights, DecayRankRows, DecayRows>,
-                    RowsGemmEntries<kLowRank, kHidden, kda_part::kOutputGateWeights, GateRankRows, GateRows>,
-                    PrepareSchedule,
-                    schedule::Bound<primitives::gated_delta_rule::Schedule, RecurrenceOf>,
-                    GatingSchedule,
-                    schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, OutputProjectionOf<X>>,
-                    schedule::Serial<CarryProjections>>>,
+        Chunks,
+        schedule::With<
+            ChunkOf, schedule::Bound<NormSchedule<X>, schedule::Value<ChunkValues>, X, NormalizedRows>,
+            schedule::Bound<vt::ProjectionSchedule<kHidden, kKdaProjections, false>, ProjectionOf>,
+            RowsGemmEntries<kHidden, kLowRankColumns, kda_part::kLowRankWeights, NormalizedRows, LowRankRows>,
+            schedule::Bound<SplitSchedule, schedule::Value<ChunkValues>, LowRankRows, DecayRankRows, GateRankRows>,
+            RowsGemmEntries<kLowRank, kHidden, kda_part::kDecayWeights, DecayRankRows, DecayRows>,
+            RowsGemmEntries<kLowRank, kHidden, kda_part::kOutputGateWeights, GateRankRows, GateRows>,
+            schedule::Bound<PrepareSchedule, schedule::Value<ChunkValues>, ProjectionRows, LowRankRows, QueryRows,
+                            KeyRows, ValueRows, DecayRows, BetaRows>,
+            schedule::Bound<primitives::gated_delta_rule::Schedule, RecurrenceOf>,
+            schedule::Bound<GatingSchedule, schedule::Value<ChunkValues>, RecurrentRows, GateRows, GatedRows>,
+            schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, OutputProjectionOf<X>>,
+            schedule::Serial<CarryProjections>>>,
     schedule::Serial<StoreCarried>, vt::MlpEntries<kHidden, 1e-5f, X, LayerMlpParts>>;
-
 }

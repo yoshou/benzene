@@ -1615,10 +1615,10 @@ struct HostCopies {
 using EncoderGraph = schedule::Graph<
     EncoderArguments, EncoderLayout,
     schedule::Sequence<schedule::Serial<activations::FillGeluTable<EncoderArguments>>, schedule::Serial<ImageArrival>,
-                       StripSchedule, schedule::Bound<StemSchedule, StemOf>, HieraEntries,
-                       schedule::Bound<FeatS0Schedule, FeatS0Of>, schedule::Bound<FeatS1Schedule, FeatS1Of>,
-                       schedule::Bound<LateralSchedule, LateralOf>, schedule::Bound<TopDownSchedule, TopDownOf>,
-                       schedule::Serial<HostCopies>>>;
+                       schedule::Bound<StripSchedule, schedule::Value<EncoderArguments>, Image, ImageStrips>,
+                       schedule::Bound<StemSchedule, StemOf>, HieraEntries, schedule::Bound<FeatS0Schedule, FeatS0Of>,
+                       schedule::Bound<FeatS1Schedule, FeatS1Of>, schedule::Bound<LateralSchedule, LateralOf>,
+                       schedule::Bound<TopDownSchedule, TopDownOf>, schedule::Serial<HostCopies>>>;
 
 runtime::Status allocate_features(FrameFeatures * f) {
     if (f->embedding) return {};

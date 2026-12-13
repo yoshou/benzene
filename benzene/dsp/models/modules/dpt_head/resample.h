@@ -189,7 +189,9 @@ struct ColumnSourceTable {
 };
 
 template <int kChannels, class Of>
-using ResampleEntries = schedule::With<Of, schedule::Serial<ColumnSourceTable>, ResampleSchedule<kChannels>>;
+using ResampleEntries =
+    schedule::With<Of, schedule::Serial<ColumnSourceTable>,
+                   schedule::Bound<ResampleSchedule<kChannels>, schedule::Value<ResampleArguments>>>;
 
 template <int kLayer>
 struct UpsampleOf {

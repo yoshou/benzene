@@ -1411,10 +1411,12 @@ struct Within {
 };
 
 template <class Shape>
-using AttendEntries = schedule::Repeat<HeadGroups<Shape>, PackSchedule<Shape>,
-                                       schedule::Either<Within<1024>, AttentionSchedule<Shape, 1024>,
-                                                        schedule::Either<Within<2048>, AttentionSchedule<Shape, 2048>,
-                                                                         AttentionSchedule<Shape, kMaximumTokens>>>>;
+using AttendEntries = schedule::Repeat<
+    HeadGroups<Shape>, schedule::Bound<PackSchedule<Shape>, HeadGroupArguments<Shape>>,
+    schedule::Either<
+        Within<1024>, schedule::Bound<AttentionSchedule<Shape, 1024>, HeadGroupArguments<Shape>>,
+        schedule::Either<Within<2048>, schedule::Bound<AttentionSchedule<Shape, 2048>, HeadGroupArguments<Shape>>,
+                         schedule::Bound<AttentionSchedule<Shape, kMaximumTokens>, HeadGroupArguments<Shape>>>>>;
 
 float ordered_f16(int k) {
     const auto bits = static_cast<uint16_t>(k >= 0 ? k : (0x8000 | -k));
@@ -2204,7 +2206,9 @@ using RotationSchedule = schedule::WorkerPipeline<RotationUses<Shape>, RotatedRo
 template <class Shape, int kBlock>
 using PrepareEntries =
     std::conditional_t<kBlock == 0,
-                       schedule::Sequence<schedule::Serial<ZeroAttentionPadding<Shape>>, RotationSchedule<Shape>>,
+                       schedule::Sequence<schedule::Serial<ZeroAttentionPadding<Shape>>,
+                                          schedule::Bound<RotationSchedule<Shape>, schedule::Value<LayerArguments>,
+                                                          AttentionRows<Shape>, RotaryTable, TableRows>>,
                        schedule::Serial<ZeroAttentionPadding<Shape>>>;
 
 template <class Shape, int kBlock>
@@ -2345,13 +2349,16 @@ template <class Shape>
 using QuerySchedule = schedule::WorkerPipeline<PreciseGroupValues<Shape>, QueryBlocks<Shape>>;
 
 template <class Shape>
-using PreciseEntries = schedule::Repeat<PreciseGroups<Shape>, PairSchedule<Shape>, QuerySchedule<Shape>>;
+using PreciseEntries =
+    schedule::Repeat<PreciseGroups<Shape>, schedule::Bound<PairSchedule<Shape>, PreciseGroupValues<Shape>>,
+                     schedule::Bound<QuerySchedule<Shape>, PreciseGroupValues<Shape>>>;
 
 template <class V, int kBlock>
 using AttentionEntry = std::conditional_t<
     (V::kPreciseScoreBound > 0.0f),
     schedule::Sequence<
-        BoundSchedule<typename V::Shape, kBlock>,
+        schedule::Bound<BoundSchedule<typename V::Shape, kBlock>, schedule::Value<LayerArguments>,
+                        AttentionRows<typename V::Shape>, BlockMaxima>,
         schedule::Either<PreciseBound<V, kBlock>,
                          schedule::With<PreciseAttention<typename V::Shape, kBlock>, PreciseEntries<typename V::Shape>>,
                          schedule::With<Attention<typename V::Shape, kBlock>, AttendEntries<typename V::Shape>>>>,
@@ -2530,8 +2537,12 @@ using MoveSchedule = schedule::WorkerPipeline<MoveUses<Shape>, MovedArrays<Shape
 template <class Shape>
 using PruneEntries =
     schedule::Either<Pruning<Shape>,
-                     schedule::Sequence<schedule::Serial<CopyHeadParameters<Shape>>, HeadSchedule<Shape>,
-                                        schedule::Serial<PruneTokens<Shape>>, MoveSchedule<Shape>>,
+                     schedule::Sequence<schedule::Serial<CopyHeadParameters<Shape>>,
+                                        schedule::Bound<HeadSchedule<Shape>, schedule::Value<LayerArguments>, TokenRows,
+                                                        HeadParameters, ConfidenceLogits, MatchabilityLogits>,
+                                        schedule::Serial<PruneTokens<Shape>>,
+                                        schedule::Bound<MoveSchedule<Shape>, schedule::Value<LayerArguments>, TokenRows,
+                                                        AttentionRows<Shape>, SourceRows>>,
                      schedule::Sequence<>>;
 
 struct LayersDone {
@@ -2617,11 +2628,12 @@ struct ZeroLogSigmoids {
 };
 
 template <class V>
-using LogSigmoidEntries =
-    std::conditional_t<V::kMatchability,
-                       schedule::Sequence<schedule::Serial<CopyMatchabilityParameters<typename V::Shape>>,
-                                          MatchabilitySchedule<typename V::Shape>>,
-                       schedule::Serial<ZeroLogSigmoids>>;
+using LogSigmoidEntries = std::conditional_t<
+    V::kMatchability,
+    schedule::Sequence<schedule::Serial<CopyMatchabilityParameters<typename V::Shape>>,
+                       schedule::Bound<MatchabilitySchedule<typename V::Shape>, schedule::Value<MatchArguments>,
+                                       TokenRows, HeadParameters, LogSigmoids>>,
+    schedule::Serial<ZeroLogSigmoids>>;
 
 using SimilarityWeightUses = Match<schedule::Reads<ProjectedRows>, schedule::Writes<SimilarityWeights>>;
 
@@ -2786,7 +2798,9 @@ template <class V, class Shape = typename V::Shape>
 using MatchGraphOf = schedule::Graph<
     MatchArguments, MatchLayout<Shape>,
     schedule::Sequence<
-        DescriptorRowsSchedule<Shape>, InputEntries<Shape>, schedule::Serial<RotarySetup<Shape>>, RotarySchedule<V>,
+        schedule::Bound<DescriptorRowsSchedule<Shape>, schedule::Value<MatchArguments>, DescriptorRows<Shape>>,
+        InputEntries<Shape>, schedule::Serial<RotarySetup<Shape>>,
+        schedule::Bound<RotarySchedule<V>, schedule::Value<MatchArguments>, RotaryFrequencies, RotaryTable>,
         schedule::Bound<FirstProjectionSchedule<Shape>, FirstProjection<Shape>>,
         schedule::Repeat<Layers<Shape>, schedule::With<LayerArguments, BlockEntries<V, 0>, BlockEntries<V, 1>,
                                                        PruneEntries<Shape>, schedule::Break<LayersDone>>>,
@@ -2796,11 +2810,15 @@ using MatchGraphOf = schedule::Graph<
             schedule::Sequence<
                 schedule::Serial<ClearProjectedColumns<Shape>>,
                 schedule::Bound<ProjectionSchedule<Shape::kTokenRowStride, Shape::kDimensions>, FinalProjection<Shape>>,
-                LogSigmoidEntries<V>, SimilarityWeightSchedule<Shape>,
+                LogSigmoidEntries<V>,
+                schedule::Bound<SimilarityWeightSchedule<Shape>, schedule::Value<MatchArguments>, ProjectedRows,
+                                SimilarityWeights>,
                 schedule::Bound<SimilaritySchedule<Shape>, Similarity<Shape>>,
                 schedule::Bound<RowLseSchedule, RowLsePass>, schedule::Bound<ColumnLseSchedule, ColumnLsePass>,
                 schedule::Serial<AssignmentTerms>, schedule::Bound<RowArgmaxSchedule, RowArgmaxPass>,
-                schedule::Bound<ColumnArgmaxSchedule, ColumnArgmaxPass>, FilterSchedule>,
+                schedule::Bound<ColumnArgmaxSchedule, ColumnArgmaxPass>,
+                schedule::Bound<FilterSchedule, schedule::Value<MatchArguments>, RowMatches, ColumnMatches,
+                                FirstKeypoints, SecondKeypoints, RowMaxScores>>,
             schedule::Sequence<>>>>;
 
 template <protocol::lightglue::Model kModel>

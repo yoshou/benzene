@@ -128,10 +128,12 @@ struct HostFeatures {
 using FeatureEntries = schedule::Sequence<
     schedule::Serial<vision_transformer::FrameRowTables>, schedule::Serial<FramePositionTable>,
     schedule::With<PatchEmbedding, vision_transformer::EmbeddingEntries<rv::kPatchInputs>>,
-    schedule::Repeat<
-        FeatureBlocks,
-        schedule::With<FeatureBlock, vision_transformer::BlockEntries<TableRopeForm<kHidden, kEpsilon>>,
-                       schedule::Either<Keeping, KeepSchedule, schedule::Sequence<>>>>,
+    schedule::Repeat<FeatureBlocks,
+                     schedule::With<FeatureBlock, vision_transformer::BlockEntries<TableRopeForm<kHidden, kEpsilon>>,
+                                    schedule::Either<Keeping,
+                                                     schedule::Bound<KeepSchedule, schedule::Value<FeatureBlockValues>,
+                                                                     Tokens<kHidden>, SlotFeatures>,
+                                                     schedule::Sequence<>>>>,
     schedule::Serial<HostFeatures>>;
 
 using FeatureGraph = schedule::Graph<FeatureValues, FeatureLayout, FeatureEntries>;

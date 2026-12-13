@@ -168,8 +168,10 @@ using AggregatorGraph = schedule::Graph<
     schedule::Sequence<
         schedule::Serial<vision_transformer::FrameRowTables>, schedule::Serial<vision_transformer::GlobalRowTable>,
         schedule::Serial<vision_transformer::RopePositionTables>,
-        schedule::With<Dinov2Of, vision_transformer::Dinov2Entries<kPatchInputs, vision_transformer::FrameRows, kDinov2Blocks>>,
-        SpecialTokenSchedule,
+        schedule::With<Dinov2Of,
+                       vision_transformer::Dinov2Entries<kPatchInputs, vision_transformer::FrameRows, kDinov2Blocks>>,
+        schedule::Bound<SpecialTokenSchedule, schedule::Value<AggregatorArguments>,
+                        vision_transformer::Tokens<kHidden>>,
         schedule::Repeat<AggregatorPairs, PairEntries<0>, PairEntries<1>>, schedule::Serial<KeptCopy>>>;
 
 KeptTokens * valid_kept(runtime::Session & session) {

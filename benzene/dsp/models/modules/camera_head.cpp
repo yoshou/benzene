@@ -884,7 +884,8 @@ struct TrunkBlock {
 using TrunkEntries = schedule::Sequence<
     schedule::Start<QkvLayout::Weights, BlockWeightFeed<block_part::kQkvWeights, QkvLayout>>,
     schedule::Bound<NormQuadSchedule, BlockNormQuads<block_part::kNorm1Gamma, block_part::kNorm1Beta>>,
-    schedule::Bound<StreamGemmSchedule<QkvLayout>, QkvGemm>, KeyValueSchedule,
+    schedule::Bound<StreamGemmSchedule<QkvLayout>, QkvGemm>,
+    schedule::Bound<KeyValueSchedule, schedule::Value<HeadValues>, Qkv, KeyTiles, ValueTiles>,
     schedule::Start<HeadKeyValues, KeyValuesFeed>, schedule::Bound<AttentionSchedule, AttentionOf>,
     schedule::Start<OutputLayout::Weights, BlockWeightFeed<block_part::kOutputWeights, OutputLayout>>,
     schedule::Bound<ScaledQuadSchedule, OutputQuads>, schedule::Bound<StreamGemmSchedule<OutputLayout>, OutputGemm>,
@@ -905,20 +906,20 @@ struct Iteration {
 using IterationEntries = schedule::Sequence<
     schedule::Start<ModulationLayout::Weights, HeadWeightFeed<camera_part::kModulationWeights, ModulationLayout>>,
     schedule::Bound<PoseEmbedQuadSchedule, PoseEmbedQuadsOf>,
-    schedule::Bound<StreamGemmSchedule<ModulationLayout>, ModulationGemm>, ModulateSchedule,
+    schedule::Bound<StreamGemmSchedule<ModulationLayout>, ModulationGemm>,
+    schedule::Bound<ModulateSchedule, schedule::Value<HeadValues>, Modulation, NormalizedTokens, Residual>,
     schedule::Repeat<TrunkBlocks, schedule::With<TrunkBlock, TrunkEntries>>,
     schedule::Start<Branch1Layout::Weights, HeadWeightFeed<camera_part::kPoseBranch1Weights, Branch1Layout>>,
-    schedule::Bound<NormQuadSchedule, TrunkNormQuads>,
-    schedule::Bound<StreamGemmSchedule<Branch1Layout>, Branch1Gemm>, schedule::Bound<GeluRowSchedule, BranchQuads>,
-    PoseSchedule>;
+    schedule::Bound<NormQuadSchedule, TrunkNormQuads>, schedule::Bound<StreamGemmSchedule<Branch1Layout>, Branch1Gemm>,
+    schedule::Bound<GeluRowSchedule, BranchQuads>,
+    schedule::Bound<PoseSchedule, schedule::Value<IterationValues>, BranchRows, Prediction>>;
 
-using HeadGraph =
-    schedule::Graph<HeadValues, HeadLayout,
-                    schedule::Sequence<schedule::Serial<activations::FillGeluTable<HeadValues>>,
-                                       schedule::Serial<AttentionUnitTable>,
-                                       schedule::Serial<PoseStart>, TokenNormSchedule,
-                                       schedule::Repeat<Iterations, schedule::With<Iteration, IterationEntries>>>>;
-
+using HeadGraph = schedule::Graph<
+    HeadValues, HeadLayout,
+    schedule::Sequence<schedule::Serial<activations::FillGeluTable<HeadValues>>, schedule::Serial<AttentionUnitTable>,
+                       schedule::Serial<PoseStart>,
+                       schedule::Bound<TokenNormSchedule, schedule::Value<HeadValues>, NormalizedTokens>,
+                       schedule::Repeat<Iterations, schedule::With<Iteration, IterationEntries>>>>;
 }
 
 runtime::Status run(const schedule::GraphUse & use, const Arguments & a) {

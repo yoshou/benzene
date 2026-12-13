@@ -789,8 +789,13 @@ using SegmentEntries = schedule::Sequence<
     schedule::Serial<GateTables<kGlobal>>, schedule::Bound<GateSumSchedule, GateSumOf<kGlobal>>,
     schedule::Bound<GateScaleSchedule, GateScaleOf<kGlobal>>,
     schedule::With<segment_attention::PlanOf<Segments<kGlobal>>, segment_attention::Entries<Segments<kGlobal>>>,
-    std::conditional_t<kGlobal, schedule::Either<FirstChunk, ValueRowSchedule, schedule::Sequence<>>,
-                       schedule::Sequence<>>>;
+    std::conditional_t<
+        kGlobal,
+        schedule::Either<FirstChunk,
+                         schedule::Bound<ValueRowSchedule, schedule::Value<LayerValues>, vt::ValueTiles<kHidden>,
+                                         GateScales, vt::AttentionRows<kHidden>>,
+                         schedule::Sequence<>>,
+        schedule::Sequence<>>>;
 
 template <int kHalf>
 using LayerEntries = schedule::With<LayerOf<kHalf>, schedule::Bound<vt::QkvSchedule<3, kHidden, false>, LayerQkv>,
@@ -831,10 +836,12 @@ struct KeptCopy {
     }
 };
 
-using FramesGraph = schedule::Graph<
-    FramesValues, FramesLayout,
-    schedule::Sequence<schedule::Serial<LayoutTables>, Dinov2Entries, InputSchedule,
-                       schedule::Repeat<Pairs, PairEntries>, schedule::Serial<KeptCopy>>>;
+using FramesGraph =
+    schedule::Graph<FramesValues, FramesLayout,
+                    schedule::Sequence<schedule::Serial<LayoutTables>, Dinov2Entries,
+                                       schedule::Bound<InputSchedule, schedule::Value<FramesValues>,
+                                                       vt::Tokens<kHidden>, AggregatorTokens>,
+                                       schedule::Repeat<Pairs, PairEntries>, schedule::Serial<KeptCopy>>>;
 
 template <bool kGlobal>
 runtime::Status segments_fit(const SegmentValues & v) {
