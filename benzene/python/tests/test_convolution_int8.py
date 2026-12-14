@@ -1,8 +1,10 @@
 import unittest
 
 import numpy as np
+import torch
 
-from benzene.kernels.convolution_int8 import convolution_int8_stream, native_output_blocks, saturated_stream
+from benzene.kernels.convolution_int8 import (convolution_int8_stream, native_output_blocks, saturated_stream,
+                                              saturated_uint8, saturated_words)
 
 
 class NativeOutputBlocksTest(unittest.TestCase):
@@ -30,6 +32,33 @@ class NativeOutputBlocksTest(unittest.TestCase):
         # Only a dead zero-weight channel can discard an overflowing scale.
         self.assertEqual(words[0, 0, 2], 0)
         self.assertEqual(words[0, 0, 3], 0x7BFF)
+
+    def test_saturated_words(self):
+        # The words of a channel are those of its output block, the base apart.
+        rng = np.random.default_rng(0)
+        codes = rng.integers(-127, 128, (64, 40)).astype(np.int8)
+        m = (2.0 ** rng.uniform(-20, -4, 64)).astype(np.float32)
+        b = rng.uniform(-40, 300, 64).astype(np.float32)
+        stream = convolution_int8_stream(codes, u8=(m, b))
+        blocks = np.frombuffer(native_output_blocks(stream, 40, 64), "<i4").reshape(2, 2, 32)
+        words = saturated_words(codes, m, b)
+        self.assertEqual(words.dtype, np.int32)
+        self.assertTrue((words.reshape(2, 2, 32).transpose(1, 0, 2) == blocks).all())
+
+    def test_saturated_codes(self):
+        # m = 1 / 512: the fp16 scale 1.0 (exponent 15), sums in steps of 32 rounded to the nearest by the half step
+        # in the bias, 16 steps a code: q = 2 + floor((sum + 16) / 512).
+        codes = np.ones((32, 1), np.int8)
+        words = saturated_words(codes, np.full(32, 1 / 512, np.float32), np.full(32, 2, np.float32))
+        self.assertEqual(words[0, 0], (2 << 23) | 0x3C00)
+        self.assertEqual(words[1, 0], 16)
+        sums = torch.tensor([0, 495, 496, 511, 512, -16, -17, 1 << 20, -(1 << 20)])
+        q = saturated_uint8(sums[None, None].expand(1, 32, -1), torch.from_numpy(words.astype(np.int64)))
+        self.assertEqual(q[0, 5].tolist(), [2, 2, 3, 3, 3, 2, 1, 255, 0])
+        # A scale of 0 (a dead channel) writes the zero point.
+        words = saturated_words(np.zeros((32, 1), np.int8), np.zeros(32, np.float32), np.full(32, 9.5, np.float32))
+        q = saturated_uint8(sums[:, None], torch.from_numpy(words.astype(np.int64)))
+        self.assertTrue((q == 9).all())
 
     def test_saturated_scale_overflow(self):
         codes = np.zeros((64, 35), np.int8)

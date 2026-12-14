@@ -11,12 +11,14 @@ from benzene.model_file import load_export
 
 def exported_superpoint(sp, path) -> None:
     """Replace SuperPoint's convolutions by the exported device model's, in its integer arithmetic: activations are uint8
-    codes (the image * 255 into conv1a), exact integer sums (fp64, rounded), uint8 outputs trunc(clamp(fp32(acc) * m + b,
-    0, 255.5)) - ReLU and max pool of the forward act on the codes unchanged - and the heads' fp32 acc * scale + bias.
-    The device's own weights and constants, so the comparison does not depend on quantizing again (GPTQ on a GPU)."""
+    codes (the image * 255 into conv1a), exact integer sums (fp64, rounded), uint8 outputs as the device's HMX sat.ub
+    store writes them (benzene.kernels.convolution_int8.saturated_uint8, its words from the stream's (m, b) as the
+    export derives them) - ReLU and max pool of the forward act on the codes unchanged - and the heads' fp32
+    acc * scale + bias. The device's own weights and constants, so the comparison does not depend on quantizing again
+    (GPTQ on a GPU)."""
     import torch
 
-    from .recipes import integer_convolution
+    from .recipes import integer_sums, sat_words, saturated_codes
 
     ex = load_export(path)
 
@@ -29,13 +31,20 @@ def exported_superpoint(sp, path) -> None:
             w = torch.from_numpy(codes[:n, :K].astype(np.float64)).reshape(-1, kh, kw, ci).permute(0, 3, 1, 2)
             dev = conv.weight.device
             self.register_buffer("w", w.contiguous().to(dev))
-            self.register_buffer("multipliers", torch.from_numpy(multipliers[:n]).to(dev)[None, :, None, None])
-            self.register_buffer("biases", torch.from_numpy(biases[:n]).to(dev)[None, :, None, None])
+            multipliers, biases = torch.from_numpy(multipliers[:n]).to(dev), torch.from_numpy(biases[:n]).to(dev)
+            if u8:
+                self.register_buffer("words", sat_words(self.w, multipliers, biases))
+            else:
+                self.register_buffer("multipliers", multipliers[None, :, None, None])
+                self.register_buffer("biases", biases[None, :, None, None])
             self.u8, self.first, self.pad = u8, first, conv.padding
 
         def forward(self, x):
             codes = (x.double() * 255).round() if self.first else x.double()
-            return integer_convolution(codes, self.w, 1, self.pad, self.multipliers, self.biases, self.u8)
+            acc = integer_sums(codes, self.w, 1, self.pad)
+            if self.u8:
+                return saturated_codes(acc, self.words)
+            return acc.float() * self.multipliers + self.biases
 
     def conv_parts(name):
         data, meta = ex[name]

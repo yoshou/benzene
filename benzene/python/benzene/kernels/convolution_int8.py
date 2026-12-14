@@ -9,11 +9,17 @@ Weight stream, per 32-output-channel block:
                    k: column 8k + i/4): q = trunc(clamp(fp32(sum) * m + b, 0, 255.5)), m = s_acc / s_y, b = bias / s_y + 0.5
      fp32 output:  32 column scales + 32 biases: y = fp32(sum) * scale + bias
 K is tap-major (k = tap * C + channel; C = 1: k = tap, padded to 32).
+
+A convolution whose uint8 output the device stores with one HMX sat.ub store (the native CNN schedules, the pipelines of
+saturated_stream) has per channel the two words of saturated_words instead of (m, b), and other codes than the formula
+above in a few percent of the values (off by one): the store takes the scale in fp16 and the sum in steps of 1/16 to
+1/8 of a code (saturated_uint8).
 """
 
 from __future__ import annotations
 
 import numpy as np
+import torch
 
 from benzene.kernels.gemm_w8a8 import SLICE_SCALE
 
@@ -72,8 +78,23 @@ def convolution_int8_stream(codes: np.ndarray, u8: tuple | None = None, f32: tup
     return data
 
 
+def _saturated_scales(codes: np.ndarray, multipliers: np.ndarray, biases: np.ndarray) -> np.ndarray:
+    """The fp16 scales 512 m of sat.ub outputs; codes [N, ...]: a channel of zero weights and no positive bias (a
+    constant zero output) takes scale 0, another scale beyond fp16 is an error."""
+    scaled = np.asarray(multipliers, np.float32) * np.float32(512)
+    # Zero weights and non-positive bias give a constant zero output with no zero-point correction.
+    overflow = scaled > np.finfo(np.float16).max
+    dead = overflow & (biases <= 0) & ~codes.reshape(len(codes), -1).any(axis=1)
+    invalid = np.flatnonzero(~np.isfinite(scaled) | (scaled < 0) | (overflow & ~dead))
+    if invalid.size:
+        i = invalid[0]
+        raise ValueError(f"HMX sat.ub scale out of range at output channel {i}: {scaled[i]}")
+    scaled[dead] = 0
+    return scaled.astype(np.float16)
+
+
 def _native_bias_block(base: np.ndarray, scale: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Encode the HMX sat.ub scale and rounded bias for one channel block."""
+    """Encode the HMX sat.ub scale and rounded bias of channels: uint32 [2, len(b)]."""
     zero = np.clip(b, 0, 255).astype(np.uint32)
     bits = scale.view(np.uint16).astype(np.uint32)
     effective = scale.astype(np.float32) / 512
@@ -85,16 +106,45 @@ def _native_bias_block(base: np.ndarray, scale: np.ndarray, b: np.ndarray) -> np
     small = (exponent > 0) & (exponent < 20)
     rounded[small] += 1 << (19 - exponent[small])
     bias = np.clip(base.view(np.int32).astype(np.int64) + rounded, -(1 << 31), (1 << 31) - 1)
-    block = np.empty((2, 32), dtype="<u4")
+    block = np.empty((2, len(b)), dtype="<u4")
     block[0] = (zero << 23) | bits
     block[1] = bias.astype(np.uint32)
     return block
 
 
+def saturated_words(codes: np.ndarray, multipliers: np.ndarray, biases: np.ndarray,
+                    base: np.ndarray | None = None) -> np.ndarray:
+    """The sat.ub words of a uint8 output with (m, b) [N] of weight codes [N, ...], int32 [2, N]: the zero point
+    Z = trunc(clip(b, 0, 255)) << 23 | the fp16 bits of 512 m; and the bias the store adds to the sum, base [N] (the
+    input zero points' -sum(w z); None: 0, for sums that hold it) + round((b - Z) / m16) with m16 the fp16 scale / 512
+    + half a step of the store's shift (saturated_uint8). native_output_blocks writes these words."""
+    multipliers, biases = (np.ascontiguousarray(v, np.float32) for v in (multipliers, biases))
+    base = np.zeros(len(biases), np.uint32) if base is None else np.ascontiguousarray(base).view(np.uint32)
+    return _native_bias_block(base, _saturated_scales(np.asarray(codes), multipliers, biases), biases).view(np.int32)
+
+
+def saturated_uint8(sums: torch.Tensor, words: torch.Tensor, channel_dim: int = 1) -> torch.Tensor:
+    """The codes an HMX sat.ub store writes (mxmem:after:sat.ub = acc), int64: sums are the convolution's exact integer
+    sums (int64, channels along channel_dim) without what the words' bias holds, words int64 [2, N] (saturated_words).
+    With e and f the exponent and fraction fields of the fp16 scale and M = 1024 + f (f for e = 0):
+      t = floor((sum + bias) / 2^(20 - e))    the sum in steps of 2^(20 - e): M / 2^14 of a code, 1/16 to 1/8
+      q = clamp(Z + floor(t M / 2^14), 0, 255)
+    The device's SuperPoint outputs and RoMa v2 fine maps equal this bit for bit (exponents 4 to 18 and 28 there)."""
+    shape = [1] * sums.dim()
+    shape[channel_dim] = -1
+    scale, bias = (w.to(sums.device).reshape(shape) for w in words)
+    exponent, fraction, zero = (scale >> 10) & 31, scale & 1023, scale >> 23
+    mantissa = torch.where(exponent > 0, 1024 + fraction, fraction)
+    shift = 20 - exponent
+    total = sums + bias
+    steps = torch.where(shift >= 0, total >> shift.clamp(min=0), total << (-shift).clamp(min=0))
+    return (zero + ((steps * mantissa) >> 14)).clamp(0, 255)
+
+
 def native_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -> bytes:
     """Native CNN output tensor in column order, 256 bytes per 32 channels.
 
-    A sat.ub block holds 32 scale/zero-point words followed by 32 adjusted int32 biases.
+    A sat.ub block holds 32 scale/zero-point words followed by 32 adjusted int32 biases (saturated_words).
     An fp32 block holds 32 scales and 32 biases.
     """
     if K <= 0 or N <= 0 or N % 32 or len(stream) < convolution_int8_stream_bytes(K, N):
@@ -102,25 +152,13 @@ def native_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -
     codes, scales, biases = read_convolution_int8_stream(stream, K, N, u8=not fp32)
     if fp32:
         return np.stack((scales.reshape(-1, 32), biases.reshape(-1, 32)), axis=1).tobytes()
-    scaled = scales * np.float32(512)
-    # Zero weights and non-positive bias give a constant zero output with no zero-point correction.
-    overflow = scaled > np.finfo(np.float16).max
-    dead = overflow & (biases <= 0) & ~codes.any(axis=1)
-    invalid = np.flatnonzero(~np.isfinite(scaled) | (scaled < 0) | (overflow & ~dead))
-    if invalid.size:
-        i = invalid[0]
-        raise ValueError(f"HMX sat.ub scale out of range at output channel {i}: {scaled[i]}")
-    scaled[dead] = 0
-    scale = scaled.astype(np.float16)
     column_bytes = convolution_int8_stream_bytes(K, 32)
-    blocks = []
-    for cb in range(N // 32):
-        sl = slice(cb * 32, (cb + 1) * 32)
-        # Every accumulator slice carries the same correction. Slot zero may contain a sat.ub store.
-        offset = (cb + 1) * column_bytes - TILE_BYTES + STORE_BYTES
-        base = np.frombuffer(stream, "<u4", count=32, offset=offset + 128)
-        blocks.append(_native_bias_block(base, scale[sl], biases[sl]))
-    return np.stack(blocks).tobytes()
+    # Every accumulator slice carries the same correction. Slot zero may contain a sat.ub store.
+    base = np.concatenate([np.frombuffer(stream, "<u4", count=32,
+                                         offset=(cb + 1) * column_bytes - TILE_BYTES + STORE_BYTES + 128)
+                           for cb in range(N // 32)])
+    words = saturated_words(codes, scales, biases, base)
+    return words.reshape(2, N // 32, 32).transpose(1, 0, 2).astype("<i4").tobytes()
 
 
 def saturated_stream(stream: bytes, K: int, N: int, output: bytes) -> bytes:

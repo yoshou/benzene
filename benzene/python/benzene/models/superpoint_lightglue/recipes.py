@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import copy
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
+from benzene.kernels.convolution_int8 import saturated_uint8, saturated_words
 from benzene.quantization import FORMATS, ActQuantLinear, clip_values, gptq, gptaq, rtn, smooth_vector
 
 from ..lightglue import evaluation, matcher
@@ -147,21 +149,30 @@ class FakeQuantizedConvolution(torch.nn.Module):
         return F.conv2d(xf, self.weight.float(), self.bias.float(), c.stride, c.padding)
 
 
-def integer_convolution(codes: torch.Tensor, weights: torch.Tensor, stride, padding, multipliers: torch.Tensor,
-                        biases: torch.Tensor, u8: bool) -> torch.Tensor:
-    """benzene's int8 convolution (dsp/kernels/convolution_int8.h) on uint8 codes and int8 weights, both fp64: the exact
-    sums (|acc| < 2^53), rounded so that a GPU convolution algorithm with fp64 rounding errors (FFT / Winograd style)
-    cannot change them, converted to fp32; then the uint8 codes trunc(clamp(acc * m + b, 0, 255.5)) (two fp32
-    roundings, as HVX) or the heads' acc * scale + bias."""
-    acc = F.conv2d(codes, weights, None, stride, padding).round().float()
-    if u8:
-        return torch.trunc((acc * multipliers + biases).clamp(0, 255.5))
-    return acc * multipliers + biases
+def integer_sums(codes: torch.Tensor, weights: torch.Tensor, stride, padding) -> torch.Tensor:
+    """The sums of benzene's int8 convolution (dsp/kernels/convolution_int8.h) on uint8 codes and int8 weights, both
+    fp64: exact (|acc| < 2^53), rounded so that a GPU convolution algorithm with fp64 rounding errors (FFT / Winograd
+    style) cannot change them."""
+    return F.conv2d(codes, weights, None, stride, padding).round()
+
+
+def saturated_codes(sums: torch.Tensor, words: torch.Tensor) -> torch.Tensor:
+    """The uint8 codes of integer_sums as the device stores them, with one HMX sat.ub store
+    (benzene.kernels.convolution_int8.saturated_uint8; words: sat_words), fp32."""
+    return saturated_uint8(sums.long(), words).float()
+
+
+def sat_words(weights: torch.Tensor, multipliers: torch.Tensor, biases: torch.Tensor) -> torch.Tensor:
+    """The sat.ub words (benzene.kernels.convolution_int8.saturated_words) of a uint8 output with (m, b) per output
+    channel of weight codes [N, ...], on the weights' device."""
+    words = saturated_words(weights.cpu().numpy(), multipliers.flatten().float().cpu().numpy(),
+                            biases.flatten().float().cpu().numpy())
+    return torch.from_numpy(words.astype(np.int64)).to(weights.device)
 
 
 class DeviceConvolution(torch.nn.Module):
-    """The device recipe's convolution: input codes x / s_in (x is codes * s_in) through integer_convolution, the uint8
-    codes returned as q * s_out."""
+    """The device recipe's convolution: input codes x / s_in (x is codes * s_in) through integer_sums, then the uint8
+    codes of the device's sat.ub store returned as q * s_out, or the heads' fp32 acc * scale + bias."""
 
     def __init__(self, conv: torch.nn.Conv2d, rec: dict):
         super().__init__()
@@ -171,8 +182,7 @@ class DeviceConvolution(torch.nn.Module):
         self.register_buffer("s_in", rec["s_in"].double().to(dev)[None, :, None, None])
         self.u8 = rec["m"] is not None
         if self.u8:
-            self.register_buffer("m", rec["m"].float().to(dev)[None, :, None, None])
-            self.register_buffer("b", rec["b"].float().to(dev)[None, :, None, None])
+            self.register_buffer("words", sat_words(self.w, rec["m"], rec["b"]))
             self.register_buffer("s_out", rec["s_out"].double().to(dev)[None, :, None, None])
         else:
             self.register_buffer("scale", rec["s_acc"].float().to(dev)[None, :, None, None])
@@ -181,10 +191,10 @@ class DeviceConvolution(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         c = self.conv
         codes = (x.double() / self.s_in).round().clamp(0, 255)
+        acc = integer_sums(codes, self.w, c.stride, c.padding)
         if self.u8:
-            q = integer_convolution(codes, self.w, c.stride, c.padding, self.m, self.b, True)
-            return (q.double() * self.s_out).float()
-        return integer_convolution(codes, self.w, c.stride, c.padding, self.scale, self.bias_f, False)
+            return (saturated_codes(acc, self.words).double() * self.s_out).float()
+        return acc.float() * self.scale + self.bias_f
 
 
 def dev_scales(statistics: dict, spec: dict, first: bool) -> torch.Tensor:

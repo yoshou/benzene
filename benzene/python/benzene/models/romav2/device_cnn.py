@@ -3,8 +3,11 @@
 constants, from the fp32 network and the calibration of the settings) and their arithmetic (DeviceCnn).
 
 Activations between convolutions are uint8 codes per channel, x = s (q - z). A convolution sums its integer weight
-codes times (q - z) exactly (padding pixels read z: x = 0), then writes either the output point's codes
-q = trunc(clamp(f32(f32(acc) m) + b, 0, 255.5)) or fp32 rows v = f32(f32(acc) S) + B (LoMa's device form).
+codes times (q - z) exactly (padding pixels read z: x = 0), then writes either the output point's codes or fp32 rows
+v = f32(f32(acc) S) + B (LoMa's device form). The codes of (m, b): the VGG convolutions and the refiner blocks' 1x1
+convolutions store them with one HMX sat.ub store (saturated: benzene.kernels.convolution_int8.saturated_uint8, the
+scale in fp16, the sum in steps of 1/16 to 1/8 of a code), the depthwise layers write
+q = trunc(clamp(f32(f32(acc) m) + b, 0, 255.5)).
   image      the first convolution reads the image's codes (0 .. 255) as channels 0 .. 2 of 32 (the rest zero codes,
              zero weights), with zero points z_c = round(255 mean_c) and scales 1 / (255 std_c): x = (q - z_c) / (255
              std_c), off the normalized image by the constant (z_c - 255 mean_c) / (255 std_c), which the bias takes
@@ -25,6 +28,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from benzene.kernels.convolution_int8 import saturated_uint8, saturated_words
 from benzene.quantization import FORMATS, activation_quantizer, int8_weight_codes, rtn
 from benzene.vector import f32, softplus_f32
 
@@ -60,6 +64,12 @@ def output_point(name: str) -> str | None:
     if name.endswith(".pw"):
         return name[: -len("pw")] + "out"
     return None  # proj, head
+
+
+def saturated(name: str) -> bool:
+    """Whether the device stores convolution `name`'s codes with an HMX sat.ub store (export_hexmodel
+    saturated_convolution)."""
+    return name.startswith("fine.") or name.endswith(".pw")
 
 
 def output_constants(record: dict, S: torch.Tensor, B: torch.Tensor, point: str | None, quantizers: dict) -> None:
@@ -139,6 +149,12 @@ class DeviceCnn:
                        for name, r in records["layers"].items()}
         self.activations = {name: {k: v.to(self.device) for k, v in a.items()}
                             for name, a in records["activations"].items()}
+        self.words = {}  # the sat.ub words of the saturated layers (the sums of accumulate hold bias2: no base)
+        for name, layer in self.layers.items():
+            if layer["output"] == "u8" and saturated(name):
+                m, b = layer["m"].cpu().numpy(), layer["b"].cpu().numpy()
+                words = saturated_words(layer["codes"].cpu().numpy(), m, b)
+                self.words[name] = torch.from_numpy(words.astype(np.int64)).to(self.device)
         self.fine_pooled = net.fine_pooled
         self.refiner_blocks = net.refiner_blocks
         self.displacement = {s: net.convolutions[f"ref{s}.disp"] for s in SCALES}
@@ -161,6 +177,8 @@ class DeviceCnn:
 
     def output(self, name: str, acc: torch.Tensor) -> torch.Tensor:
         layer = self.layers[name]
+        if name in self.words:
+            return saturated_uint8(acc.long(), self.words[name], channel_dim=0).float()
         a = acc.float()
         if layer["output"] == "u8":
             v = a * layer["m"][:, None, None]
