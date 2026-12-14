@@ -119,7 +119,7 @@ class Graph : public GraphPlacement<A, L, Entry<S>, PlacedList, GivenList> {
 
     [[gnu::noinline]] static void close_streams(runtime::Session & session, const StreamState * states) {
         bool pushed = false;
-        for (int s = 0; s < kStreams; s++) pushed = pushed || states[s].pushed > 0;
+        for (int s = 0; s < kStreams; s++) pushed = pushed || states[s].fed();
         if (!pushed) return;
         Resources * resources = session_resources(session);
         if (resources != nullptr) drain_on_driver(session, *resources->driver_ring);
@@ -146,16 +146,13 @@ class Graph : public GraphPlacement<A, L, Entry<S>, PlacedList, GivenList> {
         template <class W>
         void start(runtime::Session & below, const StreamFeed<W> & feed) const {
             StreamState & s = stream<W>();
-            if (s.pushed > 0) {
+            if (s.fed()) {
                 Resources * resources = session_resources(below);
                 if (resources != nullptr) drain_on_driver(below, *resources->driver_ring);
             }
             auto & source = std::get<index_of<W>(StreamTensors{})>(streams->sources);
             source = feed.source;
-            s.source = &source;
-            s.segments = feed.segments;
-            s.pushed = 0;
-            s.released = 0;
+            s.start(&source, feed.segments);
         }
         template <class T>
         [[gnu::always_inline]] uint8_t * slot(const Reads<T> *) const {

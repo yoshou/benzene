@@ -264,15 +264,14 @@ class GraphPlacement<A, L, Root, List<Ts...>, List<Gs...>> {
     [[gnu::always_inline]] static bool size_stream(const A & a, StreamState & state) {
         const Slots<W> slots = slots_of<W>(a);
         if (slots.count < 1 || slots.count > kMaximumSlots || slots.bytes > kVtcmBytes) return false;
-        state = StreamState{nullptr, 0, 0, 0, slots.count, round_up(slots.bytes, kAlignment), nullptr, {}};
+        state = StreamState(slots.count, round_up(slots.bytes, kAlignment));
         return true;
     }
 
     template <class T>
     [[gnu::always_inline]] static size_t least_bytes(const A & a, const StreamState * states) {
         if constexpr (IsStream<T>::value) {
-            const StreamState & state = states[index_of<T>(StreamTensors{})];
-            return static_cast<size_t>(state.slots) * state.slot_bytes;
+            return states[index_of<T>(StreamTensors{})].bytes();
         } else {
             return bytes<T>(a, 0);
         }
@@ -280,7 +279,7 @@ class GraphPlacement<A, L, Root, List<Ts...>, List<Gs...>> {
 
     template <class... Ws>
     [[gnu::always_inline]] static void open_streams(uint8_t * const * bases, StreamState * states, List<Ws...>) {
-        ((states[index_of<Ws>(StreamTensors{})].base = bases[kIndex<Ws>]), ...);
+        (states[index_of<Ws>(StreamTensors{})].place(bases[kIndex<Ws>]), ...);
     }
 
     struct Placement {

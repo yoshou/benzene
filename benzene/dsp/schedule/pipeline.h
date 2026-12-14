@@ -110,8 +110,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         return start(session, frame, arguments, units, stages);
     }
 
-    template <class F>
-        requires F::kIsFrame
+    template <Frame F>
     static runtime::Status run(F & frame, const Arguments & arguments, int units, int stages = kStages) {
         static_assert(holds<F>(HeldRegions{}) && holds<F>(StreamedList{}), "the frame holds the run's regions");
         if (const runtime::Status placed = frame.status(); !placed) return placed;
@@ -534,15 +533,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     template <class F, class W>
     static bool valid_stream(const Run & run) {
         if (first_user<Streamed<W>>(Uses{}) >= run.stages) return true;
-        const StreamState & s = stream_state<F, W>(run);
-        if (s.source == nullptr || s.slots <= 0 || s.slot_bytes == 0) return false;
-        int previous = s.released;
-        for (int unit = 0; unit < run.units; unit++) {
-            const int segment = W::segment(*run.arguments, unit);
-            if (segment < previous || segment >= s.segments) return false;
-            previous = segment;
-        }
-        return true;
+        return stream_state<F, W>(run).serves(run.units, [&](int unit) { return W::segment(*run.arguments, unit); });
     }
 
     template <class F, class... Ws>
@@ -652,21 +643,8 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
 
     template <class W>
     static void refill(const Run & run, const DriverState & state, StreamState & s) {
-        if (s.source == nullptr || state.progressive.pending()) return;
-        runtime::DmaRing & ring = *run.driver_ring;
-        const auto & source = *static_cast<const typename W::Source *>(s.source);
-        ring.set_bypass(W::kBypass);
-        const int ahead = contains<W>(StreamedList{}) ? s.slots : 1;
-#pragma clang loop vectorize(disable) unroll(disable)
-        while (s.pushed < s.segments && s.pushed - s.released < ahead) {
-            const int slot = slot_of(s, s.pushed);
-            uint8_t * base = s.base + static_cast<size_t>(slot) * s.slot_bytes;
-            const int transfers = W::transfers(source, s.pushed);
-#pragma clang loop vectorize(disable) unroll(disable)
-            for (int t = 0; t < transfers; t++) push_transfer(ring, base, W::transfer(source, s.pushed, t));
-            s.ends[slot] = ring.pushed() - 1;
-            s.pushed++;
-        }
+        if (state.progressive.pending()) return;
+        s.refill<W>(*run.driver_ring, contains<W>(StreamedList{}) ? s.slots() : 1);
     }
 
     template <class F, class... Ws>
@@ -697,10 +675,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     static void release(const Run & run, const DriverState & state) {
         StreamState & s = stream_state<F, W>(run);
         const int lowest = lowest_needed<W>(run, state, std::make_integer_sequence<int, kStages>{});
-        if (lowest != INT_MAX && lowest > s.released) {
-            s.released = lowest;
-            refill<W>(run, state, s);
-        }
+        if (lowest != INT_MAX && s.release(lowest)) refill<W>(run, state, s);
     }
 
     template <class F, class... Ws>
@@ -712,10 +687,8 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     [[gnu::always_inline]] static bool segment_in(const Run & run, DriverState & state, int unit) {
         const StreamState & s = stream_state<F, W>(run);
         const int segment = W::segment(*run.arguments, unit);
-        const int slot = slot_of(s, segment);
-        if (segment >= s.pushed || !run.driver_ring->try_wait_through(s.ends[slot])) return false;
         constexpr int kIndex = index_of<W>(typename F::StreamList{});
-        state.slot_data[kIndex] = s.base + static_cast<size_t>(slot) * s.slot_bytes;
+        if (!s.arrived(*run.driver_ring, segment, state.slot_data[kIndex])) return false;
         state.slot_segment[kIndex] = segment;
         return true;
     }

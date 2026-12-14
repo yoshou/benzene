@@ -1,9 +1,12 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
+#include "dsp/runtime/session.h"
+#include "dsp/runtime/status.h"
 #include "dsp/schedule/list.h"
 #include "dsp/schedule/storage.h"
 #include "dsp/schedule/transfer.h"
@@ -89,6 +92,15 @@ template <class S>
 struct Local {
     using Storage = S;
     typename S::Element * data;
+};
+
+template <class F>
+concept Frame = F::kIsFrame && requires(F & frame) {
+    typename F::RegionList;
+    typename F::StreamList;
+    { frame.status() } -> std::same_as<runtime::Status>;
+    { frame.session() } -> std::same_as<runtime::Session &>;
+    { frame.streams() } -> std::same_as<StreamState * const *>;
 };
 
 namespace detail {

@@ -158,8 +158,7 @@ class DataflowExecutor<A, Policy, List<Ns...>> {
     [[gnu::always_inline]] static runtime::Status run(runtime::Session & session, const A & a) {
         return run(session, a, units(a));
     }
-    template <class F>
-        requires F::kIsFrame
+    template <Frame F>
     static runtime::Status run(F & frame, const A & a) {
         return run(frame.session(), a);
     }
