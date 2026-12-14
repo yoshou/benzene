@@ -1,7 +1,8 @@
 #pragma once
 
 #include "dsp/primitives/convolution_int8/layout.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
 #include "dsp/tile/accumulator.h"
 
 namespace benzene::primitives::convolution_int8 {

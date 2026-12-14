@@ -39,9 +39,70 @@ struct Stage {
                   "a stage runs on the driver or on the workers");
     static_assert(((detail::kSplit<Options> > 0) + ... + 0) <= 1 && ((detail::kRing<Options> > 0) + ... + 0) <= 1);
     static_assert(kOnWorkers || kParts == 1, "only worker stages split units");
+    static_assert(
+        []<class... Ps>(detail::List<Ps...>) { return (schedule::Primitive<Ps, kParts> && ...); }(Primitives{}),
+        "a primitive declares kEngine and a static void run");
 };
 
 namespace detail {
+
+template <class P>
+struct StreamedOf {
+    using Type = List<>;
+};
+template <class W>
+struct StreamedOf<Streamed<W>> {
+    using Type = List<W>;
+};
+
+template <class P>
+struct HeldInOf {
+    using Type = List<>;
+};
+template <class R>
+struct HeldInOf<HeldIn<R>> {
+    using Type = List<R>;
+};
+
+template <class P>
+struct HeldOutOf {
+    using Type = List<>;
+};
+template <class R>
+struct HeldOutOf<HeldOut<R>> {
+    using Type = List<R>;
+};
+
+template <class P>
+struct HeldOf {
+    using Type = ConcatLists<typename HeldInOf<P>::Type, typename HeldOutOf<P>::Type>;
+};
+
+template <class P, class... Uses>
+constexpr int last_user(List<Uses...>) {
+    int stage = 0;
+    int last = -1;
+    ((last = contains<P>(Uses{}) ? stage : last, stage++), ...);
+    return last;
+}
+
+template <class B, class... Uses>
+constexpr bool written_only_at(int producer, List<Uses...>) {
+    int stage = 0;
+    bool ok = true;
+    ((ok = ok && (stage == producer || !contains<Out<B>>(Uses{})), stage++), ...);
+    return ok;
+}
+
+template <class B, class... Uses>
+constexpr bool accessed_within(int first, int last, List<Uses...>) {
+    int stage = 0;
+    bool within = true;
+    ((within = within && ((stage >= first && stage <= last) || !(contains<In<B>>(Uses{}) || contains<Out<B>>(Uses{}))),
+      stage++),
+     ...);
+    return within;
+}
 
 struct NoFrame {
     using RegionList = List<>;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -9,6 +10,8 @@
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/heap.h"
 #include "dsp/runtime/session.h"
+#include "dsp/runtime/status.h"
+#include "dsp/schedule/transfer.h"
 
 namespace benzene::schedule {
 
@@ -59,4 +62,12 @@ inline Resources * session_resources(runtime::Session & session) {
     return resources;
 }
 
+template <class F>
+concept Frame = F::kIsFrame && requires(F & frame) {
+    typename F::RegionList;
+    typename F::StreamList;
+    { frame.status() } -> std::same_as<runtime::Status>;
+    { frame.session() } -> std::same_as<runtime::Session &>;
+    { frame.streams() } -> std::same_as<StreamState * const *>;
+};
 }

@@ -50,6 +50,8 @@ struct NodeOption<Boost<kPriority, T, kLead>> {
 template <class Primitive, class Placement, class... Options>
 struct Node {
     using Primitives = typename detail::PrimitivesOf<Primitive>::Type;
+    static_assert([]<class... Ps>(detail::List<Ps...>) { return (schedule::Primitive<Ps> && ...); }(Primitives{}),
+                  "a primitive declares kEngine and a static void run");
     using Parameters = typename detail::StageParameters<Primitives, 1>::Type;
     using Names = detail::ConcatLists<typename detail::NodeOption<Options>::Name...>;
     using Tag = typename detail::At<0, detail::ConcatLists<Names, detail::List<Primitive>>>::Type;

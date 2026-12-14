@@ -6,7 +6,7 @@
 #include "dsp/models/cosmos3_edge/cosmos3_edge.h"
 #include "dsp/models/cosmos3_edge/language_model.h"
 #include "dsp/models/modules/layer_weights.h"
-#include "dsp/primitives/gemv.h"
+#include "dsp/kernels/gemv.h"
 #include "dsp/runtime/synchronization.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/lane.h"
@@ -25,7 +25,7 @@ namespace benzene::models::cosmos3_edge {
 namespace {
 
 namespace fp16 = tile::fp16;
-namespace gemv = primitives::gemv;
+namespace gemv = kernels::gemv;
 namespace q4_part = protocol::cosmos3_edge::llm_layer_4bit_part;
 namespace head_reference = protocol::cosmos3_edge::llm_head_reference;
 using protocol::cosmos3_edge::Decode4BitFormat;

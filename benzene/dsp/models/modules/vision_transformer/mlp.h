@@ -4,7 +4,7 @@
 
 #include "dsp/models/modules/vision_transformer/norm.h"
 #include "dsp/models/modules/vision_transformer/tensors.h"
-#include "dsp/primitives/activations/gelu.h"
+#include "dsp/primitives/activations.h"
 #include "dsp/primitives/gemm_w8a8/multiply.h"
 #include "dsp/primitives/gemm_w8a8/write.h"
 #include "dsp/schedule/graph.h"

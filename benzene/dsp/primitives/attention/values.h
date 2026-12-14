@@ -1,7 +1,7 @@
 #pragma once
 
 #include "dsp/primitives/attention/layout.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
 #include "dsp/tile/accumulator.h"
 #include "dsp/tile/attention.h"
 

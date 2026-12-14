@@ -3,7 +3,8 @@
 #include <type_traits>
 
 #include "dsp/primitives/convolution_w8a8/layout.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
 #include "dsp/vector/prefetch.h"
 #include "dsp/vector/quantization.h"
 #include "dsp/vector/reductions.h"

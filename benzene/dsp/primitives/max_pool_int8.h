@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/vector.h"
 

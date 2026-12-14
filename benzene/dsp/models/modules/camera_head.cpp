@@ -5,7 +5,8 @@
 #include <cstdint>
 
 #include "dsp/models/modules/layer_weights.h"
-#include "dsp/primitives/activations/gelu.h"
+#include "dsp/models/modules/gelu_table.h"
+#include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention/scores.h"
 #include "dsp/primitives/attention/softmax.h"
 #include "dsp/primitives/attention/values.h"
@@ -916,7 +917,7 @@ using IterationEntries = schedule::Sequence<
 
 using HeadGraph = schedule::Graph<
     HeadValues, HeadLayout,
-    schedule::Sequence<schedule::Serial<activations::FillGeluTable<HeadValues>>, schedule::Serial<AttentionUnitTable>,
+    schedule::Sequence<schedule::Serial<FillGeluTable<HeadValues>>, schedule::Serial<AttentionUnitTable>,
                        schedule::Serial<PoseStart>,
                        schedule::Bound<TokenNormSchedule, schedule::Value<HeadValues>, NormalizedTokens>,
                        schedule::Repeat<Iterations, schedule::With<Iteration, IterationEntries>>>>;

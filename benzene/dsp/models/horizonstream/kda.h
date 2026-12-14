@@ -7,7 +7,7 @@
 #include <cstring>
 
 #include "dsp/kernels/convolution_fp16.h"
-#include "dsp/primitives/gated_delta_rule.h"
+#include "dsp/kernels/gated_delta_rule.h"
 #include "dsp/models/horizonstream/state.h"
 #include "dsp/models/modules/fp16_maps.h"
 #include "dsp/models/modules/vision_transformer/mlp.h"
@@ -265,7 +265,7 @@ struct PrepareTokens {
 using PrepareSchedule = schedule::WorkerPipeline<PrepareUses, PrepareTokens>;
 
 struct RecurrenceOf {
-    static primitives::gated_delta_rule::Arguments of(
+    static kernels::gated_delta_rule::Arguments of(
         const schedule::Placed<ChunkValues, Reads<QueryRows>, Reads<KeyRows>, Reads<ValueRows>, Reads<DecayRows>,
                                Reads<BetaRows>, Writes<RecurrentRows>> & a) {
         const ChunkValues & values = a;
@@ -372,7 +372,7 @@ using Entries = schedule::Sequence<
             RowsGemmEntries<kLowRank, kHidden, kda_part::kOutputGateWeights, GateRankRows, GateRows>,
             schedule::Bound<PrepareSchedule, schedule::Value<ChunkValues>, ProjectionRows, LowRankRows, QueryRows,
                             KeyRows, ValueRows, DecayRows, BetaRows>,
-            schedule::Bound<primitives::gated_delta_rule::Schedule, RecurrenceOf>,
+            schedule::Bound<kernels::gated_delta_rule::Schedule, RecurrenceOf>,
             schedule::Bound<GatingSchedule, schedule::Value<ChunkValues>, RecurrentRows, GateRows, GatedRows>,
             schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, OutputProjectionOf<X>>,
             schedule::Serial<CarryProjections>>>,

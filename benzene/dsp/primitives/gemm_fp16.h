@@ -3,7 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
 #include "dsp/tile/fp16.h"
 #include "dsp/tile/accumulator.h"
 #include "dsp/vector/vector.h"

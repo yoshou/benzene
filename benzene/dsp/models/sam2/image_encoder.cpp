@@ -10,7 +10,8 @@
 #include "dsp/models/sam2/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
-#include "dsp/primitives/activations/gelu.h"
+#include "dsp/models/modules/gelu_table.h"
+#include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention/scores.h"
 #include "dsp/primitives/attention/softmax.h"
 #include "dsp/primitives/attention/values.h"
@@ -1453,7 +1454,7 @@ struct AttentionEntry<kIndex, Block7, false> {
         schedule::Bound<GlobalQkvSchedule<Block7>, GlobalQkvOf<kIndex>>,
         schedule::With<GlobalHeadsOf, schedule::Start<GlobalKeyValues<Block7>, GlobalKeyValuesFeed>,
                        schedule::Repeat<GlobalHeads, schedule::Bound<GlobalAttentionSchedule<Block7>, GlobalHead>>>,
-        schedule::Serial<activations::FillGeluTable<EncoderArguments>>>;
+        schedule::Serial<FillGeluTable<EncoderArguments>>>;
 };
 
 template <>
@@ -1614,7 +1615,7 @@ struct HostCopies {
 
 using EncoderGraph = schedule::Graph<
     EncoderArguments, EncoderLayout,
-    schedule::Sequence<schedule::Serial<activations::FillGeluTable<EncoderArguments>>, schedule::Serial<ImageArrival>,
+    schedule::Sequence<schedule::Serial<FillGeluTable<EncoderArguments>>, schedule::Serial<ImageArrival>,
                        schedule::Bound<StripSchedule, schedule::Value<EncoderArguments>, Image, ImageStrips>,
                        schedule::Bound<StemSchedule, StemOf>, HieraEntries, schedule::Bound<FeatS0Schedule, FeatS0Of>,
                        schedule::Bound<FeatS1Schedule, FeatS1Of>, schedule::Bound<LateralSchedule, LateralOf>,

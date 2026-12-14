@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
 #include "dsp/vector/prefetch.h"
 #include "dsp/vector/quantization.h"
 #include "dsp/vector/reductions.h"
@@ -90,8 +90,5 @@ struct ScaleAndAmax {
         }
     }
 };
-
-template <int kChannels, bool kReluInput>
-using ScaleAndAmaxSchedule = schedule::WorkerPipeline<ScaleAndAmaxArguments, ScaleAndAmax<kChannels, kReluInput>>;
 
 }

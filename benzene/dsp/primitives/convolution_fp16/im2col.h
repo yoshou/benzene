@@ -1,7 +1,7 @@
 #pragma once
 
 #include "dsp/primitives/convolution_fp16/layout.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
 #include "dsp/vector/prefetch.h"
 
 namespace benzene::primitives::convolution_fp16 {

@@ -6,7 +6,8 @@
 #include <cstdint>
 
 #include "dsp/schedule/lane.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
 #include "dsp/tile/int8.h"
 #include "dsp/tile/layer_norm.h"
 #include "dsp/vector/dot_products.h"
@@ -326,32 +327,5 @@ struct Multiply {
         return y * Vector<float>::splat(L::codes(a)->row_scale);
     }
 };
-
-struct Arguments {
-    Format format;
-    int k;
-    int n;
-    const uint8_t * stream;
-    const float * column_scales;
-    Row row;
-    Output out;
-};
-
-struct CodesArguments : Arguments {
-    Codes * codes;
-};
-
-struct ArgumentsLayout {
-    static Format format(const CodesArguments & a) { return a.format; }
-    static int k(const CodesArguments & a) { return a.k; }
-    static int n(const CodesArguments & a) { return a.n; }
-    static const uint8_t * stream(const CodesArguments & a) { return a.stream; }
-    static const float * column_scales(const CodesArguments & a) { return a.column_scales; }
-    static const Row & row(const CodesArguments & a) { return a.row; }
-    static const Output & out(const CodesArguments & a) { return a.out; }
-    static Codes * codes(const CodesArguments & a) { return a.codes; }
-};
-
-using Schedule = schedule::WorkerPipeline<CodesArguments, Multiply<CodesArguments, ArgumentsLayout>>;
 
 }

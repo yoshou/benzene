@@ -1,10 +1,19 @@
 #pragma once
 
+#include <cstddef>
 #include <type_traits>
 
 #include "dsp/schedule/primitive.h"
 
 namespace benzene::schedule {
+
+template <class B, class Access>
+struct In {
+    using Storage = B;
+    using Pattern = Access;
+    const typename B::Element * data;
+    size_t stride;
+};
 
 struct BeforeUpdate {};
 

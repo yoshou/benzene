@@ -6,7 +6,8 @@
 #include <cstring>
 
 #include "dsp/schedule/lane.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
 #include "dsp/vector/dot_products.h"
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/prefetch.h"

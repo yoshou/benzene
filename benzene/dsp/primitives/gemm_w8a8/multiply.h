@@ -1,7 +1,9 @@
 #pragma once
 
 #include "dsp/primitives/gemm_w8a8/stream.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
+#include "dsp/schedule/transfer.h"
 #include "dsp/tile/accumulator.h"
 
 namespace benzene::primitives::gemm_w8a8 {

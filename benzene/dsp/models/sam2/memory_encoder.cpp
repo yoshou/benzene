@@ -9,7 +9,8 @@
 #include "dsp/models/sam2/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
-#include "dsp/primitives/activations/gelu.h"
+#include "dsp/models/modules/gelu_table.h"
+#include "dsp/primitives/activations.h"
 #include "dsp/primitives/gemm_fp16.h"
 #include "dsp/scalar/bilinear.h"
 #include "dsp/schedule/graph.h"
@@ -901,7 +902,7 @@ struct HostCopy {
 using EncodingGraph = schedule::Graph<
     EncodingArguments, EncodingLayout,
     schedule::Sequence<
-        schedule::Serial<activations::FillGeluTable<EncodingArguments>>,
+        schedule::Serial<FillGeluTable<EncodingArguments>>,
         schedule::Bound<RowInterpolationSchedule, schedule::Value<EncodingArguments>, LowResLogits, InterpolatedRows>,
         schedule::Bound<FirstMaskStridedSchedule, schedule::Value<EncodingArguments>, InterpolatedRows, FirstPlanes>,
         schedule::Bound<SecondStridedSchedule, schedule::Value<EncodingArguments>, FirstPlanes, SecondRows>,

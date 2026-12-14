@@ -368,8 +368,7 @@ class DataflowExecutor<A, Policy, List<Ns...>> {
                     const size_t stride = run.memory.template stride<R>();
                     const unsigned depth = slots<R>(run.a);
                     if constexpr (kInput<P> && requires { typename P::Pattern; }) {
-                        const auto range = P::Pattern::input(run.a, unit, run.node_units[Stream<R>::kSource]);
-                        return P{base, stride, depth, range.first, range.end};
+                        return P{base, stride};
                     } else
                         return P{base + (static_cast<unsigned>(unit) % depth) * stride};
                 }

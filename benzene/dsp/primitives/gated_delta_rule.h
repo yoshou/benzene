@@ -4,7 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
 #include "dsp/vector/vector.h"
 
 namespace benzene::primitives::gated_delta_rule {
@@ -74,37 +75,5 @@ struct Recurrence {
         for (int i = 0; i < 2 * kDimensions; i++) state[i] = s[i];
     }
 };
-
-struct Arguments {
-    int tokens;
-    int stride;
-    const float * q;
-    const float * k;
-    const float * v;
-    const float * decay;
-    const float * beta;
-    int heads;
-    float * state;
-    float * o;
-};
-
-struct ArgumentsLayout {
-    static int tokens(const Arguments & a) { return a.tokens; }
-    static int stride(const Arguments & a) { return a.stride; }
-    static const float * q(const Arguments & a) { return a.q; }
-    static const float * k(const Arguments & a) { return a.k; }
-    static const float * v(const Arguments & a) { return a.v; }
-    static const float * decay(const Arguments & a) { return a.decay; }
-    static const float * beta(const Arguments & a) { return a.beta; }
-    static int heads(const Arguments & a) { return a.heads; }
-    static float * state(const Arguments & a) { return a.state; }
-    static float * o(const Arguments & a) { return a.o; }
-};
-
-struct HeadUnits {
-    static int units(const Arguments & a) { return a.heads; }
-};
-
-using Schedule = schedule::WorkerPipeline<Arguments, Recurrence<Arguments, ArgumentsLayout>, HeadUnits>;
 
 }

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "dsp/primitives/convolution_int8/layout.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/transpose.h"
 

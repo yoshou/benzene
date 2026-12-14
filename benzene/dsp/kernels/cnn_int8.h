@@ -1,16 +1,11 @@
 #pragma once
 
-#include "dsp/primitives/cnn_int8/accumulate.h"
 #include "dsp/primitives/cnn_int8/convolve_rows.h"
-#include "dsp/primitives/cnn_int8/gather.h"
-#include "dsp/primitives/cnn_int8/multiply.h"
 #include "dsp/primitives/cnn_int8/pool.h"
 #include "dsp/primitives/cnn_int8/read_rows.h"
 #include "dsp/primitives/cnn_int8/shift.h"
-#include "dsp/primitives/cnn_int8/transfer.h"
-#include "dsp/primitives/cnn_int8/write_hwc.h"
+#include "dsp/primitives/cnn_int8/tile_ops.h"
 #include "dsp/primitives/cnn_int8/write_rows.h"
-#include "dsp/primitives/cnn_int8/write_scores.h"
 #include "dsp/schedule/dataflow.h"
 
 namespace benzene::kernels::cnn_int8 {

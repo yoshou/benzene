@@ -12,8 +12,8 @@ namespace benzene::kernels::convolution_w8a8 {
 
 using primitives::convolution_w8a8::Layout;
 using primitives::convolution_w8a8::Position;
+using primitives::convolution_w8a8::ScaleAndAmax;
 using primitives::convolution_w8a8::ScaleAndAmaxArguments;
-using primitives::convolution_w8a8::ScaleAndAmaxSchedule;
 using primitives::convolution_w8a8::Shape;
 using primitives::convolution_w8a8::Shaped;
 using primitives::convolution_w8a8::ToRows;
@@ -21,6 +21,9 @@ using primitives::convolution_w8a8::ToTransposed;
 using primitives::convolution_w8a8::Writer;
 
 constexpr int kRing = 3;
+
+template <int kChannels, bool kReluInput>
+using ScaleAndAmaxSchedule = schedule::WorkerPipeline<ScaleAndAmaxArguments, ScaleAndAmax<kChannels, kReluInput>>;
 
 template <class A>
 struct RunArguments : A {

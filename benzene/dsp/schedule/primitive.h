@@ -5,8 +5,6 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "dsp/runtime/session.h"
-#include "dsp/runtime/status.h"
 #include "dsp/schedule/list.h"
 #include "dsp/schedule/storage.h"
 #include "dsp/schedule/transfer.h"
@@ -31,17 +29,7 @@ struct Part {
 struct Exact {};
 
 template <class B, class Access = Exact>
-struct In {
-    using Storage = B;
-    using Pattern = Access;
-    const typename B::Element * data;
-    size_t stride;
-    unsigned depth;
-    int first;
-    int end;
-
-    const typename B::Element * at(int i) const { return data + stride * (static_cast<unsigned>(i) % depth); }
-};
+struct In;
 
 template <class B>
 struct In<B, Exact> {
@@ -92,15 +80,6 @@ template <class S>
 struct Local {
     using Storage = S;
     typename S::Element * data;
-};
-
-template <class F>
-concept Frame = F::kIsFrame && requires(F & frame) {
-    typename F::RegionList;
-    typename F::StreamList;
-    { frame.status() } -> std::same_as<runtime::Status>;
-    { frame.session() } -> std::same_as<runtime::Session &>;
-    { frame.streams() } -> std::same_as<StreamState * const *>;
 };
 
 namespace detail {
@@ -165,38 +144,6 @@ struct WeightsOf<Resident<W>> {
 };
 
 template <class P>
-struct StreamedOf {
-    using Type = List<>;
-};
-template <class W>
-struct StreamedOf<Streamed<W>> {
-    using Type = List<W>;
-};
-
-template <class P>
-struct HeldInOf {
-    using Type = List<>;
-};
-template <class R>
-struct HeldInOf<HeldIn<R>> {
-    using Type = List<R>;
-};
-
-template <class P>
-struct HeldOutOf {
-    using Type = List<>;
-};
-template <class R>
-struct HeldOutOf<HeldOut<R>> {
-    using Type = List<R>;
-};
-
-template <class P>
-struct HeldOf {
-    using Type = ConcatLists<typename HeldInOf<P>::Type, typename HeldOutOf<P>::Type>;
-};
-
-template <class P>
 struct ScratchOf {
     using Type = List<>;
 };
@@ -222,22 +169,6 @@ constexpr int first_user(List<Uses...>) {
 }
 
 template <class P, class... Uses>
-constexpr int last_user(List<Uses...>) {
-    int stage = 0;
-    int last = -1;
-    ((last = contains<P>(Uses{}) ? stage : last, stage++), ...);
-    return last;
-}
-
-template <class B, class... Uses>
-constexpr bool written_only_at(int producer, List<Uses...>) {
-    int stage = 0;
-    bool ok = true;
-    ((ok = ok && (stage == producer || !contains<Out<B>>(Uses{})), stage++), ...);
-    return ok;
-}
-
-template <class P, class... Uses>
 constexpr bool used_at(int target, List<Uses...>) {
     int stage = 0;
     bool used = false;
@@ -245,15 +176,12 @@ constexpr bool used_at(int target, List<Uses...>) {
     return used;
 }
 
-template <class B, class... Uses>
-constexpr bool accessed_within(int first, int last, List<Uses...>) {
-    int stage = 0;
-    bool within = true;
-    ((within = within && ((stage >= first && stage <= last) || !(contains<In<B>>(Uses{}) || contains<Out<B>>(Uses{}))),
-      stage++),
-     ...);
-    return within;
 }
 
-}
+template <class P, int kParts = 1>
+concept Primitive = requires {
+    { P::kEngine } -> std::convertible_to<Engine>;
+} && (requires { typename detail::Signature<decltype(&P::template run<kParts>)>::Type; } || requires {
+    typename detail::Signature<decltype(&P::run)>::Type;
+});
 }

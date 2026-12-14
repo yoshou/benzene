@@ -1,7 +1,7 @@
 #pragma once
 
 #include "dsp/primitives/gemm_w8a8/stream.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
 #include "dsp/vector/prefetch.h"
 
 namespace benzene::primitives::gemm_w8a8 {

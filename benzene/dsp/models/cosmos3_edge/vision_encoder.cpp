@@ -7,7 +7,8 @@
 #include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/modules/vision_transformer/mlp.h"
 #include "dsp/models/modules/vision_transformer/projection.h"
-#include "dsp/primitives/activations/gelu.h"
+#include "dsp/models/modules/gelu_table.h"
+#include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention/scores.h"
 #include "dsp/primitives/attention/softmax.h"
 #include "dsp/primitives/attention/values.h"
@@ -772,10 +773,10 @@ struct TailFc2Of {
     }
 };
 
-using TailEntries = schedule::Sequence<
-    schedule::Serial<activations::FillGeluTable<TailValues, vector::GeluForm::kErf, ErfGeluTable>>,
-    schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, Gelu>>,
-    schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, Assign>>>;
+using TailEntries =
+    schedule::Sequence<schedule::Serial<FillGeluTable<TailValues, vector::GeluForm::kErf, ErfGeluTable>>,
+                       schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, Gelu>>,
+                       schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, Assign>>>;
 
 using BatchEntries =
     schedule::Sequence<schedule::Serial<BatchInputs>,
