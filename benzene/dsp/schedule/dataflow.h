@@ -348,7 +348,7 @@ class DataflowExecutor<A, Policy, List<Ns...>> {
             if (!active<typename P::Condition>(run.a)) return P{};
             return P{bind<typename P::Parameter>(run, thread, unit), true};
         } else {
-            using R = typename P::Resource;
+            using R = typename P::Storage;
             auto * p = run.memory.template address<R>();
             if constexpr (kIs<P, Resident>) {
                 if (!enabled<R>(run.a)) return P{};
@@ -482,14 +482,14 @@ class DataflowExecutor<A, Policy, List<Ns...>> {
     template <class P, bool kDriver, int kBoost, int kLead>
     [[gnu::always_inline]] static bool writable(const Run & run, const auto * next, int unit) {
         if constexpr (kIs<P, Update>) {
-            using S = Stream<typename P::Resource>;
+            using S = Stream<typename P::Storage>;
             return done<S::kWriter, kDriver>(run, next, unit) && [&]<class... Es>(List<Es...>) {
                 return ((!active<typename Es::Condition>(run.a) ||
                          done<Network::template kIndex<typename Es::Node>, kDriver>(run, next, unit)) &&
                         ...);
             }(typename S::Originals{});
         } else if constexpr (kIs<P, Out>) {
-            using S = Stream<typename P::Resource>;
+            using S = Stream<typename P::Storage>;
             if constexpr (S::kInternal)
                 return true;
             else

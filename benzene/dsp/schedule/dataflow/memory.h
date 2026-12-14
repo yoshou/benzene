@@ -34,7 +34,7 @@ struct FlowMemory<A, List<Rs...>, List<Ss...>> {
             static_assert(
                 !requires { R::kCount; } && !requires { R::kDepth; } && !requires { R::kPlanes; } &&
                     !requires(const A & a) { R::stride(a); } && !requires(const A & a) { R::depth(a); },
-                "conflicting resource sizes");
+                "conflicting storage sizes");
         }
         if constexpr (kPrivate<R>) {
             static_assert(alignof(typename R::Element) <= 128);
@@ -45,14 +45,14 @@ struct FlowMemory<A, List<Rs...>, List<Ss...>> {
             static_assert(
                 !requires(const A & a) { R::depth(a); } && !requires(const A & a) { R::stride(a); } &&
                     !requires { R::kPlanes; },
-                "conflicting resource sizes");
+                "conflicting storage sizes");
             static_assert(R::kCount && R::kCount <= kVtcmBytes / sizeof(typename R::Element) / kSlots<R>);
             return R::kCount * sizeof(typename R::Element) * kSlots<R>;
         } else if constexpr (requires { R::kBytes; }) {
             static_assert(R::kBytes > 0 && R::kBytes <= kVtcmBytes);
             return size_t{R::kBytes};
         } else {
-            static_assert(requires(const A & a) { R::stride(a); }, "missing resource size");
+            static_assert(requires(const A & a) { R::stride(a); }, "missing storage size");
             return size_t{0};
         }
     }();

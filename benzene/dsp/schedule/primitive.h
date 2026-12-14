@@ -29,7 +29,7 @@ struct Exact {};
 
 template <class B, class Access = Exact>
 struct In {
-    using Resource = B;
+    using Storage = B;
     using Pattern = Access;
     const typename B::Element * data;
     size_t stride;
@@ -42,19 +42,19 @@ struct In {
 
 template <class B>
 struct In<B, Exact> {
-    using Resource = B;
+    using Storage = B;
     const typename B::Element * data;
 };
 
 template <class B>
 struct Out {
-    using Resource = B;
+    using Storage = B;
     typename B::Element * data;
 };
 
 template <class W>
 struct Resident {
-    using Resource = W;
+    using Storage = W;
     const uint8_t * data;
     uint32_t bytes;
     Progressive * progress;
@@ -68,26 +68,26 @@ struct Resident {
 
 template <class W>
 struct Streamed {
-    using Resource = W;
+    using Storage = W;
     const uint8_t * data;
     int segment;
 };
 
 template <class R>
 struct HeldIn {
-    using Resource = R;
+    using Storage = R;
     const typename R::Element * data;
 };
 
 template <class R>
 struct HeldOut {
-    using Resource = R;
+    using Storage = R;
     typename R::Element * data;
 };
 
 template <class S>
 struct Local {
-    using Resource = S;
+    using Storage = S;
     typename S::Element * data;
 };
 

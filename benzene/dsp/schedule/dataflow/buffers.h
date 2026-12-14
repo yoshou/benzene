@@ -25,13 +25,13 @@ struct In<B, BeforeUpdate> : In<B> {};
 
 template <class B>
 struct Update {
-    using Resource = B;
+    using Storage = B;
     typename B::Element * data;
 };
 
 template <class B>
 struct Shared {
-    using Resource = B;
+    using Storage = B;
     const typename B::Element * data;
 };
 

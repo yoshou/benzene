@@ -297,7 +297,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         static_assert(optional_suffix(kAll), "the optional stages end the chain");
         static_assert(distinct_priorities(), "the stages on a thread have distinct priorities");
         static_assert(engines_match(kAll), "HMX primitives on the driver, HVX primitives on the workers");
-        static_assert(resources_match(kAll), "weights and streams on the driver, scratch on the workers");
+        static_assert(storage_matches(kAll), "weights and streams on the driver, scratch on the workers");
         static_assert(splits_taken(kAll), "the primitives of a split stage take its parts");
         static_assert(buffers_between_stages(Buffers{}), "a buffer is written by a stage and read by the next");
         static_assert(size(SizedStagings{}) <= 1, "one staging of a size known at run time");
@@ -417,7 +417,7 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     }
 
     template <class S>
-    static consteval bool resources_of() {
+    static consteval bool storage_of() {
         if constexpr (S::kOnDriver) {
             return size(typename Collect<ScratchOf, Used<S>>::Type{}) == 0;
         } else {
@@ -427,8 +427,8 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
     }
 
     template <int... kStage>
-    static consteval bool resources_match(std::integer_sequence<int, kStage...>) {
-        return (resources_of<StageAt<kStage>>() && ...);
+    static consteval bool storage_matches(std::integer_sequence<int, kStage...>) {
+        return (storage_of<StageAt<kStage>>() && ...);
     }
 
     template <class S, class... Primitives>
@@ -587,24 +587,24 @@ class Pipeline<Arguments, Chain<Stages...>, std::integer_sequence<int, kDriverOr
         } else if constexpr (std::is_same_v<P, Part<StageAt<kStage>::kParts>>) {
             return P{part};
         } else if constexpr (kInput<P>) {
-            static_assert(std::is_same_v<P, In<typename P::Resource>>, "mapped input requires Dataflow");
-            return P{entry<typename P::Resource>(run, unit)};
+            static_assert(std::is_same_v<P, In<typename P::Storage>>, "mapped input requires Dataflow");
+            return P{entry<typename P::Storage>(run, unit)};
         } else if constexpr (kIs<P, Out>) {
-            return P{output<kStage, typename P::Resource>(run, unit)};
+            return P{output<kStage, typename P::Storage>(run, unit)};
         } else if constexpr (kIs<P, Resident>) {
-            using W = typename P::Resource;
+            using W = typename P::Storage;
             return P{run.regions[kStreamRegion<W>], stream_bytes<W>(*run.arguments),
                      kProgressive<W> ? &state->progressive : nullptr};
         } else if constexpr (kIs<P, Streamed>) {
-            using W = typename P::Resource;
+            using W = typename P::Storage;
             constexpr int kIndex = index_of<W>(typename F::StreamList{});
             return P{state->slot_data[kIndex], state->slot_segment[kIndex]};
         } else if constexpr (kIs<P, HeldIn> || kIs<P, HeldOut>) {
-            using R = typename P::Resource;
+            using R = typename P::Storage;
             return P{reinterpret_cast<typename R::Element *>(run.held[index_of<R>(HeldRegions{})])};
         } else {
             static_assert(kIs<P, Local>, "a parameter the schedule does not provide");
-            using S = typename P::Resource;
+            using S = typename P::Storage;
             uint8_t * scratch;
             if constexpr (!S::kVtcm) {
                 scratch = run.scratch + kScratchOffset<S> + static_cast<size_t>(thread) * kStride<S>;

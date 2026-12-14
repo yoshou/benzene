@@ -59,7 +59,7 @@ struct Wiring<List<Ns...>> {
     using Weights = Distinct<WeightsOf, typename Ns::Parameters...>;
     using Locals = Distinct<ScratchOf, typename Ns::Parameters...>;
     static_assert(unique(Tags{}), "duplicate node tag");
-    static_assert(unique(ConcatLists<Buffers, Weights, Locals>{}), "conflicting resource roles");
+    static_assert(unique(ConcatLists<Buffers, Weights, Locals>{}), "conflicting storage roles");
 
     template <class N>
     static constexpr int kIndex = index_of<N>(Nodes{});
