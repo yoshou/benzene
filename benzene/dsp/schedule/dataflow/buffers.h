@@ -7,7 +7,6 @@
 
 #include "dsp/schedule/primitive.h"
 #include "dsp/schedule/storage.h"
-#include "dsp/schedule/vtcm_layout.h"
 
 namespace benzene::schedule {
 

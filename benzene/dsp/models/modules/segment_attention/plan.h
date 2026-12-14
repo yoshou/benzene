@@ -9,7 +9,7 @@
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/status.h"
 #include "dsp/schedule/graph.h"
-#include "dsp/schedule/vtcm_layout.h"
+#include "dsp/schedule/storage.h"
 #include "dsp/tile/fp16.h"
 #include "dsp/vector/vector.h"
 

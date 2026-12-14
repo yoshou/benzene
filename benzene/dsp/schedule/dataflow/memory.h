@@ -9,7 +9,6 @@
 #include "dsp/schedule/dataflow/buffers.h"
 #include "dsp/schedule/list.h"
 #include "dsp/schedule/storage.h"
-#include "dsp/schedule/vtcm_layout.h"
 
 namespace benzene::schedule::detail {
 

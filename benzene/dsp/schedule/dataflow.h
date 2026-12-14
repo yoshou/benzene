@@ -24,7 +24,6 @@
 #include "dsp/schedule/resources.h"
 #include "dsp/schedule/storage.h"
 #include "dsp/schedule/transfer.h"
-#include "dsp/schedule/vtcm_layout.h"
 
 namespace benzene::schedule {
 
