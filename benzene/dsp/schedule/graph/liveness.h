@@ -1,8 +1,14 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
 
+#include "dsp/schedule/graph/arena.h"
 #include "dsp/schedule/graph/nodes.h"
+#include "dsp/schedule/list.h"
+#include "dsp/schedule/storage.h"
 
 namespace benzene::schedule::detail {
 

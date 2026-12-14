@@ -1,10 +1,20 @@
 #pragma once
 
+#include <array>
 #include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <tuple>
+#include <utility>
 
 #include "dsp/runtime/measurement.h"
+#include "dsp/runtime/session.h"
+#include "dsp/runtime/status.h"
+#include "dsp/schedule/graph/nodes.h"
 #include "dsp/schedule/graph/placement.h"
+#include "dsp/schedule/list.h"
+#include "dsp/schedule/resources.h"
+#include "dsp/schedule/transfer.h"
 
 namespace benzene::schedule {
 

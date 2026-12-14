@@ -5,7 +5,8 @@
 
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/thread_pool.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
 
 namespace benzene::schedule {
 

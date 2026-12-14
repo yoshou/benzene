@@ -4,6 +4,9 @@
 #include <cstdint>
 
 #include "dsp/runtime/dma_ring.h"
+#include "dsp/runtime/session.h"
+#include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/storage.h"
 
 namespace benzene::schedule {
 
@@ -55,5 +58,31 @@ struct Progressive {
 
     bool pending() const { return pushed < transfers; }
 };
+
+[[gnu::noinline]] inline void drain_driver_main(void * ring) {
+    static_cast<runtime::DmaRing *>(ring)->drain();
+}
+
+inline void no_work(void *, int) {}
+
+inline void drain_on_driver(runtime::Session & session, runtime::DmaRing & ring) {
+    if (ring.depth() == 0) return;
+    static_cast<void>(runtime::run_parallel_with_driver(session, 1, no_work, drain_driver_main, &ring));
+}
+
+struct StreamState {
+    const void * source;
+    int segments;
+    int pushed;
+    int released;
+    int slots;
+    size_t slot_bytes;
+    uint8_t * base;
+    uint32_t ends[kMaximumSlots];
+};
+
+inline int slot_of(const StreamState & s, int segment) {
+    return s.slots == 2 ? (segment & 1) : s.slots == 1 ? 0 : segment % s.slots;
+}
 
 }

@@ -1,9 +1,13 @@
 #pragma once
 
+#include <cstdint>
 #include <type_traits>
 
+#include "dsp/runtime/session.h"
 #include "dsp/schedule/graph/executor.h"
 #include "dsp/schedule/graph/names.h"
+#include "dsp/schedule/graph/tensors.h"
+#include "dsp/schedule/list.h"
 
 namespace benzene::schedule::detail {
 

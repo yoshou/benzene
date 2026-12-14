@@ -3,11 +3,18 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <utility>
 
 #include "dsp/runtime/heap.h"
+#include "dsp/runtime/session.h"
+#include "dsp/runtime/status.h"
+#include "dsp/schedule/graph/arena.h"
 #include "dsp/schedule/graph/liveness.h"
+#include "dsp/schedule/list.h"
 #include "dsp/schedule/storage.h"
+#include "dsp/schedule/transfer.h"
 
 namespace benzene::schedule::detail {
 

@@ -5,7 +5,7 @@
 #include <type_traits>
 
 #include "dsp/schedule/graph/arena.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/schedule/list.h"
 
 namespace benzene::schedule {
 

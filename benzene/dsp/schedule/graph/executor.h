@@ -2,9 +2,16 @@
 
 #include <array>
 #include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <type_traits>
 
+#include "dsp/runtime/session.h"
+#include "dsp/runtime/status.h"
 #include "dsp/schedule/graph/tensors.h"
+#include "dsp/schedule/list.h"
+#include "dsp/schedule/storage.h"
+#include "dsp/schedule/transfer.h"
 
 namespace benzene::schedule {
 
