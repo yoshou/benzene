@@ -2,7 +2,7 @@
 
 #include <array>
 
-#include "dsp/schedule/graph/control.h"
+#include "dsp/schedule/graph/nodes.h"
 
 namespace benzene::schedule::detail {
 
