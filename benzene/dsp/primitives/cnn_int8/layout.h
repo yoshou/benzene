@@ -8,7 +8,7 @@
 #include <cstring>
 #include <type_traits>
 
-#include "dsp/schedule/dataflow/buffers.h"
+#include "dsp/schedule/dataflow/parameters.h"
 #include "dsp/schedule/dataflow/window.h"
 #include "dsp/tile/accumulator.h"
 #include "dsp/tile/cnn_int8.h"

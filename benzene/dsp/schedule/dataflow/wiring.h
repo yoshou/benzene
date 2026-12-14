@@ -4,6 +4,7 @@
 
 #include "dsp/schedule/dataflow/buffers.h"
 #include "dsp/schedule/dataflow/nodes.h"
+#include "dsp/schedule/dataflow/parameters.h"
 #include "dsp/schedule/list.h"
 #include "dsp/schedule/primitive.h"
 

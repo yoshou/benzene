@@ -1,6 +1,9 @@
 #pragma once
 
 #include "dsp/primitives/cnn_int8/layout.h"
+#include "dsp/schedule/dataflow/buffers.h"
+#include "dsp/schedule/dataflow/patterns.h"
+#include "dsp/schedule/storage.h"
 
 namespace benzene::primitives::cnn_int8 {
 
