@@ -10,7 +10,7 @@
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/vector.h"
 
-namespace benzene::tile::native_int8 {
+namespace benzene::tile::cnn_int8 {
 
 using vector::Mask;
 using vector::Vector;

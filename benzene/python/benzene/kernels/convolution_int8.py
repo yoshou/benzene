@@ -10,7 +10,7 @@ Weight stream, per 32-output-channel block:
      fp32 output:  32 column scales + 32 biases: y = fp32(sum) * scale + bias
 K is tap-major (k = tap * C + channel; C = 1: k = tap, padded to 32).
 
-A convolution whose uint8 output the device stores with one HMX sat.ub store (the native CNN schedules, the pipelines of
+A convolution whose uint8 output the device stores with one HMX sat.ub store (the cnn_int8 schedules, the pipelines of
 saturated_stream) has per channel the two words of saturated_words instead of (m, b), and other codes than the formula
 above in a few percent of the values (off by one): the store takes the scale in fp16 and the sum in steps of 1/16 to
 1/8 of a code (saturated_uint8).
@@ -93,7 +93,7 @@ def _saturated_scales(codes: np.ndarray, multipliers: np.ndarray, biases: np.nda
     return scaled.astype(np.float16)
 
 
-def _native_bias_block(base: np.ndarray, scale: np.ndarray, b: np.ndarray) -> np.ndarray:
+def _saturated_block(base: np.ndarray, scale: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Encode the HMX sat.ub scale and rounded bias of channels: uint32 [2, len(b)]."""
     zero = np.clip(b, 0, 255).astype(np.uint32)
     bits = scale.view(np.uint16).astype(np.uint32)
@@ -117,10 +117,10 @@ def saturated_words(codes: np.ndarray, multipliers: np.ndarray, biases: np.ndarr
     """The sat.ub words of a uint8 output with (m, b) [N] of weight codes [N, ...], int32 [2, N]: the zero point
     Z = trunc(clip(b, 0, 255)) << 23 | the fp16 bits of 512 m; and the bias the store adds to the sum, base [N] (the
     input zero points' -sum(w z); None: 0, for sums that hold it) + round((b - Z) / m16) with m16 the fp16 scale / 512
-    + half a step of the store's shift (saturated_uint8). native_output_blocks writes these words."""
+    + half a step of the store's shift (saturated_uint8). cnn_output_blocks writes these words."""
     multipliers, biases = (np.ascontiguousarray(v, np.float32) for v in (multipliers, biases))
     base = np.zeros(len(biases), np.uint32) if base is None else np.ascontiguousarray(base).view(np.uint32)
-    return _native_bias_block(base, _saturated_scales(np.asarray(codes), multipliers, biases), biases).view(np.int32)
+    return _saturated_block(base, _saturated_scales(np.asarray(codes), multipliers, biases), biases).view(np.int32)
 
 
 def saturated_uint8(sums: torch.Tensor, words: torch.Tensor, channel_dim: int = 1) -> torch.Tensor:
@@ -141,8 +141,8 @@ def saturated_uint8(sums: torch.Tensor, words: torch.Tensor, channel_dim: int = 
     return (zero + ((steps * mantissa) >> 14)).clamp(0, 255)
 
 
-def native_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -> bytes:
-    """Native CNN output tensor in column order, 256 bytes per 32 channels.
+def cnn_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -> bytes:
+    """The cnn_int8 output tensor in column order, 256 bytes per 32 channels.
 
     A sat.ub block holds 32 scale/zero-point words followed by 32 adjusted int32 biases (saturated_words).
     An fp32 block holds 32 scales and 32 biases.
@@ -164,7 +164,7 @@ def native_output_blocks(stream: bytes, K: int, N: int, *, fp32: bool = False) -
 def saturated_stream(stream: bytes, K: int, N: int, output: bytes) -> bytes:
     """Place sat.ub blocks in the first store slot of each column for the HMX pipeline.
 
-    These columns only store uint8. The native schedule reads the same blocks contiguously
+    These columns only store uint8. The cnn_int8 schedule reads the same blocks contiguously
     from its own tensor. Keep the FP32 tail for the exported model reader.
     """
     stride = convolution_int8_stream_bytes(K, 32)

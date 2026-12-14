@@ -1,8 +1,8 @@
 #pragma once
 
-#include "dsp/primitives/native_int8/rows.h"
+#include "dsp/primitives/cnn_int8/rows.h"
 
-namespace benzene::primitives::native_int8 {
+namespace benzene::primitives::cnn_int8 {
 
 template <class A, int kWeight, RowsLayout<A> I, ProductLayout<A, I> O>
     requires Weighted<A, kWeight>

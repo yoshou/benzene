@@ -11,11 +11,11 @@
 #include "dsp/schedule/dataflow/buffers.h"
 #include "dsp/schedule/dataflow/window.h"
 #include "dsp/tile/accumulator.h"
-#include "dsp/tile/native_int8.h"
+#include "dsp/tile/cnn_int8.h"
 
-namespace benzene::primitives::native_int8 {
+namespace benzene::primitives::cnn_int8 {
 
-namespace tile_int8 = tile::native_int8;
+namespace tile_int8 = tile::cnn_int8;
 using schedule::Engine;
 using schedule::In;
 using schedule::Out;

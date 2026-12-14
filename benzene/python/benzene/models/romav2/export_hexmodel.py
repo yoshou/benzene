@@ -15,7 +15,7 @@ Contents (tensor names):
   romav2.fine.<k>            VGG19-BN's convolution k as an int8 HMX convolution (kernels::convolution_int8 stream: K
                              tap-major k = tap * C + c, the input zero points' -sum(w z) in its store biases, uint8
                              outputs (m, b)); the first reads kImageChannels channels (the image's 3, zero weights
-                             after). The second part contains the native CNN sat.ub output blocks.
+                             after). The second part contains the cnn_int8 sat.ub output blocks.
   romav2.fine.image          the image's padding codes: its zero points round(255 mean_c) in a vector's first lanes
   romav2.ref<s>.proj         refiner s's proj (int8, fp32 rows S, B; N padded to 32)
   romav2.ref<s>.block<j>.dw  block j's 5x5 depthwise layer (depthwise_int8::PackedFilter)
@@ -38,7 +38,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from benzene.kernels.convolution_int8 import native_output_blocks, saturated_stream
+from benzene.kernels.convolution_int8 import cnn_output_blocks, saturated_stream
 from benzene.model_file import Writer, pack_parts
 
 from ..loma.export_hexmodel import convolution_tensor, depthwise_tensor, numpy
@@ -57,14 +57,14 @@ def image_record(record: dict) -> dict:
             "padding": F.pad(record["padding"], (0, extra))}
 
 
-def saturated_convolution(record: dict, *, native: bool = False) -> tuple[bytes, np.ndarray]:
-    """The pipeline stores sat.ub directly. Native CNN also needs contiguous output blocks."""
+def saturated_convolution(record: dict, *, cnn: bool = False) -> tuple[bytes, np.ndarray]:
+    """The pipeline stores sat.ub directly. The cnn_int8 schedule also needs contiguous output blocks."""
     stream = convolution_tensor(record)
     codes = record["codes"]
     K, N = codes[0].numel(), codes.shape[0]
-    output = native_output_blocks(stream, K, N)
+    output = cnn_output_blocks(stream, K, N)
     packed = saturated_stream(stream, K, N, output)
-    return pack_parts([packed, output] if native else [packed])
+    return pack_parts([packed, output] if cnn else [packed])
 
 
 def cnn_tensors(w: Writer, model) -> dict:
@@ -76,7 +76,7 @@ def cnn_tensors(w: Writer, model) -> dict:
     for k in range(len(cnn.fine_pooled)):
         record = layers[f"fine.{k}"]
         record = image_record(record) if record["kind"] == "image" else record
-        w.blob(f"romav2.fine.{k}", saturated_convolution(record, native=True))
+        w.blob(f"romav2.fine.{k}", saturated_convolution(record, cnn=True))
     padding = np.zeros(128, np.uint8)
     padding[:3] = numpy(layers["fine.0"]["padding"])
     w.blob("romav2.fine.image", pack_parts([padding.tobytes()]))

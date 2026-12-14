@@ -1,8 +1,8 @@
 #pragma once
 
-#include "dsp/primitives/native_int8/tap.h"
+#include "dsp/primitives/cnn_int8/tap.h"
 
-namespace benzene::primitives::native_int8 {
+namespace benzene::primitives::cnn_int8 {
 
 template <class A, RowsLayout<A> I, ShiftLayout<A, I> O, TapPort<A> Tap = void, class... Extra>
 struct Shift {

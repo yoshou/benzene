@@ -1,8 +1,8 @@
 #pragma once
 
-#include "dsp/primitives/native_int8/layout.h"
+#include "dsp/primitives/cnn_int8/layout.h"
 
-namespace benzene::primitives::native_int8 {
+namespace benzene::primitives::cnn_int8 {
 
 template <int kCount>
 struct RowValues {

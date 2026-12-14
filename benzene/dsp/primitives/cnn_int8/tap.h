@@ -1,8 +1,8 @@
 #pragma once
 
-#include "dsp/primitives/native_int8/rows.h"
+#include "dsp/primitives/cnn_int8/rows.h"
 
-namespace benzene::primitives::native_int8 {
+namespace benzene::primitives::cnn_int8 {
 
 inline const Vector<uint8_t> * tail_vectors() {
     return nullptr;

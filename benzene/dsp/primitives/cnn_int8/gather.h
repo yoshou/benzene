@@ -1,8 +1,8 @@
 #pragma once
 
-#include "dsp/primitives/native_int8/tiles.h"
+#include "dsp/primitives/cnn_int8/tiles.h"
 
-namespace benzene::primitives::native_int8 {
+namespace benzene::primitives::cnn_int8 {
 
 template <class A, MapLayout<A> I, int kKernel = 3>
     requires(!PortLayout<I> || ReadMapLayout<I, A>)

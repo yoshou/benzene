@@ -4,7 +4,7 @@
 #include <concepts>
 #include <cstring>
 
-#include "dsp/kernels/native_int8.h"
+#include "dsp/kernels/cnn_int8.h"
 #include "dsp/models/modules/cell_heatmap.h"
 #include "dsp/models/modules/feature_slots.h"
 #include "dsp/models/modules/int8_maps/convolution.h"
@@ -15,8 +15,8 @@
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
+#include "dsp/tile/cnn_int8.h"
 #include "dsp/tile/layer_norm.h"
-#include "dsp/tile/native_int8.h"
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/math.h"
 #include "dsp/vector/reductions.h"
@@ -31,8 +31,8 @@ using vector::Mask;
 using vector::Vector;
 using vector::VectorPair;
 namespace convolution_int8 = primitives::convolution_int8;
-namespace native = kernels::native_int8;
-namespace native_int8 = tile::native_int8;
+namespace cnn = kernels::cnn_int8;
+namespace cnn_int8 = tile::cnn_int8;
 
 constexpr int kCompactWidth = 64;
 constexpr int kBorder = 4;
@@ -83,19 +83,19 @@ struct NativeImage {
 
 struct NativeMap2b : schedule::Tensor<uint8_t> {
     static constexpr size_t bytes(const GraphArguments & a) {
-        return native_int8::native_map_bytes(a.height / 4, a.width / 4, 64);
+        return cnn_int8::native_map_bytes(a.height / 4, a.width / 4, 64);
     }
 };
 
 struct NativeMap3b : schedule::Tensor<uint8_t> {
     static constexpr size_t bytes(const GraphArguments & a) {
-        return native_int8::native_map_bytes(a.height / 8, a.width / 8, 128);
+        return cnn_int8::native_map_bytes(a.height / 8, a.width / 8, 128);
     }
 };
 
 struct NativeDescriptorMap : schedule::Tensor<uint8_t> {
     static constexpr size_t bytes(const GraphArguments & a) {
-        return native_int8::native_map_bytes(a.height / 8, a.width / 8, 256);
+        return cnn_int8::native_map_bytes(a.height / 8, a.width / 8, 256);
     }
 };
 
@@ -204,52 +204,52 @@ struct CompactConvolution {
     }
 };
 
-native::Weights native_weights(const LayerWeights & model, int stream, int output) {
+cnn::Weights cnn_weights(const LayerWeights & model, int stream, int output) {
     return {model.part<uint8_t>(stream), model.part<uint8_t>(output)};
 }
 
-using StemValues = native::RowValues<4>;
+using StemValues = cnn::RowValues<4>;
 using StemUses = schedule::Placed<StemValues, Reads<NativeImage>, Writes<NativeMap2b>>;
-using Gray = native::Rows<1, 8>;
-using Conv1a = native::Rows<64, 8>;
-using Pool1 = native::PooledRows<64, 16, 2>;
-using Conv2a = native::Rows<64, 16, 2>;
-using Pool2 = native::RowResult<NativeMap2b, 64, true>;
-using FirstConv = native::ConvolveGray<StemUses, 0, Gray, Conv1a>;
-using SecondConv = native::MultiplyRows<StemUses, 1, Conv1a, Pool1, 4>;
-using StemSchedule = native::RowGraph<
-    StemUses, 2, 8, native::Read<StemUses, NativeImage, Gray, schedule::Boost<100, FirstConv, 2>>,
+using Gray = cnn::Rows<1, 8>;
+using Conv1a = cnn::Rows<64, 8>;
+using Pool1 = cnn::PooledRows<64, 16, 2>;
+using Conv2a = cnn::Rows<64, 16, 2>;
+using Pool2 = cnn::RowResult<NativeMap2b, 64, true>;
+using FirstConv = cnn::ConvolveGray<StemUses, 0, Gray, Conv1a>;
+using SecondConv = cnn::MultiplyRows<StemUses, 1, Conv1a, Pool1, 4>;
+using StemSchedule = cnn::RowGraph<
+    StemUses, 2, 8, cnn::Read<StemUses, NativeImage, Gray, schedule::Boost<100, FirstConv, 2>>,
     schedule::Node<FirstConv, schedule::OnDriver<0>, schedule::Boost<100, SecondConv, 3>>,
-    schedule::Node<native::Shift<StemUses, Gray, Conv1a>, schedule::OnWorkers<2>, schedule::Boost<99, SecondConv, 2>>,
-    native::Convolution<StemUses, 1, Conv1a, Pool1>, native::Convolution<StemUses, 2, Pool1, Conv2a>,
-    native::Convolution<StemUses, 3, Conv2a, Pool2>>;
+    schedule::Node<cnn::Shift<StemUses, Gray, Conv1a>, schedule::OnWorkers<2>, schedule::Boost<99, SecondConv, 2>>,
+    cnn::Convolution<StemUses, 1, Conv1a, Pool1>, cnn::Convolution<StemUses, 2, Pool1, Conv2a>,
+    cnn::Convolution<StemUses, 3, Conv2a, Pool2>>;
 
 struct StemBackbone {
     static StemValues of(const GraphArguments & a) {
         return {a.height,
                 a.width,
-                {native_weights(a.model, tensor::kConv1a, tensor::kConv1aOutput),
-                 native_weights(a.model, tensor::kConv1b, tensor::kConv1bOutput),
-                 native_weights(a.model, tensor::kConv2a, tensor::kConv2aOutput),
-                 native_weights(a.model, tensor::kConv2b, tensor::kConv2bOutput)}};
+                {cnn_weights(a.model, tensor::kConv1a, tensor::kConv1aOutput),
+                 cnn_weights(a.model, tensor::kConv1b, tensor::kConv1bOutput),
+                 cnn_weights(a.model, tensor::kConv2a, tensor::kConv2aOutput),
+                 cnn_weights(a.model, tensor::kConv2b, tensor::kConv2bOutput)}};
     }
 };
 
-using Stage3Values = native::RowValues<2>;
+using Stage3Values = cnn::RowValues<2>;
 using Stage3Uses = schedule::Placed<Stage3Values, Reads<NativeMap2b>, Writes<NativeMap3b>>;
-using Stage3Input = native::Rows<64, 16, 1, true>;
-using Conv3a = native::Rows<128, 16, 1, true>;
-using Pool3 = native::RowResult<NativeMap3b, 128, true>;
-using Stage3Schedule = native::RowGraph<Stage3Uses, 1, 2, native::Read<Stage3Uses, NativeMap2b, Stage3Input>,
-                                        native::Convolution<Stage3Uses, 0, Stage3Input, Conv3a>,
-                                        native::Convolution<Stage3Uses, 1, Conv3a, Pool3>>;
+using Stage3Input = cnn::Rows<64, 16, 1, true>;
+using Conv3a = cnn::Rows<128, 16, 1, true>;
+using Pool3 = cnn::RowResult<NativeMap3b, 128, true>;
+using Stage3Schedule =
+    cnn::RowGraph<Stage3Uses, 1, 2, cnn::Read<Stage3Uses, NativeMap2b, Stage3Input>,
+                  cnn::Convolution<Stage3Uses, 0, Stage3Input, Conv3a>, cnn::Convolution<Stage3Uses, 1, Conv3a, Pool3>>;
 
 struct Stage3Backbone {
     static Stage3Values of(const GraphArguments & a) {
         return {a.height / 4,
                 a.width / 4,
-                {native_weights(a.model, tensor::kConv3a, tensor::kConv3aOutput),
-                 native_weights(a.model, tensor::kConv3b, tensor::kConv3bOutput)}};
+                {cnn_weights(a.model, tensor::kConv3a, tensor::kConv3aOutput),
+                 cnn_weights(a.model, tensor::kConv3b, tensor::kConv3bOutput)}};
     }
 };
 
@@ -263,39 +263,37 @@ struct Stage4LogitsPort {
     using Element = float;
 };
 
-using Stage4Values = native::TileValues<5, 3>;
+using Stage4Values = cnn::TileValues<5, 3>;
 using Stage4Uses =
     schedule::Placed<Stage4Values, Reads<Stage4InputPort>, Writes<Stage4DescriptorPort>, Writes<Stage4LogitsPort>>;
-using Stage4Input = native::ReadMap<Stage4InputPort, 128>;
-struct Conv4a : native::Map<128> {};
-struct Conv4b : native::Map<128> {};
-using Detector = native::Tile<256>;
-using Descriptor = native::WriteMap<Stage4Uses, Stage4DescriptorPort, 256>;
-using Logits = native::Scores<Stage4Uses, 96, 4>;
-using Heads = schedule::Fuse<native::Multiply<Stage4Uses, 2, native::Packed<Stage4Uses, Conv4b>, Detector>,
-                             native::Multiply<Stage4Uses, 3, native::Packed<Stage4Uses, Conv4b>, Descriptor>,
-                             native::Accumulate<Stage4Uses, 4, Detector, Logits>>;
-using Stage4HeadsSchedule = native::TileGraph<
-    Stage4Uses, native::Load<Stage4Uses, Stage4Input>,
-    native::Tiles<Stage4Uses, 0, Stage4Input,
-                  native::Multiply<Stage4Uses, 0, native::Packed<Stage4Uses, Stage4Input>, Conv4a>>,
-    native::Tiles<Stage4Uses, 1, Conv4a, native::Multiply<Stage4Uses, 1, native::Packed<Stage4Uses, Conv4a>, Conv4b>>,
-    native::Tiles<Stage4Uses, 2, Conv4b, Heads>,
-    schedule::Node<native::Store<Stage4Uses, Descriptor>, schedule::OnWorkers<6>>,
-    schedule::Node<native::WriteScores<Stage4Uses, Logits, Stage4LogitsPort>, schedule::OnWorkers<7>>>;
+using Stage4Input = cnn::ReadMap<Stage4InputPort, 128>;
+struct Conv4a : cnn::Map<128> {};
+struct Conv4b : cnn::Map<128> {};
+using Detector = cnn::Tile<256>;
+using Descriptor = cnn::WriteMap<Stage4Uses, Stage4DescriptorPort, 256>;
+using Logits = cnn::Scores<Stage4Uses, 96, 4>;
+using Heads = schedule::Fuse<cnn::Multiply<Stage4Uses, 2, cnn::Packed<Stage4Uses, Conv4b>, Detector>,
+                             cnn::Multiply<Stage4Uses, 3, cnn::Packed<Stage4Uses, Conv4b>, Descriptor>,
+                             cnn::Accumulate<Stage4Uses, 4, Detector, Logits>>;
+using Stage4HeadsSchedule = cnn::TileGraph<
+    Stage4Uses, cnn::Load<Stage4Uses, Stage4Input>,
+    cnn::Tiles<Stage4Uses, 0, Stage4Input, cnn::Multiply<Stage4Uses, 0, cnn::Packed<Stage4Uses, Stage4Input>, Conv4a>>,
+    cnn::Tiles<Stage4Uses, 1, Conv4a, cnn::Multiply<Stage4Uses, 1, cnn::Packed<Stage4Uses, Conv4a>, Conv4b>>,
+    cnn::Tiles<Stage4Uses, 2, Conv4b, Heads>,
+    schedule::Node<cnn::Store<Stage4Uses, Descriptor>, schedule::OnWorkers<6>>,
+    schedule::Node<cnn::WriteScores<Stage4Uses, Logits, Stage4LogitsPort>, schedule::OnWorkers<7>>>;
 
 struct Stage4AndHeads {
     static Stage4Values of(const GraphArguments & a) {
-        const auto head =
-            native_weights(a.model, tensor::kDetectorAndDescriptorA, tensor::kDetectorAndDescriptorAOutput);
+        const auto head = cnn_weights(a.model, tensor::kDetectorAndDescriptorA, tensor::kDetectorAndDescriptorAOutput);
         constexpr int kDetectorBlocks = 256 / 32;
-        const native::Weights descriptor{head.stream + kDetectorBlocks * 37 * native_int8::kTileBytes,
-                                         head.output + kDetectorBlocks * native_int8::kBiasBlockBytes};
+        const cnn::Weights descriptor{head.stream + kDetectorBlocks * 37 * cnn_int8::kTileBytes,
+                                      head.output + kDetectorBlocks * cnn_int8::kBiasBlockBytes};
         return {a.height / 8,
                 a.width / 8,
-                {native_weights(a.model, tensor::kConv4a, tensor::kConv4aOutput),
-                 native_weights(a.model, tensor::kConv4b, tensor::kConv4bOutput), head, descriptor,
-                 native_weights(a.model, tensor::kDetectorB, tensor::kDetectorBOutput)}};
+                {cnn_weights(a.model, tensor::kConv4a, tensor::kConv4aOutput),
+                 cnn_weights(a.model, tensor::kConv4b, tensor::kConv4bOutput), head, descriptor,
+                 cnn_weights(a.model, tensor::kDetectorB, tensor::kDetectorBOutput)}};
     }
 };
 
@@ -808,14 +806,14 @@ struct CompactRowBlocks {
         const int * row_cells = a.template read<RowCells>();
         uint8_t * rows = a.template write<CompactRows>();
         const int width3 = a.width / 8;
-        const int row_quads3 = native_int8::row_quads_of(width3);
-        const int plane_quads3 = native_int8::plane_quads_of(a.height / 8, width3);
-        const auto * native_map = vector::vectors(native_int8::align_tile_pointer(map));
+        const int row_quads3 = cnn_int8::row_quads_of(width3);
+        const int plane_quads3 = cnn_int8::plane_quads_of(a.height / 8, width3);
+        const auto * native_map = vector::vectors(cnn_int8::align_tile_pointer(map));
         for (int row = kCompactWidth * unit.index; row < kCompactWidth * (unit.index + 1); row++) {
             auto * destination = vector::vectors(rows + static_cast<size_t>(row) * 256);
             if (row < compact_cells) {
-                native_int8::extract_native_cell<8>(native_map, width3, row_quads3, plane_quads3, row_cells[row],
-                                                    destination);
+                cnn_int8::extract_native_cell<8>(native_map, width3, row_quads3, plane_quads3, row_cells[row],
+                                                 destination);
             } else {
                 destination[0] = Vector<uint8_t>::zero();
                 destination[1] = Vector<uint8_t>::zero();

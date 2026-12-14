@@ -1,7 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "dsp/kernels/native_int8.h"
+#include "dsp/kernels/cnn_int8.h"
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/models/modules/layer_weights.h"
 #include "dsp/models/romav2/romav2.h"
@@ -10,7 +10,7 @@
 #include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
-#include "dsp/tile/native_int8.h"
+#include "dsp/tile/cnn_int8.h"
 #include "benzene/protocol.h"
 
 namespace benzene::models::romav2 {
@@ -20,8 +20,8 @@ namespace rv = protocol::romav2;
 namespace fine_part = protocol::romav2::fine_part;
 namespace image_part = protocol::romav2::image_part;
 namespace convolution_int8 = kernels::convolution_int8;
-namespace native = kernels::native_int8;
-namespace native_int8 = tile::native_int8;
+namespace cnn = kernels::cnn_int8;
+namespace cnn_int8 = tile::cnn_int8;
 using convolution_int8::kSlack;
 using schedule::Reads;
 using schedule::Writes;
@@ -57,7 +57,7 @@ struct FineValues {
     int width;
     const uint8_t * image;
     const uint8_t * padding_codes;
-    native::Weights weights[rv::kFineConvolutions];
+    cnn::Weights weights[rv::kFineConvolutions];
     uint8_t * maps;
     uint8_t * host_maps;
 };
@@ -87,23 +87,23 @@ struct FineMap {
 
 struct NativePooled1 : schedule::Tensor<uint8_t> {
     static constexpr size_t bytes(const FineValues & a) {
-        return native_int8::native_map_bytes(a.height / 4, a.width / 4, rv::kFineChannels[1]);
+        return cnn_int8::native_map_bytes(a.height / 4, a.width / 4, rv::kFineChannels[1]);
     }
 };
 
-using Scale01Values = native::RowValues<4>;
+using Scale01Values = cnn::RowValues<4>;
 using Scale01Uses =
     schedule::Placed<Scale01Values, Reads<ImageCodes>, Writes<FineMap<0>>, Writes<FineMap<1>>, Writes<NativePooled1>>;
-using ImageRows = native::HwcRows<rv::kImageChannels, 8, true, true>;
-using FullRows = native::Rows<rv::kFineChannels[0], 8, 1, true>;
-using FullPool = native::PooledRows<rv::kFineChannels[0], 8, 2, true>;
-using HalfRows = native::Rows<rv::kFineChannels[1], 8, 2, true>;
-using HalfPool = native::RowResult<NativePooled1, rv::kFineChannels[1], true>;
-using Scale01Schedule = native::RowGraph<Scale01Uses, 2, 8, native::Read<Scale01Uses, ImageCodes, ImageRows>,
-                                         native::Convolution<Scale01Uses, 0, ImageRows, FullRows>,
-                                         native::Convolution<Scale01Uses, 1, FullRows, FullPool, 4, FineMap<0>>,
-                                         native::Convolution<Scale01Uses, 2, FullPool, HalfRows>,
-                                         native::Convolution<Scale01Uses, 3, HalfRows, HalfPool, 4, FineMap<1>>>;
+using ImageRows = cnn::HwcRows<rv::kImageChannels, 8, true, true>;
+using FullRows = cnn::Rows<rv::kFineChannels[0], 8, 1, true>;
+using FullPool = cnn::PooledRows<rv::kFineChannels[0], 8, 2, true>;
+using HalfRows = cnn::Rows<rv::kFineChannels[1], 8, 2, true>;
+using HalfPool = cnn::RowResult<NativePooled1, rv::kFineChannels[1], true>;
+using Scale01Schedule = cnn::RowGraph<Scale01Uses, 2, 8, cnn::Read<Scale01Uses, ImageCodes, ImageRows>,
+                                      cnn::Convolution<Scale01Uses, 0, ImageRows, FullRows>,
+                                      cnn::Convolution<Scale01Uses, 1, FullRows, FullPool, 4, FineMap<0>>,
+                                      cnn::Convolution<Scale01Uses, 2, FullPool, HalfRows>,
+                                      cnn::Convolution<Scale01Uses, 3, HalfRows, HalfPool, 4, FineMap<1>>>;
 
 struct Scale01Backbone {
     static Scale01Values of(const FineValues & a) {
@@ -111,18 +111,18 @@ struct Scale01Backbone {
     }
 };
 
-using QuarterValues = native::RowValues<4>;
+using QuarterValues = cnn::RowValues<4>;
 using QuarterUses = schedule::Placed<QuarterValues, Reads<NativePooled1>, Writes<FineMap<2>>>;
-using QuarterInput = native::Rows<rv::kFineChannels[1], 8, 1, true>;
-struct QuarterA : native::Rows<rv::kFineChannels[2], 8, 1, true> {};
-struct QuarterB : native::Rows<rv::kFineChannels[2], 8, 1, true> {};
-struct QuarterC : native::Rows<rv::kFineChannels[2], 8, 1, true> {};
-using QuarterOutput = native::RowResult<FineMap<2>, rv::kFineChannels[2], false, true>;
-using QuarterSchedule = native::RowGraph<QuarterUses, 1, 1, native::Read<QuarterUses, NativePooled1, QuarterInput>,
-                                         native::Convolution<QuarterUses, 0, QuarterInput, QuarterA, 3>,
-                                         native::Convolution<QuarterUses, 1, QuarterA, QuarterB, 3>,
-                                         native::Convolution<QuarterUses, 2, QuarterB, QuarterC, 3>,
-                                         native::Convolution<QuarterUses, 3, QuarterC, QuarterOutput, 3>>;
+using QuarterInput = cnn::Rows<rv::kFineChannels[1], 8, 1, true>;
+struct QuarterA : cnn::Rows<rv::kFineChannels[2], 8, 1, true> {};
+struct QuarterB : cnn::Rows<rv::kFineChannels[2], 8, 1, true> {};
+struct QuarterC : cnn::Rows<rv::kFineChannels[2], 8, 1, true> {};
+using QuarterOutput = cnn::RowResult<FineMap<2>, rv::kFineChannels[2], false, true>;
+using QuarterSchedule = cnn::RowGraph<QuarterUses, 1, 1, cnn::Read<QuarterUses, NativePooled1, QuarterInput>,
+                                      cnn::Convolution<QuarterUses, 0, QuarterInput, QuarterA, 3>,
+                                      cnn::Convolution<QuarterUses, 1, QuarterA, QuarterB, 3>,
+                                      cnn::Convolution<QuarterUses, 2, QuarterB, QuarterC, 3>,
+                                      cnn::Convolution<QuarterUses, 3, QuarterC, QuarterOutput, 3>>;
 
 struct QuarterBackbone {
     static QuarterValues of(const FineValues & a) {

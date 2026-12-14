@@ -1,8 +1,8 @@
 #pragma once
 
-#include "dsp/primitives/native_int8/tiles.h"
+#include "dsp/primitives/cnn_int8/tiles.h"
 
-namespace benzene::primitives::native_int8 {
+namespace benzene::primitives::cnn_int8 {
 
 template <int kBlocks>
 inline void move_tile(uint8_t * dst, size_t dst_pitch, const uint8_t * src, size_t src_pitch) {
