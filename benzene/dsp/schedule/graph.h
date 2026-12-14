@@ -7,9 +7,11 @@
 #include <tuple>
 #include <utility>
 
+#include "dsp/runtime/dma_ring.h"
 #include "dsp/runtime/measurement.h"
 #include "dsp/runtime/session.h"
 #include "dsp/runtime/status.h"
+#include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/graph/nodes.h"
 #include "dsp/schedule/graph/placement.h"
 #include "dsp/schedule/list.h"
@@ -19,6 +21,17 @@
 namespace benzene::schedule {
 
 namespace detail {
+
+[[gnu::noinline]] inline void drain_driver_main(void * ring) {
+    static_cast<runtime::DmaRing *>(ring)->drain();
+}
+
+inline void no_work(void *, int) {}
+
+inline void drain_on_driver(runtime::Session & session, runtime::DmaRing & ring) {
+    if (ring.depth() == 0) return;
+    static_cast<void>(runtime::run_parallel_with_driver(session, 1, no_work, drain_driver_main, &ring));
+}
 
 class GraphUse {
   public:
