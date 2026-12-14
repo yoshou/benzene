@@ -48,8 +48,8 @@ concept Supplying = requires {
 };
 
 template <class P, class... Ts>
-concept PortTensors = (detail::size(detail::BoundPorts<P>{}) == sizeof...(Ts)) &&
-                      detail::kPortElements<detail::BoundPorts<P>, Ts...>;
+concept PortTensors =
+    (detail::size(detail::BoundPorts<P>{}) == sizeof...(Ts)) && detail::kPortElements<detail::BoundPorts<P>, Ts...>;
 
 template <Bindable P, Supplying<P> V, class... Ts>
     requires PortTensors<P, Ts...>

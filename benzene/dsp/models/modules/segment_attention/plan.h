@@ -20,8 +20,8 @@ namespace fp16 = tile::fp16;
 using vector::Vector;
 using vision_transformer::kHeadDimensions;
 using vision_transformer::kHeads;
-using vision_transformer::kHidden;
 using vision_transformer::kHeadTiles;
+using vision_transformer::kHidden;
 
 constexpr int kMaximumPasses = 16;
 constexpr int kChoices = 6;

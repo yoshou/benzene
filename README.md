@@ -58,7 +58,7 @@ Each layer builds strictly on the layers before it:
 | `scalar` | Compile-time and scalar math, rounding, bilinear interpolation |
 | `vector` | HVX 128 B vector instructions, math, quantization, compile-time lookup tables (int8 scale, GELU) |
 | `runtime` | FastRPC session (clocks pinned at max corner, DCVS off), 4-worker + driver thread pool, UDMA ring, DSP heap, cache, optional graph/PMU measurement |
-| `schedule` | Compile-time tile pipelines (`pipeline.h`, `storage.h`) and `schedule::Graph` (`graph.h`, `graph/`) managing placed VTCM/DDR tensors and bounded packed DDR workspaces |
+| `schedule` | Compile-time scheduling: tile pipelines (`pipeline.h`), row/tile dataflows of nodes linked by ring buffers (`schedule::Dataflow`: `dataflow.h`, `dataflow/`) and `schedule::Graph` (`graph.h`, `graph/`) managing placed VTCM/DDR tensors and bounded packed DDR workspaces; shared storage, parameter and option declarations (`storage.h`, `primitive.h`, `options.h`) |
 | `tile` | HMX matrix-engine instructions, operand formats (int8 / fp16), accumulators, attention, layer norm |
 | `primitives` | Single-unit pipeline computations and resource budgets (GEMM, GEMV, int8/fp16 conv, int8 depthwise & max pool, attention, gated delta rule, activations) |
 | `kernels` | Multi-stage operator pipeline schedules and entries (`gemm_w8a8`, `convolution_int8`, `convolution_fp16`) |

@@ -679,7 +679,7 @@ using CandidateSchedule = schedule::WorkerPipeline<CandidateUses, CandidateBands
 
 struct KeypointSelection {
     static void run(const With<Reads<CandidateScores>, Reads<CandidateIndices>, Reads<CandidateCounts>,
-                                          Writes<GatheredScores>, Writes<SelectedCounts>, Writes<Keypoints>> & a) {
+                               Writes<GatheredScores>, Writes<SelectedCounts>, Writes<Keypoints>> & a) {
         const size_t capacity = band_capacity(a);
         const float * candidate_scores = a.read<CandidateScores>();
         const int * candidate_indices = a.read<CandidateIndices>();
