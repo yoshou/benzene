@@ -178,8 +178,8 @@ struct ExecutionEntry : Binding {
     using Held = typename Execution::Held;
     using Named = typename Binding::Named;
     static_assert(!directs_any(Named{}, Held{}), "the direction of a held region comes from the stages that take it");
-    using Edges = typename Concat<Named, typename Execution::Edges>::Type;
-    using Uses = typename Concat<typename Binding::Uses, Held>::Type;
+    using Edges = ConcatLists<Named, typename Execution::Edges>;
+    using Uses = ConcatLists<typename Binding::Uses, Held>;
     using Pipeline = P;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
@@ -238,7 +238,7 @@ struct Entry<Serial<F>> {
     using Computed = ValueEdges<typename PlacedEdges<Arguments>::Values>;
     using Edges = ArgumentEdges<Arguments>;
     using Held = List<>;
-    using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
+    using Uses = ConcatLists<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
     static constexpr int kNodes = 1;
@@ -283,9 +283,9 @@ struct Entry<Serial<F>> {
 
 template <class W, class V>
 struct Entry<Start<W, V>> {
-    using Edges = typename Concat<typename EdgesOf<V>::Type, List<Writes<W>>>::Type;
+    using Edges = ConcatLists<typename EdgesOf<V>::Type, List<Writes<W>>>;
     using Held = List<W>;
-    using Uses = typename Concat<typename EdgesOf<V>::Tensors, Held>::Type;
+    using Uses = ConcatLists<typename EdgesOf<V>::Tensors, Held>;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
     static constexpr int kNodes = 1;
@@ -329,7 +329,7 @@ struct Entry<Break<C>> {
     using Computed = ValueEdges<typename PlacedEdges<Arguments>::Values>;
     using Edges = ArgumentEdges<Arguments>;
     using Held = List<>;
-    using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
+    using Uses = ConcatLists<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
     static constexpr int kNodes = 1;
@@ -409,8 +409,8 @@ struct Scoped {
 
 template <class... Es>
 struct Entry<Sequence<Es...>> {
-    using Held = typename Concat<typename Entry<Es>::Held...>::Type;
-    using Uses = typename Concat<typename Entry<Es>::Uses...>::Type;
+    using Held = ConcatLists<typename Entry<Es>::Held...>;
+    using Uses = ConcatLists<typename Entry<Es>::Uses...>;
     static constexpr int kLeaves = (Entry<Es>::kLeaves + ... + 0);
     static constexpr int kLoops = (Entry<Es>::kLoops + ... + 0);
     static constexpr int kNodes = (Entry<Es>::kNodes + ... + 0);
@@ -482,8 +482,8 @@ struct Entry<Sequence<Es...>> {
                                         List<W>, List<>>;
     };
     template <size_t kEntry, size_t... kAt>
-    static auto refilled_at(std::index_sequence<kAt...>) ->
-        typename Concat<typename StartedBefore<kEntry, Es, kAt>::Type...>::Type;
+    static auto refilled_at(std::index_sequence<kAt...>)
+        -> ConcatLists<typename StartedBefore<kEntry, Es, kAt>::Type...>;
     template <size_t kEntry>
     using RefilledAt = decltype(refilled_at<kEntry>(std::index_sequence_for<Es...>{}));
 
@@ -492,7 +492,7 @@ struct Entry<Sequence<Es...>> {
         if constexpr (size(Ws{}) == 0) {
             return Entry<E>::run(context, leaf, node, indices...);
         } else {
-            using Refilled = typename Deduplicate<List<>, typename Concat<typename C::Refilled, Ws>::Type>::Type;
+            using Refilled = UniqueList<ConcatLists<typename C::Refilled, Ws>>;
             return Entry<E>::run(Scoped<C, std::remove_cvref_t<decltype(context.a)>, Refilled>{context.a, context},
                                  leaf, node, indices...);
         }
@@ -547,7 +547,7 @@ struct Entry<With<V, Es...>> {
     using Body = Entry<Sequence<Es...>>;
     using Edges = typename EdgesOf<V>::Type;
     using Held = typename Body::Held;
-    using Uses = typename Concat<typename EdgesOf<V>::Tensors, typename Body::Uses>::Type;
+    using Uses = ConcatLists<typename EdgesOf<V>::Tensors, typename Body::Uses>;
     static constexpr int kLeaves = 1 + Body::kLeaves;
     static constexpr int kLoops = Body::kLoops;
     static constexpr int kNodes = 1 + Body::kNodes;
@@ -654,8 +654,8 @@ struct Entry<Repeat<R, Es...>> {
 
 template <class Condition, class First, class Second>
 struct EitherOf {
-    using Held = typename Concat<typename First::Held, typename Second::Held>::Type;
-    using Uses = typename Concat<typename Condition::Uses, typename First::Uses, typename Second::Uses>::Type;
+    using Held = ConcatLists<typename First::Held, typename Second::Held>;
+    using Uses = ConcatLists<typename Condition::Uses, typename First::Uses, typename Second::Uses>;
     static constexpr int kLeaves = 1 + First::kLeaves + Second::kLeaves;
     static constexpr int kLoops = First::kLoops + Second::kLoops;
     static constexpr int kNodes = 1 + First::kNodes + Second::kNodes;
@@ -720,7 +720,7 @@ struct ConditionAlone {
     using Arguments = decltype(parameter(&C::usable));
     using Computed = ValueEdges<typename PlacedEdges<Arguments>::Values>;
     using Edges = ArgumentEdges<Arguments>;
-    using Uses = typename Concat<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>::Type;
+    using Uses = ConcatLists<typename PlacedEdges<Arguments>::Tensors, typename Computed::Tensors>;
 
     template <class N>
     static constexpr void label(N & names) {

@@ -27,6 +27,12 @@ struct Deduplicate<List<Kept...>, List<T, Rest...>>
     : Deduplicate<std::conditional_t<(std::is_same_v<T, Kept> || ...), List<Kept...>, List<Kept..., T>>,
                   List<Rest...>> {};
 
+template <class... Lists>
+using ConcatLists = typename Concat<Lists...>::Type;
+
+template <class L>
+using UniqueList = typename Deduplicate<List<>, L>::Type;
+
 template <template <class> class Keep, class L>
 struct Filter;
 template <template <class> class Keep, class... Ts>
@@ -57,6 +63,11 @@ constexpr int index_of(List<Ts...>) {
     bool found = false;
     ((found = found || std::is_same_v<T, Ts>, index += found ? 0 : 1), ...);
     return found ? index : -1;
+}
+
+template <class... Ts>
+consteval bool unique(List<Ts...> list) {
+    return size(list) == size(UniqueList<List<Ts...>>{});
 }
 
 }

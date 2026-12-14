@@ -164,7 +164,7 @@ class Graph : public GraphPlacement<A, L, Entry<S>, PlacedList, GivenList> {
 };
 
 template <class S>
-using GraphTensors = typename Deduplicate<List<>, typename Entry<S>::Uses>::Type;
+using GraphTensors = UniqueList<typename Entry<S>::Uses>;
 template <class A, class S>
 using PlacedTensors = typename Filter<GivenAs<A, false>::template Test, GraphTensors<S>>::Type;
 template <class A, class S>

@@ -64,8 +64,8 @@ template <class N>
 struct ValueEdges<N, true> : EdgesOf<N> {};
 
 template <class Arguments>
-using ArgumentEdges = typename Concat<typename PlacedEdges<Arguments>::Type,
-                                      typename ValueEdges<typename PlacedEdges<Arguments>::Values>::Type>::Type;
+using ArgumentEdges = ConcatLists<typename PlacedEdges<Arguments>::Type,
+                                  typename ValueEdges<typename PlacedEdges<Arguments>::Values>::Type>;
 
 template <class C, class N, class... Edges, class... I>
 [[gnu::always_inline]] inline Placed<N, Edges...> placed(const C & context, const Placed<N, Edges...> *, I... indices);
@@ -173,8 +173,8 @@ constexpr bool kPassing = false;
 template <class P, class V, class... Ts>
 struct PortBinding {
     using Arguments = typename P::ArgumentsType;
-    using Named = typename Concat<typename BoundEdges<Arguments, Ts...>::Type, typename EdgesOf<V>::Type>::Type;
-    using Uses = typename Concat<List<Ts...>, typename EdgesOf<V>::Tensors>::Type;
+    using Named = ConcatLists<typename BoundEdges<Arguments, Ts...>::Type, typename EdgesOf<V>::Type>;
+    using Uses = ConcatLists<List<Ts...>, typename EdgesOf<V>::Tensors>;
 
     template <class N>
     static constexpr void label(N & names) {

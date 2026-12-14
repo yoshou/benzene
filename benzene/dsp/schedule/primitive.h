@@ -181,7 +181,7 @@ struct HeldOutOf<HeldOut<R>> {
 
 template <class P>
 struct HeldOf {
-    using Type = typename Concat<typename HeldInOf<P>::Type, typename HeldOutOf<P>::Type>::Type;
+    using Type = ConcatLists<typename HeldInOf<P>::Type, typename HeldOutOf<P>::Type>;
 };
 
 template <class P>
@@ -199,8 +199,7 @@ template <template <class> class Map, class... Ps>
 struct Collect<Map, List<Ps...>> : Concat<typename Map<Ps>::Type...> {};
 
 template <template <class> class Map, class... ParameterLists>
-using Distinct =
-    typename Deduplicate<List<>, typename Concat<typename Collect<Map, ParameterLists>::Type...>::Type>::Type;
+using Distinct = UniqueList<ConcatLists<typename Collect<Map, ParameterLists>::Type...>>;
 
 template <class P, class... Uses>
 constexpr int first_user(List<Uses...>) {

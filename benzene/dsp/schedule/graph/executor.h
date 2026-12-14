@@ -69,13 +69,13 @@ struct FrameView<List<Rs...>, List<Ws...>> {
 };
 
 template <class Streamed, class C>
-using FrameStreams = typename Deduplicate<List<>, typename Concat<Streamed, typename C::Refilled>::Type>::Type;
+using FrameStreams = UniqueList<ConcatLists<Streamed, typename C::Refilled>>;
 
 template <class P>
 struct Executor {
     using Arguments = typename P::ArgumentsType;
     using Streamed = typename P::StreamedRegions;
-    using Held = typename Concat<typename P::HeldList, Streamed>::Type;
+    using Held = ConcatLists<typename P::HeldList, Streamed>;
     using Edges = typename HeldEdges<P, Held>::Type;
 
     template <int kLeaf, class C>

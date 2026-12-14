@@ -23,12 +23,6 @@ struct Boost {
 
 namespace detail {
 
-template <class... Lists>
-using ConcatLists = typename Concat<Lists...>::Type;
-
-template <class L>
-using UniqueList = typename Deduplicate<List<>, L>::Type;
-
 template <class Option>
 struct NodeOption;
 
@@ -50,11 +44,6 @@ struct NodeOption<Boost<kPriority, T, kLead>> {
     using Order = List<>;
     using Boosts = List<Boost<kPriority, T, kLead>>;
 };
-
-template <class... Ts>
-consteval bool unique(List<Ts...> list) {
-    return size(list) == size(UniqueList<List<Ts...>>{});
-}
 
 }
 
