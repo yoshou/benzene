@@ -1,8 +1,18 @@
 #pragma once
 
-#include "dsp/schedule/types.h"
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <type_traits>
+
+#include "dsp/runtime/dma_ring.h"
+#include "dsp/runtime/heap.h"
+#include "dsp/runtime/session.h"
 
 namespace benzene::schedule {
+
+constexpr int kMaximumStages = 8;
 
 struct alignas(128) Counter {
     int value;

@@ -1,6 +1,13 @@
 #pragma once
 
-#include "dsp/schedule/types.h"
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
+#include "dsp/schedule/vtcm_layout.h"
 
 namespace benzene::schedule {
 

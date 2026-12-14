@@ -1,9 +1,30 @@
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+#include "dsp/runtime/dma_ring.h"
+#include "dsp/runtime/session.h"
+#include "dsp/runtime/status.h"
+#include "dsp/runtime/synchronization.h"
+#include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/dataflow/memory.h"
 #include "dsp/schedule/dataflow/window.h"
 #include "dsp/schedule/dataflow/wiring.h"
+#include "dsp/schedule/list.h"
+#include "dsp/schedule/options.h"
+#include "dsp/schedule/primitive.h"
 #include "dsp/schedule/resources.h"
+#include "dsp/schedule/storage.h"
+#include "dsp/schedule/transfer.h"
+#include "dsp/schedule/vtcm_layout.h"
 
 namespace benzene::schedule {
 

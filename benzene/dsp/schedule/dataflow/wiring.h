@@ -1,7 +1,11 @@
 #pragma once
 
+#include <type_traits>
+
 #include "dsp/schedule/dataflow/buffers.h"
 #include "dsp/schedule/dataflow/nodes.h"
+#include "dsp/schedule/list.h"
+#include "dsp/schedule/primitive.h"
 
 namespace benzene::schedule::detail {
 

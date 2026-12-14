@@ -1,6 +1,26 @@
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+#include <utility>
+
+#include "dsp/runtime/dma_ring.h"
+#include "dsp/runtime/session.h"
+#include "dsp/runtime/status.h"
+#include "dsp/runtime/synchronization.h"
+#include "dsp/runtime/thread_pool.h"
+#include "dsp/schedule/list.h"
+#include "dsp/schedule/options.h"
+#include "dsp/schedule/primitive.h"
 #include "dsp/schedule/resources.h"
+#include "dsp/schedule/storage.h"
+#include "dsp/schedule/transfer.h"
+#include "dsp/schedule/vtcm_layout.h"
 
 namespace benzene::schedule {
 
@@ -88,6 +108,18 @@ struct PriorityOrder {
 
     using Type = decltype(sequence(std::make_index_sequence<kOrder.size()>{}));
 };
+
+template <class W, class... Ws>
+constexpr int stream_region(List<Ws...>, int between) {
+    const int fixed = ((kBounded<Ws> ? 0 : 1) + ... + 0);
+    int fixed_before = 0;
+    int bounded_before = 0;
+    int region = -1;
+    ((region = std::is_same_v<W, Ws> ? (kBounded<Ws> ? fixed + between + bounded_before : fixed_before) : region,
+      kBounded<Ws> ? bounded_before++ : fixed_before++),
+     ...);
+    return region;
+}
 
 template <class Arguments, class StageChain, class DriverOrder, class WorkerOrder>
 class Pipeline;

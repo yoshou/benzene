@@ -1,6 +1,8 @@
 #pragma once
 
-#include "dsp/schedule/types.h"
+#include "dsp/schedule/list.h"
+#include "dsp/schedule/options.h"
+#include "dsp/schedule/primitive.h"
 
 namespace benzene::schedule {
 

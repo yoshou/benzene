@@ -1,6 +1,15 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+#include "dsp/runtime/thread_pool.h"
 #include "dsp/schedule/dataflow/buffers.h"
+#include "dsp/schedule/list.h"
+#include "dsp/schedule/storage.h"
+#include "dsp/schedule/vtcm_layout.h"
 
 namespace benzene::schedule::detail {
 
