@@ -57,6 +57,8 @@ concept Layout = Shaped<L> && requires(const A & a) {
     { L::row_scales(a) } -> std::convertible_to<float *>;
     { L::output_inverse_smooth(a) } -> std::convertible_to<const float *>;
     { L::output_amax(a) } -> std::convertible_to<uint16_t *>;
+    { L::residual(a) } -> std::convertible_to<const _Float16 *>;
+    { L::second(a) } -> std::convertible_to<const _Float16 *>;
 };
 
 template <class L, class A>
@@ -66,14 +68,17 @@ concept RunLayout = Layout<L, A> && requires(const A & a) {
 };
 
 template <class W>
-concept Writer = requires(typename W::Output * out, const typename W::Arguments & a, const Position & position,
-                          Vector<_Float16> row) {
+concept Writer = requires(typename W::Output * out, const typename W::Arguments & a, const _Float16 * tensor,
+                          const Position & position, Vector<_Float16> row) {
     { W::kTransposed } -> std::convertible_to<bool>;
-    { W::has_dual_prefetch(a) } -> std::convertible_to<bool>;
-    W::prefetch(a, 0, 0, 0, 0);
-    W::prefetch_primary(a, 0, 0, 0, 0);
-    W::prefetch_secondary(a, 0, 0, 0, 0);
-    { W::transform(a, position, 0, row) } -> std::same_as<Vector<_Float16>>;
+    { W::kScaled } -> std::convertible_to<bool>;
+    { W::kResidual } -> std::convertible_to<bool>;
+    { W::kSecond } -> std::convertible_to<bool>;
+    { W::kDualPrefetch } -> std::convertible_to<bool>;
+    W::prefetch(tensor, tensor, 0, 0, 0, 0);
+    W::prefetch_primary(tensor, 0, 0, 0, 0);
+    W::prefetch_secondary(tensor, 0, 0, 0, 0);
+    { W::transform(a, tensor, tensor, position, 0, row) } -> std::same_as<Vector<_Float16>>;
     W::store(out, a, position, 0, row, 64);
 };
 

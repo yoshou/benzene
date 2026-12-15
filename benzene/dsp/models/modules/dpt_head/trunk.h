@@ -14,18 +14,22 @@ struct ToPositionedRows {
         const float * columns;
         const float * rows;
     };
+    static constexpr bool kResidual = false;
+    static constexpr bool kSecond = false;
     static_assert(kChannels % 128 == 0);
 
-    [[gnu::always_inline]] static void write(_Float16 * out, const Arguments & a, const conv::Position & position,
-                                             int column, Vector<_Float16> row, int) {
-        if (a.columns != nullptr) {
+    template <class L, class A>
+    [[gnu::always_inline]] static void write(const A & a, const conv::Position & position, int column,
+                                             Vector<_Float16> row, int) {
+        const Arguments & positions = L::output_arguments(a);
+        if (positions.columns != nullptr) {
             const float * table =
                 column < kChannels / 2
-                    ? a.columns + static_cast<size_t>(position.x) * (kChannels / 2) + column
-                    : a.rows + static_cast<size_t>(position.y) * (kChannels / 2) + (column - kChannels / 2);
+                    ? positions.columns + static_cast<size_t>(position.x) * (kChannels / 2) + column
+                    : positions.rows + static_cast<size_t>(position.y) * (kChannels / 2) + (column - kChannels / 2);
             row = row + to_float16(vector::load_unaligned(table), vector::load_unaligned(table + 32));
         }
-        vector::store(out + static_cast<size_t>(position.pixel) * kChannels + column, row);
+        vector::store(L::output(a) + static_cast<size_t>(position.pixel) * kChannels + column, row);
     }
 };
 
@@ -57,40 +61,28 @@ struct TransposedOf {
 };
 
 template <int kConvolution, int kLayer, class X>
-struct ResidualOf {
-    using W = conv::ToRows<kFeatures, true>;
-    static fp16_maps::Values<W> of(const Trunk<Reads<X>> & a) {
-        return convolution_values<W, LayerGrid<kLayer>, LayerGrid<kLayer>>(a, kConvolution,
-                                                                           {a.template read<X>(), nullptr});
-    }
-};
-
-template <int kConvolution, int kLayer, class X, class Skip>
-struct FusedResidualOf {
-    using W = conv::ToRows<kFeatures, true>;
-    static fp16_maps::Values<W> of(const Trunk<Reads<X>, Reads<Skip>> & a) {
-        return convolution_values<W, LayerGrid<kLayer>, LayerGrid<kLayer>>(
-            a, kConvolution, {a.template read<X>(), a.template read<Skip>()});
-    }
-};
-
-template <int kConvolution, int kLayer, class X>
 using ResidualHiddenEntries = fp16_maps::ConvolutionEntries<
     Features<3, 4, true>, conv::ToRows<kFeatures, false, true>,
     RowsOf<kConvolution, LayerGrid<kLayer>, LayerGrid<kLayer>, conv::ToRows<kFeatures, false, true>>, X,
     ResidualHidden<kLayer>>;
 
+using ResidualRows = conv::ToRows<kFeatures, true>;
+
+using FusedResidualRows = conv::ToRows<kFeatures, true, false, true>;
+
 template <int kConvolution, int kLayer, class X, class Out>
 using ResidualUnitEntries = schedule::Sequence<
     ResidualHiddenEntries<kConvolution, kLayer, X>,
-    fp16_maps::ConvolutionEntries<Features<3, 4>, conv::ToRows<kFeatures, true>,
-                                  ResidualOf<kConvolution + 1, kLayer, X>, ResidualHidden<kLayer>, Out>>;
+    fp16_maps::ConvolutionEntries<Features<3, 4>, ResidualRows,
+                                  RowsOf<kConvolution + 1, LayerGrid<kLayer>, LayerGrid<kLayer>, ResidualRows>,
+                                  ResidualHidden<kLayer>, Out, X>>;
 
 template <int kConvolution, int kLayer, class X, class Skip, class Out>
 using FusedResidualUnitEntries = schedule::Sequence<
     ResidualHiddenEntries<kConvolution, kLayer, X>,
-    fp16_maps::ConvolutionEntries<Features<3, 4>, conv::ToRows<kFeatures, true>,
-                                  FusedResidualOf<kConvolution + 1, kLayer, X, Skip>, ResidualHidden<kLayer>, Out>>;
+    fp16_maps::ConvolutionEntries<Features<3, 4>, FusedResidualRows,
+                                  RowsOf<kConvolution + 1, LayerGrid<kLayer>, LayerGrid<kLayer>, FusedResidualRows>,
+                                  ResidualHidden<kLayer>, Out, X, Skip>>;
 
 using Refine4Entries =
     schedule::Sequence<ResidualUnitEntries<convolution::kRefine4Unit2Conv1, 4, LayerFeatures<4>, Refined<4>>,
@@ -128,4 +120,5 @@ using TrunkEntries = schedule::Sequence<
         conv::Shape<kFeatures, 3, 3, 1, kHeadFeatures, 8>, conv::ToRows<kHeadFeatures>,
         RowsOf<convolution::kOutputConv1, PathGrid<1>, PathGrid<1>, conv::ToRows<kHeadFeatures>>, Path<1>,
         HeadFeatures>>;
+
 }

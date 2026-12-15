@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstdint>
 
 #include "dsp/schedule/primitive.h"
@@ -13,41 +14,48 @@ namespace benzene::primitives::convolution_w8a8 {
 using vector::Vector;
 using vector::VectorPair;
 
-struct ScaleAndAmaxArguments {
-    const _Float16 * input;
-    const float * inverse_smooth;
-    _Float16 * scaled;
-    uint16_t * amax;
-    int pixels;
-};
-
 constexpr int kScaleUnitPixels = 64;
 
-template <int kChannels, bool kReluInput>
+template <class L, class A>
+concept ScaleLayout = requires(const A & a) {
+    { L::kChannels } -> std::convertible_to<int>;
+    { L::kReluInput } -> std::convertible_to<bool>;
+    { L::input(a) } -> std::convertible_to<const _Float16 *>;
+    { L::inverse_smooth(a) } -> std::convertible_to<const float *>;
+    { L::scaled(a) } -> std::convertible_to<_Float16 *>;
+    { L::amax(a) } -> std::convertible_to<uint16_t *>;
+    { L::pixels(a) } -> std::convertible_to<int>;
+};
+
+template <class A, ScaleLayout<A> L>
 struct ScaleAndAmax {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr int kChannels = L::kChannels;
+    static constexpr bool kReluInput = L::kReluInput;
     static constexpr int kVectors = kChannels / 64;
     static_assert(kChannels % 64 == 0 && kVectors <= 16);
 
-    static int units(const ScaleAndAmaxArguments & a) {
-        return (a.pixels + kScaleUnitPixels - 1) / kScaleUnitPixels;
-    }
+    static int units(const A & a) { return (L::pixels(a) + kScaleUnitPixels - 1) / kScaleUnitPixels; }
 
-    static void run(const ScaleAndAmaxArguments & a, schedule::Unit unit) {
+    static void run(const A & a, schedule::Unit unit) {
+        const int pixels = L::pixels(a);
         const int first = unit.index * kScaleUnitPixels;
-        const int count = a.pixels - first < kScaleUnitPixels ? a.pixels - first : kScaleUnitPixels;
+        const int count = pixels - first < kScaleUnitPixels ? pixels - first : kScaleUnitPixels;
         if (count <= 0) return;
+        const _Float16 * input = L::input(a);
+        const float * inverse_smooth = L::inverse_smooth(a);
+        _Float16 * scaled = L::scaled(a);
+        uint16_t * amax = L::amax(a);
         const int next = first + kScaleUnitPixels;
-        if (next < a.pixels) {
-            const int next_count = a.pixels - next < kScaleUnitPixels ? a.pixels - next : kScaleUnitPixels;
-            vector::prefetch_to_l2(a.input + static_cast<size_t>(next) * kChannels,
-                                   static_cast<uint32_t>(kChannels * 2), static_cast<uint32_t>(kChannels * 2),
-                                   static_cast<uint32_t>(next_count));
+        if (next < pixels) {
+            const int next_count = pixels - next < kScaleUnitPixels ? pixels - next : kScaleUnitPixels;
+            vector::prefetch_to_l2(input + static_cast<size_t>(next) * kChannels, static_cast<uint32_t>(kChannels * 2),
+                                   static_cast<uint32_t>(kChannels * 2), static_cast<uint32_t>(next_count));
         }
         Vector<_Float16> inv_s[kVectors];
 #pragma clang loop unroll(full)
         for (int k = 0; k < kVectors; k++) {
-            inv_s[k] = to_float16(vector::load(a.inverse_smooth + 64 * k), vector::load(a.inverse_smooth + 64 * k + 32));
+            inv_s[k] = to_float16(vector::load(inverse_smooth + 64 * k), vector::load(inverse_smooth + 64 * k + 32));
         }
         const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
         const Vector<_Float16> zero = Vector<_Float16>::zero();
@@ -60,8 +68,8 @@ struct ScaleAndAmax {
             Vector<int16_t> m3 = Vector<int16_t>::zero();
             auto scale_pixel = [&](int r) __attribute__((always_inline)) {
                 const int px = first + p + r;
-                const auto * src = vector::vectors(a.input + static_cast<size_t>(px) * kChannels);
-                auto * dst = vector::vectors(a.scaled + static_cast<size_t>(px) * kChannels);
+                const auto * src = vector::vectors(input + static_cast<size_t>(px) * kChannels);
+                auto * dst = vector::vectors(scaled + static_cast<size_t>(px) * kChannels);
                 Vector<int16_t> m = Vector<int16_t>::zero();
 #pragma clang loop unroll(full)
                 for (int k = 0; k < kVectors; k++) {
@@ -80,12 +88,12 @@ struct ScaleAndAmax {
                 m3 = scale_pixel(3);
                 uint16_t bits[4];
                 vector::max_f16_magnitude_bits_of_four(m0, m1, m2, m3, bits);
-                a.amax[first + p] = bits[0];
-                a.amax[first + p + 1] = bits[1];
-                a.amax[first + p + 2] = bits[2];
-                a.amax[first + p + 3] = bits[3];
+                amax[first + p] = bits[0];
+                amax[first + p + 1] = bits[1];
+                amax[first + p + 2] = bits[2];
+                amax[first + p + 3] = bits[3];
             } else {
-                for (int r = 0; r < rem; r++) a.amax[first + p + r] = vector::max_f16_magnitude_bits(scale_pixel(r));
+                for (int r = 0; r < rem; r++) amax[first + p + r] = vector::max_f16_magnitude_bits(scale_pixel(r));
             }
         }
     }

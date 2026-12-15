@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include "dsp/kernels/convolution_w8a8.h"
 #include "dsp/models/modules/dpt_head/path.h"
 #include "dsp/operators/w8a8_maps.h"
@@ -183,19 +185,23 @@ struct ToPositionedRowsW8a8 {
     static constexpr bool kTransposed = false;
     static constexpr int kTransposedKernel = 1;
     static constexpr int kTransposedChannels = kChannels;
+    static constexpr bool kScaled = false;
+    static constexpr bool kResidual = false;
+    static constexpr bool kSecond = false;
+    static constexpr bool kDualPrefetch = false;
     struct Arguments {
         const float * columns;
         const float * rows;
     };
     static_assert(kChannels % 128 == 0);
 
-    [[gnu::always_inline]] static bool has_dual_prefetch(const Arguments &) { return false; }
-    [[gnu::always_inline]] static void prefetch(const Arguments &, int, int, int, int) {}
-    [[gnu::always_inline]] static void prefetch_primary(const Arguments &, int, int, int, int) {}
-    [[gnu::always_inline]] static void prefetch_secondary(const Arguments &, int, int, int, int) {}
+    [[gnu::always_inline]] static void prefetch(const _Float16 *, const _Float16 *, int, int, int, int) {}
+    [[gnu::always_inline]] static void prefetch_primary(const _Float16 *, int, int, int, int) {}
+    [[gnu::always_inline]] static void prefetch_secondary(const _Float16 *, int, int, int, int) {}
 
-    [[gnu::always_inline]] static Vector<_Float16> transform(const Arguments & a, const conv_w8a8::Position & position,
-                                                             int column, Vector<_Float16> row) {
+    [[gnu::always_inline]] static Vector<_Float16> transform(const Arguments & a, const _Float16 *, const _Float16 *,
+                                                             const conv_w8a8::Position & position, int column,
+                                                             Vector<_Float16> row) {
         if (a.columns != nullptr) {
             const float * table =
                 column < kChannels / 2
@@ -212,9 +218,9 @@ struct ToPositionedRowsW8a8 {
     }
 };
 
-template <class W, class InputGrid, class OutputGrid>
-inline w8a8_maps::Values<W> w8a8_values(const TrunkValues & a, int which, const uint16_t * in_amax, float * row_scales,
-                                        int next_conv, uint16_t * out_amax, const typename W::Arguments & out = {}) {
+template <class W, class InputGrid, class OutputGrid, int kNextConv = -1>
+inline w8a8_maps::Values<W> w8a8_values(const TrunkValues & a, int which, const typename W::Arguments & out = {}) {
+    static_assert(W::kScaled == (kNextConv >= 0));
     return {InputGrid::rows(a),
             InputGrid::columns(a),
             OutputGrid::rows(a),
@@ -223,162 +229,89 @@ inline w8a8_maps::Values<W> w8a8_values(const TrunkValues & a, int which, const 
             w8a8_convolution_scales(*a.head, which),
             w8a8_convolution_bias(*a.head, which),
             w8a8_convolution_inverse_smooth(*a.head, which),
-            in_amax,
-            row_scales,
-            next_conv >= 0 ? w8a8_convolution_inverse_smooth(*a.head, next_conv) : nullptr,
-            out_amax,
+            kNextConv >= 0 ? w8a8_convolution_inverse_smooth(*a.head, kNextConv) : nullptr,
             out};
 }
 
-template <int kOutput, int kNextConv = -1, bool kHasNext = (kNextConv >= 0)>
-struct W8a8ProjectionOf;
+template <int kOutput, int kNextConv>
+using W8a8PositionedRows =
+    std::conditional_t<(kNextConv >= 0), conv_w8a8::Scaled<ToPositionedRowsW8a8<kProjectChannels[kOutput]>>,
+                       ToPositionedRowsW8a8<kProjectChannels[kOutput]>>;
 
 template <int kOutput, int kNextConv>
-struct W8a8ProjectionOf<kOutput, kNextConv, false> {
-    using W = ToPositionedRowsW8a8<kProjectChannels[kOutput]>;
-    static w8a8_maps::Values<W> of(const Trunk<Writes<W8a8RowScales>> & a) {
-        const TrunkValues & v = a;
-        const float * columns = v.positions != nullptr ? v.positions + position_offset(v, kOutput) : nullptr;
-        const float * rows =
-            columns != nullptr ? columns + static_cast<size_t>(v.patch_columns) * kProjectChannels[kOutput] / 2
-                               : nullptr;
-        return w8a8_values<W, PatchGrid, PatchGrid>(v, convolution::kProject0 + kOutput, nullptr,
-                                                    a.template write<W8a8RowScales>(), -1, nullptr, {columns, rows});
+struct W8a8ProjectionOf {
+    using W = W8a8PositionedRows<kOutput, kNextConv>;
+    static w8a8_maps::Values<W> of(const TrunkValues & a) {
+        const float * columns = a.positions != nullptr ? a.positions + position_offset(a, kOutput) : nullptr;
+        const float * rows = columns != nullptr
+                                 ? columns + static_cast<size_t>(a.patch_columns) * kProjectChannels[kOutput] / 2
+                                 : nullptr;
+        return w8a8_values<W, PatchGrid, PatchGrid, kNextConv>(a, convolution::kProject0 + kOutput, {columns, rows});
     }
 };
 
-template <int kOutput, int kNextConv>
-struct W8a8ProjectionOf<kOutput, kNextConv, true> {
-    using W = ToPositionedRowsW8a8<kProjectChannels[kOutput]>;
-    static w8a8_maps::Values<W> of(const Trunk<Writes<ProjectedAmax<kOutput>>, Writes<W8a8RowScales>> & a) {
-        const TrunkValues & v = a;
-        const float * columns = v.positions != nullptr ? v.positions + position_offset(v, kOutput) : nullptr;
-        const float * rows =
-            columns != nullptr ? columns + static_cast<size_t>(v.patch_columns) * kProjectChannels[kOutput] / 2
-                               : nullptr;
-        return w8a8_values<W, PatchGrid, PatchGrid>(v, convolution::kProject0 + kOutput, nullptr,
-                                                    a.template write<W8a8RowScales>(), kNextConv,
-                                                    a.template write<ProjectedAmax<kOutput>>(), {columns, rows});
-    }
-};
-
-template <int kWidth, int kOutput, int kNextConv = -1>
+template <int kWidth, int kOutput, int kNextConv = -1, class... Amax>
 using W8a8ProjectionEntries = schedule::Sequence<
     TokenNormEntry<kOutput, kWidth, KeptTokens<kOutput>>,
     w8a8_maps::ConvolutionEntries<conv_w8a8::Shape<kWidth, 1, 1, 1, kProjectChannels[kOutput], 2>,
-                                  ToPositionedRowsW8a8<kProjectChannels[kOutput]>, W8a8ProjectionOf<kOutput, kNextConv>,
-                                  NormalizedTokens<kWidth>, ProjectedMap<kOutput>>>;
+                                  W8a8PositionedRows<kOutput, kNextConv>, W8a8ProjectionOf<kOutput, kNextConv>,
+                                  NormalizedTokens<kWidth>, W8a8RowScales, ProjectedMap<kOutput>, Amax...>>;
 
-template <int kConvolution, int kKernel, int kOutput, int kLayer, int kNextConv>
+template <int kConvolution, int kKernel, int kOutput, int kNextConv>
 struct W8a8TransposedOf {
-    using W = conv_w8a8::ToTransposed<kKernel, kProjectChannels[kOutput]>;
-    static w8a8_maps::Values<W> of(const Trunk<Writes<ResizedAmax<kLayer>>, Writes<W8a8RowScales>> & a) {
-        const TrunkValues & v = a;
-        return w8a8_values<W, PatchGrid, PatchGrid>(v, kConvolution, nullptr, a.template write<W8a8RowScales>(),
-                                                    kNextConv, a.template write<ResizedAmax<kLayer>>(),
-                                                    {v.patch_columns});
+    using W = conv_w8a8::Scaled<conv_w8a8::ToTransposed<kKernel, kProjectChannels[kOutput]>>;
+    static w8a8_maps::Values<W> of(const TrunkValues & a) {
+        return w8a8_values<W, PatchGrid, PatchGrid, kNextConv>(a, kConvolution, {a.patch_columns});
     }
 };
 
-template <int kConvolution, class InputGrid, class OutputGrid, class W, class InAmax, int kNextConv = -1,
-          class OutAmax = void, bool kHasNext = (kNextConv >= 0)>
-struct W8a8SpatialOf;
-
-template <int kConvolution, class InputGrid, class OutputGrid, class W, class InAmax, int kNextConv, class OutAmax>
-struct W8a8SpatialOf<kConvolution, InputGrid, OutputGrid, W, InAmax, kNextConv, OutAmax, false> {
-    static w8a8_maps::Values<W> of(const Trunk<Reads<InAmax>, Writes<W8a8RowScales>> & a) {
-        return w8a8_values<W, InputGrid, OutputGrid>(a, kConvolution, a.template read<InAmax>(),
-                                                     a.template write<W8a8RowScales>(), -1, nullptr);
+template <int kConvolution, class InputGrid, class OutputGrid, class W, int kNextConv = -1>
+struct W8a8RowsOf {
+    static w8a8_maps::Values<W> of(const TrunkValues & a) {
+        return w8a8_values<W, InputGrid, OutputGrid, kNextConv>(a, kConvolution);
     }
 };
 
-template <int kConvolution, class InputGrid, class OutputGrid, class W, class InAmax, int kNextConv, class OutAmax>
-struct W8a8SpatialOf<kConvolution, InputGrid, OutputGrid, W, InAmax, kNextConv, OutAmax, true> {
-    static w8a8_maps::Values<W> of(const Trunk<Reads<InAmax>, Writes<OutAmax>, Writes<W8a8RowScales>> & a) {
-        return w8a8_values<W, InputGrid, OutputGrid>(a, kConvolution, a.template read<InAmax>(),
-                                                     a.template write<W8a8RowScales>(), kNextConv,
-                                                     a.template write<OutAmax>());
-    }
-};
-
-template <int kConvolution, class InputGrid, class OutputGrid, class W, int kNextConv = -1, class OutAmax = void,
-          bool kHasNext = (kNextConv >= 0)>
-struct W8a8PointwiseOf;
-
-template <int kConvolution, class InputGrid, class OutputGrid, class W, int kNextConv, class OutAmax>
-struct W8a8PointwiseOf<kConvolution, InputGrid, OutputGrid, W, kNextConv, OutAmax, false> {
-    static w8a8_maps::Values<W> of(const Trunk<Writes<W8a8RowScales>> & a) {
-        return w8a8_values<W, InputGrid, OutputGrid>(a, kConvolution, nullptr, a.template write<W8a8RowScales>(), -1,
-                                                     nullptr);
-    }
-};
-
-template <int kConvolution, class InputGrid, class OutputGrid, class W, int kNextConv, class OutAmax>
-struct W8a8PointwiseOf<kConvolution, InputGrid, OutputGrid, W, kNextConv, OutAmax, true> {
-    static w8a8_maps::Values<W> of(const Trunk<Writes<OutAmax>, Writes<W8a8RowScales>> & a) {
-        return w8a8_values<W, InputGrid, OutputGrid>(a, kConvolution, nullptr, a.template write<W8a8RowScales>(),
-                                                     kNextConv, a.template write<OutAmax>());
-    }
-};
-
-template <int kConvolution, int kLayer, class X>
+template <int kConvolution, int kLayer>
 struct W8a8ScaleOf {
-    static conv_w8a8::ScaleAndAmaxArguments of(
-        const Trunk<Reads<X>, Writes<ScaledFeatures<kLayer>>, Writes<ScaledAmax<kLayer>>> & a) {
-        const TrunkValues & v = a;
-        return {a.template read<X>(),
-                w8a8_convolution_inverse_smooth(*v.head, kConvolution),
-                a.template write<ScaledFeatures<kLayer>>(),
-                a.template write<ScaledAmax<kLayer>>(),
-                LayerGrid<kLayer>::rows(v) * LayerGrid<kLayer>::columns(v)};
-    }
-};
-
-template <int kConvolution, int kLayer, class X>
-struct W8a8ResidualOf {
-    using W = conv_w8a8::ToRows<kFeatures, true>;
-    static w8a8_maps::Values<W> of(
-        const Trunk<Reads<HiddenAmax<kLayer>>, Reads<X>, Writes<W8a8RowScales>> & a) {
-        return w8a8_values<W, LayerGrid<kLayer>, LayerGrid<kLayer>>(
-            a, kConvolution, a.template read<HiddenAmax<kLayer>>(), a.template write<W8a8RowScales>(), -1, nullptr,
-            {a.template read<X>(), nullptr});
-    }
-};
-
-template <int kConvolution, int kLayer, class X, class Skip>
-struct W8a8FusedResidualOf {
-    using W = conv_w8a8::ToRows<kFeatures, true>;
-    static w8a8_maps::Values<W> of(
-        const Trunk<Reads<HiddenAmax<kLayer>>, Reads<X>, Reads<Skip>, Writes<W8a8RowScales>> & a) {
-        return w8a8_values<W, LayerGrid<kLayer>, LayerGrid<kLayer>>(
-            a, kConvolution, a.template read<HiddenAmax<kLayer>>(), a.template write<W8a8RowScales>(), -1, nullptr,
-            {a.template read<X>(), a.template read<Skip>()});
+    static conv_w8a8::ScaleAndAmaxValues of(const TrunkValues & a) {
+        return {w8a8_convolution_inverse_smooth(*a.head, kConvolution),
+                LayerGrid<kLayer>::rows(a) * LayerGrid<kLayer>::columns(a)};
     }
 };
 
 template <int kTaps, int kRows>
 using W8a8Features = conv_w8a8::Shape<kFeatures, kTaps, kTaps, 1, kFeatures, kRows>;
 
+using W8a8HiddenRows = conv_w8a8::Scaled<conv_w8a8::ToRows<kFeatures, false, true>>;
+
+using W8a8ResidualRows = conv_w8a8::ToRows<kFeatures, true>;
+
+using W8a8FusedResidualRows = conv_w8a8::ToRows<kFeatures, true, false, true>;
+
 template <int kConvolution, int kLayer, class X>
 using W8a8ResidualHiddenEntries = schedule::Sequence<
-    schedule::Bound<conv_w8a8::ScaleAndAmaxSchedule<kFeatures, true>, W8a8ScaleOf<kConvolution, kLayer, X>>,
+    schedule::Bound<conv_w8a8::ScaleAndAmaxSchedule<kFeatures, true>, W8a8ScaleOf<kConvolution, kLayer>, X,
+                    ScaledFeatures<kLayer>, ScaledAmax<kLayer>>,
     w8a8_maps::ConvolutionEntries<
-        W8a8Features<3, 4>, conv_w8a8::ToRows<kFeatures, false, true>,
-        W8a8SpatialOf<kConvolution, LayerGrid<kLayer>, LayerGrid<kLayer>, conv_w8a8::ToRows<kFeatures, false, true>,
-                      ScaledAmax<kLayer>, kConvolution + 1, HiddenAmax<kLayer>>,
-        ScaledFeatures<kLayer>, ResidualHidden<kLayer>>>;
+        W8a8Features<3, 4>, W8a8HiddenRows,
+        W8a8RowsOf<kConvolution, LayerGrid<kLayer>, LayerGrid<kLayer>, W8a8HiddenRows, kConvolution + 1>,
+        ScaledFeatures<kLayer>, ScaledAmax<kLayer>, W8a8RowScales, ResidualHidden<kLayer>, HiddenAmax<kLayer>>>;
 
 template <int kConvolution, int kLayer, class X, class Out>
 using W8a8ResidualUnitEntries = schedule::Sequence<
     W8a8ResidualHiddenEntries<kConvolution, kLayer, X>,
-    w8a8_maps::ConvolutionEntries<W8a8Features<3, 4>, conv_w8a8::ToRows<kFeatures, true>,
-                                  W8a8ResidualOf<kConvolution + 1, kLayer, X>, ResidualHidden<kLayer>, Out>>;
+    w8a8_maps::ConvolutionEntries<W8a8Features<3, 4>, W8a8ResidualRows,
+                                  W8a8RowsOf<kConvolution + 1, LayerGrid<kLayer>, LayerGrid<kLayer>, W8a8ResidualRows>,
+                                  ResidualHidden<kLayer>, HiddenAmax<kLayer>, W8a8RowScales, Out, X>>;
 
 template <int kConvolution, int kLayer, class X, class Skip, class Out>
-using W8a8FusedResidualUnitEntries = schedule::Sequence<
-    W8a8ResidualHiddenEntries<kConvolution, kLayer, X>,
-    w8a8_maps::ConvolutionEntries<W8a8Features<3, 4>, conv_w8a8::ToRows<kFeatures, true>,
-                                  W8a8FusedResidualOf<kConvolution + 1, kLayer, X, Skip>, ResidualHidden<kLayer>, Out>>;
+using W8a8FusedResidualUnitEntries =
+    schedule::Sequence<W8a8ResidualHiddenEntries<kConvolution, kLayer, X>,
+                       w8a8_maps::ConvolutionEntries<
+                           W8a8Features<3, 4>, W8a8FusedResidualRows,
+                           W8a8RowsOf<kConvolution + 1, LayerGrid<kLayer>, LayerGrid<kLayer>, W8a8FusedResidualRows>,
+                           ResidualHidden<kLayer>, HiddenAmax<kLayer>, W8a8RowScales, Out, X, Skip>>;
 
 using W8a8Refine4Entries =
     schedule::Sequence<W8a8ResidualUnitEntries<convolution::kRefine4Unit2Conv1, 4, LayerFeatures<4>, Refined<4>>,
@@ -398,25 +331,28 @@ using W8a8Refine1Entries = schedule::Sequence<
 template <int kChannels, int kRows, int kConvolution, class In, class InAmax, int kLayer>
 using W8a8LayerRnEntries = w8a8_maps::ConvolutionEntries<
     conv_w8a8::Shape<kChannels, 3, 3, 1, kFeatures, kRows>, conv_w8a8::ToRows<kFeatures>,
-    W8a8SpatialOf<kConvolution, LayerGrid<kLayer>, LayerGrid<kLayer>, conv_w8a8::ToRows<kFeatures>, InAmax>, In,
-    LayerFeatures<kLayer>>;
+    W8a8RowsOf<kConvolution, LayerGrid<kLayer>, LayerGrid<kLayer>, conv_w8a8::ToRows<kFeatures>>, In, InAmax,
+    W8a8RowScales, LayerFeatures<kLayer>>;
+
+using W8a8ResizedRows = conv_w8a8::Scaled<conv_w8a8::ToRows<1024>>;
 
 template <int kWidth>
 using W8a8TrunkEntries = schedule::Sequence<
     W8a8ProjectionEntries<kWidth, 0>, W8a8ProjectionEntries<kWidth, 1>,
-    W8a8ProjectionEntries<kWidth, 2, convolution::kLayer3Rn>,
-    W8a8ProjectionEntries<kWidth, 3, convolution::kResize3>,
-    w8a8_maps::ConvolutionEntries<conv_w8a8::Shape<256, 1, 1, 1, 16 * 256, 1>, conv_w8a8::ToTransposed<4, 256>,
-                                  W8a8TransposedOf<convolution::kResize0, 4, 0, 1, convolution::kLayer1Rn>,
-                                  ProjectedMap<0>, ResizedMap<1>>,
-    w8a8_maps::ConvolutionEntries<conv_w8a8::Shape<512, 1, 1, 1, 4 * 512, 2>, conv_w8a8::ToTransposed<2, 512>,
-                                  W8a8TransposedOf<convolution::kResize1, 2, 1, 2, convolution::kLayer2Rn>,
-                                  ProjectedMap<1>, ResizedMap<2>>,
+    W8a8ProjectionEntries<kWidth, 2, convolution::kLayer3Rn, ProjectedAmax<2>>,
+    W8a8ProjectionEntries<kWidth, 3, convolution::kResize3, ProjectedAmax<3>>,
+    w8a8_maps::ConvolutionEntries<conv_w8a8::Shape<256, 1, 1, 1, 16 * 256, 1>,
+                                  conv_w8a8::Scaled<conv_w8a8::ToTransposed<4, 256>>,
+                                  W8a8TransposedOf<convolution::kResize0, 4, 0, convolution::kLayer1Rn>,
+                                  ProjectedMap<0>, W8a8RowScales, ResizedMap<1>, ResizedAmax<1>>,
+    w8a8_maps::ConvolutionEntries<conv_w8a8::Shape<512, 1, 1, 1, 4 * 512, 2>,
+                                  conv_w8a8::Scaled<conv_w8a8::ToTransposed<2, 512>>,
+                                  W8a8TransposedOf<convolution::kResize1, 2, 1, convolution::kLayer2Rn>,
+                                  ProjectedMap<1>, W8a8RowScales, ResizedMap<2>, ResizedAmax<2>>,
     w8a8_maps::ConvolutionEntries<
-        conv_w8a8::Shape<1024, 3, 3, 2, 1024, 1>, conv_w8a8::ToRows<1024>,
-        W8a8SpatialOf<convolution::kResize3, PatchGrid, LayerGrid<4>, conv_w8a8::ToRows<1024>, ProjectedAmax<3>,
-                      convolution::kLayer4Rn, ResizedAmax<4>>,
-        ProjectedMap<3>, ResizedMap<4>>,
+        conv_w8a8::Shape<1024, 3, 3, 2, 1024, 1>, W8a8ResizedRows,
+        W8a8RowsOf<convolution::kResize3, PatchGrid, LayerGrid<4>, W8a8ResizedRows, convolution::kLayer4Rn>,
+        ProjectedMap<3>, ProjectedAmax<3>, W8a8RowScales, ResizedMap<4>, ResizedAmax<4>>,
     W8a8LayerRnEntries<256, 4, convolution::kLayer1Rn, ResizedMap<1>, ResizedAmax<1>, 1>,
     W8a8LayerRnEntries<512, 2, convolution::kLayer2Rn, ResizedMap<2>, ResizedAmax<2>, 2>,
     W8a8LayerRnEntries<1024, 1, convolution::kLayer3Rn, ProjectedMap<2>, ProjectedAmax<2>, 3>,
@@ -425,7 +361,7 @@ using W8a8TrunkEntries = schedule::Sequence<
     W8a8Refine1Entries,
     w8a8_maps::ConvolutionEntries<
         conv_w8a8::Shape<kFeatures, 3, 3, 1, kHeadFeatures, 4>, conv_w8a8::ToRows<kHeadFeatures>,
-        W8a8SpatialOf<convolution::kOutputConv1, PathGrid<1>, PathGrid<1>, conv_w8a8::ToRows<kHeadFeatures>, Path1Amax>,
-        Path<1>, HeadFeatures>>;
+        W8a8RowsOf<convolution::kOutputConv1, PathGrid<1>, PathGrid<1>, conv_w8a8::ToRows<kHeadFeatures>>, Path<1>,
+        Path1Amax, W8a8RowScales, HeadFeatures>>;
 
 }

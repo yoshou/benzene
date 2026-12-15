@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include "dsp/primitives/convolution_w8a8/im2col.h"
 #include "dsp/primitives/convolution_w8a8/multiply.h"
 #include "dsp/primitives/convolution_w8a8/scale_and_amax.h"
 #include "dsp/primitives/convolution_w8a8/write.h"
+#include "dsp/schedule/graph/tensors.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::kernels::convolution_w8a8 {
@@ -13,7 +15,7 @@ namespace benzene::kernels::convolution_w8a8 {
 using primitives::convolution_w8a8::Layout;
 using primitives::convolution_w8a8::Position;
 using primitives::convolution_w8a8::ScaleAndAmax;
-using primitives::convolution_w8a8::ScaleAndAmaxArguments;
+using primitives::convolution_w8a8::Scaled;
 using primitives::convolution_w8a8::Shape;
 using primitives::convolution_w8a8::Shaped;
 using primitives::convolution_w8a8::ToRows;
@@ -22,8 +24,41 @@ using primitives::convolution_w8a8::Writer;
 
 constexpr int kRing = 3;
 
+struct ScaleAndAmaxValues {
+    const float * inverse_smooth;
+    int pixels;
+};
+
+struct ScaleAndAmaxInput {
+    using Element = _Float16;
+};
+
+struct ScaleAndAmaxScaled {
+    using Element = _Float16;
+};
+
+struct ScaleAndAmaxAmax {
+    using Element = uint16_t;
+};
+
+using ScaleAndAmaxUses = schedule::Placed<ScaleAndAmaxValues, schedule::Reads<ScaleAndAmaxInput>,
+                                          schedule::Writes<ScaleAndAmaxScaled>, schedule::Writes<ScaleAndAmaxAmax>>;
+
+template <int kChannelsValue, bool kReluInputValue>
+struct ScaleAndAmaxLayout {
+    static constexpr int kChannels = kChannelsValue;
+    static constexpr bool kReluInput = kReluInputValue;
+    static const _Float16 * input(const ScaleAndAmaxUses & a) { return a.read<ScaleAndAmaxInput>(); }
+    static const float * inverse_smooth(const ScaleAndAmaxUses & a) { return a.inverse_smooth; }
+    static _Float16 * scaled(const ScaleAndAmaxUses & a) { return a.write<ScaleAndAmaxScaled>(); }
+    static uint16_t * amax(const ScaleAndAmaxUses & a) { return a.write<ScaleAndAmaxAmax>(); }
+    static int pixels(const ScaleAndAmaxUses & a) { return a.pixels; }
+};
+
 template <int kChannels, bool kReluInput>
-using ScaleAndAmaxSchedule = schedule::WorkerPipeline<ScaleAndAmaxArguments, ScaleAndAmax<kChannels, kReluInput>>;
+using ScaleAndAmaxSchedule =
+    schedule::WorkerPipeline<ScaleAndAmaxUses,
+                             ScaleAndAmax<ScaleAndAmaxUses, ScaleAndAmaxLayout<kChannels, kReluInput>>>;
 
 template <class A>
 struct RunArguments : A {

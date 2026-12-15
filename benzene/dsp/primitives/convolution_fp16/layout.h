@@ -60,9 +60,11 @@ concept Layout = Shaped<L> && requires(const A & a, const Position & position, V
 };
 
 template <class W>
-concept Writer = requires(typename W::Output * out, const typename W::Arguments & a, const Position & position,
-                          Vector<_Float16> row) {
-    W::write(out, a, position, 0, row, 64);
+concept Writer = requires {
+    typename W::Output;
+    typename W::Arguments;
+    { W::kResidual } -> std::convertible_to<bool>;
+    { W::kSecond } -> std::convertible_to<bool>;
 };
 
 template <class L, class A>

@@ -47,24 +47,22 @@ struct Write {
     }
 };
 
-template <int kColumns, bool kReluResidual = false, bool kRelu = false>
+template <int kColumns, bool kReluResidual = false, bool kRelu = false, bool kSecondValue = false>
 struct ToRows {
     using Output = _Float16;
-    struct Arguments {
-        const _Float16 * residual = nullptr;
-        const _Float16 * second = nullptr;
-    };
+    struct Arguments {};
+    static constexpr bool kResidual = kReluResidual;
+    static constexpr bool kSecond = kSecondValue;
     static constexpr bool kAligned = kColumns % 64 == 0;
 
-    [[gnu::always_inline]] static void write(_Float16 * out, const Arguments & a, const Position & position, int column,
-                                             Vector<_Float16> row, int columns) {
+    template <class L, class A>
+    [[gnu::always_inline]] static void write(const A & a, const Position & position, int column, Vector<_Float16> row,
+                                             int columns) {
         const size_t at = static_cast<size_t>(position.pixel) * kColumns + column;
-        if (a.residual != nullptr) {
-            const Vector<_Float16> residual = load(a.residual + at);
-            row = row + (kReluResidual ? max(residual, Vector<_Float16>::zero()) : residual);
-        }
-        if (a.second != nullptr) row = row + load(a.second + at);
+        if constexpr (kResidual) row = row + max(load(L::residual(a) + at), Vector<_Float16>::zero());
+        if constexpr (kSecond) row = row + load(L::second(a) + at);
         if constexpr (kRelu) row = max(row, Vector<_Float16>::zero());
+        _Float16 * out = L::output(a);
         if constexpr (kAligned) {
             vector::store(out + at, row);
         } else if (columns == 64) {
@@ -85,14 +83,19 @@ struct ToTransposed {
     struct Arguments {
         int input_width;
     };
+    static constexpr bool kResidual = false;
+    static constexpr bool kSecond = false;
 
-    [[gnu::always_inline]] static void write(_Float16 * out, const Arguments & a, const Position & position, int column,
-                                             Vector<_Float16> row, int) {
+    template <class L, class A>
+    [[gnu::always_inline]] static void write(const A & a, const Position & position, int column, Vector<_Float16> row,
+                                             int) {
+        _Float16 * out = L::output(a);
+        const Arguments & arguments = L::output_arguments(a);
         const int tap = column / kChannels;
         const int y = position.y * kKernel + tap / kKernel;
         const int x = position.x * kKernel + tap % kKernel;
-        vector::store(out + (static_cast<size_t>(y) * a.input_width * kKernel + x) * kChannels + column % kChannels,
-                      row);
+        vector::store(
+            out + (static_cast<size_t>(y) * arguments.input_width * kKernel + x) * kChannels + column % kChannels, row);
     }
 };
 
@@ -100,11 +103,14 @@ template <int kColumns>
 struct ToF32Rows {
     using Output = float;
     struct Arguments {};
+    static constexpr bool kResidual = false;
+    static constexpr bool kSecond = false;
 
-    [[gnu::always_inline]] static void write(float * out, const Arguments &, const Position & position, int column,
-                                             Vector<_Float16> row, int columns) {
+    template <class L, class A>
+    [[gnu::always_inline]] static void write(const A & a, const Position & position, int column, Vector<_Float16> row,
+                                             int columns) {
         const VectorPair<float> values = to_float32(row);
-        float * target = out + static_cast<size_t>(position.pixel) * kColumns + column;
+        float * target = L::output(a) + static_cast<size_t>(position.pixel) * kColumns + column;
         vector::store(target, values.low());
         if (columns == 64) vector::store(target + 32, values.high());
     }
@@ -113,10 +119,12 @@ struct ToF32Rows {
 struct ToF32Relu {
     using Output = float;
     struct Arguments {};
+    static constexpr bool kResidual = false;
+    static constexpr bool kSecond = false;
 
-    [[gnu::always_inline]] static void write(float * out, const Arguments &, const Position & position, int,
-                                             Vector<_Float16> row, int) {
-        vector::store(out + static_cast<size_t>(position.pixel) * 32,
+    template <class L, class A>
+    [[gnu::always_inline]] static void write(const A & a, const Position & position, int, Vector<_Float16> row, int) {
+        vector::store(L::output(a) + static_cast<size_t>(position.pixel) * 32,
                       max(to_float32(row).low(), Vector<float>::zero()));
     }
 };

@@ -18,11 +18,7 @@ struct Write {
         constexpr int kTotalQuads = L::kRows * 16;
         const int first_quad = kTotalQuads * part.index / kParts;
         const int end_quad = kTotalQuads * (part.index + 1) / kParts;
-        if (L::output_inverse_smooth(a) != nullptr && L::output_amax(a) != nullptr) {
-            write_quads<true>(a, unit.index, first_quad, end_quad, sums.data);
-        } else {
-            write_quads<false>(a, unit.index, first_quad, end_quad, sums.data);
-        }
+        write_quads<W::kScaled>(a, unit.index, first_quad, end_quad, sums.data);
     }
 
     template <bool kHasOutScale>
@@ -37,6 +33,8 @@ struct Write {
         uint16_t * out_amax = L::output_amax(a);
         typename W::Output * out = L::output(a);
         const typename W::Arguments & out_args = L::output_arguments(a);
+        const _Float16 * residual = L::residual(a);
+        const _Float16 * second = L::second(a);
         const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
 
         Position pos[4];
@@ -82,7 +80,7 @@ struct Write {
                                    has_right ? vector::load(out_inv_s + s_ch + 32) : Vector<float>::zero());
             }
             for (int r = 0; r < count; r++) {
-                Vector<_Float16> row = W::transform(out_args, pos[r], ch, to_float16(lo[r], hi[r]));
+                Vector<_Float16> row = W::transform(out_args, residual, second, pos[r], ch, to_float16(lo[r], hi[r]));
                 if constexpr (kHasOutScale) {
                     row = row * inv_s;
                     maxima[r] = max(maxima[r], vector::reinterpret<int16_t>(row) & magnitude);
@@ -128,17 +126,19 @@ struct Write {
         uint16_t * out_amax = L::output_amax(a);
         typename W::Output * out = L::output(a);
         const typename W::Arguments & out_args = L::output_arguments(a);
+        const _Float16 * residual = L::residual(a);
+        const _Float16 * second = L::second(a);
         const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
 
         const int chunk_first = base_pixel + 4 * first_quad;
         int chunk_end = base_pixel + 4 * end_quad;
         if (chunk_end > pixels) chunk_end = pixels;
-        const bool dual_prefetch = W::has_dual_prefetch(out_args);
+        const bool dual_prefetch = W::kDualPrefetch;
         if (chunk_first < chunk_end) {
             if (dual_prefetch) {
-                W::prefetch_primary(out_args, chunk_first, chunk_end - chunk_first, 32 * first_block, 32 * blocks);
+                W::prefetch_primary(residual, chunk_first, chunk_end - chunk_first, 32 * first_block, 32 * blocks);
             } else {
-                W::prefetch(out_args, chunk_first, chunk_end - chunk_first, 32 * first_block, 32 * blocks);
+                W::prefetch(residual, second, chunk_first, chunk_end - chunk_first, 32 * first_block, 32 * blocks);
             }
         }
         const int second_pf_quad = first_quad + 2;
@@ -147,7 +147,7 @@ struct Write {
             const int first_pixel = base_pixel + 4 * q;
             if (first_pixel >= pixels) break;
             if (dual_prefetch && q == second_pf_quad && first_pixel < chunk_end) {
-                W::prefetch_secondary(out_args, first_pixel, chunk_end - first_pixel, 32 * first_block, 32 * blocks);
+                W::prefetch_secondary(second, first_pixel, chunk_end - first_pixel, 32 * first_block, 32 * blocks);
             }
             const int rb = q / 16;
             const int quad = q % 16;
@@ -193,10 +193,10 @@ struct Write {
                     hi[3] = Vector<float>::zero();
                 }
 
-                Vector<_Float16> r0 = W::transform(out_args, p0, ch, to_float16(lo[0], hi[0]));
-                Vector<_Float16> r1 = W::transform(out_args, p1, ch, to_float16(lo[1], hi[1]));
-                Vector<_Float16> r2 = W::transform(out_args, p2, ch, to_float16(lo[2], hi[2]));
-                Vector<_Float16> r3 = W::transform(out_args, p3, ch, to_float16(lo[3], hi[3]));
+                Vector<_Float16> r0 = W::transform(out_args, residual, second, p0, ch, to_float16(lo[0], hi[0]));
+                Vector<_Float16> r1 = W::transform(out_args, residual, second, p1, ch, to_float16(lo[1], hi[1]));
+                Vector<_Float16> r2 = W::transform(out_args, residual, second, p2, ch, to_float16(lo[2], hi[2]));
+                Vector<_Float16> r3 = W::transform(out_args, residual, second, p3, ch, to_float16(lo[3], hi[3]));
 
                 if constexpr (kHasOutScale) {
                     const int s_ch = W::kTransposed ? (ch % W::kTransposedChannels) : ch;
@@ -266,57 +266,54 @@ struct Write {
     }
 };
 
-template <int kColumns, bool kReluResidual = false, bool kRelu = false>
+template <int kColumns, bool kReluResidual = false, bool kRelu = false, bool kSecondValue = false>
 struct ToRows {
     using Output = _Float16;
     static constexpr bool kTransposed = false;
     static constexpr int kTransposedKernel = 1;
     static constexpr int kTransposedChannels = kColumns;
-    struct Arguments {
-        const _Float16 * residual = nullptr;
-        const _Float16 * second = nullptr;
-    };
+    static constexpr bool kScaled = false;
+    static constexpr bool kResidual = kReluResidual;
+    static constexpr bool kSecond = kSecondValue;
+    static constexpr bool kDualPrefetch = kResidual && kSecond;
+    struct Arguments {};
     static constexpr bool kAligned = kColumns % 64 == 0;
 
-    [[gnu::always_inline]] static bool has_dual_prefetch(const Arguments & a) {
-        return a.residual != nullptr && a.second != nullptr;
+    [[gnu::always_inline]] static void prefetch_primary(const _Float16 * residual, int first_pixel, int count,
+                                                        int first_col, int cols) {
+        if constexpr (kResidual) {
+            const uint32_t width = static_cast<uint32_t>(cols) * sizeof(_Float16);
+            const uint32_t stride = static_cast<uint32_t>(kColumns) * sizeof(_Float16);
+            const size_t offset = static_cast<size_t>(first_pixel) * kColumns + first_col;
+            vector::prefetch_to_l2(residual + offset, width, stride, static_cast<uint32_t>(count));
+        }
     }
 
-    [[gnu::always_inline]] static void prefetch_primary(const Arguments & a, int first_pixel, int count, int first_col,
-                                                        int cols) {
-        if (a.residual == nullptr) return;
-        const uint32_t width = static_cast<uint32_t>(cols) * sizeof(_Float16);
-        const uint32_t stride = static_cast<uint32_t>(kColumns) * sizeof(_Float16);
-        const size_t offset = static_cast<size_t>(first_pixel) * kColumns + first_col;
-        vector::prefetch_to_l2(a.residual + offset, width, stride, static_cast<uint32_t>(count));
-    }
-
-    [[gnu::always_inline]] static void prefetch_secondary(const Arguments & a, int first_pixel, int count,
+    [[gnu::always_inline]] static void prefetch_secondary(const _Float16 * second, int first_pixel, int count,
                                                           int first_col, int cols) {
-        if (a.second == nullptr) return;
-        const uint32_t width = static_cast<uint32_t>(cols) * sizeof(_Float16);
-        const uint32_t stride = static_cast<uint32_t>(kColumns) * sizeof(_Float16);
-        const size_t offset = static_cast<size_t>(first_pixel) * kColumns + first_col;
-        vector::prefetch_to_l2(a.second + offset, width, stride, static_cast<uint32_t>(count));
-    }
-
-    [[gnu::always_inline]] static void prefetch(const Arguments & a, int first_pixel, int count, int first_col,
-                                                int cols) {
-        if (a.residual != nullptr) {
-            prefetch_primary(a, first_pixel, count, first_col, cols);
-        } else if (a.second != nullptr) {
-            prefetch_secondary(a, first_pixel, count, first_col, cols);
+        if constexpr (kSecond) {
+            const uint32_t width = static_cast<uint32_t>(cols) * sizeof(_Float16);
+            const uint32_t stride = static_cast<uint32_t>(kColumns) * sizeof(_Float16);
+            const size_t offset = static_cast<size_t>(first_pixel) * kColumns + first_col;
+            vector::prefetch_to_l2(second + offset, width, stride, static_cast<uint32_t>(count));
         }
     }
 
-    [[gnu::always_inline]] static Vector<_Float16> transform(const Arguments & a, const Position & position, int column,
-                                                             Vector<_Float16> row) {
+    [[gnu::always_inline]] static void prefetch(const _Float16 * residual, const _Float16 * second, int first_pixel,
+                                                int count, int first_col, int cols) {
+        if constexpr (kResidual) {
+            prefetch_primary(residual, first_pixel, count, first_col, cols);
+        } else if constexpr (kSecond) {
+            prefetch_secondary(second, first_pixel, count, first_col, cols);
+        }
+    }
+
+    [[gnu::always_inline]] static Vector<_Float16> transform(const Arguments &, const _Float16 * residual,
+                                                             const _Float16 * second, const Position & position,
+                                                             int column, Vector<_Float16> row) {
         const size_t at = static_cast<size_t>(position.pixel) * kColumns + column;
-        if (a.residual != nullptr) {
-            const Vector<_Float16> residual = load(a.residual + at);
-            row = row + (kReluResidual ? max(residual, Vector<_Float16>::zero()) : residual);
-        }
-        if (a.second != nullptr) row = row + load(a.second + at);
+        if constexpr (kResidual) row = row + max(load(residual + at), Vector<_Float16>::zero());
+        if constexpr (kSecond) row = row + load(second + at);
         if constexpr (kRelu) row = max(row, Vector<_Float16>::zero());
         return row;
     }
@@ -344,17 +341,20 @@ struct ToTransposed {
     static constexpr bool kTransposed = true;
     static constexpr int kTransposedKernel = kKernel;
     static constexpr int kTransposedChannels = kChannels;
+    static constexpr bool kScaled = false;
+    static constexpr bool kResidual = false;
+    static constexpr bool kSecond = false;
+    static constexpr bool kDualPrefetch = false;
     struct Arguments {
         int input_width;
     };
 
-    [[gnu::always_inline]] static bool has_dual_prefetch(const Arguments &) { return false; }
-    [[gnu::always_inline]] static void prefetch(const Arguments &, int, int, int, int) {}
-    [[gnu::always_inline]] static void prefetch_primary(const Arguments &, int, int, int, int) {}
-    [[gnu::always_inline]] static void prefetch_secondary(const Arguments &, int, int, int, int) {}
+    [[gnu::always_inline]] static void prefetch(const _Float16 *, const _Float16 *, int, int, int, int) {}
+    [[gnu::always_inline]] static void prefetch_primary(const _Float16 *, int, int, int, int) {}
+    [[gnu::always_inline]] static void prefetch_secondary(const _Float16 *, int, int, int, int) {}
 
-    [[gnu::always_inline]] static Vector<_Float16> transform(const Arguments &, const Position &, int,
-                                                             Vector<_Float16> row) {
+    [[gnu::always_inline]] static Vector<_Float16> transform(const Arguments &, const _Float16 *, const _Float16 *,
+                                                             const Position &, int, Vector<_Float16> row) {
         return row;
     }
 
@@ -366,6 +366,11 @@ struct ToTransposed {
         vector::store(out + (static_cast<size_t>(y) * a.input_width * kKernel + x) * kChannels + column % kChannels,
                       row);
     }
+};
+
+template <Writer W>
+struct Scaled : W {
+    static constexpr bool kScaled = true;
 };
 
 }
