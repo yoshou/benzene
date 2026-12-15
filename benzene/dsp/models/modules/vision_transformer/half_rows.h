@@ -35,11 +35,10 @@ struct HalfRowsOutput {
 };
 
 template <bool kPlaced, bool kKeeps>
-using HalfRowsUses = std::conditional_t<
-    kPlaced,
-    schedule::Placed<HalfRowsValues, schedule::Reads<HalfRowsInput>,
-                     std::conditional_t<kKeeps, schedule::Updates<HalfRowsOutput>, schedule::Writes<HalfRowsOutput>>>,
-    schedule::Placed<HalfRowsValues, schedule::Reads<HalfRowsInput>>>;
+using HalfRowsUses =
+    schedule::PlacedIf<HalfRowsValues, schedule::Reads<HalfRowsInput>,
+                       schedule::If<kPlaced, std::conditional_t<kKeeps, schedule::Updates<HalfRowsOutput>,
+                                                                schedule::Writes<HalfRowsOutput>>>>;
 
 template <int kWidth = kHidden, int kItemRows = 16, bool kFrameStrided = false, bool kPlaced = false,
           bool kKeeps = false>

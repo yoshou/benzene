@@ -29,12 +29,9 @@ struct ResampleDestination {
 };
 
 template <bool kPositioned, bool kAccumulate>
-using ResampleUses = std::conditional_t<
-    kPositioned,
-    schedule::Placed<ResampleValues, Reads<ResampleSource>, OutputEdge<ResampleDestination, kAccumulate>,
-                     Reads<ColumnSources>, Reads<ColumnPositionHalves>>,
-    schedule::Placed<ResampleValues, Reads<ResampleSource>, OutputEdge<ResampleDestination, kAccumulate>,
-                     Reads<ColumnSources>>>;
+using ResampleUses =
+    schedule::PlacedIf<ResampleValues, Reads<ResampleSource>, OutputEdge<ResampleDestination, kAccumulate>,
+                       Reads<ColumnSources>, schedule::If<kPositioned, Reads<ColumnPositionHalves>>>;
 
 template <int kChannelsValue, bool kPositioned, bool kAccumulate>
 struct ResampleLayout {
@@ -188,10 +185,8 @@ using ResampleSchedule = schedule::WorkerPipeline<
 
 template <bool kPositioned>
 struct ColumnSourceTable {
-    using Uses =
-        std::conditional_t<kPositioned,
-                           schedule::Placed<ResampleValues, Writes<ColumnSources>, Writes<ColumnPositionHalves>>,
-                           schedule::Placed<ResampleValues, Writes<ColumnSources>>>;
+    using Uses = schedule::PlacedIf<ResampleValues, Writes<ColumnSources>,
+                                    schedule::If<kPositioned, Writes<ColumnPositionHalves>>>;
 
     static void run(const Uses & a) {
         ColumnSource * columns = a.template write<ColumnSources>();

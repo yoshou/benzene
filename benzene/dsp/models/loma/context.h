@@ -50,11 +50,9 @@ struct ContextOutput {
 };
 
 template <bool kFeature>
-using ContextUses = std::conditional_t<
-    kFeature,
-    schedule::Placed<ContextValues, Reads<ContextInput>, Reads<ContextScaleTaps>, Reads<ContextFeature>,
-                     Writes<ContextOutput>>,
-    schedule::Placed<ContextValues, Reads<ContextInput>, Reads<ContextScaleTaps>, Updates<ContextOutput>>>;
+using ContextUses = schedule::PlacedIf<ContextValues, Reads<ContextInput>, Reads<ContextScaleTaps>,
+                                       schedule::If<kFeature, Reads<ContextFeature>>,
+                                       std::conditional_t<kFeature, Writes<ContextOutput>, Updates<ContextOutput>>>;
 
 inline size_t horizontal_floats(int output_width, int channels) {
     return static_cast<size_t>(output_width) * channels;

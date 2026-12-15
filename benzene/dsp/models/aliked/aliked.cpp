@@ -510,9 +510,8 @@ struct PoolingValues {
 };
 
 template <bool kUpper>
-using PoolingUses = std::conditional_t<
-    kUpper, schedule::Placed<PoolingValues, Reads<PoolingInput>, Writes<PoolingOutput>, Writes<PoolingUpperHalf>>,
-    schedule::Placed<PoolingValues, Reads<PoolingInput>, Writes<PoolingOutput>>>;
+using PoolingUses = schedule::PlacedIf<PoolingValues, Reads<PoolingInput>, Writes<PoolingOutput>,
+                                       schedule::If<kUpper, Writes<PoolingUpperHalf>>>;
 
 inline Vector<int32_t> requantize(Vector<int32_t> sums, Vector<float> multipliers, Vector<float> offsets) {
     return truncate_to_int32(to_float(sums) * multipliers + offsets);
@@ -638,10 +637,8 @@ struct DeformableValues {
 using DequantizeUses = schedule::Placed<DeformableValues, Reads<DeformableInput>, Writes<Dequantized>>;
 using PositionUses = schedule::Placed<DeformableValues, Reads<Offsets>, Writes<Tables>>;
 template <bool kResidual>
-using SamplingUses = std::conditional_t<
-    kResidual,
-    schedule::Placed<DeformableValues, Reads<Dequantized>, Reads<Tables>, Reads<DeformableResidual>, Writes<Columns>>,
-    schedule::Placed<DeformableValues, Reads<Dequantized>, Reads<Tables>, Writes<Columns>>>;
+using SamplingUses = schedule::PlacedIf<DeformableValues, Reads<Dequantized>, Reads<Tables>,
+                                        schedule::If<kResidual, Reads<DeformableResidual>>, Writes<Columns>>;
 
 void dequantize_pixels(const DequantizeUses & a, int item) {
     const int chunks = a.channels / 32;

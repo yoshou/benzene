@@ -65,18 +65,12 @@ struct QkvGates {
     using Element = float;
 };
 
-template <bool kPositioned, class... Gates>
-using QkvPlaced = std::conditional_t<
-    kPositioned,
-    schedule::Placed<QkvValues, schedule::Reads<QkvInput>, schedule::Reads<QkvRowMap>, schedule::Reads<QkvPositions>,
-                     schedule::Writes<QkvRowScales>, schedule::Writes<QkvQueryTiles>, schedule::Writes<QkvKeyTiles>,
-                     schedule::Writes<QkvValueTiles>, Gates...>,
-    schedule::Placed<QkvValues, schedule::Reads<QkvInput>, schedule::Reads<QkvRowMap>, schedule::Writes<QkvRowScales>,
-                     schedule::Writes<QkvQueryTiles>, schedule::Writes<QkvKeyTiles>, schedule::Writes<QkvValueTiles>,
-                     Gates...>>;
-
 template <bool kPositioned, bool kGated>
-using QkvUses = std::conditional_t<kGated, QkvPlaced<kPositioned, schedule::Writes<QkvGates>>, QkvPlaced<kPositioned>>;
+using QkvUses =
+    schedule::PlacedIf<QkvValues, schedule::Reads<QkvInput>, schedule::Reads<QkvRowMap>,
+                       schedule::If<kPositioned, schedule::Reads<QkvPositions>>, schedule::Writes<QkvRowScales>,
+                       schedule::Writes<QkvQueryTiles>, schedule::Writes<QkvKeyTiles>, schedule::Writes<QkvValueTiles>,
+                       schedule::If<kGated, schedule::Writes<QkvGates>>>;
 
 template <int kGroupsValue, int kWidth, bool kHeadStripes, bool kPositioned>
 struct QkvLayout {

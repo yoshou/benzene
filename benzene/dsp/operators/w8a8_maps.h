@@ -62,27 +62,13 @@ using RunValues = convolution_w8a8::RunArguments<Values<W>>;
 template <class S>
 constexpr bool kReadsAmax = S::kTaps != 1;
 
-template <bool kUsed, class Edge>
-struct Port {};
-
-template <class Uses, class... Ports>
-struct UsesOf {
-    using Type = Uses;
-};
-template <class V, class... Edges, class Edge, class... Ports>
-struct UsesOf<schedule::Placed<V, Edges...>, Port<true, Edge>, Ports...>
-    : UsesOf<schedule::Placed<V, Edges..., Edge>, Ports...> {};
-template <class V, class... Edges, class Edge, class... Ports>
-struct UsesOf<schedule::Placed<V, Edges...>, Port<false, Edge>, Ports...>
-    : UsesOf<schedule::Placed<V, Edges...>, Ports...> {};
-
 template <class S, convolution_w8a8::Writer W>
 using RunUses =
-    typename UsesOf<schedule::Placed<RunValues<W>, schedule::Reads<Input>>,
-                    Port<kReadsAmax<S>, schedule::Reads<InputAmax>>, Port<true, schedule::Writes<RowScales>>,
-                    Port<true, schedule::Writes<Output<typename W::Output>>>,
-                    Port<W::kScaled, schedule::Writes<OutputAmax>>, Port<W::kResidual, schedule::Reads<Residual>>,
-                    Port<W::kSecond, schedule::Reads<Second>>>::Type;
+    schedule::PlacedIf<RunValues<W>, schedule::Reads<Input>, schedule::If<kReadsAmax<S>, schedule::Reads<InputAmax>>,
+                       schedule::Writes<RowScales>, schedule::Writes<Output<typename W::Output>>,
+                       schedule::If<W::kScaled, schedule::Writes<OutputAmax>>,
+                       schedule::If<W::kResidual, schedule::Reads<Residual>>,
+                       schedule::If<W::kSecond, schedule::Reads<Second>>>;
 
 template <class S, convolution_w8a8::Writer W>
 struct Layer : S {

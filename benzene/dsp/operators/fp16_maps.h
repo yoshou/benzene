@@ -43,24 +43,10 @@ struct Values {
 template <convolution_fp16::Writer W>
 using RunValues = convolution_fp16::RunArguments<Values<W>>;
 
-template <bool kUsed, class Edge>
-struct Port {};
-
-template <class Uses, class... Ports>
-struct UsesOf {
-    using Type = Uses;
-};
-template <class V, class... Edges, class Edge, class... Ports>
-struct UsesOf<schedule::Placed<V, Edges...>, Port<true, Edge>, Ports...>
-    : UsesOf<schedule::Placed<V, Edges..., Edge>, Ports...> {};
-template <class V, class... Edges, class Edge, class... Ports>
-struct UsesOf<schedule::Placed<V, Edges...>, Port<false, Edge>, Ports...>
-    : UsesOf<schedule::Placed<V, Edges...>, Ports...> {};
-
 template <convolution_fp16::Writer W>
-using RunUses = typename UsesOf<
-    schedule::Placed<RunValues<W>, schedule::Reads<Input>, schedule::Writes<Output<typename W::Output>>>,
-    Port<W::kResidual, schedule::Reads<Residual>>, Port<W::kSecond, schedule::Reads<Second>>>::Type;
+using RunUses = schedule::PlacedIf<RunValues<W>, schedule::Reads<Input>, schedule::Writes<Output<typename W::Output>>,
+                                   schedule::If<W::kResidual, schedule::Reads<Residual>>,
+                                   schedule::If<W::kSecond, schedule::Reads<Second>>>;
 
 template <class S, convolution_fp16::Writer W>
 struct Layer : S {

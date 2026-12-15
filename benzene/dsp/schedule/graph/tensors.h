@@ -128,4 +128,25 @@ struct Placed : A {
     }
 };
 
+template <bool kPresent, class Edge>
+struct If {};
+
+namespace detail {
+
+template <class P, class... Edges>
+struct PlacedIf {
+    using Type = P;
+};
+template <class A, class... Kept, class Edge, class... Edges>
+struct PlacedIf<Placed<A, Kept...>, Edge, Edges...> : PlacedIf<Placed<A, Kept..., Edge>, Edges...> {};
+template <class A, class... Kept, class Edge, class... Edges>
+struct PlacedIf<Placed<A, Kept...>, If<true, Edge>, Edges...> : PlacedIf<Placed<A, Kept..., Edge>, Edges...> {};
+template <class A, class... Kept, class Edge, class... Edges>
+struct PlacedIf<Placed<A, Kept...>, If<false, Edge>, Edges...> : PlacedIf<Placed<A, Kept...>, Edges...> {};
+
+}
+
+template <class A, class... Edges>
+using PlacedIf = typename detail::PlacedIf<Placed<A>, Edges...>::Type;
+
 }

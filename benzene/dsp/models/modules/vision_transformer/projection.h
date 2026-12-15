@@ -46,12 +46,9 @@ using ProjectionOutputEdge =
     std::conditional_t<kKeeps, schedule::Updates<ProjectionOutput>, schedule::Writes<ProjectionOutput>>;
 
 template <bool kMapped, bool kKeeps>
-using ProjectionUses = std::conditional_t<
-    kMapped,
-    schedule::Placed<ProjectionValues, schedule::Reads<ProjectionInput>, schedule::Reads<ProjectionRowMap>,
-                     schedule::Writes<ProjectionRowScales>, ProjectionOutputEdge<kKeeps>>,
-    schedule::Placed<ProjectionValues, schedule::Reads<ProjectionInput>, schedule::Writes<ProjectionRowScales>,
-                     ProjectionOutputEdge<kKeeps>>>;
+using ProjectionUses = schedule::PlacedIf<ProjectionValues, schedule::Reads<ProjectionInput>,
+                                          schedule::If<kMapped, schedule::Reads<ProjectionRowMap>>,
+                                          schedule::Writes<ProjectionRowScales>, ProjectionOutputEdge<kKeeps>>;
 
 template <int kK>
 struct ProjectionTiles : int8::Buffer<kK / 32> {};

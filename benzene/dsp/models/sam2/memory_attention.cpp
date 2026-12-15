@@ -145,8 +145,7 @@ using MemoryKvUses = Layer<Reads<LayerKeyInputs>, Reads<LayerBank>, Reads<LayerV
 using PassUses = Layer<Reads<LayerQueries>, Updates<LayerStatistics>, Updates<LayerState>>;
 using CrossProjectionUses = Layer<Reads<LayerState>, Updates<LayerRows>>;
 template <bool kLast>
-using MlpUses =
-    std::conditional_t<kLast, Layer<Updates<LayerRows>, Writes<LayerConditioned>>, Layer<Updates<LayerRows>>>;
+using MlpUses = schedule::PlacedIf<LayerValues, Updates<LayerRows>, schedule::If<kLast, Writes<LayerConditioned>>>;
 
 struct HiddenTiles : fp16::Buffer<kHiddenTiles> {};
 struct QkvTiles : fp16::Buffer<3 * kHiddenTiles> {};

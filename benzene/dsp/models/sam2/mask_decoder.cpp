@@ -173,10 +173,8 @@ struct ImageQueryRows {
 };
 
 template <bool kQueries>
-using ImageUses = std::conditional_t<
-    kQueries,
-    schedule::Placed<ImageProjectionValues, Reads<ImagePositionedKeyRows>, Reads<ImageKeyRows>, Writes<ImageQueryRows>>,
-    schedule::Placed<ImageProjectionValues, Reads<ImagePositionedKeyRows>, Reads<ImageKeyRows>>>;
+using ImageUses = schedule::PlacedIf<ImageProjectionValues, Reads<ImagePositionedKeyRows>, Reads<ImageKeyRows>,
+                                     schedule::If<kQueries, Writes<ImageQueryRows>>>;
 
 template <bool kQueries>
 struct ImageLayout {

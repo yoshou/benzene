@@ -190,10 +190,8 @@ struct EncoderResidual {
 };
 
 template <bool kResidualRows>
-using EncoderUses =
-    std::conditional_t<kResidualRows,
-                       schedule::Placed<EncoderValues, Reads<RowInput>, Reads<EncoderResidual>, Writes<RowOutput>>,
-                       schedule::Placed<EncoderValues, Reads<RowInput>, Writes<RowOutput>>>;
+using EncoderUses = schedule::PlacedIf<EncoderValues, Reads<RowInput>,
+                                       schedule::If<kResidualRows, Reads<EncoderResidual>>, Writes<RowOutput>>;
 
 template <bool kResidualRows>
 struct EncoderLayout : RowLayout<EncoderUses<kResidualRows>> {
