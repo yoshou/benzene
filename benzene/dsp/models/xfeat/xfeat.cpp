@@ -1059,27 +1059,18 @@ struct ConvolutionValues {
     int width;
     const uint8_t * weights;
     int zero_point;
-    const float * multipliers;
-    const float * biases;
 };
 
 template <int kTensor, int kDivisor, int kZeroPoint = 0>
 struct ConvolutionOf {
     static ConvolutionValues of(const GraphValues & graph) {
-        return {graph.height / kDivisor,
-                graph.width / kDivisor,
-                graph.model.part<uint8_t>(kTensor),
-                kZeroPoint,
-                nullptr,
-                nullptr};
+        return {graph.height / kDivisor, graph.width / kDivisor, graph.model.part<uint8_t>(kTensor), kZeroPoint};
     }
 };
 
 template <class S>
 struct MapLayout : int8_maps::Layout<S> {
     static Vector<uint8_t> padding(const ConvolutionValues & a, int) { return Vector<uint8_t>::splat(a.zero_point); }
-    static const float * multipliers(const ConvolutionValues & a) { return a.multipliers; }
-    static const float * biases(const ConvolutionValues & a) { return a.biases; }
 };
 
 using CodesUses = int8_maps::CodesUses<ConvolutionValues>;
@@ -1093,22 +1084,17 @@ template <class S, int kTensor, class Source, class Target>
 using Rows =
     schedule::Bound<int8_maps::RowsSchedule<RowsUses, MapLayout<S>>, ConvolutionOf<kTensor, 8>, Source, Target>;
 
-struct KeypointConvolution {
-    static ConvolutionValues of(const With<Reads<Scaling>> & graph) {
-        const ImageScaling * scaling = graph.read<Scaling>();
-        return {graph.height / 8,
-                graph.width / 8,
-                graph.model.part<uint8_t>(tensor::kKeypointLayer0),
-                0,
-                scaling->keypoint_multipliers,
-                scaling->keypoint_biases};
-    }
+using KeypointUses =
+    schedule::Placed<ConvolutionValues, Reads<int8_maps::Input>, Reads<Scaling>, Writes<int8_maps::Output>>;
+
+struct KeypointLayout : MapLayout<PointwiseShape> {
+    static const float * multipliers(const KeypointUses & a) { return a.read<Scaling>()->keypoint_multipliers; }
+    static const float * biases(const KeypointUses & a) { return a.read<Scaling>()->keypoint_biases; }
 };
 
-using KeypointLayout = MapLayout<PointwiseShape>;
-using KeypointLayer0 =
-    schedule::Bound<int8_maps::CodesEntry<CodesUses, KeypointLayout, convolution_int8::OverriddenCodes<KeypointLayout>>,
-                    KeypointConvolution, KeypointInput, KeypointFirst>;
+using KeypointLayer0 = schedule::Bound<
+    int8_maps::CodesEntry<KeypointUses, KeypointLayout, convolution_int8::OverriddenCodes<KeypointLayout>>,
+    ConvolutionOf<tensor::kKeypointLayer0, 8>, KeypointInput, Scaling, KeypointFirst>;
 
 void zero_row(uint8_t * row, size_t bytes) {
     for (size_t v = 0; v < bytes / kVectorBytes; v++) vector::vectors(row)[v] = Vector<uint8_t>::zero();
