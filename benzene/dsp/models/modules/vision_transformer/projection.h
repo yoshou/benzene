@@ -1,6 +1,8 @@
 #pragma once
 
 #include <concepts>
+#include <cstddef>
+#include <type_traits>
 
 #include "dsp/models/modules/vision_transformer/norm.h"
 #include "dsp/models/modules/vision_transformer/tensors.h"
@@ -14,38 +16,70 @@
 
 namespace benzene::models::vision_transformer {
 
-struct ProjectionArguments {
-    const _Float16 * rows;
-    const int * layout_rows;
+struct ProjectionValues {
     int tokens;
     const _Float16 * inverse_scale;
-    float * row_scales;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
-    float * x;
+    size_t output_offset = 0;
 };
+
+struct ProjectionInput {
+    using Element = _Float16;
+};
+
+struct ProjectionRowMap {
+    using Element = int;
+};
+
+struct ProjectionRowScales {
+    using Element = float;
+};
+
+struct ProjectionOutput {
+    using Element = float;
+};
+
+template <bool kKeeps>
+using ProjectionOutputEdge =
+    std::conditional_t<kKeeps, schedule::Updates<ProjectionOutput>, schedule::Writes<ProjectionOutput>>;
+
+template <bool kMapped, bool kKeeps>
+using ProjectionUses = std::conditional_t<
+    kMapped,
+    schedule::Placed<ProjectionValues, schedule::Reads<ProjectionInput>, schedule::Reads<ProjectionRowMap>,
+                     schedule::Writes<ProjectionRowScales>, ProjectionOutputEdge<kKeeps>>,
+    schedule::Placed<ProjectionValues, schedule::Reads<ProjectionInput>, schedule::Writes<ProjectionRowScales>,
+                     ProjectionOutputEdge<kKeeps>>>;
 
 template <int kK>
 struct ProjectionTiles : int8::Buffer<kK / 32> {};
 
-template <int kKValue, int kNValue>
+template <int kKValue, int kNValue, bool kMapped, bool kKeeps>
 struct ProjectionLayout {
     static constexpr int kK = kKValue;
     static constexpr int kN = kNValue;
+    using Uses = ProjectionUses<kMapped, kKeeps>;
     using Tiles = ProjectionTiles<kK>;
     struct Sums : int8::SumBuffer<kN / 32> {};
-    static const uint8_t * stream(const ProjectionArguments & a) { return a.stream; }
-    static float * row_scales(const ProjectionArguments & a) { return a.row_scales; }
-    static const float * column_scales(const ProjectionArguments & a) { return a.column_scales; }
-    static const float * bias(const ProjectionArguments & a) { return a.bias; }
-    static float * out(const ProjectionArguments & a) { return a.x; }
-    static int out_stride(const ProjectionArguments &) { return kN; }
-    static int token(const ProjectionArguments & a, int row) { return row < a.tokens ? row : -1; }
-    static const _Float16 * rows(const ProjectionArguments & a) { return a.rows; }
-    static const int * layout_rows(const ProjectionArguments & a) { return a.layout_rows; }
-    static int tokens(const ProjectionArguments & a) { return a.tokens; }
-    static const _Float16 * inverse_scale(const ProjectionArguments & a) { return a.inverse_scale; }
+    static const uint8_t * stream(const Uses & a) { return a.stream; }
+    static float * row_scales(const Uses & a) { return a.template write<ProjectionRowScales>(); }
+    static const float * column_scales(const Uses & a) { return a.column_scales; }
+    static const float * bias(const Uses & a) { return a.bias; }
+    static float * out(const Uses & a) { return a.template write<ProjectionOutput>() + a.output_offset; }
+    static int out_stride(const Uses &) { return kN; }
+    static int token(const Uses & a, int row) { return row < a.tokens ? row : -1; }
+    static const _Float16 * rows(const Uses & a) { return a.template read<ProjectionInput>(); }
+    static const int * layout_rows(const Uses & a) {
+        if constexpr (kMapped) {
+            return a.template read<ProjectionRowMap>();
+        } else {
+            return nullptr;
+        }
+    }
+    static int tokens(const Uses & a) { return a.tokens; }
+    static const _Float16 * inverse_scale(const Uses & a) { return a.inverse_scale; }
 };
 
 template <class L, class A>
@@ -97,52 +131,36 @@ struct ScaledTiles {
 };
 
 struct ProjectionRowUnits {
-    static int units(const ProjectionArguments & a) { return row_units(a.tokens); }
+    static int units(const ProjectionValues & a) { return row_units(a.tokens); }
 };
 
-template <int kK, int kColumns, bool kAccumulate>
+template <int kK, int kColumns, bool kAccumulate, bool kMapped = false, bool kKeeps = kAccumulate>
 using ProjectionSchedule = schedule::Pipeline<
-    ProjectionArguments,
+    ProjectionUses<kMapped, kKeeps>,
     schedule::Chain<
-        schedule::Stage<ScaledTiles<ProjectionArguments, ProjectionLayout<kK, kColumns>>, schedule::OnWorkers<0>,
-                        schedule::Split<4>, schedule::Ring<3>>,
-        schedule::Stage<gemm_w8a8::DeepMultiply<ProjectionArguments, ProjectionLayout<kK, kColumns>>,
-                        schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_w8a8::DeepWriteRows<ProjectionArguments, ProjectionLayout<kK, kColumns>, kAccumulate>,
+        schedule::Stage<ScaledTiles<ProjectionUses<kMapped, kKeeps>, ProjectionLayout<kK, kColumns, kMapped, kKeeps>>,
+                        schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<3>>,
+        schedule::Stage<
+            gemm_w8a8::DeepMultiply<ProjectionUses<kMapped, kKeeps>, ProjectionLayout<kK, kColumns, kMapped, kKeeps>>,
+            schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<gemm_w8a8::DeepWriteRows<ProjectionUses<kMapped, kKeeps>,
+                                                 ProjectionLayout<kK, kColumns, kMapped, kKeeps>, kAccumulate>,
                         schedule::OnWorkers<1>, schedule::Split<4>>>,
     ProjectionRowUnits>;
 
-inline ProjectionArguments block_projection(const BlockValues & a, const _Float16 * rows, const int * layout_rows,
-                                            float * row_scales, float * x) {
-    return {rows,
-            layout_rows,
-            a.tokens,
-            a.layer.part<_Float16>(block_part::kOutputInverseScale),
-            row_scales,
-            a.layer.part<uint8_t>(block_part::kOutputWeights),
-            a.layer.part<float>(block_part::kOutputScales),
-            a.layer.part<float>(block_part::kOutputBias),
-            x};
-}
-
-template <int kWidth>
-struct FrameProjection {
-    static ProjectionArguments of(const Block<schedule::Reads<AttentionRows<kWidth>>, schedule::Reads<TokenFrameRows>,
-                                              schedule::Writes<RowScales>, schedule::Updates<Tokens<kWidth>>> & a) {
-        const BlockValues & values = a;
-        return block_projection(values, a.template read<AttentionRows<kWidth>>(), a.template read<TokenFrameRows>(),
-                                a.template write<RowScales>(), a.template write<Tokens<kWidth>>());
+struct BlockProjection {
+    static ProjectionValues of(const BlockValues & a) {
+        return {a.tokens, a.layer.part<_Float16>(block_part::kOutputInverseScale),
+                a.layer.part<uint8_t>(block_part::kOutputWeights), a.layer.part<float>(block_part::kOutputScales),
+                a.layer.part<float>(block_part::kOutputBias)};
     }
 };
 
-template <int kWidth>
-struct GlobalProjection {
-    static ProjectionArguments of(const Block<schedule::Reads<AttentionRows<kWidth>>, schedule::Writes<RowScales>,
-                                              schedule::Updates<Tokens<kWidth>>> & a) {
-        const BlockValues & values = a;
-        return block_projection(values, a.template read<AttentionRows<kWidth>>(), nullptr,
-                                a.template write<RowScales>(), a.template write<Tokens<kWidth>>());
-    }
-};
+template <int kWidth, class RowMap = TokenFrameRows, class Output = Tokens<kWidth>>
+using FrameProjectionEntry = schedule::Bound<ProjectionSchedule<kWidth, kWidth, true, true>, BlockProjection,
+                                             AttentionRows<kWidth>, RowMap, RowScales, Output>;
 
+template <int kWidth>
+using GlobalProjectionEntry = schedule::Bound<ProjectionSchedule<kWidth, kWidth, true>, BlockProjection,
+                                              AttentionRows<kWidth>, RowScales, Tokens<kWidth>>;
 }

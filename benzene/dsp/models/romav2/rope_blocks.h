@@ -53,7 +53,7 @@ struct TableRopeForm {
     using Qkv = TableRopeQkv<kWidth, kEpsilon>;
     using Attention = vision_transformer::AttentionEntries<vision_transformer::FrameAttention<kWidth>,
                                                            vision_transformer::FrameRows, kWidth>;
-    using Projection = vision_transformer::FrameProjection<kWidth>;
+    using Projection = vision_transformer::FrameProjectionEntry<kWidth>;
 };
 
 }

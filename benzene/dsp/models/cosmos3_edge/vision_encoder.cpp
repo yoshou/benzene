@@ -648,18 +648,10 @@ using GroupEntries = schedule::Sequence<
                    schedule::Repeat<VisionHeads, schedule::Bound<VisionAttentionSchedule, VisionHead>>>>;
 
 struct VisionOutputOf {
-    static vt::ProjectionArguments of(
-        const VisionLayer<Reads<VisionAttentionRows>, Writes<VisionRowScales>, Updates<VisionRows>> & a) {
-        const VisionLayerValues & values = a;
-        return {a.read<VisionAttentionRows>(),
-                nullptr,
-                values.patches,
-                values.layer.part<_Float16>(vision_part::kOutputInverseScale),
-                a.write<VisionRowScales>(),
-                values.layer.part<uint8_t>(vision_part::kOutputWeights),
-                values.layer.part<float>(vision_part::kOutputScales),
-                values.layer.part<float>(vision_part::kOutputBias),
-                a.write<VisionRows>()};
+    static vt::ProjectionValues of(const VisionLayerValues & a) {
+        return {a.patches, a.layer.part<_Float16>(vision_part::kOutputInverseScale),
+                a.layer.part<uint8_t>(vision_part::kOutputWeights), a.layer.part<float>(vision_part::kOutputScales),
+                a.layer.part<float>(vision_part::kOutputBias)};
     }
 };
 
@@ -699,7 +691,8 @@ struct VisionFc2Of {
 
 using VisionLayerEntries = schedule::Sequence<
     schedule::With<AttentionPhase, schedule::Repeat<BatchGroups, schedule::With<GroupOf, GroupEntries>>,
-                   schedule::Bound<vt::ProjectionSchedule<kVisionHidden, kVisionHidden, true>, VisionOutputOf>>,
+                   schedule::Bound<vt::ProjectionSchedule<kVisionHidden, kVisionHidden, true>, VisionOutputOf,
+                                   VisionAttentionRows, VisionRowScales, VisionRows>>,
     schedule::Serial<
         vt::LoadMlpTables<kVisionMlpHidden, vision_part::kFc2InverseScale, vector::GeluForm::kTanh, VisionLayerValues>>,
     schedule::Bound<vt::Fc1Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc1Of>,

@@ -46,18 +46,19 @@ struct HeadValues : vt::Geometry {
 template <class... Edges>
 using Head = schedule::Placed<HeadValues, Edges...>;
 
+struct DecoderRows {
+    using Element = _Float16;
+    template <class G>
+    static const _Float16 * address(const G & a) {
+        return a.decoder_rows;
+    }
+};
+
 struct InputProjection {
-    static vt::ProjectionArguments of(const Head<Writes<vt::RowScales>, Writes<vt::Tokens<kHidden>>> & a) {
-        const HeadValues & values = a;
-        return {values.decoder_rows,
-                nullptr,
-                values.tokens,
-                values.head.part<_Float16>(head_part::kInputInverseScale),
-                a.write<vt::RowScales>(),
-                values.head.part<uint8_t>(head_part::kInputWeights),
-                values.head.part<float>(head_part::kInputScales),
-                values.head.part<float>(head_part::kInputBias),
-                a.write<vt::Tokens<kHidden>>()};
+    static vt::ProjectionValues of(const HeadValues & a) {
+        return {a.tokens, a.head.part<_Float16>(head_part::kInputInverseScale),
+                a.head.part<uint8_t>(head_part::kInputWeights), a.head.part<float>(head_part::kInputScales),
+                a.head.part<float>(head_part::kInputBias)};
     }
 };
 
@@ -82,9 +83,9 @@ struct HeadQkv {
     }
 };
 
-using HeadBlockEntries = schedule::Sequence<
-    schedule::Bound<vt::QkvSchedule<3, kHidden, false>, HeadQkv>, FrameAttentionEntries<segment_attention::Unweighted>,
-    schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, vt::FrameProjection<kHidden>>, BlockMlpEntries>;
+using HeadBlockEntries = schedule::Sequence<schedule::Bound<vt::QkvSchedule<3, kHidden, false>, HeadQkv>,
+                                            FrameAttentionEntries<segment_attention::Unweighted>,
+                                            vt::FrameProjectionEntry<kHidden>, BlockMlpEntries>;
 
 struct HeadRows : schedule::Tensor<_Float16> {
     static constexpr size_t bytes(const vt::Geometry & g) {
@@ -114,7 +115,8 @@ struct OutputOf {
 
 template <int kWidth>
 using HeadDecoderEntries = schedule::Sequence<
-    schedule::Bound<vt::ProjectionSchedule<kOutputWidth, kHidden, false>, InputProjection>,
+    schedule::Bound<vt::ProjectionSchedule<kOutputWidth, kHidden, false>, InputProjection, DecoderRows, vt::RowScales,
+                    vt::Tokens<kHidden>>,
     schedule::Repeat<HeadBlocks, schedule::With<HeadBlock, HeadBlockEntries>>,
     schedule::Bound<vt::HalfRowsSchedule<kHidden, kRowItemTokens>, HalfOf>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, kWidth, 4, false, true>, conv::ToRows<kWidth>,

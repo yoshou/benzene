@@ -329,14 +329,13 @@ struct Kept {
 using FrameLayerEntries = schedule::Sequence<
     schedule::Bound<vt::QkvSchedule<4, kHidden, false>, FrameQkv>,
     schedule::With<segment_attention::PlanOf<GatedFrameSegments>, segment_attention::Entries<GatedFrameSegments>>,
-    schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, vt::FrameProjection<kHidden>>, BlockMlpEntries,
+    vt::FrameProjectionEntry<kHidden>, BlockMlpEntries,
     schedule::Either<Kept, schedule::Bound<KeepSchedule, KeepOf<0>>, schedule::Sequence<>>>;
 
 using GlobalLayerEntries = schedule::Sequence<
     schedule::Bound<vt::QkvSchedule<4, kHidden, false>, GlobalQkv>,
     schedule::With<segment_attention::PlanOf<GlobalSegments>, segment_attention::Entries<GlobalSegments>>,
-    schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, vt::FrameProjection<kHidden>>,
-    schedule::Bound<segment_attention::CacheSchedule, CacheOf>, BlockMlpEntries,
+    vt::FrameProjectionEntry<kHidden>, schedule::Bound<segment_attention::CacheSchedule, CacheOf>, BlockMlpEntries,
     schedule::Either<Kept, schedule::Bound<KeepSchedule, KeepOf<1>>, schedule::Sequence<>>>;
 
 struct OutputCopy {

@@ -153,18 +153,13 @@ template <class X>
 using NormSchedule = schedule::WorkerPipeline<typename NormUsesOf<X>::Type, NormalizeQuads<X>>;
 
 struct ProjectionOf {
-    static vt::ProjectionArguments
-    of(const schedule::Placed<ChunkValues, Reads<NormalizedRows>, Writes<vt::RowScales>, Updates<ProjectionRows>> & a) {
-        const ChunkValues & values = a;
-        return {a.template read<NormalizedRows>(),
+    static vt::ProjectionValues of(const ChunkValues & a) {
+        return {a.rows,
+                a.layer.part<_Float16>(kda_part::kQkvInverseScale),
+                a.layer.part<uint8_t>(kda_part::kQkvWeights),
+                a.layer.part<float>(kda_part::kQkvScales),
                 nullptr,
-                values.rows,
-                values.layer.part<_Float16>(kda_part::kQkvInverseScale),
-                a.template write<vt::RowScales>(),
-                values.layer.part<uint8_t>(kda_part::kQkvWeights),
-                values.layer.part<float>(kda_part::kQkvScales),
-                nullptr,
-                a.template write<ProjectionRows>() + static_cast<size_t>(kCarried) * kKdaProjections};
+                static_cast<size_t>(kCarried) * kKdaProjections};
     }
 };
 
@@ -304,20 +299,14 @@ struct GateOutputs {
 
 using GatingSchedule = schedule::WorkerPipeline<GatingUses, GateOutputs>;
 
-template <class X>
 struct OutputProjectionOf {
-    static vt::ProjectionArguments of(
-        const schedule::Placed<ChunkValues, Reads<GatedRows>, Writes<vt::RowScales>, Updates<X>> & a) {
-        const ChunkValues & values = a;
-        return {a.template read<GatedRows>(),
+    static vt::ProjectionValues of(const ChunkValues & a) {
+        return {a.rows,
+                a.layer.part<_Float16>(kda_part::kOutputInverseScale),
+                a.layer.part<uint8_t>(kda_part::kOutputWeights),
+                a.layer.part<float>(kda_part::kOutputScales),
                 nullptr,
-                values.rows,
-                values.layer.part<_Float16>(kda_part::kOutputInverseScale),
-                a.template write<vt::RowScales>(),
-                values.layer.part<uint8_t>(kda_part::kOutputWeights),
-                values.layer.part<float>(kda_part::kOutputScales),
-                nullptr,
-                a.template write<X>() + static_cast<size_t>(values.first) * kHidden};
+                static_cast<size_t>(a.first) * kHidden};
     }
 };
 
@@ -365,7 +354,8 @@ using Entries = schedule::Sequence<
         Chunks,
         schedule::With<
             ChunkOf, schedule::Bound<NormSchedule<X>, schedule::Value<ChunkValues>, X, NormalizedRows>,
-            schedule::Bound<vt::ProjectionSchedule<kHidden, kKdaProjections, false>, ProjectionOf>,
+            schedule::Bound<vt::ProjectionSchedule<kHidden, kKdaProjections, false, false, true>, ProjectionOf,
+                            NormalizedRows, vt::RowScales, ProjectionRows>,
             RowsGemmEntries<kHidden, kLowRankColumns, kda_part::kLowRankWeights, NormalizedRows, LowRankRows>,
             schedule::Bound<SplitSchedule, schedule::Value<ChunkValues>, LowRankRows, DecayRankRows, GateRankRows>,
             RowsGemmEntries<kLowRank, kHidden, kda_part::kDecayWeights, DecayRankRows, DecayRows>,
@@ -374,7 +364,8 @@ using Entries = schedule::Sequence<
                             KeyRows, ValueRows, DecayRows, BetaRows>,
             schedule::Bound<kernels::gated_delta_rule::Schedule, RecurrenceOf>,
             schedule::Bound<GatingSchedule, schedule::Value<ChunkValues>, RecurrentRows, GateRows, GatedRows>,
-            schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, OutputProjectionOf<X>>,
+            schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, OutputProjectionOf, GatedRows,
+                            vt::RowScales, X>,
             schedule::Serial<CarryProjections>>>,
     schedule::Serial<StoreCarried>, vt::MlpEntries<kHidden, 1e-5f, X, LayerMlpParts>>;
 }

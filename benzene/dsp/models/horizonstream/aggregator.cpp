@@ -683,15 +683,6 @@ struct CopyValueRows {
 
 using ValueRowSchedule = schedule::WorkerPipeline<ValueRowUses, CopyValueRows>;
 
-struct LayerProjection {
-    static vt::ProjectionArguments of(const Layer<Reads<vt::AttentionRows<kHidden>>, Reads<TokenRows>,
-                                                  Writes<vt::RowScales>, Updates<AggregatorTokens>> & a) {
-        const LayerValues & values = a;
-        return vt::block_projection(values, a.read<vt::AttentionRows<kHidden>>(), a.read<TokenRows>(),
-                                    a.write<vt::RowScales>(), a.write<AggregatorTokens>());
-    }
-};
-
 struct CacheOf {
     static segment_attention::CacheArguments of(
         const Layer<Reads<vt::KeyTiles<kHidden>>, Reads<vt::ValueTiles<kHidden>>> & a) {
@@ -798,12 +789,12 @@ using SegmentEntries = schedule::Sequence<
         schedule::Sequence<>>>;
 
 template <int kHalf>
-using LayerEntries = schedule::With<LayerOf<kHalf>, schedule::Bound<vt::QkvSchedule<3, kHidden, false>, LayerQkv>,
-                                    SegmentEntries<kHalf == 1>,
-                                    schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, LayerProjection>,
-                                    schedule::Bound<segment_attention::CacheSchedule, CacheOf>,
-                                    vt::MlpEntries<kHidden, 1e-5f, AggregatorTokens, vt::BlockMlpParts>,
-                                    schedule::Either<Keeping, KeepEntries<kHalf>, schedule::Sequence<>>>;
+using LayerEntries =
+    schedule::With<LayerOf<kHalf>, schedule::Bound<vt::QkvSchedule<3, kHidden, false>, LayerQkv>,
+                   SegmentEntries<kHalf == 1>, vt::FrameProjectionEntry<kHidden, TokenRows, AggregatorTokens>,
+                   schedule::Bound<segment_attention::CacheSchedule, CacheOf>,
+                   vt::MlpEntries<kHidden, 1e-5f, AggregatorTokens, vt::BlockMlpParts>,
+                   schedule::Either<Keeping, KeepEntries<kHalf>, schedule::Sequence<>>>;
 
 struct KdaKept {
     static bool usable(const PairValues & a) { return a.kept >= 0; }

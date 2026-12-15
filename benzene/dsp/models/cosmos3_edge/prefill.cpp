@@ -487,17 +487,10 @@ struct CausalHead {
 };
 
 struct OutputOf {
-    static vt::ProjectionArguments of(const Layer<Reads<AttentionRows>, Writes<RowScales>, Updates<Rows>> & a) {
-        const LayerValues & values = a;
-        return {a.read<AttentionRows>(),
-                nullptr,
-                values.tokens,
-                values.layer.part<_Float16>(layer_part::kOutputInverseScale),
-                a.write<RowScales>(),
-                values.layer.part<uint8_t>(layer_part::kOutputWeights),
-                values.layer.part<float>(layer_part::kOutputScales),
-                nullptr,
-                a.write<Rows>()};
+    static vt::ProjectionValues of(const LayerValues & a) {
+        return {a.tokens, a.layer.part<_Float16>(layer_part::kOutputInverseScale),
+                a.layer.part<uint8_t>(layer_part::kOutputWeights), a.layer.part<float>(layer_part::kOutputScales),
+                nullptr};
     }
 };
 
@@ -567,7 +560,7 @@ using LayerEntries = schedule::Sequence<
     schedule::With<QkvOf, NormMultiplyEntries<QkvLayout, QkvMultiply, WriteQkv>>,
     schedule::With<CausalOf, schedule::Start<CausalKeyValues, CausalFeed>,
                    schedule::Repeat<KvHeads, schedule::Bound<CausalSchedule, CausalHead>>>,
-    schedule::Bound<vt::ProjectionSchedule<kQueryWidth, kLlmHidden, true>, OutputOf>,
+    schedule::Bound<vt::ProjectionSchedule<kQueryWidth, kLlmHidden, true>, OutputOf, AttentionRows, RowScales, Rows>,
     schedule::Repeat<MlpChunks, schedule::With<Fc1Of, NormMultiplyEntries<LlmFc1, Fc1Multiply, ReluSquared>>,
                      schedule::With<Fc2Of, HandoverMultiplyEntries<LlmFc2, Fc2Multiply, Accumulate>>>>;
 

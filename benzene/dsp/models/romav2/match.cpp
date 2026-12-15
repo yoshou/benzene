@@ -138,17 +138,11 @@ struct DptTokens : schedule::Tensor<_Float16> {
 };
 
 struct ProjectorOf {
-    static vision_transformer::ProjectionArguments of(
-        const Match<Reads<PairFeatures>, Writes<RowScales>, Writes<Tokens<kNarrowWidth>>> & a) {
-        return {a.read<PairFeatures>(),
-                nullptr,
-                a.tokens,
-                a.matcher.part<_Float16>(matcher_part::kProjectorInverseScale),
-                a.write<RowScales>(),
+    static vision_transformer::ProjectionValues of(const MatchValues & a) {
+        return {a.tokens, a.matcher.part<_Float16>(matcher_part::kProjectorInverseScale),
                 a.matcher.part<uint8_t>(matcher_part::kProjectorWeights),
                 a.matcher.part<float>(matcher_part::kProjectorScales),
-                a.matcher.part<float>(matcher_part::kProjectorBias),
-                a.write<Tokens<kNarrowWidth>>()};
+                a.matcher.part<float>(matcher_part::kProjectorBias)};
     }
 };
 
@@ -169,7 +163,7 @@ struct GlobalForm {
     using Qkv = vision_transformer::PlainQkv<kWidth, vision_transformer::GlobalRows, kEpsilon>;
     using Attention = vision_transformer::AttentionEntries<vision_transformer::GlobalAttention<kWidth>,
                                                            vision_transformer::GlobalRows, kWidth>;
-    using Projection = vision_transformer::GlobalProjection<kWidth>;
+    using Projection = vision_transformer::GlobalProjectionEntry<kWidth>;
 };
 
 using WithinForm = TableRopeForm<kNarrowWidth, kMatcherEpsilon>;
@@ -195,17 +189,10 @@ struct FinalNorm {
 using FinalNormSchedule = schedule::WorkerPipeline<FinalNormUses, FinalNorm>;
 
 struct MatchedOf {
-    static vision_transformer::ProjectionArguments of(
-        const Match<Reads<MatcherRows>, Writes<RowScales>, Writes<MatchedRows>> & a) {
-        return {a.read<MatcherRows>(),
-                nullptr,
-                a.tokens,
-                a.matcher.part<_Float16>(matcher_part::kOutputInverseScale),
-                a.write<RowScales>(),
+    static vision_transformer::ProjectionValues of(const MatchValues & a) {
+        return {a.tokens, a.matcher.part<_Float16>(matcher_part::kOutputInverseScale),
                 a.matcher.part<uint8_t>(matcher_part::kOutputWeights),
-                a.matcher.part<float>(matcher_part::kOutputScales),
-                a.matcher.part<float>(matcher_part::kOutputBias),
-                a.write<MatchedRows>()};
+                a.matcher.part<float>(matcher_part::kOutputScales), a.matcher.part<float>(matcher_part::kOutputBias)};
     }
 };
 
@@ -614,11 +601,13 @@ struct HostMatching {
 using MatchEntries = schedule::Sequence<
     schedule::Serial<vision_transformer::FrameRowTables>, schedule::Serial<vision_transformer::GlobalRowTable>,
     schedule::Serial<FramePositionTable>,
-    schedule::Bound<vision_transformer::ProjectionSchedule<rv::kFeatureWidth, kNarrowWidth, false>, ProjectorOf>,
+    schedule::Bound<vision_transformer::ProjectionSchedule<rv::kFeatureWidth, kNarrowWidth, false>, ProjectorOf,
+                    PairFeatures, RowScales, Tokens<kNarrowWidth>>,
     schedule::Repeat<MatcherPairs, schedule::With<PairBlock<0>, vision_transformer::BlockEntries<GlobalForm>>,
                      schedule::With<PairBlock<1>, vision_transformer::BlockEntries<WithinForm>>>,
     schedule::Bound<FinalNormSchedule, schedule::Value<MatchValues>, Tokens<kNarrowWidth>, MatcherRows>,
-    schedule::Bound<vision_transformer::ProjectionSchedule<kNarrowWidth, rv::kMatchWidth, false>, MatchedOf>,
+    schedule::Bound<vision_transformer::ProjectionSchedule<kNarrowWidth, rv::kMatchWidth, false>, MatchedOf,
+                    MatcherRows, RowScales, MatchedRows>,
     schedule::Bound<TileSchedule<TileKind::kQueries, true>, QueryTilesOf>,
     schedule::Bound<TileSchedule<TileKind::kKeys, true>, KeyTilesOf>,
     schedule::Bound<TileSchedule<TileKind::kValues, false>, ValueTilesOf>, MatchAttentionEntries,
