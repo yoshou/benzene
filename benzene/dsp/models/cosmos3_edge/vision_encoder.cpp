@@ -229,7 +229,7 @@ struct VisionQkvValues {
 };
 
 using VisionQkvUses = schedule::Placed<w8a8::ChunkArguments<VisionQkvValues>, Reads<VisionRowScales>,
-                                       Writes<VisionQueryTiles>, Writes<VisionKeyTiles>, Writes<VisionValueTiles>>;
+                                       Updates<VisionQueryTiles>, Updates<VisionKeyTiles>, Updates<VisionValueTiles>>;
 
 struct VisionQkvLayout {
     static constexpr int kK = kVisionHidden;
@@ -742,7 +742,7 @@ struct TailFc2Of {
 
 using TailFc1Gemm =
     GemmEntry<TailFc1, TailFc1Multiply, HiddenUses, Gelu, VisionRowScales, ProjectorHalves, ProjectorMaxima>;
-using TailFc2Gemm = GemmEntry<TailFc2, TailFc2Multiply, RowsUses<false>, Assign, VisionRowScales, OutputTokens>;
+using TailFc2Gemm = GemmEntry<TailFc2, TailFc2Multiply, RowsUses, Assign, VisionRowScales, OutputTokens>;
 
 using TailEntries = schedule::Sequence<
     schedule::Serial<FillGeluTable<TailValues, vector::GeluForm::kErf, ErfGeluTable>>,

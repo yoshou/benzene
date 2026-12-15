@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "dsp/kernels/convolution_w8a8.h"
@@ -62,17 +63,20 @@ using RunValues = convolution_w8a8::RunArguments<Values<W>>;
 template <class S>
 constexpr bool kReadsAmax = S::kTaps != 1;
 
-template <class S, convolution_w8a8::Writer W>
+template <class T, bool kKeeps>
+using OutputEdge = std::conditional_t<kKeeps, schedule::Updates<T>, schedule::Writes<T>>;
+
+template <class S, convolution_w8a8::Writer W, bool kKeeps>
 using RunUses =
     schedule::PlacedIf<RunValues<W>, schedule::Reads<Input>, schedule::If<kReadsAmax<S>, schedule::Reads<InputAmax>>,
-                       schedule::Writes<RowScales>, schedule::Writes<Output<typename W::Output>>,
-                       schedule::If<W::kScaled, schedule::Writes<OutputAmax>>,
+                       schedule::Writes<RowScales>, OutputEdge<Output<typename W::Output>, kKeeps>,
+                       schedule::If<W::kScaled, OutputEdge<OutputAmax, kKeeps>>,
                        schedule::If<W::kResidual, schedule::Reads<Residual>>,
                        schedule::If<W::kSecond, schedule::Reads<Second>>>;
 
-template <class S, convolution_w8a8::Writer W>
+template <class S, convolution_w8a8::Writer W, bool kKeeps>
 struct Layer : S {
-    using Uses = RunUses<S, W>;
+    using Uses = RunUses<S, W, kKeeps>;
     static const _Float16 * input(const Uses & a) { return a.template read<Input>() + a.input_offset; }
     static const uint16_t * input_amax(const Uses & a) {
         if constexpr (kReadsAmax<S>) {
@@ -118,20 +122,21 @@ struct Layer : S {
 
 template <class S, convolution_w8a8::Writer W, int kRun>
 struct ConvolutionRun {
-    static RunValues<W> of(const Values<W> & a) { return convolution_w8a8::run_arguments<Layer<S, W>>(a, kRun); }
+    static RunValues<W> of(const Values<W> & a) { return convolution_w8a8::run_arguments<S>(a, kRun); }
 };
 
 template <class S, convolution_w8a8::Writer W, class Runs, class... Tensors>
 struct ConvolutionRunSequence;
 template <class S, convolution_w8a8::Writer W, int... kRun, class... Tensors>
 struct ConvolutionRunSequence<S, W, std::integer_sequence<int, kRun...>, Tensors...> {
-    using Type = schedule::Sequence<schedule::Bound<convolution_w8a8::Schedule<RunUses<S, W>, Layer<S, W>, W>,
-                                                    ConvolutionRun<S, W, kRun>, Tensors...>...>;
+    using Type = schedule::Sequence<
+        schedule::Bound<convolution_w8a8::Schedule<RunUses<S, W, (kRun > 0)>, Layer<S, W, (kRun > 0)>, W>,
+                        ConvolutionRun<S, W, kRun>, Tensors...>...>;
 };
 
 template <class S, convolution_w8a8::Writer W, class Of, class... Tensors>
-using ConvolutionEntries = schedule::With<
-    Of, typename ConvolutionRunSequence<S, W, std::make_integer_sequence<int, convolution_w8a8::kRuns<Layer<S, W>>>,
-                                        Tensors...>::Type>;
+using ConvolutionEntries =
+    schedule::With<Of, typename ConvolutionRunSequence<
+                           S, W, std::make_integer_sequence<int, convolution_w8a8::kRuns<S>>, Tensors...>::Type>;
 
 }

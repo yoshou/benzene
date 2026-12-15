@@ -149,8 +149,8 @@ struct QkvValues {
     int blocks;
 };
 
-using QkvUses = schedule::Placed<w8a8::ChunkArguments<QkvValues>, Reads<RowScales>, Reads<RopeRows>, Writes<QueryTiles>,
-                                 Writes<KeyTiles>, Writes<ValueTiles>>;
+using QkvUses = schedule::Placed<w8a8::ChunkArguments<QkvValues>, Reads<RowScales>, Reads<RopeRows>,
+                                 Updates<QueryTiles>, Updates<KeyTiles>, Updates<ValueTiles>>;
 
 struct QkvLayout {
     static constexpr int kK = kLlmHidden;
@@ -533,7 +533,7 @@ struct Fc2Of {
 using QkvGemm =
     GemmEntry<QkvLayout, QkvMultiply, QkvUses, WriteQkv, RowScales, RopeRows, QueryTiles, KeyTiles, ValueTiles>;
 using Fc1Gemm = GemmEntry<LlmFc1, Fc1Multiply, HiddenUses, ReluSquared, RowScales, MlpHalves, MlpMaxima>;
-using Fc2Gemm = GemmEntry<LlmFc2, Fc2Multiply, RowsUses<true>, Accumulate, RowScales, Rows>;
+using Fc2Gemm = GemmEntry<LlmFc2, Fc2Multiply, RowsUses, Accumulate, RowScales, Rows>;
 
 using LayerEntries = schedule::Sequence<
     schedule::With<QkvOf, NormMultiplyEntries<QkvLayout, QkvMultiply, QkvGemm, Rows, RowScales>>,

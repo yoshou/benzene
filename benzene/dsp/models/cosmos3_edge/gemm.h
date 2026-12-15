@@ -3,7 +3,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 #include "dsp/kernels/gemm_w8a8.h"
 #include "dsp/primitives/gemm_w8a8/stream.h"
@@ -343,12 +342,10 @@ struct GemmOutput {
 };
 
 using HiddenUses = schedule::Placed<w8a8::ChunkArguments<GemmValues>, schedule::Reads<GemmRowScales>,
-                                    schedule::Writes<HandoverHalves>, schedule::Writes<HandoverMaxima>>;
+                                    schedule::Updates<HandoverHalves>, schedule::Updates<HandoverMaxima>>;
 
-template <bool kAccumulate>
 using RowsUses =
-    schedule::Placed<w8a8::ChunkArguments<GemmValues>, schedule::Reads<GemmRowScales>,
-                     std::conditional_t<kAccumulate, schedule::Updates<GemmOutput>, schedule::Writes<GemmOutput>>>;
+    schedule::Placed<w8a8::ChunkArguments<GemmValues>, schedule::Reads<GemmRowScales>, schedule::Updates<GemmOutput>>;
 
 template <int kKValue, int kNValue, int kGroupValue, int kSliceBlocksValue, int kChunkBlocksValue>
 struct Gemm {

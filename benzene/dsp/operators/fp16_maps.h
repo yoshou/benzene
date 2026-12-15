@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "dsp/kernels/convolution_fp16.h"
@@ -43,53 +44,58 @@ struct Values {
 template <convolution_fp16::Writer W>
 using RunValues = convolution_fp16::RunArguments<Values<W>>;
 
-template <convolution_fp16::Writer W>
-using RunUses = schedule::PlacedIf<RunValues<W>, schedule::Reads<Input>, schedule::Writes<Output<typename W::Output>>,
+template <class T, bool kKeeps>
+using OutputEdge = std::conditional_t<kKeeps, schedule::Updates<T>, schedule::Writes<T>>;
+
+template <convolution_fp16::Writer W, bool kKeeps>
+using RunUses = schedule::PlacedIf<RunValues<W>, schedule::Reads<Input>, OutputEdge<Output<typename W::Output>, kKeeps>,
                                    schedule::If<W::kResidual, schedule::Reads<Residual>>,
                                    schedule::If<W::kSecond, schedule::Reads<Second>>>;
 
-template <class S, convolution_fp16::Writer W>
+template <class S, convolution_fp16::Writer W, bool kKeeps>
 struct Layer : S {
-    static const _Float16 * input(const RunUses<W> & a) { return a.template read<Input>() + a.input_offset; }
-    static int height(const RunUses<W> & a) { return a.height; }
-    static int width(const RunUses<W> & a) { return a.width; }
-    static int output_height(const RunUses<W> & a) { return a.output_height; }
-    static int output_width(const RunUses<W> & a) { return a.output_width; }
-    static const uint8_t * stream(const RunUses<W> & a) { return a.weights; }
-    static typename W::Output * output(const RunUses<W> & a) { return a.template write<Output<typename W::Output>>(); }
-    static const typename W::Arguments & output_arguments(const RunUses<W> & a) { return a.out; }
-    static const _Float16 * residual(const RunUses<W> & a)
+    using Uses = RunUses<W, kKeeps>;
+    static const _Float16 * input(const Uses & a) { return a.template read<Input>() + a.input_offset; }
+    static int height(const Uses & a) { return a.height; }
+    static int width(const Uses & a) { return a.width; }
+    static int output_height(const Uses & a) { return a.output_height; }
+    static int output_width(const Uses & a) { return a.output_width; }
+    static const uint8_t * stream(const Uses & a) { return a.weights; }
+    static typename W::Output * output(const Uses & a) { return a.template write<Output<typename W::Output>>(); }
+    static const typename W::Arguments & output_arguments(const Uses & a) { return a.out; }
+    static const _Float16 * residual(const Uses & a)
         requires(W::kResidual)
     {
         return a.template read<Residual>();
     }
-    static const _Float16 * second(const RunUses<W> & a)
+    static const _Float16 * second(const Uses & a)
         requires(W::kSecond)
     {
         return a.template read<Second>();
     }
-    [[gnu::always_inline]] static void write(const RunUses<W> & a, const convolution_fp16::Position & position,
-                                             int column, vector::Vector<_Float16> row, int columns) {
+    [[gnu::always_inline]] static void write(const Uses & a, const convolution_fp16::Position & position, int column,
+                                             vector::Vector<_Float16> row, int columns) {
         W::template write<Layer>(a, position, column, row, columns);
     }
 };
 
 template <class S, convolution_fp16::Writer W, int kRun>
 struct ConvolutionRun {
-    static RunValues<W> of(const Values<W> & a) { return convolution_fp16::run_arguments<Layer<S, W>>(a, kRun); }
+    static RunValues<W> of(const Values<W> & a) { return convolution_fp16::run_arguments<S>(a, kRun); }
 };
 
 template <class S, convolution_fp16::Writer W, class Runs, class... Tensors>
 struct ConvolutionRunSequence;
 template <class S, convolution_fp16::Writer W, int... kRun, class... Tensors>
 struct ConvolutionRunSequence<S, W, std::integer_sequence<int, kRun...>, Tensors...> {
-    using Type = schedule::Sequence<schedule::Bound<convolution_fp16::Schedule<RunUses<W>, Layer<S, W>>,
-                                                    ConvolutionRun<S, W, kRun>, Tensors...>...>;
+    using Type =
+        schedule::Sequence<schedule::Bound<convolution_fp16::Schedule<RunUses<W, (kRun > 0)>, Layer<S, W, (kRun > 0)>>,
+                                           ConvolutionRun<S, W, kRun>, Tensors...>...>;
 };
 
 template <class S, convolution_fp16::Writer W, class Of, class... Tensors>
-using ConvolutionEntries = schedule::With<
-    Of, typename ConvolutionRunSequence<S, W, std::make_integer_sequence<int, convolution_fp16::kRuns<Layer<S, W>>>,
-                                        Tensors...>::Type>;
+using ConvolutionEntries =
+    schedule::With<Of, typename ConvolutionRunSequence<
+                           S, W, std::make_integer_sequence<int, convolution_fp16::kRuns<S>>, Tensors...>::Type>;
 
 }
