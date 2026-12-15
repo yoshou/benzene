@@ -137,30 +137,15 @@ struct PreciseAttentionArguments {
     const int * key_segments;
 };
 
-struct BlockPipelineArguments {
-    _Float16 * attention_output;
-    _Float16 * token_rows;
+struct BlockPipelineValues {
+    size_t attention_output_offset;
     int rows;
     const uint8_t * weights[4];
-    const float * layer_norm;
     int projection_blocks;
-    _Float16 * projection_rows[3];
+    size_t projection_offsets[3];
     int first_image_tokens;
     int second_image_first_row;
     int second_image_tokens;
-};
-
-struct BlockPipelineLayout {
-    static _Float16 * attention_output(const BlockPipelineArguments & a) { return a.attention_output; }
-    static _Float16 * token_rows(const BlockPipelineArguments & a) { return a.token_rows; }
-    static const float * layer_norm(const BlockPipelineArguments & a) { return a.layer_norm; }
-    static int projection_blocks(const BlockPipelineArguments & a) { return a.projection_blocks; }
-    static _Float16 * projection_rows(const BlockPipelineArguments & a, int group) { return a.projection_rows[group]; }
-    static int first_image_tokens(const BlockPipelineArguments & a) { return a.first_image_tokens; }
-    static int second_image_first_row(const BlockPipelineArguments & a) { return a.second_image_first_row; }
-    static int second_image_tokens(const BlockPipelineArguments & a) { return a.second_image_tokens; }
-    static int units(const BlockPipelineArguments & a) { return a.rows / 32; }
-    static int stages(const BlockPipelineArguments & a) { return a.weights[3] != nullptr ? 7 : 5; }
 };
 
 template <class Shape>
@@ -206,19 +191,10 @@ struct SimilarityWeightsJob {
     vector::Vector<uint32_t> * stream;
 };
 
-struct AssignmentJob {
-    const float * similarity;
+struct AssignmentValues {
     int first_image_tokens;
     int second_image_tokens;
     int stride;
-    float * row_lse;
-    float * column_lse;
-    const float * first_log_sigmoids;
-    float * row_max_scores;
-    int * row_matches;
-    int * column_matches;
-    const float * column_terms;
-    const float * row_terms;
     const int32_t * lane_indices;
 };
 
@@ -721,10 +697,9 @@ struct PreciseSegments {
 };
 
 struct PreciseValues {
-    const _Float16 * queries;
-    const _Float16 * keys;
-    const _Float16 * values;
-    _Float16 * outputs;
+    size_t keys_offset;
+    size_t values_offset;
+    size_t outputs_offset;
     int blocks;
     PreciseSegments segments;
 };
@@ -791,25 +766,69 @@ struct ProjectionOutputTiles : fp16::Buffer<PipelineTiles<Shape>::kProjectionOut
 
 template <class Shape>
 struct OutProjectionWeights : gemm_fp16::Weights<PipelineTiles<Shape>::kOutputInput, Shape::kTiles> {
-    static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[0]; }
+    static const uint8_t * source(const BlockPipelineValues & arguments) { return arguments.weights[0]; }
 };
 
 template <class Shape>
 struct Ffn1Weights : gemm_fp16::Weights<PipelineTiles<Shape>::kFfn, PipelineTiles<Shape>::kFfn> {
-    static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[1]; }
+    static const uint8_t * source(const BlockPipelineValues & arguments) { return arguments.weights[1]; }
 };
 
 template <class Shape>
 struct Ffn2Weights : gemm_fp16::Weights<PipelineTiles<Shape>::kFfn, Shape::kTiles> {
-    static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[2]; }
+    static const uint8_t * source(const BlockPipelineValues & arguments) { return arguments.weights[2]; }
 };
 
 template <class Shape>
 struct ProjectionWeights : gemm_fp16::BoundedWeights<PipelineTiles<Shape>::kProjectionInput, 3 * Shape::kTiles> {
-    static const uint8_t * source(const BlockPipelineArguments & arguments) { return arguments.weights[3]; }
-    static uint32_t bytes(const BlockPipelineArguments & arguments) {
+    static const uint8_t * source(const BlockPipelineValues & arguments) { return arguments.weights[3]; }
+    static uint32_t bytes(const BlockPipelineValues & arguments) {
         return static_cast<uint32_t>(arguments.projection_blocks * ProjectionWeights::kColumnBlockBytes);
     }
+};
+
+template <class Shape>
+using BlockPipelineUses =
+    schedule::Placed<BlockPipelineValues, schedule::Updates<TokenRows>, schedule::Updates<AttentionRows<Shape>>,
+                     schedule::Reads<LayerNormParameters>>;
+
+template <class Shape>
+struct BlockPipelineLayout {
+    using Uses = BlockPipelineUses<Shape>;
+    static _Float16 * attention_output(const Uses & a) {
+        return a.template write<AttentionRows<Shape>>() + a.attention_output_offset;
+    }
+    static _Float16 * token_rows(const Uses & a) { return a.template write<TokenRows>(); }
+    static const float * layer_norm(const Uses & a) { return a.template read<LayerNormParameters>(); }
+    static int projection_blocks(const Uses & a) { return a.projection_blocks; }
+    static _Float16 * projection_rows(const Uses & a, int group) {
+        return a.template write<AttentionRows<Shape>>() + a.projection_offsets[group];
+    }
+    static int first_image_tokens(const Uses & a) { return a.first_image_tokens; }
+    static int second_image_first_row(const Uses & a) { return a.second_image_first_row; }
+    static int second_image_tokens(const Uses & a) { return a.second_image_tokens; }
+    static int units(const Uses & a) { return a.rows / 32; }
+    static int stages(const Uses & a) { return a.weights[3] != nullptr ? 7 : 5; }
+};
+
+struct FirstProjectionInput {
+    using Element = _Float16;
+};
+
+struct FirstProjectionOutput {
+    using Element = _Float16;
+};
+
+using FirstProjectionUses = schedule::Placed<BlockPipelineValues, schedule::Reads<FirstProjectionInput>,
+                                             schedule::Writes<FirstProjectionOutput>>;
+
+struct FirstProjectionLayout {
+    static const _Float16 * token_rows(const FirstProjectionUses & a) { return a.read<FirstProjectionInput>(); }
+    static int projection_blocks(const FirstProjectionUses & a) { return a.projection_blocks; }
+    static _Float16 * projection_rows(const FirstProjectionUses & a, int group) {
+        return a.write<FirstProjectionOutput>() + a.projection_offsets[group];
+    }
+    static int units(const FirstProjectionUses & a) { return a.rows / 32; }
 };
 
 template <class Shape, int kLines>
@@ -829,6 +848,11 @@ inline void multiply_tile(const Vector<_Float16> * activations, const uint8_t * 
     tile::load_output_block(weights + static_cast<size_t>(k_tiles) * fp16::kBytes);
     tile::store_fp16(output);
 }
+
+template <class L, class A>
+concept TokenInputLayout = requires(const A & a) {
+    { L::token_rows(a) } -> std::convertible_to<const _Float16 *>;
+};
 
 template <class L, class A>
 concept TokenRowsLayout = requires(const A & a) {
@@ -1008,43 +1032,46 @@ struct ProjectionRowsTile {
 
 template <class Shape>
 using BlockSchedule = schedule::Pipeline<
-    BlockPipelineArguments,
+    BlockPipelineUses<Shape>,
     schedule::Chain<
-        schedule::Stage<GatherTile<BlockPipelineArguments, BlockPipelineLayout, Shape>, schedule::OnWorkers<0>,
+        schedule::Stage<GatherTile<BlockPipelineUses<Shape>, BlockPipelineLayout<Shape>, Shape>, schedule::OnWorkers<0>,
                         schedule::Ring<4>>,
         schedule::Stage<schedule::Fuse<OutProjectionTile<Shape>, Ffn1Tile<Shape>>, schedule::OnDriver<0>,
                         schedule::Ring<8>>,
-        schedule::Stage<LayerNormGeluTile<BlockPipelineArguments, BlockPipelineLayout, Shape>, schedule::OnWorkers<1>,
-                        schedule::Split<4>, schedule::Ring<4>>,
+        schedule::Stage<LayerNormGeluTile<BlockPipelineUses<Shape>, BlockPipelineLayout<Shape>, Shape>,
+                        schedule::OnWorkers<1>, schedule::Split<4>, schedule::Ring<4>>,
         schedule::Stage<Ffn2Tile<Shape>, schedule::OnDriver<2>, schedule::Ring<4>>,
-        schedule::Stage<ResidualTile<BlockPipelineArguments, BlockPipelineLayout, Shape>, schedule::OnWorkers<2>,
-                        schedule::Ring<4>>,
+        schedule::Stage<ResidualTile<BlockPipelineUses<Shape>, BlockPipelineLayout<Shape>, Shape>,
+                        schedule::OnWorkers<2>, schedule::Ring<4>>,
         schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver<1>, schedule::Ring<4>, schedule::Optional>,
-        schedule::Stage<ProjectionRowsTile<BlockPipelineArguments, BlockPipelineLayout, Shape>, schedule::OnWorkers<3>,
-                        schedule::Optional>>,
-    BlockPipelineLayout>;
+        schedule::Stage<ProjectionRowsTile<BlockPipelineUses<Shape>, BlockPipelineLayout<Shape>, Shape>,
+                        schedule::OnWorkers<3>, schedule::Optional>>,
+    BlockPipelineLayout<Shape>>;
 
-struct ProjectionArguments {
-    const _Float16 * input;
+struct ProjectionValues {
     int input_stride;
     const uint8_t * weights;
-    _Float16 * output;
     int output_stride;
-    float * similarity;
-    int columns;
-    const uint8_t * similarity_weights;
     int rows;
 };
 
+struct ProjectionInputRows {
+    using Element = _Float16;
+};
+
+struct ProjectionOutputRows {
+    using Element = _Float16;
+};
+
+using ProjectionUses =
+    schedule::Placed<ProjectionValues, schedule::Reads<ProjectionInputRows>, schedule::Updates<ProjectionOutputRows>>;
+
 struct ProjectionLayout {
-    static const _Float16 * input(const ProjectionArguments & a) { return a.input; }
-    static int input_stride(const ProjectionArguments & a) { return a.input_stride; }
-    static _Float16 * output(const ProjectionArguments & a) { return a.output; }
-    static int output_stride(const ProjectionArguments & a) { return a.output_stride; }
-    static float * similarity(const ProjectionArguments & a) { return a.similarity; }
-    static int columns(const ProjectionArguments & a) { return a.columns; }
-    static const uint8_t * similarity_weights(const ProjectionArguments & a) { return a.similarity_weights; }
-    static int units(const ProjectionArguments & a) { return a.rows / 32; }
+    static const _Float16 * input(const ProjectionUses & a) { return a.read<ProjectionInputRows>(); }
+    static int input_stride(const ProjectionUses & a) { return a.input_stride; }
+    static _Float16 * output(const ProjectionUses & a) { return a.write<ProjectionOutputRows>(); }
+    static int output_stride(const ProjectionUses & a) { return a.output_stride; }
+    static int units(const ProjectionUses & a) { return a.rows / 32; }
 };
 
 template <int kColumns>
@@ -1053,7 +1080,7 @@ template <int kColumns>
 struct ProjectionOutput : fp16::Buffer<kColumns / 32> {};
 template <int kInput, int kOutput>
 struct ProjectionStream : gemm_fp16::Weights<kInput / 32, kOutput / 32> {
-    static const uint8_t * source(const ProjectionArguments & a) { return a.weights; }
+    static const uint8_t * source(const ProjectionValues & a) { return a.weights; }
 };
 
 template <class L, class A>
@@ -1098,17 +1125,17 @@ struct WriteProjectionRows {
 
 template <int kInput, int kOutput>
 using ProjectionSchedule = schedule::Pipeline<
-    ProjectionArguments,
+    ProjectionUses,
     schedule::Chain<
-        schedule::Stage<GatherProjectionRows<ProjectionArguments, ProjectionLayout, kInput>, schedule::OnWorkers<0>,
+        schedule::Stage<GatherProjectionRows<ProjectionUses, ProjectionLayout, kInput>, schedule::OnWorkers<0>,
                         schedule::Ring<3>>,
         schedule::Stage<
             MatmulTile<ProjectionInput<kInput>, ProjectionStream<kInput, kOutput>, ProjectionOutput<kOutput>>,
             schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<WriteProjectionRows<ProjectionArguments, ProjectionLayout, kOutput>, schedule::OnWorkers<1>>>,
+        schedule::Stage<WriteProjectionRows<ProjectionUses, ProjectionLayout, kOutput>, schedule::OnWorkers<1>>>,
     ProjectionLayout>;
 
-template <class A, TokenRowsLayout<A> L, class Shape>
+template <class A, TokenInputLayout<A> L, class Shape>
 struct GatherTokenTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -1125,15 +1152,33 @@ struct GatherTokenTiles {
 
 template <class Shape>
 using FirstProjectionSchedule = schedule::Pipeline<
-    BlockPipelineArguments,
-    schedule::Chain<schedule::Stage<GatherTokenTiles<BlockPipelineArguments, BlockPipelineLayout, Shape>,
-                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<ProjectionRowsTile<BlockPipelineArguments, BlockPipelineLayout, Shape>,
-                                    schedule::OnWorkers<1>>>,
-    BlockPipelineLayout>;
+    FirstProjectionUses,
+    schedule::Chain<
+        schedule::Stage<GatherTokenTiles<FirstProjectionUses, FirstProjectionLayout, Shape>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<ProjectionTile<Shape>, schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<ProjectionRowsTile<FirstProjectionUses, FirstProjectionLayout, Shape>, schedule::OnWorkers<1>>>,
+    FirstProjectionLayout>;
 
 constexpr int kSimilarityColumnBlocks = kMaximumTokens / 32;
+
+struct SimilarityValues {
+    int input_stride;
+    int columns;
+    int rows;
+};
+
+using SimilarityUses = schedule::Placed<SimilarityValues, schedule::Reads<ProjectedRows>,
+                                        schedule::Reads<SimilarityWeights>, schedule::Writes<SimilarityRows>>;
+
+struct SimilarityScheduleLayout {
+    static const _Float16 * input(const SimilarityUses & a) { return a.read<ProjectedRows>(); }
+    static int input_stride(const SimilarityUses & a) { return a.input_stride; }
+    static float * similarity(const SimilarityUses & a) { return a.write<SimilarityRows>(); }
+    static int columns(const SimilarityUses & a) { return a.columns; }
+    static const uint8_t * similarity_weights(const SimilarityUses & a) { return a.read<SimilarityWeights>(); }
+    static int units(const SimilarityUses & a) { return a.rows / 32; }
+};
 
 struct SimilarityOutput : fp16::Buffer<kSimilarityColumnBlocks> {};
 
@@ -1189,19 +1234,19 @@ struct WriteSimilarity {
 
 template <class Shape>
 using SimilaritySchedule = schedule::Pipeline<
-    ProjectionArguments,
-    schedule::Chain<schedule::Stage<GatherProjectionRows<ProjectionArguments, ProjectionLayout, Shape::kTokenRowStride>,
-                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
-                    schedule::Stage<SimilarityTile<ProjectionArguments, ProjectionLayout, Shape>, schedule::OnDriver<0>,
-                                    schedule::Ring<2>>,
-                    schedule::Stage<WriteSimilarity<ProjectionArguments, ProjectionLayout>, schedule::OnWorkers<1>>>,
-    ProjectionLayout>;
+    SimilarityUses,
+    schedule::Chain<
+        schedule::Stage<GatherProjectionRows<SimilarityUses, SimilarityScheduleLayout, Shape::kTokenRowStride>,
+                        schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<SimilarityTile<SimilarityUses, SimilarityScheduleLayout, Shape>, schedule::OnDriver<0>,
+                        schedule::Ring<2>>,
+        schedule::Stage<WriteSimilarity<SimilarityUses, SimilarityScheduleLayout>, schedule::OnWorkers<1>>>,
+    SimilarityScheduleLayout>;
 
-struct AttentionArguments {
-    const _Float16 * queries;
-    const _Float16 * keys;
-    const _Float16 * values;
-    _Float16 * outputs;
+struct AttentionValues {
+    size_t keys_offset;
+    size_t values_offset;
+    size_t outputs_offset;
     int blocks;
     bool cross;
     int first_image_tokens;
@@ -1214,7 +1259,7 @@ struct PackedValues : schedule::Region<Vector<_Float16>> {};
 
 template <class Shape>
 struct AttendLayout {
-    using Sizes = schedule::Placed<AttentionArguments, schedule::Sized<PackedKeys>>;
+    using Sizes = schedule::Placed<AttentionValues, schedule::Sized<PackedKeys>>;
 
     static constexpr size_t head_bytes(int blocks) {
         return static_cast<size_t>(blocks) * (Shape::kHeadDimensions / 32) * fp16::kBytes;
@@ -1229,11 +1274,11 @@ struct AttendLayout {
 };
 
 template <class Shape>
-struct HeadGroupArguments : AttentionArguments {
+struct HeadGroupValues : AttentionValues {
     int head;
     int heads;
 
-    static HeadGroupArguments of(const typename AttendLayout<Shape>::Sizes & a, int group) {
+    static HeadGroupValues of(const typename AttendLayout<Shape>::Sizes & a, int group) {
         const int most = AttendLayout<Shape>::group_heads(a);
         const int head = group * most;
         return {a, head, Shape::kHeads - head < most ? Shape::kHeads - head : most};
@@ -1249,20 +1294,22 @@ struct HeadGroups {
 };
 
 template <class Shape>
+using PackUses = schedule::Placed<HeadGroupValues<Shape>, schedule::Reads<AttentionRows<Shape>>>;
+
+template <class Shape>
+using AttentionUses = schedule::Placed<HeadGroupValues<Shape>, schedule::Updates<AttentionRows<Shape>>>;
+
+template <class Shape>
 struct HeadGroupLayout {
-    static const _Float16 * queries(const AttentionArguments & a) { return a.queries; }
-    static const _Float16 * keys(const AttentionArguments & a) { return a.keys; }
-    static const _Float16 * values(const AttentionArguments & a) { return a.values; }
-    static _Float16 * outputs(const AttentionArguments & a) { return a.outputs; }
-    static int head(const HeadGroupArguments<Shape> & a) { return a.head; }
-    static int heads(const HeadGroupArguments<Shape> & a) { return a.heads; }
-    static int blocks(const AttentionArguments & a) { return a.blocks; }
-    static size_t head_rows(const HeadGroupArguments<Shape> & a, int unit) {
+    static int head(const HeadGroupValues<Shape> & a) { return a.head; }
+    static int heads(const HeadGroupValues<Shape> & a) { return a.heads; }
+    static int blocks(const AttentionValues & a) { return a.blocks; }
+    static size_t head_rows(const HeadGroupValues<Shape> & a, int unit) {
         const int h = unit / a.blocks;
         return 32 * static_cast<size_t>(unit - h * a.blocks) * Shape::kAttentionRowStride +
                static_cast<size_t>(a.head + h) * Shape::kHeadStride;
     }
-    static int units(const AttentionArguments & a) { return a.blocks; }
+    static int units(const AttentionValues & a) { return a.blocks; }
 };
 
 template <class Shape>
@@ -1297,22 +1344,24 @@ struct PackKeys {
         }
     }
 
-    static void run(const HeadGroupArguments<Shape> & a, schedule::Unit unit, schedule::HeldOut<PackedKeys> keys,
+    static void run(const PackUses<Shape> & a, schedule::Unit unit, schedule::HeldOut<PackedKeys> keys,
                     schedule::HeldOut<PackedValues> values) {
+        const _Float16 * rows = a.template read<AttentionRows<Shape>>();
         const size_t first = 32 * static_cast<size_t>(unit.index) * Shape::kAttentionRowStride;
         const size_t head_tiles = static_cast<size_t>(a.blocks) * kDTiles;
         for (int h = 0; h < a.heads; h++) {
-            tiles_of(a.keys + first, a.head + h,
+            tiles_of(rows + a.keys_offset + first, a.head + h,
                      keys.data + (h * head_tiles + static_cast<size_t>(unit.index) * kDTiles) * fp16::kVectors);
-            transposed_tiles<Shape>(a.values + first + static_cast<size_t>(a.head + h) * Shape::kHeadStride,
-                                    values.data + (h * head_tiles + unit.index) * fp16::kVectors,
-                                    static_cast<size_t>(a.blocks) * fp16::kVectors);
+            transposed_tiles<Shape>(
+                rows + a.values_offset + first + static_cast<size_t>(a.head + h) * Shape::kHeadStride,
+                values.data + (h * head_tiles + unit.index) * fp16::kVectors,
+                static_cast<size_t>(a.blocks) * fp16::kVectors);
         }
     }
 };
 
 template <class Shape>
-using PackSchedule = schedule::WorkerPipeline<HeadGroupArguments<Shape>, PackKeys<Shape>, HeadGroupLayout<Shape>>;
+using PackSchedule = schedule::WorkerPipeline<PackUses<Shape>, PackKeys<Shape>, HeadGroupLayout<Shape>>;
 
 template <class Shape, int kKeys>
 struct AttentionLayout : HeadGroupLayout<Shape> {
@@ -1321,7 +1370,11 @@ struct AttentionLayout : HeadGroupLayout<Shape> {
     struct Scores : fp16::Buffer<kKeys / 32> {};
     struct Probabilities : fp16::Buffer<kKeys / 32 + 1> {};
     struct Outputs : fp16::Buffer<kDTiles> {};
-    static primitives::attention::KeyRange keys(const AttentionArguments & a, int unit) {
+    static const _Float16 * queries(const AttentionUses<Shape> & a) { return a.template read<AttentionRows<Shape>>(); }
+    static _Float16 * outputs(const AttentionUses<Shape> & a) {
+        return a.template write<AttentionRows<Shape>>() + a.outputs_offset;
+    }
+    static primitives::attention::KeyRange keys(const AttentionValues & a, int unit) {
         const int h = unit / a.blocks;
         const int block = unit - h * a.blocks;
         const int image = 32 * block >= a.second_image_first_row ? 1 : 0;
@@ -1334,8 +1387,8 @@ struct AttentionLayout : HeadGroupLayout<Shape> {
     }
     using KeyTiles = PackedKeys;
     using ValueTiles = PackedValues;
-    static int value_stride(const AttentionArguments & a) { return a.blocks; }
-    static int units(const HeadGroupArguments<Shape> & a) { return a.heads * a.blocks; }
+    static int value_stride(const AttentionValues & a) { return a.blocks; }
+    static int units(const HeadGroupValues<Shape> & a) { return a.heads * a.blocks; }
 };
 
 template <class L, class A>
@@ -1383,40 +1436,41 @@ struct HeadOutputs {
 
 template <class Shape, int kKeys>
 using AttentionSchedule = schedule::Pipeline<
-    HeadGroupArguments<Shape>,
+    AttentionUses<Shape>,
     schedule::Chain<
-        schedule::Stage<HeadQueries<HeadGroupArguments<Shape>, AttentionLayout<Shape, kKeys>, Shape>,
-                        schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<primitives::attention::HeldScores<HeadGroupArguments<Shape>, AttentionLayout<Shape, kKeys>>,
+        schedule::Stage<HeadQueries<AttentionUses<Shape>, AttentionLayout<Shape, kKeys>, Shape>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
+        schedule::Stage<primitives::attention::HeldScores<AttentionUses<Shape>, AttentionLayout<Shape, kKeys>>,
                         schedule::OnDriver<0>,
                         schedule::Ring<kKeys <= 1024   ? 6
                                        : kKeys <= 2048 ? 4
                                                        : 2>>,
-        schedule::Stage<primitives::attention::Softmax<HeadGroupArguments<Shape>, AttentionLayout<Shape, kKeys>>,
+        schedule::Stage<primitives::attention::Softmax<AttentionUses<Shape>, AttentionLayout<Shape, kKeys>>,
                         schedule::OnWorkers<1>,
                         schedule::Ring<kKeys <= 1024   ? 6
                                        : kKeys <= 2048 ? 4
                                                        : 2>>,
-        schedule::Stage<primitives::attention::HeldValues<HeadGroupArguments<Shape>, AttentionLayout<Shape, kKeys>>,
+        schedule::Stage<primitives::attention::HeldValues<AttentionUses<Shape>, AttentionLayout<Shape, kKeys>>,
                         schedule::OnDriver<1>, schedule::Ring<2>>,
-        schedule::Stage<HeadOutputs<HeadGroupArguments<Shape>, AttentionLayout<Shape, kKeys>, Shape>,
+        schedule::Stage<HeadOutputs<AttentionUses<Shape>, AttentionLayout<Shape, kKeys>, Shape>,
                         schedule::OnWorkers<2>>>,
     AttentionLayout<Shape, kKeys>>;
 
 template <int kKeys>
 struct Within {
-    static bool usable(const AttentionArguments & a) {
+    static bool usable(const AttentionValues & a) {
         return a.first_image_tokens <= kKeys && a.second_image_tokens <= kKeys;
     }
 };
 
 template <class Shape>
 using AttendEntries = schedule::Repeat<
-    HeadGroups<Shape>, schedule::Bound<PackSchedule<Shape>, HeadGroupArguments<Shape>>,
+    HeadGroups<Shape>, schedule::Bound<PackSchedule<Shape>, HeadGroupValues<Shape>, AttentionRows<Shape>>,
     schedule::Either<
-        Within<1024>, schedule::Bound<AttentionSchedule<Shape, 1024>, HeadGroupArguments<Shape>>,
-        schedule::Either<Within<2048>, schedule::Bound<AttentionSchedule<Shape, 2048>, HeadGroupArguments<Shape>>,
-                         schedule::Bound<AttentionSchedule<Shape, kMaximumTokens>, HeadGroupArguments<Shape>>>>>;
+        Within<1024>, schedule::Bound<AttentionSchedule<Shape, 1024>, HeadGroupValues<Shape>, AttentionRows<Shape>>,
+        schedule::Either<
+            Within<2048>, schedule::Bound<AttentionSchedule<Shape, 2048>, HeadGroupValues<Shape>, AttentionRows<Shape>>,
+            schedule::Bound<AttentionSchedule<Shape, kMaximumTokens>, HeadGroupValues<Shape>, AttentionRows<Shape>>>>>;
 
 float ordered_f16(int k) {
     const auto bits = static_cast<uint16_t>(k >= 0 ? k : (0x8000 | -k));
@@ -1638,12 +1692,17 @@ void write_similarity_weights(const SimilarityWeightsJob * job, int item) {
     for (int k = 1; k < 16; k++) tiles[16 * kTiles + k] = Vector<uint32_t>::zero();
 }
 
-void row_log_sum_exp(const AssignmentJob & a, int item) {
+using RowLseUses = schedule::Placed<AssignmentValues, schedule::Reads<SimilarityRows>, schedule::Writes<RowLse>>;
+
+void row_log_sum_exp(const RowLseUses & a, int item) {
+    const float * similarity = a.read<SimilarityRows>();
+    float * row_lse = a.write<RowLse>();
     const int first_row = 2 * item;
     const int rows_here = a.first_image_tokens - first_row < 2 ? 1 : 2;
     const int vectors = (a.second_image_tokens + 31) / 32;
-    const Vector<float> * rows[2] = {vector::vectors(a.similarity + static_cast<size_t>(first_row) * a.stride),
-                                     vector::vectors(a.similarity + static_cast<size_t>(first_row + rows_here - 1) * a.stride)};
+    const Vector<float> * rows[2] = {
+        vector::vectors(similarity + static_cast<size_t>(first_row) * a.stride),
+        vector::vectors(similarity + static_cast<size_t>(first_row + rows_here - 1) * a.stride)};
     const Vector<float> minus_infinity = Vector<float>::splat_bits(kMinusInfinityBits);
     const Vector<float> log2e = Vector<float>::splat(kLog2e);
     const Mask last_lanes = Mask::first_bytes_up_to_128(4 * (a.second_image_tokens - 32 * (vectors - 1)));
@@ -1698,11 +1757,14 @@ void row_log_sum_exp(const AssignmentJob & a, int item) {
         }
     }
 
-    for (int q = 0; q < rows_here; q++) a.row_lse[first_row + q] = maximum[q] + logf(horizontal_sum(sums[q]));
+    for (int q = 0; q < rows_here; q++) row_lse[first_row + q] = maximum[q] + logf(horizontal_sum(sums[q]));
 }
 
-[[gnu::noinline]] void column_log_sum_exp(const AssignmentJob & a, int item) {
-    const float * const similarity = a.similarity;
+using ColumnLseUses = schedule::Placed<AssignmentValues, schedule::Reads<SimilarityRows>, schedule::Writes<ColumnLse>>;
+
+[[gnu::noinline]] void column_log_sum_exp(const ColumnLseUses & a, int item) {
+    const float * const similarity = a.read<SimilarityRows>();
+    float * const column_lse = a.write<ColumnLse>();
     const int stride = a.stride;
     const int first_image_tokens = a.first_image_tokens;
     const int column_vectors = stride / 32;
@@ -1763,18 +1825,28 @@ void row_log_sum_exp(const AssignmentJob & a, int item) {
         store(lane_maxima, maxima[q]);
         store(lane_sums, sums[q]);
         for (int k = 0; k < 32 && 32 * columns[q] + k < a.second_image_tokens; k++) {
-            a.column_lse[32 * columns[q] + k] = lane_maxima[k] + logf(lane_sums[k]);
+            column_lse[32 * columns[q] + k] = lane_maxima[k] + logf(lane_sums[k]);
         }
     }
 }
 
-void row_argmax(const AssignmentJob & a, int item) {
+using RowArgmaxUses = schedule::Placed<AssignmentValues, schedule::Reads<SimilarityRows>, schedule::Reads<RowLse>,
+                                       schedule::Reads<LogSigmoids>, schedule::Reads<ColumnTerms>,
+                                       schedule::Writes<RowMatches>, schedule::Writes<RowMaxScores>>;
+
+void row_argmax(const RowArgmaxUses & a, int item) {
+    const float * similarity = a.read<SimilarityRows>();
+    const float * row_lse = a.read<RowLse>();
+    const float * first_log_sigmoids = a.read<LogSigmoids>();
+    int * row_matches = a.write<RowMatches>();
+    float * row_max_scores = a.write<RowMaxScores>();
     const int first_row = 2 * item;
     const int rows_here = a.first_image_tokens - first_row < 2 ? 1 : 2;
     const int vectors = (a.second_image_tokens + 31) / 32;
-    const Vector<float> * rows[2] = {vector::vectors(a.similarity + static_cast<size_t>(first_row) * a.stride),
-                                     vector::vectors(a.similarity + static_cast<size_t>(first_row + rows_here - 1) * a.stride)};
-    const auto * column_terms = vector::vectors(a.column_terms);
+    const Vector<float> * rows[2] = {
+        vector::vectors(similarity + static_cast<size_t>(first_row) * a.stride),
+        vector::vectors(similarity + static_cast<size_t>(first_row + rows_here - 1) * a.stride)};
+    const auto * column_terms = vector::vectors(a.read<ColumnTerms>());
     const Mask last_lanes = Mask::first_bytes_up_to_128(4 * (a.second_image_tokens - 32 * (vectors - 1)));
     const Vector<float> minus_infinity = Vector<float>::splat_bits(kMinusInfinityBits);
     const Vector<int32_t> lane = vector::load(a.lane_indices);
@@ -1800,18 +1872,24 @@ void row_argmax(const AssignmentJob & a, int item) {
             }
         }
 
-        a.row_matches[first_row + q] = best_arguments[k];
-        a.row_max_scores[first_row + q] = best_values[k] - a.row_lse[first_row + q] + a.first_log_sigmoids[first_row + q];
+        row_matches[first_row + q] = best_arguments[k];
+        row_max_scores[first_row + q] = best_values[k] - row_lse[first_row + q] + first_log_sigmoids[first_row + q];
     }
 }
 
-void column_argmax(const AssignmentJob & a, int item) {
+using ColumnArgmaxUses = schedule::Placed<AssignmentValues, schedule::Reads<SimilarityRows>, schedule::Reads<RowTerms>,
+                                          schedule::Writes<ColumnMatches>>;
+
+void column_argmax(const ColumnArgmaxUses & a, int item) {
+    const float * similarity = a.read<SimilarityRows>();
+    const float * row_terms = a.read<RowTerms>();
+    int * column_matches = a.write<ColumnMatches>();
     Vector<float> best = Vector<float>::splat_bits(kMinusInfinityBits);
     Vector<int32_t> argument = Vector<int32_t>::zero();
 
     for (int i = 0; i < a.first_image_tokens; i++) {
-        const auto * row = vector::vectors(a.similarity + static_cast<size_t>(i) * a.stride);
-        const Vector<float> x = row[item] + row[item] + a.row_terms[i];
+        const auto * row = vector::vectors(similarity + static_cast<size_t>(i) * a.stride);
+        const Vector<float> x = row[item] + row[item] + row_terms[i];
         const Mask greater = x > best;
         best = select(greater, x, best);
         argument = select(greater, Vector<int32_t>::splat(i), argument);
@@ -1820,7 +1898,7 @@ void column_argmax(const AssignmentJob & a, int item) {
     alignas(128) int32_t best_arguments[32];
     store(best_arguments, argument);
     for (int k = 0; k < 32 && 32 * item + k < a.second_image_tokens; k++) {
-        a.column_matches[32 * item + k] = best_arguments[k];
+        column_matches[32 * item + k] = best_arguments[k];
     }
 }
 
@@ -1899,7 +1977,7 @@ struct MatchState {
     bool moved;
 };
 
-struct MatchArguments {
+struct MatchValues {
     const Arguments * call;
     const Features * first;
     const Features * second;
@@ -1911,112 +1989,108 @@ struct MatchArguments {
 
 template <class Shape>
 struct MatchLayout {
-    static constexpr MatchArguments planned() {
-        return MatchArguments{nullptr, nullptr, nullptr, LayerWeights{nullptr, nullptr}, nullptr, 1024, 1024};
+    static constexpr MatchValues planned() {
+        return MatchValues{nullptr, nullptr, nullptr, LayerWeights{nullptr, nullptr}, nullptr, 1024, 1024};
     }
-    static constexpr int first_rows(const MatchArguments & a) { return scalar::round_up(a.first_image_keypoints, 32); }
-    static constexpr int second_rows(const MatchArguments & a) {
-        return scalar::round_up(a.second_image_keypoints, 32);
-    }
-    static constexpr int rows(const MatchArguments & a) { return first_rows(a) + second_rows(a); }
-    static constexpr size_t row_word_bytes(const MatchArguments & a) { return static_cast<size_t>(rows(a)) * 4; }
-    static constexpr size_t first_row_word_bytes(const MatchArguments & a) {
+    static constexpr int first_rows(const MatchValues & a) { return scalar::round_up(a.first_image_keypoints, 32); }
+    static constexpr int second_rows(const MatchValues & a) { return scalar::round_up(a.second_image_keypoints, 32); }
+    static constexpr int rows(const MatchValues & a) { return first_rows(a) + second_rows(a); }
+    static constexpr size_t row_word_bytes(const MatchValues & a) { return static_cast<size_t>(rows(a)) * 4; }
+    static constexpr size_t first_row_word_bytes(const MatchValues & a) {
         return static_cast<size_t>(first_rows(a)) * 4;
     }
-    static constexpr size_t second_row_word_bytes(const MatchArguments & a) {
+    static constexpr size_t second_row_word_bytes(const MatchValues & a) {
         return static_cast<size_t>(second_rows(a)) * 4;
     }
-    static constexpr size_t bytes(const MatchArguments & a, const TokenRows *) {
+    static constexpr size_t bytes(const MatchValues & a, const TokenRows *) {
         return static_cast<size_t>(rows(a)) * Shape::kTokenRowStride * 2;
     }
-    static constexpr size_t bytes(const MatchArguments & a, const AttentionRows<Shape> *) {
+    static constexpr size_t bytes(const MatchValues & a, const AttentionRows<Shape> *) {
         return static_cast<size_t>(3) * rows(a) * Shape::kAttentionRowStride * 2;
     }
-    static constexpr size_t bytes(const MatchArguments & a, const SimilarityWeights *) {
+    static constexpr size_t bytes(const MatchValues & a, const SimilarityWeights *) {
         return static_cast<size_t>(second_rows(a) / 32) * (similarity_k_tiles<Shape>() + 1) * fp16::kBytes;
     }
-    static constexpr size_t bytes(const MatchArguments & a, const SimilarityRows *) {
+    static constexpr size_t bytes(const MatchValues & a, const SimilarityRows *) {
         return static_cast<size_t>(first_rows(a)) * second_rows(a) * 4;
     }
-    static constexpr size_t bytes(const MatchArguments & a, const PackedKeys *, size_t room) {
+    static constexpr size_t bytes(const MatchValues & a, const PackedKeys *, size_t room) {
         return AttendLayout<Shape>::group_bytes(rows(a) / 32, room);
     }
-    static constexpr size_t bytes(const MatchArguments & a, const PackedValues *, size_t room) {
+    static constexpr size_t bytes(const MatchValues & a, const PackedValues *, size_t room) {
         return AttendLayout<Shape>::group_bytes(rows(a) / 32, room);
     }
-    static constexpr size_t bytes(const MatchArguments & a, const ProjectedRows *) {
+    static constexpr size_t bytes(const MatchValues & a, const ProjectedRows *) {
         return static_cast<size_t>(rows(a)) * Shape::kTokenRowStride * 2;
     }
-    static constexpr size_t bytes(const MatchArguments &, const RotaryFrequencies *) {
+    static constexpr size_t bytes(const MatchValues &, const RotaryFrequencies *) {
         return static_cast<size_t>(Shape::kHeadDimensions) * 4;
     }
-    static constexpr size_t bytes(const MatchArguments & a, const RotaryTable *) {
+    static constexpr size_t bytes(const MatchValues & a, const RotaryTable *) {
         return (static_cast<size_t>(rows(a)) + 1) * 2 * Shape::kHeadStride * 2;
     }
-    static constexpr size_t bytes(const MatchArguments & a, const TableRows *) { return row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const SourceRows *) { return row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const FirstKeypoints *) { return first_row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const SecondKeypoints *) {
-        return second_row_word_bytes(a);
-    }
-    static constexpr size_t bytes(const MatchArguments &, const LayerNormParameters *) {
+    static constexpr size_t bytes(const MatchValues & a, const TableRows *) { return row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const SourceRows *) { return row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const FirstKeypoints *) { return first_row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const SecondKeypoints *) { return second_row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues &, const LayerNormParameters *) {
         return static_cast<size_t>(4) * Shape::kDimensions * 4;
     }
-    static constexpr size_t bytes(const MatchArguments &, const HeadParameters *) {
+    static constexpr size_t bytes(const MatchValues &, const HeadParameters *) {
         return static_cast<size_t>(head_parameter_floats<Shape>()) * 4;
     }
-    static constexpr size_t bytes(const MatchArguments & a, const ConfidenceLogits *) { return row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const MatchabilityLogits *) { return row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const LogSigmoids *) { return row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const RowLse *) { return first_row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const RowMaxScores *) { return first_row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const RowTerms *) { return first_row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const RowMatches *) { return first_row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const ColumnLse *) { return second_row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const ColumnTerms *) { return second_row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const ColumnMatches *) { return second_row_word_bytes(a); }
-    static constexpr size_t bytes(const MatchArguments & a, const BlockMaxima *) {
+    static constexpr size_t bytes(const MatchValues & a, const ConfidenceLogits *) { return row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const MatchabilityLogits *) { return row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const LogSigmoids *) { return row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const RowLse *) { return first_row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const RowMaxScores *) { return first_row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const RowTerms *) { return first_row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const RowMatches *) { return first_row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const ColumnLse *) { return second_row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const ColumnTerms *) { return second_row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const ColumnMatches *) { return second_row_word_bytes(a); }
+    static constexpr size_t bytes(const MatchValues & a, const BlockMaxima *) {
         return static_cast<size_t>(rows(a) / 32) * 2 * kMaximumHeads * 4;
     }
-    static constexpr size_t bytes(const MatchArguments & a, const KeyPairs *, size_t room) {
+    static constexpr size_t bytes(const MatchValues & a, const KeyPairs *, size_t room) {
         return PreciseLayout<Shape>::group_bytes(rows(a) / 32, room);
     }
-    static constexpr size_t bytes(const MatchArguments & a, const ValuePairs *, size_t room) {
+    static constexpr size_t bytes(const MatchValues & a, const ValuePairs *, size_t room) {
         return PreciseLayout<Shape>::group_bytes(rows(a) / 32, room);
     }
-    static _Float16 * keys(const MatchArguments & a, _Float16 * queries) {
-        return queries + static_cast<size_t>(rows(a)) * Shape::kAttentionRowStride;
+    static constexpr size_t keys_offset(const MatchValues & a) {
+        return static_cast<size_t>(rows(a)) * Shape::kAttentionRowStride;
     }
-    static _Float16 * values(const MatchArguments & a, _Float16 * queries) {
-        return queries + static_cast<size_t>(2) * rows(a) * Shape::kAttentionRowStride;
+    static constexpr size_t values_offset(const MatchValues & a) {
+        return static_cast<size_t>(2) * rows(a) * Shape::kAttentionRowStride;
     }
-    static const _Float16 * keys(const MatchArguments & a, const _Float16 * queries) {
-        return queries + static_cast<size_t>(rows(a)) * Shape::kAttentionRowStride;
-    }
-    static const _Float16 * values(const MatchArguments & a, const _Float16 * queries) {
-        return queries + static_cast<size_t>(2) * rows(a) * Shape::kAttentionRowStride;
+    static _Float16 * keys(const MatchValues & a, _Float16 * queries) { return queries + keys_offset(a); }
+    static _Float16 * values(const MatchValues & a, _Float16 * queries) { return queries + values_offset(a); }
+    static const _Float16 * keys(const MatchValues & a, const _Float16 * queries) { return queries + keys_offset(a); }
+    static const _Float16 * values(const MatchValues & a, const _Float16 * queries) {
+        return queries + values_offset(a);
     }
 };
 
 template <class... Edges>
-using Match = schedule::Placed<MatchArguments, Edges...>;
+using Match = schedule::Placed<MatchValues, Edges...>;
 
-struct LayerArguments : MatchArguments {
+struct LayerValues : MatchValues {
     int layer;
 
-    static LayerArguments of(const MatchArguments & a, int layer) { return LayerArguments{a, layer}; }
+    static LayerValues of(const MatchValues & a, int layer) { return LayerValues{a, layer}; }
 };
 
 template <class... Edges>
-using Layer = schedule::Placed<LayerArguments, Edges...>;
+using Layer = schedule::Placed<LayerValues, Edges...>;
 
 template <class Shape>
 struct Layers {
-    static constexpr int count(const MatchArguments &) { return Shape::kLayers; }
+    static constexpr int count(const MatchValues &) { return Shape::kLayers; }
 };
 
 struct RowBlockUnits {
-    static int units(const MatchArguments & a) { return a.state->rows / 32; }
+    static int units(const MatchValues & a) { return a.state->rows / 32; }
 };
 
 template <class Shape>
@@ -2056,18 +2130,11 @@ struct ClearTokenColumns {
 
 template <class Shape>
 struct InputProjection {
-    static ProjectionArguments of(
-        const Match<schedule::Reads<AttentionRows<Shape>>, schedule::Updates<TokenRows>> & a) {
-        return ProjectionArguments{
-            a.template read<AttentionRows<Shape>>(),
+    static ProjectionValues of(const MatchValues & a) {
+        return ProjectionValues{
             Shape::kInputDimensions,
             a.weights.template part<uint8_t>(protocol::lightglue::input_projection_reference(Shape::kLayers)),
-            a.template write<TokenRows>(),
-            Shape::kTokenRowStride,
-            nullptr,
-            0,
-            nullptr,
-            a.state->rows};
+            Shape::kTokenRowStride, a.state->rows};
     }
 };
 
@@ -2086,10 +2153,10 @@ struct ClearTokenPadding {
 template <class Shape>
 using InputEntries = std::conditional_t<
     Shape::kInputProjection,
-    schedule::Sequence<
-        schedule::Serial<ClearTokenColumns<Shape>>,
-        schedule::Bound<ProjectionSchedule<Shape::kInputDimensions, Shape::kDimensions>, InputProjection<Shape>>,
-        schedule::Serial<ClearTokenPadding<Shape>>>,
+    schedule::Sequence<schedule::Serial<ClearTokenColumns<Shape>>,
+                       schedule::Bound<ProjectionSchedule<Shape::kInputDimensions, Shape::kDimensions>,
+                                       InputProjection<Shape>, AttentionRows<Shape>, TokenRows>,
+                       schedule::Serial<ClearTokenPadding<Shape>>>,
     schedule::Sequence<>>;
 
 template <class Shape>
@@ -2149,19 +2216,14 @@ using RotarySchedule = schedule::WorkerPipeline<RotaryUses, RotaryRowBlocks<V>, 
 
 template <class Shape>
 struct FirstProjection {
-    static BlockPipelineArguments plan(const MatchArguments &) {
-        return {.projection_blocks = 3 * Shape::kTiles};
-    }
-    static BlockPipelineArguments of(
-        const Match<schedule::Reads<TokenRows>, schedule::Writes<AttentionRows<Shape>>> & a) {
-        _Float16 * queries = a.template write<AttentionRows<Shape>>();
+    static BlockPipelineValues plan(const MatchValues &) { return {.projection_blocks = 3 * Shape::kTiles}; }
+    static BlockPipelineValues of(const MatchValues & a) {
         auto projection = plan(a);
-        projection.token_rows = const_cast<_Float16 *>(a.template read<TokenRows>());
         projection.rows = a.state->rows;
         projection.weights[3] = block_part(a.weights, 0, 0, part::kQkv);
-        projection.projection_rows[0] = queries;
-        projection.projection_rows[1] = MatchLayout<Shape>::keys(a, queries);
-        projection.projection_rows[2] = MatchLayout<Shape>::values(a, queries);
+        projection.projection_offsets[0] = 0;
+        projection.projection_offsets[1] = MatchLayout<Shape>::keys_offset(a);
+        projection.projection_offsets[2] = MatchLayout<Shape>::values_offset(a);
         return projection;
     }
 };
@@ -2189,7 +2251,7 @@ using RotationUses =
 template <class Shape>
 struct RotatedRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const MatchArguments & a) {
+    static int units(const MatchValues & a) {
         return (a.state->rows + kRotationRowsPerItem - 1) / kRotationRowsPerItem;
     }
     static void run(const RotationUses<Shape> & a, schedule::Unit unit) {
@@ -2207,25 +2269,23 @@ template <class Shape, int kBlock>
 using PrepareEntries =
     std::conditional_t<kBlock == 0,
                        schedule::Sequence<schedule::Serial<ZeroAttentionPadding<Shape>>,
-                                          schedule::Bound<RotationSchedule<Shape>, schedule::Value<LayerArguments>,
+                                          schedule::Bound<RotationSchedule<Shape>, schedule::Value<LayerValues>,
                                                           AttentionRows<Shape>, RotaryTable, TableRows>>,
                        schedule::Serial<ZeroAttentionPadding<Shape>>>;
 
 template <class Shape, int kBlock>
 struct Attention {
-    static AttentionArguments of(const Layer<schedule::Updates<AttentionRows<Shape>>> & a) {
+    static AttentionValues of(const LayerValues & a) {
         const MatchState & state = *a.state;
-        _Float16 * queries = a.template write<AttentionRows<Shape>>();
-        _Float16 * keys = MatchLayout<Shape>::keys(a, queries);
-        return AttentionArguments{queries,
-                                  kBlock != 0 ? queries : keys,
-                                  MatchLayout<Shape>::values(a, queries),
-                                  keys,
-                                  state.rows / 32,
-                                  kBlock != 0,
-                                  state.first_image_tokens,
-                                  state.second_image_first_row,
-                                  state.second_image_tokens};
+        const size_t keys = MatchLayout<Shape>::keys_offset(a);
+        return AttentionValues{kBlock != 0 ? 0 : keys,
+                               MatchLayout<Shape>::values_offset(a),
+                               keys,
+                               state.rows / 32,
+                               kBlock != 0,
+                               state.first_image_tokens,
+                               state.second_image_first_row,
+                               state.second_image_tokens};
     }
 };
 
@@ -2241,7 +2301,7 @@ using BoundUses = Layer<schedule::Reads<AttentionRows<Shape>>, schedule::Writes<
 template <class Shape, int kBlock>
 struct BoundBlocks {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const MatchArguments & a) {
+    static int units(const MatchValues & a) {
         return (a.state->first_image_tokens + 31) / 32 + (a.state->second_image_tokens + 31) / 32;
     }
     static void run(const BoundUses<Shape> & a, schedule::Unit unit) {
@@ -2275,11 +2335,10 @@ struct PreciseBound {
 
 template <class Shape, int kBlock>
 struct PreciseAttention {
-    static PreciseValues of(const Layer<schedule::Updates<AttentionRows<Shape>>> & a) {
-        _Float16 * queries = a.template write<AttentionRows<Shape>>();
-        _Float16 * keys = MatchLayout<Shape>::keys(a, queries);
-        return PreciseValues{queries, kBlock != 0 ? queries : keys, MatchLayout<Shape>::values(a, queries),
-                             keys,    a.state->rows / 32,           precise_segments<kBlock>(*a.state)};
+    static PreciseValues of(const LayerValues & a) {
+        const size_t keys = MatchLayout<Shape>::keys_offset(a);
+        return PreciseValues{kBlock != 0 ? 0 : keys, MatchLayout<Shape>::values_offset(a), keys, a.state->rows / 32,
+                             precise_segments<kBlock>(*a.state)};
     }
 };
 
@@ -2304,28 +2363,30 @@ struct PreciseGroups {
 };
 
 template <class Shape>
-PreciseAttentionArguments precise_group_arguments(const PreciseGroupValues<Shape> & a) {
-    const size_t first = static_cast<size_t>(a.head) * kPreciseHeadDimensions;
-    return PreciseLayout<Shape>::arguments(a.segments, a.queries + first, a.keys + first, a.values + first,
-                                           a.outputs + first, a.heads);
-}
+using PairUses = schedule::Placed<PreciseGroupValues<Shape>, schedule::Reads<AttentionRows<Shape>>>;
 
 template <class Shape>
 struct PairBlocks {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static int units(const PreciseGroupValues<Shape> & a) { return a.heads * a.blocks; }
-    static void run(const PreciseGroupValues<Shape> & a, schedule::Unit unit, schedule::HeldOut<KeyPairs> key_pairs,
+    static void run(const PairUses<Shape> & a, schedule::Unit unit, schedule::HeldOut<KeyPairs> key_pairs,
                     schedule::HeldOut<ValuePairs> value_pairs) {
-        const PreciseAttentionArguments precise = precise_group_arguments(a);
+        const _Float16 * rows =
+            a.template read<AttentionRows<Shape>>() + static_cast<size_t>(a.head) * kPreciseHeadDimensions;
+        const PreciseAttentionArguments precise = PreciseLayout<Shape>::arguments(
+            a.segments, rows, rows + a.keys_offset, rows + a.values_offset, nullptr, a.heads);
         const PrepareJob job{&precise, a.blocks, key_pairs.data, value_pairs.data};
         prepare_block(&job, unit.index);
     }
 };
 
 template <class Shape>
-using PairSchedule = schedule::WorkerPipeline<PreciseGroupValues<Shape>, PairBlocks<Shape>>;
+using PairSchedule = schedule::WorkerPipeline<PairUses<Shape>, PairBlocks<Shape>>;
 
 struct PreciseScores : schedule::Scratch<float, 2 * kScoreFloats> {};
+
+template <class Shape>
+using QueryUses = schedule::Placed<PreciseGroupValues<Shape>, schedule::Updates<AttentionRows<Shape>>>;
 
 template <class Shape>
 struct QueryBlocks {
@@ -2333,9 +2394,12 @@ struct QueryBlocks {
     static int units(const PreciseGroupValues<Shape> & a) {
         return a.heads * ((a.segments.token_counts[0] + 31) / 32 + (a.segments.token_counts[1] + 31) / 32);
     }
-    static void run(const PreciseGroupValues<Shape> & a, schedule::Unit unit, schedule::HeldIn<KeyPairs> key_pairs,
+    static void run(const QueryUses<Shape> & a, schedule::Unit unit, schedule::HeldIn<KeyPairs> key_pairs,
                     schedule::HeldIn<ValuePairs> value_pairs, schedule::Local<PreciseScores> scores) {
-        const PreciseAttentionArguments precise = precise_group_arguments(a);
+        _Float16 * rows =
+            a.template write<AttentionRows<Shape>>() + static_cast<size_t>(a.head) * kPreciseHeadDimensions;
+        const PreciseAttentionArguments precise = PreciseLayout<Shape>::arguments(
+            a.segments, rows, rows + a.keys_offset, rows + a.values_offset, rows + a.outputs_offset, a.heads);
         const QueryJob job{&precise,
                            {segment_blocks(precise, 0), segment_blocks(precise, 1)},
                            a.blocks,
@@ -2346,18 +2410,19 @@ struct QueryBlocks {
 };
 
 template <class Shape>
-using QuerySchedule = schedule::WorkerPipeline<PreciseGroupValues<Shape>, QueryBlocks<Shape>>;
+using QuerySchedule = schedule::WorkerPipeline<QueryUses<Shape>, QueryBlocks<Shape>>;
 
 template <class Shape>
 using PreciseEntries =
-    schedule::Repeat<PreciseGroups<Shape>, schedule::Bound<PairSchedule<Shape>, PreciseGroupValues<Shape>>,
-                     schedule::Bound<QuerySchedule<Shape>, PreciseGroupValues<Shape>>>;
+    schedule::Repeat<PreciseGroups<Shape>,
+                     schedule::Bound<PairSchedule<Shape>, PreciseGroupValues<Shape>, AttentionRows<Shape>>,
+                     schedule::Bound<QuerySchedule<Shape>, PreciseGroupValues<Shape>, AttentionRows<Shape>>>;
 
 template <class V, int kBlock>
 using AttentionEntry = std::conditional_t<
     (V::kPreciseScoreBound > 0.0f),
     schedule::Sequence<
-        schedule::Bound<BoundSchedule<typename V::Shape, kBlock>, schedule::Value<LayerArguments>,
+        schedule::Bound<BoundSchedule<typename V::Shape, kBlock>, schedule::Value<LayerValues>,
                         AttentionRows<typename V::Shape>, BlockMaxima>,
         schedule::Either<PreciseBound<V, kBlock>,
                          schedule::With<PreciseAttention<typename V::Shape, kBlock>, PreciseEntries<typename V::Shape>>,
@@ -2374,31 +2439,27 @@ struct CopyLayerNorm {
 
 template <class Shape, int kBlock>
 struct OutputAndFfn {
-    static BlockPipelineArguments plan(const LayerArguments & a) {
-        BlockPipelineArguments pipeline{};
+    static BlockPipelineValues plan(const LayerValues & a) {
+        BlockPipelineValues pipeline{};
         if (kBlock == 0 || a.layer + 1 < Shape::kLayers) {
             pipeline.weights[3] = block_part(a.weights, a.layer + kBlock, kBlock ^ 1, part::kQkv);
         }
         pipeline.projection_blocks = (kBlock != 0 ? 3 : 2) * Shape::kTiles;
         return pipeline;
     }
-    static BlockPipelineArguments of(const Layer<schedule::Updates<TokenRows>, schedule::Updates<AttentionRows<Shape>>,
-                                                 schedule::Reads<LayerNormParameters>> & a) {
+    static BlockPipelineValues of(const LayerValues & a) {
         const MatchState & state = *a.state;
-        _Float16 * queries = a.template write<AttentionRows<Shape>>();
-        _Float16 * keys = MatchLayout<Shape>::keys(a, queries);
-        _Float16 * values = MatchLayout<Shape>::values(a, queries);
+        const size_t keys = MatchLayout<Shape>::keys_offset(a);
+        const size_t values = MatchLayout<Shape>::values_offset(a);
         auto pipeline = plan(a);
-        pipeline.attention_output = keys;
-        pipeline.token_rows = a.template write<TokenRows>();
+        pipeline.attention_output_offset = keys;
         pipeline.rows = state.rows;
         pipeline.weights[0] = block_part(a.weights, a.layer, kBlock, part::kOutput);
         pipeline.weights[1] = block_part(a.weights, a.layer, kBlock, part::kFfn1);
         pipeline.weights[2] = block_part(a.weights, a.layer, kBlock, part::kFfn2);
-        pipeline.layer_norm = a.template read<LayerNormParameters>();
-        pipeline.projection_rows[0] = queries;
-        pipeline.projection_rows[1] = kBlock != 0 ? keys : values;
-        pipeline.projection_rows[2] = values;
+        pipeline.projection_offsets[0] = 0;
+        pipeline.projection_offsets[1] = kBlock != 0 ? keys : values;
+        pipeline.projection_offsets[2] = values;
         pipeline.first_image_tokens = state.first_image_tokens;
         pipeline.second_image_first_row = state.second_image_first_row;
         pipeline.second_image_tokens = state.second_image_tokens;
@@ -2410,11 +2471,12 @@ template <class V, int kBlock>
 using BlockEntries =
     schedule::Sequence<PrepareEntries<typename V::Shape, kBlock>, AttentionEntry<V, kBlock>,
                        schedule::Serial<CopyLayerNorm<typename V::Shape, kBlock>>,
-                       schedule::Bound<BlockSchedule<typename V::Shape>, OutputAndFfn<typename V::Shape, kBlock>>>;
+                       schedule::Bound<BlockSchedule<typename V::Shape>, OutputAndFfn<typename V::Shape, kBlock>,
+                                       TokenRows, AttentionRows<typename V::Shape>, LayerNormParameters>>;
 
 template <class Shape>
 struct Pruning {
-    static bool usable(const LayerArguments & a) {
+    static bool usable(const LayerValues & a) {
         return a.layer + 1 < Shape::kLayers && (a.call->depth_confidence > 0 || a.call->width_confidence > 0);
     }
 };
@@ -2519,7 +2581,7 @@ using MoveUses =
 template <class Shape>
 struct MovedArrays {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const MatchArguments & a) { return a.state->moved ? 4 : 0; }
+    static int units(const MatchValues & a) { return a.state->moved ? 4 : 0; }
     static void run(const MoveUses<Shape> & a, schedule::Unit unit) {
         _Float16 * queries = a.template write<AttentionRows<Shape>>();
         const MoveJob job{
@@ -2538,21 +2600,21 @@ template <class Shape>
 using PruneEntries =
     schedule::Either<Pruning<Shape>,
                      schedule::Sequence<schedule::Serial<CopyHeadParameters<Shape>>,
-                                        schedule::Bound<HeadSchedule<Shape>, schedule::Value<LayerArguments>, TokenRows,
+                                        schedule::Bound<HeadSchedule<Shape>, schedule::Value<LayerValues>, TokenRows,
                                                         HeadParameters, ConfidenceLogits, MatchabilityLogits>,
                                         schedule::Serial<PruneTokens<Shape>>,
-                                        schedule::Bound<MoveSchedule<Shape>, schedule::Value<LayerArguments>, TokenRows,
+                                        schedule::Bound<MoveSchedule<Shape>, schedule::Value<LayerValues>, TokenRows,
                                                         AttentionRows<Shape>, SourceRows>>,
                      schedule::Sequence<>>;
 
 struct LayersDone {
-    static bool taken(const LayerArguments & a) {
+    static bool taken(const LayerValues & a) {
         return a.state->last_layer == a.layer || a.state->first_image_tokens == 0 || a.state->second_image_tokens == 0;
     }
 };
 
 struct ClearMatches {
-    static void run(const MatchArguments & a) {
+    static void run(const MatchValues & a) {
         for (int i = 0; i < a.first_image_keypoints; i++) {
             a.call->matches[i] = -1;
             a.call->match_scores[i] = 0.0f;
@@ -2561,7 +2623,7 @@ struct ClearMatches {
 };
 
 struct TokensLeft {
-    static bool usable(const MatchArguments & a) {
+    static bool usable(const MatchValues & a) {
         return a.state->first_image_tokens != 0 && a.state->second_image_tokens != 0;
     }
 };
@@ -2578,17 +2640,11 @@ struct ClearProjectedColumns {
 
 template <class Shape>
 struct FinalProjection {
-    static ProjectionArguments of(const Match<schedule::Reads<TokenRows>, schedule::Updates<ProjectedRows>> & a) {
-        return ProjectionArguments{a.template read<TokenRows>(),
-                                   Shape::kTokenRowStride,
-                                   a.weights.template part<uint8_t>(protocol::lightglue::final_projection_reference(
-                                       Shape::kLayers, a.state->last_layer)),
-                                   a.template write<ProjectedRows>(),
-                                   Shape::kTokenRowStride,
-                                   nullptr,
-                                   0,
-                                   nullptr,
-                                   a.state->rows};
+    static ProjectionValues of(const MatchValues & a) {
+        return ProjectionValues{Shape::kTokenRowStride,
+                                a.weights.template part<uint8_t>(protocol::lightglue::final_projection_reference(
+                                    Shape::kLayers, a.state->last_layer)),
+                                Shape::kTokenRowStride, a.state->rows};
     }
 };
 
@@ -2631,8 +2687,8 @@ template <class V>
 using LogSigmoidEntries = std::conditional_t<
     V::kMatchability,
     schedule::Sequence<schedule::Serial<CopyMatchabilityParameters<typename V::Shape>>,
-                       schedule::Bound<MatchabilitySchedule<typename V::Shape>, schedule::Value<MatchArguments>,
-                                       TokenRows, HeadParameters, LogSigmoids>>,
+                       schedule::Bound<MatchabilitySchedule<typename V::Shape>, schedule::Value<MatchValues>, TokenRows,
+                                       HeadParameters, LogSigmoids>>,
     schedule::Serial<ZeroLogSigmoids>>;
 
 using SimilarityWeightUses = Match<schedule::Reads<ProjectedRows>, schedule::Writes<SimilarityWeights>>;
@@ -2640,7 +2696,7 @@ using SimilarityWeightUses = Match<schedule::Reads<ProjectedRows>, schedule::Wri
 template <class Shape>
 struct SimilarityWeightBlocks {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const MatchArguments & a) { return (a.state->rows - a.state->second_image_first_row) / 32; }
+    static int units(const MatchValues & a) { return (a.state->rows - a.state->second_image_first_row) / 32; }
     static void run(const SimilarityWeightUses & a, schedule::Unit unit) {
         const SimilarityWeightsJob job{
             a.read<ProjectedRows>() + static_cast<size_t>(a.state->second_image_first_row) * Shape::kTokenRowStride,
@@ -2654,65 +2710,39 @@ using SimilarityWeightSchedule = schedule::WorkerPipeline<SimilarityWeightUses, 
 
 template <class Shape>
 struct Similarity {
-    static ProjectionArguments of(const Match<schedule::Reads<ProjectedRows>, schedule::Reads<SimilarityWeights>,
-                                              schedule::Writes<SimilarityRows>> & a) {
+    static SimilarityValues of(const MatchValues & a) {
         const MatchState & state = *a.state;
-        return ProjectionArguments{a.template read<ProjectedRows>(),
-                                   Shape::kTokenRowStride,
-                                   nullptr,
-                                   nullptr,
-                                   0,
-                                   a.template write<SimilarityRows>(),
-                                   state.rows - state.second_image_first_row,
-                                   a.template read<SimilarityWeights>(),
-                                   state.second_image_first_row};
+        return SimilarityValues{Shape::kTokenRowStride, state.rows - state.second_image_first_row,
+                                state.second_image_first_row};
     }
 };
 
-AssignmentJob assignment_job(const MatchState & state, const float * similarity) {
-    AssignmentJob job{};
-    job.similarity = similarity;
-    job.first_image_tokens = state.first_image_tokens;
-    job.second_image_tokens = state.second_image_tokens;
-    job.stride = state.rows - state.second_image_first_row;
-    job.lane_indices = kLaneIndices;
-    return job;
-}
+struct AssignmentOf {
+    static AssignmentValues of(const MatchValues & a) {
+        const MatchState & state = *a.state;
+        return AssignmentValues{state.first_image_tokens, state.second_image_tokens,
+                                state.rows - state.second_image_first_row, kLaneIndices};
+    }
+};
 
 struct RowPairUnits {
-    static int units(const AssignmentJob & a) { return (a.first_image_tokens + 1) / 2; }
+    static int units(const AssignmentValues & a) { return (a.first_image_tokens + 1) / 2; }
 };
 
 struct RowLseRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const AssignmentJob & a, schedule::Unit unit) { row_log_sum_exp(a, unit.index); }
+    static void run(const RowLseUses & a, schedule::Unit unit) { row_log_sum_exp(a, unit.index); }
 };
 
-using RowLseSchedule = schedule::WorkerPipeline<AssignmentJob, RowLseRows, RowPairUnits>;
-
-struct RowLsePass {
-    static AssignmentJob of(const Match<schedule::Reads<SimilarityRows>, schedule::Writes<RowLse>> & a) {
-        AssignmentJob job = assignment_job(*a.state, a.template read<SimilarityRows>());
-        job.row_lse = a.template write<RowLse>();
-        return job;
-    }
-};
+using RowLseSchedule = schedule::WorkerPipeline<RowLseUses, RowLseRows, RowPairUnits>;
 
 struct ColumnLseColumns {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const AssignmentJob & a) { return (a.stride / 32 + 1) / 2; }
-    static void run(const AssignmentJob & a, schedule::Unit unit) { column_log_sum_exp(a, unit.index); }
+    static int units(const AssignmentValues & a) { return (a.stride / 32 + 1) / 2; }
+    static void run(const ColumnLseUses & a, schedule::Unit unit) { column_log_sum_exp(a, unit.index); }
 };
 
-using ColumnLseSchedule = schedule::WorkerPipeline<AssignmentJob, ColumnLseColumns>;
-
-struct ColumnLsePass {
-    static AssignmentJob of(const Match<schedule::Reads<SimilarityRows>, schedule::Writes<ColumnLse>> & a) {
-        AssignmentJob job = assignment_job(*a.state, a.template read<SimilarityRows>());
-        job.column_lse = a.template write<ColumnLse>();
-        return job;
-    }
-};
+using ColumnLseSchedule = schedule::WorkerPipeline<ColumnLseUses, ColumnLseColumns>;
 
 struct AssignmentTerms {
     static void run(
@@ -2735,49 +2765,25 @@ struct AssignmentTerms {
 
 struct RowArgmaxRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const AssignmentJob & a, schedule::Unit unit) { row_argmax(a, unit.index); }
+    static void run(const RowArgmaxUses & a, schedule::Unit unit) { row_argmax(a, unit.index); }
 };
 
-using RowArgmaxSchedule = schedule::WorkerPipeline<AssignmentJob, RowArgmaxRows, RowPairUnits>;
-
-struct RowArgmaxPass {
-    static AssignmentJob of(
-        const Match<schedule::Reads<SimilarityRows>, schedule::Updates<RowLse>, schedule::Reads<LogSigmoids>,
-                    schedule::Reads<ColumnTerms>, schedule::Writes<RowMatches>, schedule::Writes<RowMaxScores>> & a) {
-        AssignmentJob job = assignment_job(*a.state, a.template read<SimilarityRows>());
-        job.row_lse = a.template write<RowLse>();
-        job.first_log_sigmoids = a.template read<LogSigmoids>();
-        job.column_terms = a.template read<ColumnTerms>();
-        job.row_matches = a.template write<RowMatches>();
-        job.row_max_scores = a.template write<RowMaxScores>();
-        return job;
-    }
-};
+using RowArgmaxSchedule = schedule::WorkerPipeline<RowArgmaxUses, RowArgmaxRows, RowPairUnits>;
 
 struct ColumnArgmaxColumns {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const AssignmentJob & a) { return a.stride / 32; }
-    static void run(const AssignmentJob & a, schedule::Unit unit) { column_argmax(a, unit.index); }
+    static int units(const AssignmentValues & a) { return a.stride / 32; }
+    static void run(const ColumnArgmaxUses & a, schedule::Unit unit) { column_argmax(a, unit.index); }
 };
 
-using ColumnArgmaxSchedule = schedule::WorkerPipeline<AssignmentJob, ColumnArgmaxColumns>;
-
-struct ColumnArgmaxPass {
-    static AssignmentJob of(
-        const Match<schedule::Reads<SimilarityRows>, schedule::Reads<RowTerms>, schedule::Writes<ColumnMatches>> & a) {
-        AssignmentJob job = assignment_job(*a.state, a.template read<SimilarityRows>());
-        job.row_terms = a.template read<RowTerms>();
-        job.column_matches = a.template write<ColumnMatches>();
-        return job;
-    }
-};
+using ColumnArgmaxSchedule = schedule::WorkerPipeline<ColumnArgmaxUses, ColumnArgmaxColumns>;
 
 using FilterUses = Match<schedule::Reads<RowMatches>, schedule::Reads<ColumnMatches>, schedule::Reads<FirstKeypoints>,
                          schedule::Reads<SecondKeypoints>, schedule::Reads<RowMaxScores>>;
 
 struct FilteredMatches {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const MatchArguments & a) { return (a.state->first_image_tokens + 31) / 32; }
+    static int units(const MatchValues & a) { return (a.state->first_image_tokens + 31) / 32; }
     static void run(const FilterUses & a, schedule::Unit unit) {
         const MatchFilterJob job{a.read<RowMatches>(),
                                  a.read<ColumnMatches>(),
@@ -2796,29 +2802,34 @@ using FilterSchedule = schedule::WorkerPipeline<FilterUses, FilteredMatches>;
 
 template <class V, class Shape = typename V::Shape>
 using MatchGraphOf = schedule::Graph<
-    MatchArguments, MatchLayout<Shape>,
+    MatchValues, MatchLayout<Shape>,
     schedule::Sequence<
-        schedule::Bound<DescriptorRowsSchedule<Shape>, schedule::Value<MatchArguments>, DescriptorRows<Shape>>,
+        schedule::Bound<DescriptorRowsSchedule<Shape>, schedule::Value<MatchValues>, DescriptorRows<Shape>>,
         InputEntries<Shape>, schedule::Serial<RotarySetup<Shape>>,
-        schedule::Bound<RotarySchedule<V>, schedule::Value<MatchArguments>, RotaryFrequencies, RotaryTable>,
-        schedule::Bound<FirstProjectionSchedule<Shape>, FirstProjection<Shape>>,
-        schedule::Repeat<Layers<Shape>, schedule::With<LayerArguments, BlockEntries<V, 0>, BlockEntries<V, 1>,
+        schedule::Bound<RotarySchedule<V>, schedule::Value<MatchValues>, RotaryFrequencies, RotaryTable>,
+        schedule::Bound<FirstProjectionSchedule<Shape>, FirstProjection<Shape>, TokenRows, AttentionRows<Shape>>,
+        schedule::Repeat<Layers<Shape>, schedule::With<LayerValues, BlockEntries<V, 0>, BlockEntries<V, 1>,
                                                        PruneEntries<Shape>, schedule::Break<LayersDone>>>,
         schedule::Serial<ClearMatches>,
         schedule::Either<
             TokensLeft,
             schedule::Sequence<
                 schedule::Serial<ClearProjectedColumns<Shape>>,
-                schedule::Bound<ProjectionSchedule<Shape::kTokenRowStride, Shape::kDimensions>, FinalProjection<Shape>>,
+                schedule::Bound<ProjectionSchedule<Shape::kTokenRowStride, Shape::kDimensions>, FinalProjection<Shape>,
+                                TokenRows, ProjectedRows>,
                 LogSigmoidEntries<V>,
-                schedule::Bound<SimilarityWeightSchedule<Shape>, schedule::Value<MatchArguments>, ProjectedRows,
+                schedule::Bound<SimilarityWeightSchedule<Shape>, schedule::Value<MatchValues>, ProjectedRows,
                                 SimilarityWeights>,
-                schedule::Bound<SimilaritySchedule<Shape>, Similarity<Shape>>,
-                schedule::Bound<RowLseSchedule, RowLsePass>, schedule::Bound<ColumnLseSchedule, ColumnLsePass>,
-                schedule::Serial<AssignmentTerms>, schedule::Bound<RowArgmaxSchedule, RowArgmaxPass>,
-                schedule::Bound<ColumnArgmaxSchedule, ColumnArgmaxPass>,
-                schedule::Bound<FilterSchedule, schedule::Value<MatchArguments>, RowMatches, ColumnMatches,
-                                FirstKeypoints, SecondKeypoints, RowMaxScores>>,
+                schedule::Bound<SimilaritySchedule<Shape>, Similarity<Shape>, ProjectedRows, SimilarityWeights,
+                                SimilarityRows>,
+                schedule::Bound<RowLseSchedule, AssignmentOf, SimilarityRows, RowLse>,
+                schedule::Bound<ColumnLseSchedule, AssignmentOf, SimilarityRows, ColumnLse>,
+                schedule::Serial<AssignmentTerms>,
+                schedule::Bound<RowArgmaxSchedule, AssignmentOf, SimilarityRows, RowLse, LogSigmoids, ColumnTerms,
+                                RowMatches, RowMaxScores>,
+                schedule::Bound<ColumnArgmaxSchedule, AssignmentOf, SimilarityRows, RowTerms, ColumnMatches>,
+                schedule::Bound<FilterSchedule, schedule::Value<MatchValues>, RowMatches, ColumnMatches, FirstKeypoints,
+                                SecondKeypoints, RowMaxScores>>,
             schedule::Sequence<>>>>;
 
 template <protocol::lightglue::Model kModel>
@@ -2849,7 +2860,7 @@ runtime::Status run_variant(runtime::Session & session, const Arguments & argume
     MatchState state{first->count, second->count, first_rows, rows, Shape::kLayers - 1, false};
     if (rows > kMaximumTokens) return std::unexpected(runtime::Error::kBadParameter);
 
-    const MatchArguments match{&arguments, first, second, *weights, &state, first->count, second->count};
+    const MatchValues match{&arguments, first, second, *weights, &state, first->count, second->count};
     return MatchGraph<kModel>::run(use, match);
 }
 
