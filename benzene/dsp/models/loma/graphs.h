@@ -18,7 +18,7 @@ constexpr size_t pixels(int height, int width, int divisor) {
     return static_cast<size_t>(height / divisor) * (width / divisor);
 }
 
-struct DetectorArguments {
+struct DetectorValues {
     const LayerWeights * weights;
     const uint8_t * image;
     int height;
@@ -29,7 +29,7 @@ struct DetectorArguments {
     float * scores;
 };
 
-struct DescriptorArguments : vision_transformer::Geometry {
+struct DescriptorValues : vision_transformer::Geometry {
     const LayerWeights * weights;
     const uint8_t * image;
     int height;
@@ -42,7 +42,6 @@ struct DescriptorArguments : vision_transformer::Geometry {
     _Float16 * features;
 };
 
-runtime::Status run_detector(const schedule::GraphUse & use, const DetectorArguments & arguments);
-runtime::Status run_descriptor(const schedule::GraphUse & use, const DescriptorArguments & arguments);
-
+runtime::Status run_detector(const schedule::GraphUse & use, const DetectorValues & arguments);
+runtime::Status run_descriptor(const schedule::GraphUse & use, const DescriptorValues & arguments);
 }

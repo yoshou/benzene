@@ -56,14 +56,14 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
 
     const size_t detector_pixels = static_cast<size_t>(arguments.detector_height) * arguments.detector_width;
     runtime::invalidate_host_input(arguments.detector_image, detector_pixels);
-    const DetectorArguments detector{weights,
-                                     arguments.detector_image,
-                                     arguments.detector_height,
-                                     arguments.detector_width,
-                                     arguments.detector_zero_point,
-                                     arguments.count,
-                                     arguments.keypoints,
-                                     arguments.scores};
+    const DetectorValues detector{weights,
+                                  arguments.detector_image,
+                                  arguments.detector_height,
+                                  arguments.detector_width,
+                                  arguments.detector_zero_point,
+                                  arguments.count,
+                                  arguments.keypoints,
+                                  arguments.scores};
     runtime::Status status = run_detector(use, detector);
     if (!status) return status;
 
@@ -73,17 +73,17 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
 
     const size_t descriptor_pixels = static_cast<size_t>(arguments.descriptor_height) * arguments.descriptor_width;
     runtime::invalidate_host_input(arguments.descriptor_image, descriptor_pixels);
-    const DescriptorArguments descriptor{geometry,
-                                         weights,
-                                         arguments.descriptor_image,
-                                         arguments.descriptor_height,
-                                         arguments.descriptor_width,
-                                         arguments.patches,
-                                         arguments.positions,
-                                         arguments.keypoints,
-                                         arguments.count,
-                                         arguments.descriptors,
-                                         features->descriptors.get()};
+    const DescriptorValues descriptor{geometry,
+                                      weights,
+                                      arguments.descriptor_image,
+                                      arguments.descriptor_height,
+                                      arguments.descriptor_width,
+                                      arguments.patches,
+                                      arguments.positions,
+                                      arguments.keypoints,
+                                      arguments.count,
+                                      arguments.descriptors,
+                                      features->descriptors.get()};
     status = run_descriptor(use, descriptor);
     if (!status) return status;
 

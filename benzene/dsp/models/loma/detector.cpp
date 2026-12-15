@@ -29,22 +29,145 @@ constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kEvenCoefficients[4] = {-0.03515625f, 0.26171875f, 0.87890625f, -0.10546875f};
 constexpr float kOddCoefficients[4] = {-0.10546875f, 0.87890625f, 0.26171875f, -0.03515625f};
 
-struct HorizontalJob {
-    const float * previous;
-    int width;
-    int height;
-    float * horizontal;
+template <class... Edges>
+using Detector = schedule::Placed<DetectorValues, Edges...>;
+
+constexpr int kDetectorDivisors[loma::kDetectorEncoderLayers] = {1, 2, 4, 4, 8, 8};
+constexpr int kDetectorStrides[loma::kDetectorEncoderLayers] = {64, 256, 256, 512, 512, 512};
+
+struct DetectorImage {
+    using Element = uint8_t;
+    static const uint8_t * address(const DetectorValues & a) { return a.image; }
 };
 
-void horizontal_row(const HorizontalJob & a, int r) {
+struct Scores {
+    using Element = float;
+    static float * address(const DetectorValues & a) { return a.scores; }
+};
+
+template <int kLayer>
+struct DetectorLayer : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DetectorValues & a) {
+        return pixels(a.height, a.width, kDetectorDivisors[kLayer]) * kDetectorStrides[kLayer] + kSlack;
+    }
+};
+
+template <int kPool>
+struct DetectorPool : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const DetectorValues & a) {
+        return pixels(a.height, a.width, 2 << kPool) * (64 << kPool) + kSlack;
+    }
+};
+
+struct LogitRows : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DetectorValues & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+};
+
+template <int kScale>
+struct ScaleLogits : schedule::Tensor<float, (kScale < 3 ? schedule::Memory::kDdr : schedule::Memory::kChosen)> {
+    static constexpr size_t bytes(const DetectorValues & a) {
+        if constexpr (kScale < 3) {
+            return pixels(a.height, a.width, 8 >> kScale) * sizeof(float) + kSlack;
+        } else {
+            return (pixels(a.height, a.width, 1) + 1024) * sizeof(float);
+        }
+    }
+};
+
+template <int kScale>
+struct HorizontalLogits : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DetectorValues & a) {
+        const int height = a.height / (8 >> kScale);
+        const int width = a.width / (8 >> kScale);
+        return (static_cast<size_t>(height / 2) * width + 32) * sizeof(float);
+    }
+};
+
+struct Exponentials : schedule::Tensor<float> {
+    static constexpr size_t bytes(const DetectorValues & a) {
+        return (pixels(a.height, a.width, 1) + 256) * sizeof(float);
+    }
+};
+
+struct Candidates : schedule::Tensor<uint32_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorValues & a) {
+        return (pixels(a.height, a.width, 1) + 256) * sizeof(uint32_t);
+    }
+};
+
+struct RowMaxima : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorValues & a) { return static_cast<size_t>(a.height) * sizeof(float); }
+};
+
+struct RowTotals : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorValues & a) { return static_cast<size_t>(a.height) * sizeof(float); }
+};
+
+struct RowCounts : schedule::Tensor<int, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorValues & a) { return static_cast<size_t>(a.height) * sizeof(int); }
+};
+
+struct Histograms : schedule::Tensor<uint32_t, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = static_cast<size_t>(kLanes) * kBuckets;
+};
+
+struct Largest : schedule::Tensor<uint32_t, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = static_cast<size_t>(kLanes) * 32;
+};
+
+struct RowLists : schedule::Tensor<uint64_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorValues & a) {
+        return (pixels(a.height, a.width, 1) + 128) * sizeof(uint64_t);
+    }
+};
+
+struct SelectedKeys : schedule::Tensor<uint64_t, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorValues & a) {
+        return (pixels(a.height, a.width, 1) + 128) * sizeof(uint64_t);
+    }
+};
+
+struct Chosen : schedule::Tensor<int, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorValues & a) { return static_cast<size_t>(a.count) * sizeof(int); }
+};
+
+struct ChosenValues : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DetectorValues & a) { return static_cast<size_t>(a.count) * sizeof(float); }
+};
+
+struct SoftmaxTotals {
+    float maximum;
+    float total;
+};
+
+struct Softmax : schedule::Tensor<SoftmaxTotals, schedule::Memory::kDdr> {
+    static constexpr size_t kCount = 1;
+};
+
+struct HorizontalValues {
+    int width;
+    int height;
+};
+
+struct HorizontalInput {
+    using Element = float;
+};
+
+struct HorizontalOutput {
+    using Element = float;
+};
+
+using HorizontalUses = schedule::Placed<HorizontalValues, Reads<HorizontalInput>, Writes<HorizontalOutput>>;
+
+void horizontal_row(const HorizontalUses & a, int r) {
     const int input_width = a.width / 2;
-    const float * row = a.previous + static_cast<size_t>(r) * input_width;
+    const float * row = a.read<HorizontalInput>() + static_cast<size_t>(r) * input_width;
 
     alignas(128) float padded[kMaximumSide / 2 + 128];
     float * x = padded + 32;
     for (int k = -2; k < input_width + 34; k++) x[k] = row[k < 0 ? 0 : k < input_width ? k : input_width - 1];
 
-    float * out = a.horizontal + static_cast<size_t>(r) * a.width;
+    float * out = a.write<HorizontalOutput>() + static_cast<size_t>(r) * a.width;
     Vector<float> even_coefficients[4];
     Vector<float> odd_coefficients[4];
     for (int k = 0; k < 4; k++) {
@@ -77,22 +200,34 @@ void horizontal_row(const HorizontalJob & a, int r) {
 
 struct HorizontalRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const HorizontalJob & a) { return a.height / 2; }
-    static void run(const HorizontalJob & a, schedule::Unit unit) { horizontal_row(a, unit.index); }
+    static int units(const HorizontalValues & a) { return a.height / 2; }
+    static void run(const HorizontalUses & a, schedule::Unit unit) { horizontal_row(a, unit.index); }
 };
 
-using HorizontalSchedule = schedule::WorkerPipeline<HorizontalJob, HorizontalRows>;
+using HorizontalSchedule = schedule::WorkerPipeline<HorizontalUses, HorizontalRows>;
 
-struct VerticalJob {
-    const float * horizontal;
+struct VerticalValues {
     int width;
     int height;
-    const float * deltas;
     int delta_stride;
-    float * logits;
 };
 
-void vertical_row(const VerticalJob & a, int i) {
+struct VerticalInput {
+    using Element = float;
+};
+
+struct VerticalDeltas {
+    using Element = float;
+};
+
+struct VerticalOutput {
+    using Element = float;
+};
+
+using VerticalUses =
+    schedule::Placed<VerticalValues, Reads<VerticalInput>, Reads<VerticalDeltas>, Writes<VerticalOutput>>;
+
+void vertical_row(const VerticalUses & a, int i) {
     const int input_height = a.height / 2;
     const int m = i / 2;
     const bool even = i % 2 == 0;
@@ -102,12 +237,12 @@ void vertical_row(const VerticalJob & a, int i) {
     for (int k = 0; k < 4; k++) {
         int r = m + (even ? k - 2 : k - 1);
         r = r < 0 ? 0 : r >= input_height ? input_height - 1 : r;
-        rows[k] = a.horizontal + static_cast<size_t>(r) * a.width;
+        rows[k] = a.read<VerticalInput>() + static_cast<size_t>(r) * a.width;
     }
     Vector<float> c[4];
     for (int k = 0; k < 4; k++) c[k] = Vector<float>::splat(coefficients[k]);
-    float * out = a.logits + static_cast<size_t>(i) * a.width;
-    const float * delta_row = a.deltas + static_cast<size_t>(i) * a.width * a.delta_stride;
+    float * out = a.write<VerticalOutput>() + static_cast<size_t>(i) * a.width;
+    const float * delta_row = a.read<VerticalDeltas>() + static_cast<size_t>(i) * a.width * a.delta_stride;
 
     for (int j = 0; j < a.width; j += 32) {
         const auto at = [&](int k) { return vector::load_unaligned(rows[k] + j); };
@@ -143,47 +278,44 @@ void vertical_row(const VerticalJob & a, int i) {
 
 struct VerticalRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const VerticalJob & a) { return a.height; }
-    static void run(const VerticalJob & a, schedule::Unit unit) { vertical_row(a, unit.index); }
+    static int units(const VerticalValues & a) { return a.height; }
+    static void run(const VerticalUses & a, schedule::Unit unit) { vertical_row(a, unit.index); }
 };
 
-using VerticalSchedule = schedule::WorkerPipeline<VerticalJob, VerticalRows>;
+using VerticalSchedule = schedule::WorkerPipeline<VerticalUses, VerticalRows>;
 
-struct CopyLogitsJob {
-    const float * deltas;
+struct CopyLogitsValues {
     int pixels;
     int delta_stride;
-    float * logits;
 };
+
+using CopyLogitsUses = schedule::Placed<CopyLogitsValues, Reads<LogitRows>, Writes<ScaleLogits<0>>>;
 
 struct CopyLogitBlocks {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const CopyLogitsJob & a) { return (a.pixels + kCopyLogitsItemPixels - 1) / kCopyLogitsItemPixels; }
-    static void run(const CopyLogitsJob & a, schedule::Unit unit) {
+    static int units(const CopyLogitsValues & a) {
+        return (a.pixels + kCopyLogitsItemPixels - 1) / kCopyLogitsItemPixels;
+    }
+    static void run(const CopyLogitsUses & a, schedule::Unit unit) {
         const int end = (unit.index + 1) * kCopyLogitsItemPixels < a.pixels ? (unit.index + 1) * kCopyLogitsItemPixels
                                                                             : a.pixels;
         for (int p = unit.index * kCopyLogitsItemPixels; p < end; p++) {
-            a.logits[p] = a.deltas[static_cast<size_t>(p) * a.delta_stride];
+            a.write<ScaleLogits<0>>()[p] = a.read<LogitRows>()[static_cast<size_t>(p) * a.delta_stride];
         }
     }
 };
 
-using CopyLogitsSchedule = schedule::WorkerPipeline<CopyLogitsJob, CopyLogitBlocks>;
+using CopyLogitsSchedule = schedule::WorkerPipeline<CopyLogitsUses, CopyLogitBlocks>;
 
 inline Vector<float> load_lanes(const float * values, int count, Vector<float> fill) {
     const Vector<float> v = vector::load_unaligned(values);
     return count < 32 ? select(Mask::first_bytes(4 * count), v, fill) : v;
 }
 
-struct MaximumJob {
-    const float * logits;
-    int height;
-    int width;
-    float * row_maxima;
-};
+using MaximumUses = Detector<Reads<ScaleLogits<3>>, Writes<RowMaxima>>;
 
-void row_maximum(const MaximumJob & a, int y) {
-    const float * row = a.logits + static_cast<size_t>(y) * a.width;
+void row_maximum(const MaximumUses & a, int y) {
+    const float * row = a.read<ScaleLogits<3>>() + static_cast<size_t>(y) * a.width;
     const Vector<float> first = Vector<float>::splat(row[0]);
 
     Vector<float> m = first;
@@ -194,29 +326,29 @@ void row_maximum(const MaximumJob & a, int y) {
 
     alignas(128) float lanes[32];
     store(lanes, m);
-    a.row_maxima[y] = lanes[0];
+    a.write<RowMaxima>()[y] = lanes[0];
 }
 
 struct MaximumRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const MaximumJob & a) { return a.height; }
-    static void run(const MaximumJob & a, schedule::Unit unit) { row_maximum(a, unit.index); }
+    static int units(const DetectorValues & a) { return a.height; }
+    static void run(const MaximumUses & a, schedule::Unit unit) { row_maximum(a, unit.index); }
 };
 
-using MaximumSchedule = schedule::WorkerPipeline<MaximumJob, MaximumRows>;
+using MaximumSchedule = schedule::WorkerPipeline<MaximumUses, MaximumRows>;
 
-struct ExponentialJob {
-    const float * logits;
+struct ExponentialValues {
     int height;
     int width;
     float maximum;
-    float * exponentials;
-    float * row_totals;
 };
 
-void exponential_row(const ExponentialJob & a, int y) {
-    const float * row = a.logits + static_cast<size_t>(y) * a.width;
-    float * e = a.exponentials + static_cast<size_t>(y) * a.width;
+using ExponentialUses =
+    schedule::Placed<ExponentialValues, Reads<ScaleLogits<3>>, Writes<Exponentials>, Writes<RowTotals>>;
+
+void exponential_row(const ExponentialUses & a, int y) {
+    const float * row = a.read<ScaleLogits<3>>() + static_cast<size_t>(y) * a.width;
+    float * e = a.write<Exponentials>() + static_cast<size_t>(y) * a.width;
     const Vector<float> maximum = Vector<float>::splat(a.maximum);
     const Vector<float> log2e = Vector<float>::splat(kLog2e);
 
@@ -240,37 +372,29 @@ void exponential_row(const ExponentialJob & a, int y) {
 
     alignas(128) float total[32];
     store(total, lanes);
-    a.row_totals[y] = total[0];
+    a.write<RowTotals>()[y] = total[0];
 }
 
 struct ExponentialRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const ExponentialJob & a) { return a.height; }
-    static void run(const ExponentialJob & a, schedule::Unit unit) { exponential_row(a, unit.index); }
+    static int units(const ExponentialValues & a) { return a.height; }
+    static void run(const ExponentialUses & a, schedule::Unit unit) { exponential_row(a, unit.index); }
 };
 
-using ExponentialSchedule = schedule::WorkerPipeline<ExponentialJob, ExponentialRows>;
+using ExponentialSchedule = schedule::WorkerPipeline<ExponentialUses, ExponentialRows>;
 
-struct NmsJob {
-    const float * exponentials;
-    int height;
-    int width;
-    uint32_t * candidates;
-    uint64_t * row_lists;
-    int * row_counts;
-    uint32_t * histograms;
-    uint32_t * largest;
-};
+using NmsUses = Detector<Reads<Exponentials>, Writes<Candidates>, Writes<RowLists>, Writes<RowCounts>,
+                         Writes<Histograms>, Writes<Largest>>;
 
-void nms_row(const NmsJob & a, int y, uint32_t * histogram, uint32_t & largest) {
+void nms_row(const NmsUses & a, int y, uint32_t * histogram, uint32_t & largest) {
     const int width = a.width;
     const float * rows[3];
     for (int k = 0; k < 3; k++) {
         const int r = y - 1 + k;
-        rows[k] = r >= 0 && r < a.height ? a.exponentials + static_cast<size_t>(r) * width : nullptr;
+        rows[k] = r >= 0 && r < a.height ? a.read<Exponentials>() + static_cast<size_t>(r) * width : nullptr;
     }
-    uint32_t * candidates = a.candidates + static_cast<size_t>(y) * width;
-    uint64_t * list = a.row_lists + static_cast<size_t>(y) * width;
+    uint32_t * candidates = a.write<Candidates>() + static_cast<size_t>(y) * width;
+    uint64_t * list = a.write<RowLists>() + static_cast<size_t>(y) * width;
     int listed = 0;
 
     const Vector<float> zero = Vector<float>::zero();
@@ -329,7 +453,7 @@ void nms_row(const NmsJob & a, int y, uint32_t * histogram, uint32_t & largest) 
         }
     }
 
-    a.row_counts[y] = listed;
+    a.write<RowCounts>()[y] = listed;
     alignas(128) uint32_t lane_counts[32];
     store(lane_counts, zero_maxima);
     uint32_t zeros = 0;
@@ -339,41 +463,39 @@ void nms_row(const NmsJob & a, int y, uint32_t * histogram, uint32_t & largest) 
 
 struct NmsBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const NmsJob & a, schedule::Unit unit) {
+    static void run(const NmsUses & a, schedule::Unit unit) {
         const int band = unit.index;
-        uint32_t * histogram = a.histograms + static_cast<size_t>(band) * kBuckets;
+        uint32_t * histogram = a.write<Histograms>() + static_cast<size_t>(band) * kBuckets;
         memset(histogram, 0, kBuckets * sizeof(uint32_t));
-        uint32_t & largest = a.largest[32 * band];
+        uint32_t & largest = a.write<Largest>()[32 * band];
         largest = 0;
         const int end = a.height * (band + 1) / kLanes;
         for (int y = a.height * band / kLanes; y < end; y++) nms_row(a, y, histogram, largest);
     }
 };
 
-using NmsSchedule = schedule::WorkerPipeline<NmsJob, NmsBands, schedule::FixedUnits<kLanes>>;
+using NmsSchedule = schedule::WorkerPipeline<NmsUses, NmsBands, schedule::FixedUnits<kLanes>>;
 
-struct PositionJob {
-    const float * logits;
+struct PositionValues {
     int height;
     int width;
     int count;
-    const int * chosen;
-    const float * values;
     float total;
-    float * positions;
-    float * scores;
 };
 
-void position_block(const PositionJob & a, int item) {
-    const float * logits = a.logits;
+using PositionUses = schedule::Placed<PositionValues, Reads<ScaleLogits<3>>, Reads<Chosen>, Reads<ChosenValues>,
+                                      Writes<Keypoints>, Writes<Scores>>;
+
+void position_block(const PositionUses & a, int item) {
+    const float * logits = a.read<ScaleLogits<3>>();
     const int height = a.height;
     const int width = a.width;
     const int count = a.count;
-    const int * chosen = a.chosen;
-    const float * values = a.values;
+    const int * chosen = a.read<Chosen>();
+    const float * values = a.read<ChosenValues>();
     const float total = a.total;
-    float * positions = a.positions;
-    float * scores = a.scores;
+    float * positions = a.write<Keypoints>();
+    float * scores = a.write<Scores>();
     const float ux = 2.0f / static_cast<float>(width);
     const float uy = 2.0f / static_cast<float>(height);
     const int first = kItemKeypoints * item;
@@ -438,140 +560,25 @@ void position_block(const PositionJob & a, int item) {
 
 struct PositionBlocks {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const PositionJob & a) { return (a.count + kItemKeypoints - 1) / kItemKeypoints; }
-    static void run(const PositionJob & a, schedule::Unit unit) { position_block(a, unit.index); }
+    static int units(const PositionValues & a) { return (a.count + kItemKeypoints - 1) / kItemKeypoints; }
+    static void run(const PositionUses & a, schedule::Unit unit) { position_block(a, unit.index); }
 };
 
-using PositionSchedule = schedule::WorkerPipeline<PositionJob, PositionBlocks>;
-
-template <class... Edges>
-using Detector = schedule::Placed<DetectorArguments, Edges...>;
-
-constexpr int kDetectorDivisors[loma::kDetectorEncoderLayers] = {1, 2, 4, 4, 8, 8};
-constexpr int kDetectorStrides[loma::kDetectorEncoderLayers] = {64, 256, 256, 512, 512, 512};
-
-struct DetectorImage {
-    using Element = uint8_t;
-    static const uint8_t * address(const DetectorArguments & a) { return a.image; }
-};
-
-struct Scores {
-    using Element = float;
-    static float * address(const DetectorArguments & a) { return a.scores; }
-};
-
-template <int kLayer>
-struct DetectorLayer : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const DetectorArguments & a) {
-        return pixels(a.height, a.width, kDetectorDivisors[kLayer]) * kDetectorStrides[kLayer] + kSlack;
-    }
-};
-
-template <int kPool>
-struct DetectorPool : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const DetectorArguments & a) {
-        return pixels(a.height, a.width, 2 << kPool) * (64 << kPool) + kSlack;
-    }
-};
-
-struct LogitRows : schedule::Tensor<float> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
-};
-
-template <int kScale>
-struct ScaleLogits : schedule::Tensor<float, (kScale < 3 ? schedule::Memory::kDdr : schedule::Memory::kChosen)> {
-    static constexpr size_t bytes(const DetectorArguments & a) {
-        if constexpr (kScale < 3) {
-            return pixels(a.height, a.width, 8 >> kScale) * sizeof(float) + kSlack;
-        } else {
-            return (pixels(a.height, a.width, 1) + 1024) * sizeof(float);
-        }
-    }
-};
-
-template <int kScale>
-struct HorizontalLogits : schedule::Tensor<float> {
-    static constexpr size_t bytes(const DetectorArguments & a) {
-        const int height = a.height / (8 >> kScale);
-        const int width = a.width / (8 >> kScale);
-        return (static_cast<size_t>(height / 2) * width + 32) * sizeof(float);
-    }
-};
-
-struct Exponentials : schedule::Tensor<float> {
-    static constexpr size_t bytes(const DetectorArguments & a) {
-        return (pixels(a.height, a.width, 1) + 256) * sizeof(float);
-    }
-};
-
-struct Candidates : schedule::Tensor<uint32_t, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DetectorArguments & a) {
-        return (pixels(a.height, a.width, 1) + 256) * sizeof(uint32_t);
-    }
-};
-
-struct RowMaxima : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.height) * sizeof(float); }
-};
-
-struct RowTotals : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.height) * sizeof(float); }
-};
-
-struct RowCounts : schedule::Tensor<int, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.height) * sizeof(int); }
-};
-
-struct Histograms : schedule::Tensor<uint32_t, schedule::Memory::kDdr> {
-    static constexpr size_t kCount = static_cast<size_t>(kLanes) * kBuckets;
-};
-
-struct Largest : schedule::Tensor<uint32_t, schedule::Memory::kDdr> {
-    static constexpr size_t kCount = static_cast<size_t>(kLanes) * 32;
-};
-
-struct RowLists : schedule::Tensor<uint64_t, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DetectorArguments & a) {
-        return (pixels(a.height, a.width, 1) + 128) * sizeof(uint64_t);
-    }
-};
-
-struct SelectedKeys : schedule::Tensor<uint64_t, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DetectorArguments & a) {
-        return (pixels(a.height, a.width, 1) + 128) * sizeof(uint64_t);
-    }
-};
-
-struct Chosen : schedule::Tensor<int, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.count) * sizeof(int); }
-};
-
-struct ChosenValues : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return static_cast<size_t>(a.count) * sizeof(float); }
-};
-
-struct SoftmaxTotals {
-    float maximum;
-    float total;
-};
-
-struct Softmax : schedule::Tensor<SoftmaxTotals, schedule::Memory::kDdr> {
-    static constexpr size_t kCount = 1;
-};
+using PositionSchedule = schedule::WorkerPipeline<PositionUses, PositionBlocks>;
 
 struct DetectorLayout {
-    static constexpr DetectorArguments planned() { return {nullptr, nullptr, 768, 1024, 0, 2048, nullptr, nullptr}; }
+    static constexpr DetectorValues planned() { return {nullptr, nullptr, 768, 1024, 0, 2048, nullptr, nullptr}; }
 };
 
 template <int kTensor, int kDivisor, int kStride>
 struct DetectorConvolution {
-    static ConvolutionValues of(const DetectorArguments & a) {
+    static ConvolutionValues of(const DetectorValues & a) {
         return {a.height / kDivisor, a.width / kDivisor, convolution_weights(a.weights[kTensor]), 0, 0, kStride, 0};
     }
 };
 
 struct DetectorImageConvolution {
-    static ConvolutionValues of(const DetectorArguments & a) {
+    static ConvolutionValues of(const DetectorValues & a) {
         return {a.height, a.width, convolution_weights(a.weights[loma::detector_encoder(0)]), a.zero_point, 0, 64, 0};
     }
 };
@@ -584,15 +591,15 @@ using DetectorEncoding = schedule::Bound<
 
 using DetectorEncoder = schedule::Sequence<
     schedule::Bound<Codes<1, 9, 64>, DetectorImageConvolution, DetectorImage, DetectorLayer<0>>,
-    schedule::Bound<PoolSchedule, PoolOf<DetectorArguments, 1, 64, 64>, DetectorLayer<0>, DetectorPool<0>>,
+    schedule::Bound<PoolSchedule, PoolOf<DetectorValues, 1, 64, 64>, DetectorLayer<0>, DetectorPool<0>>,
     DetectorEncoding<1, 64, 128, DetectorPool<0>>,
-    schedule::Bound<PoolSchedule, PoolOf<DetectorArguments, 2, 128, 256>, DetectorLayer<1>, DetectorPool<1>>,
+    schedule::Bound<PoolSchedule, PoolOf<DetectorValues, 2, 128, 256>, DetectorLayer<1>, DetectorPool<1>>,
     DetectorEncoding<2, 128, 256, DetectorPool<1>>, DetectorEncoding<3, 256, 256, DetectorLayer<2>>,
-    schedule::Bound<PoolSchedule, PoolOf<DetectorArguments, 4, 256, 512>, DetectorLayer<3>, DetectorPool<2>>,
+    schedule::Bound<PoolSchedule, PoolOf<DetectorValues, 4, 256, 512>, DetectorLayer<3>, DetectorPool<2>>,
     DetectorEncoding<4, 256, 512, DetectorPool<2>>, DetectorEncoding<5, 512, 512, DetectorLayer<4>>>;
 
 struct DetectorRefiner {
-    using Arguments = DetectorArguments;
+    using Values = DetectorValues;
     using Deltas = LogitRows;
     static constexpr int kDeltaColumns = 8;
     static constexpr int kHiddenBlocks = loma::kDetectorHiddenBlocks;
@@ -603,7 +610,7 @@ struct DetectorScaleOf : RefinerShape<kInput, kWidth, kContext, 32>, DetectorRef
     using Source = SourceTensor;
     static constexpr int kReferences = loma::detector_refiner(kScale);
     static constexpr int kContextQuantizer = loma::detector_context_quantizer(kScale + 1);
-    static Size size(const DetectorArguments & a) { return {a.height / (8 >> kScale), a.width / (8 >> kScale)}; }
+    static Size size(const DetectorValues & a) { return {a.height / (8 >> kScale), a.width / (8 >> kScale)}; }
 };
 
 template <int kScale>
@@ -618,46 +625,37 @@ template <>
 struct DetectorScale<3> : DetectorScaleOf<3, 128, 32, 0, FullInput> {};
 
 struct CopyLogitsOf {
-    static CopyLogitsJob of(const Detector<Reads<LogitRows>, Writes<ScaleLogits<0>>> & a) {
-        return {a.read<LogitRows>(), static_cast<int>(pixels(a.height, a.width, 8)), 8, a.write<ScaleLogits<0>>()};
-    }
+    static CopyLogitsValues of(const DetectorValues & a) { return {static_cast<int>(pixels(a.height, a.width, 8)), 8}; }
 };
 
 template <int kScale>
 struct HorizontalLogitsOf {
-    static HorizontalJob of(const Detector<Reads<ScaleLogits<kScale - 1>>, Writes<HorizontalLogits<kScale>>> & a) {
+    static HorizontalValues of(const DetectorValues & a) {
         const Size size = DetectorScale<kScale>::size(a);
-        return {a.template read<ScaleLogits<kScale - 1>>(), size.width, size.height,
-                a.template write<HorizontalLogits<kScale>>()};
+        return {size.width, size.height};
     }
 };
 
 template <int kScale>
 struct VerticalLogitsOf {
-    static VerticalJob of(
-        const Detector<Reads<HorizontalLogits<kScale>>, Reads<LogitRows>, Writes<ScaleLogits<kScale>>> & a) {
+    static VerticalValues of(const DetectorValues & a) {
         const Size size = DetectorScale<kScale>::size(a);
-        return {a.template read<HorizontalLogits<kScale>>(), size.width, size.height, a.template read<LogitRows>(), 8,
-                a.template write<ScaleLogits<kScale>>()};
+        return {size.width, size.height, 8};
     }
 };
 
 template <int kScale>
-using LogitUpsampling = schedule::Sequence<schedule::Bound<HorizontalSchedule, HorizontalLogitsOf<kScale>>,
-                                           schedule::Bound<VerticalSchedule, VerticalLogitsOf<kScale>>>;
+using LogitUpsampling = schedule::Sequence<
+    schedule::Bound<HorizontalSchedule, HorizontalLogitsOf<kScale>, ScaleLogits<kScale - 1>, HorizontalLogits<kScale>>,
+    schedule::Bound<VerticalSchedule, VerticalLogitsOf<kScale>, HorizontalLogits<kScale>, LogitRows,
+                    ScaleLogits<kScale>>>;
 
-using DetectorScales = schedule::Sequence<Refiner<DetectorScale<0>>, schedule::Bound<CopyLogitsSchedule, CopyLogitsOf>,
-                                          InPlaceContext<DetectorScale<0>, DetectorScale<1>>, Refiner<DetectorScale<1>>,
-                                          LogitUpsampling<1>, InPlaceContext<DetectorScale<1>, DetectorScale<2>>,
-                                          Refiner<DetectorScale<2>>, LogitUpsampling<2>,
-                                          FeatureContext<DetectorScale<2>, DetectorScale<3>, DetectorLayer<0>>,
-                                          Refiner<DetectorScale<3>>, LogitUpsampling<3>>;
-
-struct MaximumOf {
-    static MaximumJob of(const Detector<Reads<ScaleLogits<3>>, Writes<RowMaxima>> & a) {
-        return {a.read<ScaleLogits<3>>(), a.height, a.width, a.write<RowMaxima>()};
-    }
-};
+using DetectorScales = schedule::Sequence<
+    Refiner<DetectorScale<0>>, schedule::Bound<CopyLogitsSchedule, CopyLogitsOf, LogitRows, ScaleLogits<0>>,
+    InPlaceContext<DetectorScale<0>, DetectorScale<1>>, Refiner<DetectorScale<1>>, LogitUpsampling<1>,
+    InPlaceContext<DetectorScale<1>, DetectorScale<2>>, Refiner<DetectorScale<2>>, LogitUpsampling<2>,
+    FeatureContext<DetectorScale<2>, DetectorScale<3>, DetectorLayer<0>>, Refiner<DetectorScale<3>>,
+    LogitUpsampling<3>>;
 
 struct SoftmaxMaximum {
     static void run(const Detector<Reads<RowMaxima>, Writes<Softmax>> & a) {
@@ -669,10 +667,8 @@ struct SoftmaxMaximum {
 };
 
 struct ExponentialOf {
-    static ExponentialJob of(
-        const Detector<Reads<ScaleLogits<3>>, Reads<Softmax>, Writes<Exponentials>, Writes<RowTotals>> & a) {
-        return {a.read<ScaleLogits<3>>(), a.height, a.width, a.read<Softmax>()->maximum, a.write<Exponentials>(),
-                a.write<RowTotals>()};
+    static ExponentialValues of(const Detector<Reads<Softmax>> & a) {
+        return {a.height, a.width, a.read<Softmax>()->maximum};
     }
 };
 
@@ -682,20 +678,6 @@ struct SoftmaxTotal {
         double total = 0.0;
         for (int y = 0; y < a.height; y++) total += static_cast<double>(row_totals[y]);
         a.write<Softmax>()->total = static_cast<float>(total);
-    }
-};
-
-struct NmsOf {
-    static NmsJob of(const Detector<Reads<Exponentials>, Writes<Candidates>, Writes<RowLists>, Writes<RowCounts>,
-                                    Writes<Histograms>, Writes<Largest>> & a) {
-        return {a.read<Exponentials>(),
-                a.height,
-                a.width,
-                a.write<Candidates>(),
-                a.write<RowLists>(),
-                a.write<RowCounts>(),
-                a.write<Histograms>(),
-                a.write<Largest>()};
     }
 };
 
@@ -757,33 +739,26 @@ struct KeypointSelection {
 };
 
 struct PositionOf {
-    static PositionJob of(const Detector<Reads<ScaleLogits<3>>, Reads<Chosen>, Reads<ChosenValues>, Reads<Softmax>,
-                                         Writes<Keypoints>, Writes<Scores>> & a) {
-        return {a.read<ScaleLogits<3>>(),
-                a.height,
-                a.width,
-                a.count,
-                a.read<Chosen>(),
-                a.read<ChosenValues>(),
-                a.read<Softmax>()->total,
-                a.write<Keypoints>(),
-                a.write<Scores>()};
+    static PositionValues of(const Detector<Reads<Softmax>> & a) {
+        return {a.height, a.width, a.count, a.read<Softmax>()->total};
     }
 };
 
-using KeypointEntries =
-    schedule::Sequence<schedule::Bound<MaximumSchedule, MaximumOf>, schedule::Serial<SoftmaxMaximum>,
-                       schedule::Bound<ExponentialSchedule, ExponentialOf>, schedule::Serial<SoftmaxTotal>,
-                       schedule::Bound<NmsSchedule, NmsOf>, schedule::Serial<KeypointSelection>,
-                       schedule::Bound<PositionSchedule, PositionOf>>;
+using KeypointEntries = schedule::Sequence<
+    schedule::Bound<MaximumSchedule, schedule::Value<DetectorValues>, ScaleLogits<3>, RowMaxima>,
+    schedule::Serial<SoftmaxMaximum>,
+    schedule::Bound<ExponentialSchedule, ExponentialOf, ScaleLogits<3>, Exponentials, RowTotals>,
+    schedule::Serial<SoftmaxTotal>,
+    schedule::Bound<NmsSchedule, schedule::Value<DetectorValues>, Exponentials, Candidates, RowLists, RowCounts,
+                    Histograms, Largest>,
+    schedule::Serial<KeypointSelection>,
+    schedule::Bound<PositionSchedule, PositionOf, ScaleLogits<3>, Chosen, ChosenValues, Keypoints, Scores>>;
 
-using DetectorGraph = schedule::Graph<DetectorArguments, DetectorLayout,
+using DetectorGraph = schedule::Graph<DetectorValues, DetectorLayout,
                                       schedule::Sequence<DetectorEncoder, DetectorScales, KeypointEntries>>;
-
 }
 
-runtime::Status run_detector(const schedule::GraphUse & use, const DetectorArguments & arguments) {
+runtime::Status run_detector(const schedule::GraphUse & use, const DetectorValues & arguments) {
     return DetectorGraph::run(use, arguments);
 }
-
 }

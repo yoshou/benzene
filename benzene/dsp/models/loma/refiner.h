@@ -107,17 +107,29 @@ using int8_maps::DepthwiseValues;
 using int8_maps::PoolSchedule;
 using int8_maps::PoolValues;
 
-struct ConcatenationJob {
-    const uint8_t * first;
+struct ConcatenationValues {
     int first_channels;
-    const uint8_t * second;
     int second_channels;
     int pixels;
-    uint8_t * output;
     int output_channels;
 };
 
-inline void concatenate_pixels(const ConcatenationJob & a, int item) {
+struct ConcatenationFirst {
+    using Element = uint8_t;
+};
+
+struct ConcatenationSecond {
+    using Element = uint8_t;
+};
+
+struct ConcatenationOutput {
+    using Element = uint8_t;
+};
+
+using ConcatenationUses = schedule::Placed<ConcatenationValues, Reads<ConcatenationFirst>, Reads<ConcatenationSecond>,
+                                           Writes<ConcatenationOutput>>;
+
+inline void concatenate_pixels(const ConcatenationUses & a, int item) {
     const int end = (item + 1) * kConcatenateItemPixels < a.pixels ? (item + 1) * kConcatenateItemPixels : a.pixels;
     const int tail = a.output_channels - a.first_channels - a.second_channels;
 
@@ -125,55 +137,61 @@ inline void concatenate_pixels(const ConcatenationJob & a, int item) {
     if (a.first_channels == 64 && a.second_channels == 64 && a.output_channels == 128) {
         const Mask first_half = Mask::first_bytes(64);
         for (; p < end; p++) {
-            const Vector<uint8_t> first = vector::load_unaligned(a.first + static_cast<size_t>(p) * 64);
-            const Vector<uint8_t> second = vector::load_unaligned(a.second + static_cast<size_t>(p) * 64);
-            store_unaligned(a.output + static_cast<size_t>(p) * 128,
+            const Vector<uint8_t> first =
+                vector::load_unaligned(a.read<ConcatenationFirst>() + static_cast<size_t>(p) * 64);
+            const Vector<uint8_t> second =
+                vector::load_unaligned(a.read<ConcatenationSecond>() + static_cast<size_t>(p) * 64);
+            store_unaligned(a.write<ConcatenationOutput>() + static_cast<size_t>(p) * 128,
                             select(first_half, first, rotate_right_bytes(second, 64)));
         }
     } else if (a.first_channels == 32 && a.second_channels == 32 && a.output_channels == 64) {
         for (; p + 1 < end; p += 2) {
-            const Vector<uint8_t> first = vector::load_unaligned(a.first + static_cast<size_t>(p) * 32);
-            const Vector<uint8_t> second = vector::load_unaligned(a.second + static_cast<size_t>(p) * 32);
-            store_unaligned(a.output + static_cast<size_t>(p) * 64, interleave_chunks<32>(second, first).low());
+            const Vector<uint8_t> first =
+                vector::load_unaligned(a.read<ConcatenationFirst>() + static_cast<size_t>(p) * 32);
+            const Vector<uint8_t> second =
+                vector::load_unaligned(a.read<ConcatenationSecond>() + static_cast<size_t>(p) * 32);
+            store_unaligned(a.write<ConcatenationOutput>() + static_cast<size_t>(p) * 64,
+                            interleave_chunks<32>(second, first).low());
         }
     }
 
     for (; p < end; p++) {
-        uint8_t * o = a.output + static_cast<size_t>(p) * a.output_channels;
-        memcpy(o, a.first + static_cast<size_t>(p) * a.first_channels, a.first_channels);
-        memcpy(o + a.first_channels, a.second + static_cast<size_t>(p) * a.second_channels, a.second_channels);
+        uint8_t * o = a.write<ConcatenationOutput>() + static_cast<size_t>(p) * a.output_channels;
+        memcpy(o, a.read<ConcatenationFirst>() + static_cast<size_t>(p) * a.first_channels, a.first_channels);
+        memcpy(o + a.first_channels, a.read<ConcatenationSecond>() + static_cast<size_t>(p) * a.second_channels,
+               a.second_channels);
         if (tail > 0) memset(o + a.first_channels + a.second_channels, 0, tail);
     }
 }
 
 struct ConcatenationItems {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const ConcatenationJob & a) {
+    static int units(const ConcatenationValues & a) {
         return (a.pixels + kConcatenateItemPixels - 1) / kConcatenateItemPixels;
     }
-    static void run(const ConcatenationJob & a, schedule::Unit unit) { concatenate_pixels(a, unit.index); }
+    static void run(const ConcatenationUses & a, schedule::Unit unit) { concatenate_pixels(a, unit.index); }
 };
 
-using ConcatenationSchedule = schedule::WorkerPipeline<ConcatenationJob, ConcatenationItems>;
+using ConcatenationSchedule = schedule::WorkerPipeline<ConcatenationUses, ConcatenationItems>;
 
 struct Keypoints {
     using Element = float;
-    static float * address(const DetectorArguments & a) { return a.keypoints; }
-    static const float * address(const DescriptorArguments & a) { return a.keypoints; }
+    static float * address(const DetectorValues & a) { return a.keypoints; }
+    static const float * address(const DescriptorValues & a) { return a.keypoints; }
 };
 
-constexpr size_t patch_count(const DescriptorArguments & a) {
+constexpr size_t patch_count(const DescriptorValues & a) {
     return static_cast<size_t>(a.patch_rows) * a.patch_columns;
 }
 
 struct FullInput : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 128 + kSlack; }
-    static constexpr size_t bytes(const DescriptorArguments & a) { return pixels(a.height, a.width, 1) * 128 + kSlack; }
+    static constexpr size_t bytes(const DetectorValues & a) { return pixels(a.height, a.width, 1) * 128 + kSlack; }
+    static constexpr size_t bytes(const DescriptorValues & a) { return pixels(a.height, a.width, 1) * 128 + kSlack; }
 };
 
 struct HiddenMap : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
-    static constexpr size_t bytes(const DescriptorArguments & a) {
+    static constexpr size_t bytes(const DetectorValues & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+    static constexpr size_t bytes(const DescriptorValues & a) {
         const size_t full = pixels(a.height, a.width, 1) * 32;
         const size_t patches = patch_count(a) * 768;
         return (full > patches ? full : patches) + kSlack;
@@ -185,13 +203,13 @@ struct HiddenA : HiddenMap {};
 struct HiddenB : HiddenMap {};
 
 struct RefinerX0 : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
-    static constexpr size_t bytes(const DescriptorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+    static constexpr size_t bytes(const DetectorValues & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+    static constexpr size_t bytes(const DescriptorValues & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
 };
 
 struct RefinerBoth : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 64 + kSlack; }
-    static constexpr size_t bytes(const DescriptorArguments & a) {
+    static constexpr size_t bytes(const DetectorValues & a) { return pixels(a.height, a.width, 1) * 64 + kSlack; }
+    static constexpr size_t bytes(const DescriptorValues & a) {
         const size_t full = pixels(a.height, a.width, 1) * 64;
         const size_t patches = patch_count(a) * 1536;
         return (full > patches ? full : patches) + kSlack;
@@ -199,8 +217,8 @@ struct RefinerBoth : schedule::Tensor<uint8_t> {
 };
 
 struct ContextRows : schedule::Tensor<float> {
-    static constexpr size_t bytes(const DetectorArguments & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
-    static constexpr size_t bytes(const DescriptorArguments & a) {
+    static constexpr size_t bytes(const DetectorValues & a) { return pixels(a.height, a.width, 1) * 32 + kSlack; }
+    static constexpr size_t bytes(const DescriptorValues & a) {
         const size_t full = pixels(a.height, a.width, 1) * 32;
         const size_t patches = patch_count(a) * 2048;
         return (full > patches ? full : patches) + kSlack;
@@ -285,11 +303,8 @@ struct RefinerBlocks {
 
 template <class S>
 struct ConcatenationOf {
-    using Last = typename HiddenBlock<S, S::kHiddenBlocks - 1>::Target;
-    static ConcatenationJob of(
-        const schedule::Placed<RefinerValues, Reads<Last>, Reads<RefinerX0>, Writes<RefinerBoth>> & r) {
-        return {r.template read<Last>(),         S::kWidth, r.template read<RefinerX0>(), S::kWidth, r.height * r.width,
-                r.template write<RefinerBoth>(), S::kBoth};
+    static ConcatenationValues of(const RefinerValues & r) {
+        return {S::kWidth, S::kWidth, r.height * r.width, S::kBoth};
     }
 };
 
@@ -299,7 +314,8 @@ struct ConcatenationEntry {
 };
 template <class S>
 struct ConcatenationEntry<S, true> {
-    using Type = schedule::Bound<ConcatenationSchedule, ConcatenationOf<S>>;
+    using Type = schedule::Bound<ConcatenationSchedule, ConcatenationOf<S>,
+                                 typename HiddenBlock<S, S::kHiddenBlocks - 1>::Target, RefinerX0, RefinerBoth>;
 };
 
 template <class S, bool kPresent = (S::kContext > 0)>
@@ -326,7 +342,7 @@ struct DeltaRowsEntry<S, true> {
 
 template <class S>
 struct RefinerOf {
-    static RefinerValues of(const typename S::Arguments & a) {
+    static RefinerValues of(const typename S::Values & a) {
         const Size size = S::size(a);
         return {size.height, size.width, a.weights + S::kReferences};
     }
