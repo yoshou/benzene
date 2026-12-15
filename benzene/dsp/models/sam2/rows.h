@@ -4,12 +4,40 @@
 #include <cstddef>
 
 #include "dsp/primitives/gemm_fp16.h"
+#include "dsp/schedule/graph/tensors.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/fp16.h"
 #include "dsp/tile/rows.h"
 #include "dsp/vector/vector.h"
 
 namespace benzene::models::sam2 {
+
+struct RowInput {
+    using Element = _Float16;
+};
+
+struct RowOutput {
+    using Element = _Float16;
+};
+
+template <class A, class Port>
+concept Using =
+    requires(const A & a) { a.template read<Port>(); } || requires(const A & a) { a.template write<Port>(); };
+
+template <class Port, Using<Port> A>
+[[gnu::always_inline]] inline typename Port::Element * values_of(const A & a) {
+    if constexpr (requires { a.template write<Port>(); }) {
+        return a.template write<Port>();
+    } else {
+        return const_cast<typename Port::Element *>(a.template read<Port>());
+    }
+}
+
+template <class A>
+struct RowLayout {
+    static const _Float16 * input(const A & a) { return a.template read<RowInput>(); }
+    static _Float16 * output(const A & a) { return a.template write<RowOutput>(); }
+};
 
 template <class L, class A>
 concept RowInputLayout = requires(const A & a) {
@@ -57,12 +85,11 @@ struct WriteRows {
 };
 
 template <class A, class Gather, class Input, class Weights, class Output, class Write, class Units, int kRowBlocks = 1>
-using ProjectionPipeline = schedule::Pipeline<
+using RowProjectionSchedule = schedule::Pipeline<
     A,
     schedule::Chain<schedule::Stage<Gather, schedule::OnWorkers<0>, schedule::Ring<3>>,
                     schedule::Stage<primitives::gemm_fp16::Multiply<Input, Weights, Output, kRowBlocks>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<Write, schedule::OnWorkers<1>>>,
     Units>;
-
 }

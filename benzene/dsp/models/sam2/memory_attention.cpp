@@ -84,29 +84,69 @@ void pointer_position(const float * weights, const float * bias, int distance, i
     }
 }
 
-struct LayerArguments {
-    float * x;
-    const float * embedding;
+struct LayerValues {
     const float * positions;
     const float * gamma;
     const float * beta;
     const uint8_t * weights;
     const uint8_t * weights2;
     const float * rotations;
-    _Float16 * queries;
-    const _Float16 * key_inputs;
-    const _Float16 * bank;
-    const int * value_rows;
     int first_key;
     int keys;
     int spatial;
     bool first_pass;
-    float * state;
-    float * statistics;
-    float * conditioned;
     const float * final_gamma;
     const float * final_beta;
 };
+
+template <class... Edges>
+using Layer = schedule::Placed<LayerValues, Edges...>;
+
+struct LayerRows {
+    using Element = float;
+};
+
+struct LayerEmbedding {
+    using Element = float;
+};
+
+struct LayerQueries {
+    using Element = _Float16;
+};
+
+struct LayerKeyInputs {
+    using Element = _Float16;
+};
+
+struct LayerBank {
+    using Element = _Float16;
+};
+
+struct LayerValueRows {
+    using Element = int;
+};
+
+struct LayerStatistics {
+    using Element = float;
+};
+
+struct LayerState {
+    using Element = float;
+};
+
+struct LayerConditioned {
+    using Element = float;
+};
+
+using FirstSelfQkvUses = Layer<Reads<LayerEmbedding>, Writes<LayerRows>, Writes<LayerQueries>>;
+using QueryUses = Layer<Reads<LayerRows>, Writes<LayerQueries>>;
+using SelfAttentionUses = Layer<Reads<LayerQueries>, Updates<LayerRows>>;
+using MemoryKvUses = Layer<Reads<LayerKeyInputs>, Reads<LayerBank>, Reads<LayerValueRows>>;
+using PassUses = Layer<Reads<LayerQueries>, Updates<LayerStatistics>, Updates<LayerState>>;
+using CrossProjectionUses = Layer<Reads<LayerState>, Updates<LayerRows>>;
+template <bool kLast>
+using MlpUses =
+    std::conditional_t<kLast, Layer<Updates<LayerRows>, Writes<LayerConditioned>>, Layer<Updates<LayerRows>>>;
 
 struct HiddenTiles : fp16::Buffer<kHiddenTiles> {};
 struct QkvTiles : fp16::Buffer<3 * kHiddenTiles> {};
@@ -121,44 +161,48 @@ struct MlpHiddenTiles : fp16::Buffer<kMlpTiles> {};
 struct MlpActivatedTiles : fp16::Buffer<kMlpTiles> {};
 struct MlpOutputTiles : fp16::Buffer<kHiddenTiles> {};
 
-struct LayerLayout {
+struct LayerShape {
     static constexpr int kDTiles = kHiddenTiles;
     struct Queries : fp16::Buffer<kHiddenTiles + 1> {};
     struct Scores : fp16::Buffer<kBlocks> {};
     struct Probabilities : fp16::Buffer<kBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHiddenTiles> {};
-    static attention::KeyRange keys(const LayerArguments & a, int) { return {(a.keys + 31) / 32, a.keys, 0, 0}; }
+    static attention::KeyRange keys(const LayerValues & a, int) { return {(a.keys + 31) / 32, a.keys, 0, 0}; }
     using KeyTiles = KeyTileRegion;
     using ValueTiles = ValueTileRegion;
-    static int value_stride(const LayerArguments &) { return kBlocks; }
-    static float * x(const LayerArguments & a) { return a.x; }
-    static const float * embedding(const LayerArguments & a) { return a.embedding; }
-    static const float * positions(const LayerArguments & a) { return a.positions; }
-    static const float * gamma(const LayerArguments & a) { return a.gamma; }
-    static const float * beta(const LayerArguments & a) { return a.beta; }
-    static const float * rotations(const LayerArguments & a) { return a.rotations; }
-    static _Float16 * queries(const LayerArguments & a) { return a.queries; }
-    static const _Float16 * key_inputs(const LayerArguments & a) { return a.key_inputs; }
-    static const _Float16 * bank(const LayerArguments & a) { return a.bank; }
-    static const int * value_rows(const LayerArguments & a) { return a.value_rows; }
-    static int first_key(const LayerArguments & a) { return a.first_key; }
-    static int keys(const LayerArguments & a) { return a.keys; }
-    static int spatial(const LayerArguments & a) { return a.spatial; }
-    static bool first_pass(const LayerArguments & a) { return a.first_pass; }
-    static float * state(const LayerArguments & a) { return a.state; }
-    static float * statistics(const LayerArguments & a) { return a.statistics; }
-    static float * conditioned(const LayerArguments & a) { return a.conditioned; }
-    static const float * final_gamma(const LayerArguments & a) { return a.final_gamma; }
-    static const float * final_beta(const LayerArguments & a) { return a.final_beta; }
+    static int value_stride(const LayerValues &) { return kBlocks; }
+    static const float * positions(const LayerValues & a) { return a.positions; }
+    static const float * gamma(const LayerValues & a) { return a.gamma; }
+    static const float * beta(const LayerValues & a) { return a.beta; }
+    static const float * rotations(const LayerValues & a) { return a.rotations; }
+    static int first_key(const LayerValues & a) { return a.first_key; }
+    static int keys(const LayerValues & a) { return a.keys; }
+    static int spatial(const LayerValues & a) { return a.spatial; }
+    static bool first_pass(const LayerValues & a) { return a.first_pass; }
+    static const float * final_gamma(const LayerValues & a) { return a.final_gamma; }
+    static const float * final_beta(const LayerValues & a) { return a.final_beta; }
+};
+
+template <class A>
+struct LayerLayout : LayerShape {
+    static float * x(const A & a) { return values_of<LayerRows>(a); }
+    static const float * embedding(const A & a) { return a.template read<LayerEmbedding>(); }
+    static _Float16 * queries(const A & a) { return values_of<LayerQueries>(a); }
+    static const _Float16 * key_inputs(const A & a) { return a.template read<LayerKeyInputs>(); }
+    static const _Float16 * bank(const A & a) { return a.template read<LayerBank>(); }
+    static const int * value_rows(const A & a) { return a.template read<LayerValueRows>(); }
+    static float * state(const A & a) { return values_of<LayerState>(a); }
+    static float * statistics(const A & a) { return a.template write<LayerStatistics>(); }
+    static float * conditioned(const A & a) { return a.template write<LayerConditioned>(); }
 };
 
 template <int kK, int kN>
 struct LayerWeightsOf : gemm_fp16::Weights<kK, kN> {
-    static const uint8_t * source(const LayerArguments & a) { return a.weights; }
+    static const uint8_t * source(const LayerValues & a) { return a.weights; }
 };
 template <int kK, int kN>
 struct LayerWeights2Of : gemm_fp16::Weights<kK, kN> {
-    static const uint8_t * source(const LayerArguments & a) { return a.weights2; }
+    static const uint8_t * source(const LayerValues & a) { return a.weights2; }
 };
 using QkvWeights = LayerWeightsOf<kHiddenTiles, 3 * kHiddenTiles>;
 using SquareWeights = LayerWeightsOf<kHiddenTiles, kHiddenTiles>;
@@ -168,11 +212,11 @@ using Fc1Weights = LayerWeightsOf<kHiddenTiles, kMlpTiles>;
 using Fc2Weights = LayerWeights2Of<kMlpTiles, kHiddenTiles>;
 
 struct BlockUnits {
-    static int units(const LayerArguments &) { return kBlocks; }
+    static int units(const LayerValues &) { return kBlocks; }
 };
 
 struct KeyBlockUnits {
-    static int units(const LayerArguments & a) { return (a.keys + 31) / 32; }
+    static int units(const LayerValues & a) { return (a.keys + 31) / 32; }
 };
 
 [[gnu::always_inline]] inline Vector<_Float16> rotate(Vector<_Float16> values, const float * rotations, int position,
@@ -305,30 +349,31 @@ struct QueryArrange {
 };
 
 using SelfQkvSchedule = schedule::Pipeline<
-    LayerArguments,
-    schedule::Chain<
-        schedule::Stage<NormalizeX<LayerArguments, LayerLayout, false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>, schedule::OnDriver<0>,
-                        schedule::Ring<3>>,
-        schedule::Stage<SelfArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
+    QueryUses,
+    schedule::Chain<schedule::Stage<NormalizeX<QueryUses, LayerLayout<QueryUses>, false>, schedule::OnWorkers<0>,
+                                    schedule::Ring<3>>,
+                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>, schedule::OnDriver<0>,
+                                    schedule::Ring<3>>,
+                    schedule::Stage<SelfArrange<QueryUses, LayerLayout<QueryUses>>, schedule::OnWorkers<1>>>,
     BlockUnits>;
 
 using FirstSelfQkvSchedule = schedule::Pipeline<
-    LayerArguments,
+    FirstSelfQkvUses,
     schedule::Chain<
-        schedule::Stage<NormalizeX<LayerArguments, LayerLayout, true>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<NormalizeX<FirstSelfQkvUses, LayerLayout<FirstSelfQkvUses>, true>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<HiddenTiles, QkvWeights, QkvTiles>, schedule::OnDriver<0>,
                         schedule::Ring<3>>,
-        schedule::Stage<SelfArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
+        schedule::Stage<SelfArrange<FirstSelfQkvUses, LayerLayout<FirstSelfQkvUses>>, schedule::OnWorkers<1>>>,
     BlockUnits>;
 
 using CrossQuerySchedule = schedule::Pipeline<
-    LayerArguments,
-    schedule::Chain<
-        schedule::Stage<NormalizeX<LayerArguments, LayerLayout, false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<gemm_fp16::Multiply<HiddenTiles, SquareWeights, QueryOutputTiles>, schedule::OnDriver<0>,
-                        schedule::Ring<3>>,
-        schedule::Stage<QueryArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
+    QueryUses,
+    schedule::Chain<schedule::Stage<NormalizeX<QueryUses, LayerLayout<QueryUses>, false>, schedule::OnWorkers<0>,
+                                    schedule::Ring<3>>,
+                    schedule::Stage<gemm_fp16::Multiply<HiddenTiles, SquareWeights, QueryOutputTiles>,
+                                    schedule::OnDriver<0>, schedule::Ring<3>>,
+                    schedule::Stage<QueryArrange<QueryUses, LayerLayout<QueryUses>>, schedule::OnWorkers<1>>>,
     BlockUnits>;
 
 template <class A, QueryLayout<A> L>
@@ -347,7 +392,7 @@ struct CopyQueries {
 struct OutputsToTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(schedule::In<LayerLayout::Outputs> outputs, schedule::Out<ProjectionInput> tiles) {
+    static void run(schedule::In<LayerShape::Outputs> outputs, schedule::Out<ProjectionInput> tiles) {
         for (int tile = 0; tile < kHiddenTiles; tile += 2) {
             fp16::transpose_tile_pair(outputs.data + tile * kVectors, outputs.data + (tile + 1) * kVectors,
                                       tiles.data + tile * kVectors, tiles.data + (tile + 1) * kVectors);
@@ -377,16 +422,20 @@ struct AccumulateProjection {
 };
 
 using SelfAttentionSchedule = schedule::Pipeline<
-    LayerArguments,
-    schedule::Chain<
-        schedule::Stage<CopyQueries<LayerArguments, LayerLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::HeldScores<LayerArguments, LayerLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
-        schedule::Stage<attention::Softmax<LayerArguments, LayerLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
-        schedule::Stage<attention::HeldValues<LayerArguments, LayerLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
-        schedule::Stage<OutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<2>>,
-        schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>, schedule::OnDriver<2>,
-                        schedule::Ring<2>>,
-        schedule::Stage<AccumulateProjection<LayerArguments, LayerLayout>, schedule::OnWorkers<3>>>,
+    SelfAttentionUses,
+    schedule::Chain<schedule::Stage<CopyQueries<SelfAttentionUses, LayerLayout<SelfAttentionUses>>,
+                                    schedule::OnWorkers<0>, schedule::Ring<3>>,
+                    schedule::Stage<attention::HeldScores<SelfAttentionUses, LayerLayout<SelfAttentionUses>>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<attention::Softmax<SelfAttentionUses, LayerLayout<SelfAttentionUses>>,
+                                    schedule::OnWorkers<1>, schedule::Ring<2>>,
+                    schedule::Stage<attention::HeldValues<SelfAttentionUses, LayerLayout<SelfAttentionUses>>,
+                                    schedule::OnDriver<1>, schedule::Ring<2>>,
+                    schedule::Stage<OutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<2>>,
+                    schedule::Stage<gemm_fp16::Multiply<ProjectionInput, SquareWeights, ProjectionOutput>,
+                                    schedule::OnDriver<2>, schedule::Ring<2>>,
+                    schedule::Stage<AccumulateProjection<SelfAttentionUses, LayerLayout<SelfAttentionUses>>,
+                                    schedule::OnWorkers<3>>>,
     BlockUnits>;
 
 template <class L, class A>
@@ -445,13 +494,14 @@ struct MemoryArrange {
 };
 
 using MemoryKvSchedule = schedule::Pipeline<
-    LayerArguments,
+    MemoryKvUses,
     schedule::Chain<
-        schedule::Stage<GatherMemory<LayerArguments, LayerLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<GatherMemory<MemoryKvUses, LayerLayout<MemoryKvUses>>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
         schedule::Stage<schedule::Fuse<gemm_fp16::Multiply<KeyInputTiles, MemoryKeyWeights, MemoryKeyTiles>,
                                        gemm_fp16::Multiply<ValueInputTiles, MemoryValueWeights, MemoryValueTiles>>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<MemoryArrange<LayerArguments, LayerLayout>, schedule::OnWorkers<1>>>,
+        schedule::Stage<MemoryArrange<MemoryKvUses, LayerLayout<MemoryKvUses>>, schedule::OnWorkers<1>>>,
     KeyBlockUnits>;
 
 template <class L, class A>
@@ -505,13 +555,15 @@ struct MergePass {
 };
 
 using PassSchedule = schedule::Pipeline<
-    LayerArguments,
+    PassUses,
     schedule::Chain<
-        schedule::Stage<CopyQueries<LayerArguments, LayerLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::HeldScores<LayerArguments, LayerLayout>, schedule::OnDriver<0>, schedule::Ring<2>>,
-        schedule::Stage<PassSoftmax<LayerArguments, LayerLayout>, schedule::OnWorkers<1>, schedule::Ring<2>>,
-        schedule::Stage<attention::HeldValues<LayerArguments, LayerLayout>, schedule::OnDriver<1>, schedule::Ring<2>>,
-        schedule::Stage<MergePass<LayerArguments, LayerLayout>, schedule::OnWorkers<2>>>,
+        schedule::Stage<CopyQueries<PassUses, LayerLayout<PassUses>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::HeldScores<PassUses, LayerLayout<PassUses>>, schedule::OnDriver<0>,
+                        schedule::Ring<2>>,
+        schedule::Stage<PassSoftmax<PassUses, LayerLayout<PassUses>>, schedule::OnWorkers<1>, schedule::Ring<2>>,
+        schedule::Stage<attention::HeldValues<PassUses, LayerLayout<PassUses>>, schedule::OnDriver<1>,
+                        schedule::Ring<2>>,
+        schedule::Stage<MergePass<PassUses, LayerLayout<PassUses>>, schedule::OnWorkers<2>>>,
     BlockUnits>;
 
 template <class A, StateLayout<A> L>
@@ -534,8 +586,9 @@ struct StateTiles {
 };
 
 using CrossProjectionSchedule =
-    ProjectionPipeline<LayerArguments, StateTiles<LayerArguments, LayerLayout>, ProjectionInput, SquareWeights,
-                       ProjectionOutput, AccumulateProjection<LayerArguments, LayerLayout>, BlockUnits>;
+    RowProjectionSchedule<CrossProjectionUses, StateTiles<CrossProjectionUses, LayerLayout<CrossProjectionUses>>,
+                          ProjectionInput, SquareWeights, ProjectionOutput,
+                          AccumulateProjection<CrossProjectionUses, LayerLayout<CrossProjectionUses>>, BlockUnits>;
 
 template <class L, class A>
 concept ConditionedLayout = requires(const A & a) {
@@ -573,19 +626,20 @@ struct AccumulateMlp {
 
 template <bool kLast>
 using MlpSchedule = schedule::Pipeline<
-    LayerArguments,
+    MlpUses<kLast>,
     schedule::Chain<
-        schedule::Stage<NormalizeX<LayerArguments, LayerLayout, false>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<NormalizeX<MlpUses<kLast>, LayerLayout<MlpUses<kLast>>, false>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<HiddenTiles, Fc1Weights, MlpHiddenTiles>, schedule::OnDriver<0>,
                         schedule::Ring<2>>,
         schedule::Stage<activations::Relu<MlpHiddenTiles, MlpActivatedTiles>, schedule::OnWorkers<1>,
                         schedule::Ring<2>>,
         schedule::Stage<gemm_fp16::Multiply<MlpActivatedTiles, Fc2Weights, MlpOutputTiles>, schedule::OnDriver<1>,
                         schedule::Ring<3>>,
-        schedule::Stage<AccumulateMlp<LayerArguments, LayerLayout, kLast>, schedule::OnWorkers<2>>>,
+        schedule::Stage<AccumulateMlp<MlpUses<kLast>, LayerLayout<MlpUses<kLast>>, kLast>, schedule::OnWorkers<2>>>,
     BlockUnits>;
 
-struct ConditioningArguments {
+struct ConditioningValues {
     const LayerWeights * layers;
     LayerWeights own;
     const FrameFeatures * features;
@@ -601,13 +655,13 @@ struct ConditioningArguments {
     float * host_conditioned;
 };
 
-constexpr int memory_tokens(const ConditioningArguments & a) {
+constexpr int memory_tokens(const ConditioningValues & a) {
     return a.memories * kTokens + a.pointer_count * kPointerTokens;
 }
 
 struct ConditioningLayout {
-    static constexpr ConditioningArguments planned() {
-        ConditioningArguments a{};
+    static constexpr ConditioningValues planned() {
+        ConditioningValues a{};
         a.memories = kMemoryFrames;
         a.pointer_count = kPointerFrames;
         return a;
@@ -615,21 +669,21 @@ struct ConditioningLayout {
 };
 
 template <class... Edges>
-using Conditioning = schedule::Placed<ConditioningArguments, Edges...>;
+using Conditioning = schedule::Placed<ConditioningValues, Edges...>;
 
 struct Embedding {
     using Element = float;
-    static const float * address(const ConditioningArguments & a) { return a.features->embedding.get(); }
+    static const float * address(const ConditioningValues & a) { return a.features->embedding.get(); }
 };
 
 struct ConditionedRows {
     using Element = float;
-    static float * address(const ConditioningArguments & a) { return a.conditioned->embedding.get(); }
+    static float * address(const ConditioningValues & a) { return a.conditioned->embedding.get(); }
 };
 
 struct Bank {
     using Element = _Float16;
-    static _Float16 * address(const ConditioningArguments & a) { return a.bank->features.get(); }
+    static _Float16 * address(const ConditioningValues & a) { return a.bank->features.get(); }
 };
 
 struct PointerPositions : schedule::Tensor<float, schedule::Memory::kDdr> {
@@ -637,13 +691,13 @@ struct PointerPositions : schedule::Tensor<float, schedule::Memory::kDdr> {
 };
 
 struct KeyInputs : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const ConditioningArguments & a) {
+    static constexpr size_t bytes(const ConditioningValues & a) {
         return static_cast<size_t>(memory_tokens(a)) * kMemoryDimensions * sizeof(_Float16);
     }
 };
 
 struct ValueRows : schedule::Tensor<int, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const ConditioningArguments & a) {
+    static constexpr size_t bytes(const ConditioningValues & a) {
         return static_cast<size_t>(memory_tokens(a)) * sizeof(int);
     }
 };
@@ -684,7 +738,7 @@ using NoMemorySchedule =
     schedule::WorkerPipeline<NoMemoryUses, NoMemoryRows, schedule::FixedUnits<kTokens / kRowsPerItem>>;
 
 struct WithoutMemories {
-    static bool usable(const ConditioningArguments & a) { return a.memories == 0; }
+    static bool usable(const ConditioningValues & a) { return a.memories == 0; }
 };
 
 struct PointerSetup {
@@ -708,7 +762,7 @@ using MemoryInputUses = Conditioning<Reads<Bank>, Reads<PointerPositions>, Write
 
 struct MemoryInputRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const ConditioningArguments & a) { return (memory_tokens(a) + kRowsPerItem - 1) / kRowsPerItem; }
+    static int units(const ConditioningValues & a) { return (memory_tokens(a) + kRowsPerItem - 1) / kRowsPerItem; }
 
     static void run(const MemoryInputUses & a, schedule::Unit unit) {
         const int count = sam2::memory_tokens(a);
@@ -748,9 +802,8 @@ struct MemoryInputRows {
 
 using MemoryInputSchedule = schedule::WorkerPipeline<MemoryInputUses, MemoryInputRows>;
 
-LayerArguments norm_arguments(const ConditioningArguments & a, const LayerWeights & layer, int gamma, int beta,
-                              int weights) {
-    LayerArguments b{};
+LayerValues norm_values(const ConditioningValues & a, const LayerWeights & layer, int gamma, int beta, int weights) {
+    LayerValues b{};
     b.gamma = layer.part<float>(gamma);
     b.beta = layer.part<float>(beta);
     b.weights = layer.part<uint8_t>(weights);
@@ -759,35 +812,26 @@ LayerArguments norm_arguments(const ConditioningArguments & a, const LayerWeight
 }
 
 struct FirstSelfQkvOf {
-    static LayerArguments of(const Conditioning<Reads<Embedding>, Writes<TokenRows>, Writes<QueryTiles>> & a) {
-        LayerArguments b =
-            norm_arguments(a, a.layers[0], layer_part::kNorm1Gamma, layer_part::kNorm1Beta, layer_part::kSelfQkv);
-        b.x = a.write<TokenRows>();
-        b.embedding = a.read<Embedding>();
+    static LayerValues of(const ConditioningValues & a) {
+        LayerValues b =
+            norm_values(a, a.layers[0], layer_part::kNorm1Gamma, layer_part::kNorm1Beta, layer_part::kSelfQkv);
         b.positions = a.own.part<float>(attention_part::kEmbeddingPosition);
-        b.queries = a.write<QueryTiles>();
         return b;
     }
 };
 
 template <int kLayer>
 struct SelfQkvOf {
-    static LayerArguments of(const Conditioning<Reads<TokenRows>, Writes<QueryTiles>> & a) {
-        LayerArguments b =
-            norm_arguments(a, a.layers[kLayer], layer_part::kNorm1Gamma, layer_part::kNorm1Beta, layer_part::kSelfQkv);
-        b.x = const_cast<float *>(a.read<TokenRows>());
-        b.queries = a.write<QueryTiles>();
-        return b;
+    static LayerValues of(const ConditioningValues & a) {
+        return norm_values(a, a.layers[kLayer], layer_part::kNorm1Gamma, layer_part::kNorm1Beta, layer_part::kSelfQkv);
     }
 };
 
 template <int kLayer>
 struct SelfAttentionOf {
-    static LayerArguments of(const Conditioning<Reads<QueryTiles>, Updates<TokenRows>> & a) {
-        LayerArguments b{};
-        b.x = a.write<TokenRows>();
+    static LayerValues of(const ConditioningValues & a) {
+        LayerValues b{};
         b.weights = a.layers[kLayer].part<uint8_t>(layer_part::kSelfOutput);
-        b.queries = const_cast<_Float16 *>(a.read<QueryTiles>());
         b.keys = kTokens;
         return b;
     }
@@ -795,35 +839,25 @@ struct SelfAttentionOf {
 
 template <int kLayer>
 struct CrossQueryOf {
-    static LayerArguments of(const Conditioning<Reads<TokenRows>, Writes<QueryTiles>> & a) {
-        LayerArguments b = norm_arguments(a, a.layers[kLayer], layer_part::kNorm2Gamma, layer_part::kNorm2Beta,
-                                          layer_part::kCrossQuery);
-        b.x = const_cast<float *>(a.read<TokenRows>());
-        b.queries = a.write<QueryTiles>();
-        return b;
+    static LayerValues of(const ConditioningValues & a) {
+        return norm_values(a, a.layers[kLayer], layer_part::kNorm2Gamma, layer_part::kNorm2Beta,
+                           layer_part::kCrossQuery);
     }
 };
 
-struct PassValues : LayerArguments {
+struct PassValues : LayerValues {
     int memory_tokens;
 };
 
 template <int kLayer>
 struct CrossPassesOf {
-    static PassValues of(const Conditioning<Reads<QueryTiles>, Reads<KeyInputs>, Reads<Bank>, Reads<ValueRows>,
-                                            Writes<PassStatistics>, Writes<StateRows>> & a) {
+    static PassValues of(const Conditioning<Writes<PassStatistics>, Writes<StateRows>> & a) {
         const LayerWeights & layer = a.layers[kLayer];
-        LayerArguments b{};
+        LayerValues b{};
         b.weights = layer.part<uint8_t>(layer_part::kCrossKey);
         b.weights2 = layer.part<uint8_t>(layer_part::kCrossValue);
         b.rotations = a.own.part<float>(attention_part::kRotations);
-        b.queries = const_cast<_Float16 *>(a.read<QueryTiles>());
-        b.key_inputs = a.read<KeyInputs>();
-        b.bank = a.read<Bank>();
-        b.value_rows = a.read<ValueRows>();
         b.spatial = a.memories * kTokens;
-        b.state = a.write<StateRows>();
-        b.statistics = a.write<PassStatistics>();
         return {b, memory_tokens(a)};
     }
 };
@@ -833,8 +867,8 @@ struct Passes {
 };
 
 struct PassOf {
-    static LayerArguments of(const PassValues & a, int pass) {
-        LayerArguments b = a;
+    static LayerValues of(const PassValues & a, int pass) {
+        LayerValues b = a;
         b.first_key = pass * kPassKeys;
         b.keys = a.memory_tokens - b.first_key < kPassKeys ? a.memory_tokens - b.first_key : kPassKeys;
         b.first_pass = pass == 0;
@@ -844,16 +878,15 @@ struct PassOf {
 
 template <int kLayer>
 using CrossPassEntries =
-    schedule::With<CrossPassesOf<kLayer>, schedule::Repeat<Passes, schedule::Bound<MemoryKvSchedule, PassOf>,
-                                                           schedule::Bound<PassSchedule, PassOf>>>;
+    schedule::With<CrossPassesOf<kLayer>,
+                   schedule::Repeat<Passes, schedule::Bound<MemoryKvSchedule, PassOf, KeyInputs, Bank, ValueRows>,
+                                    schedule::Bound<PassSchedule, PassOf, QueryTiles, PassStatistics, StateRows>>>;
 
 template <int kLayer>
 struct CrossProjectionOf {
-    static LayerArguments of(const Conditioning<Reads<StateRows>, Updates<TokenRows>> & a) {
-        LayerArguments b{};
-        b.x = a.write<TokenRows>();
+    static LayerValues of(const ConditioningValues & a) {
+        LayerValues b{};
         b.weights = a.layers[kLayer].part<uint8_t>(layer_part::kCrossOutput);
-        b.state = const_cast<float *>(a.read<StateRows>());
         return b;
     }
 };
@@ -864,39 +897,41 @@ constexpr bool last_layer(int layer) {
 
 template <int kLayer>
 struct MlpOf {
-    static LayerArguments of(
-        const std::conditional_t<last_layer(kLayer), Conditioning<Updates<TokenRows>, Writes<ConditionedRows>>,
-                                 Conditioning<Updates<TokenRows>>> & a) {
-        LayerArguments b =
-            norm_arguments(a, a.layers[kLayer], layer_part::kNorm3Gamma, layer_part::kNorm3Beta, layer_part::kFc1);
-        b.x = a.template write<TokenRows>();
-        b.weights2 = a.layers[kLayer].template part<uint8_t>(layer_part::kFc2);
+    static LayerValues of(const ConditioningValues & a) {
+        LayerValues b =
+            norm_values(a, a.layers[kLayer], layer_part::kNorm3Gamma, layer_part::kNorm3Beta, layer_part::kFc1);
+        b.weights2 = a.layers[kLayer].part<uint8_t>(layer_part::kFc2);
         if constexpr (last_layer(kLayer)) {
-            b.conditioned = a.template write<ConditionedRows>();
-            b.final_gamma = a.own.template part<float>(attention_part::kNormGamma);
-            b.final_beta = a.own.template part<float>(attention_part::kNormBeta);
+            b.final_gamma = a.own.part<float>(attention_part::kNormGamma);
+            b.final_beta = a.own.part<float>(attention_part::kNormBeta);
         }
         return b;
     }
 };
 
 template <int kLayer>
-using SelfQkvEntry = std::conditional_t<kLayer == 0, schedule::Bound<FirstSelfQkvSchedule, FirstSelfQkvOf>,
-                                        schedule::Bound<SelfQkvSchedule, SelfQkvOf<kLayer>>>;
+using SelfQkvEntry =
+    std::conditional_t<kLayer == 0,
+                       schedule::Bound<FirstSelfQkvSchedule, FirstSelfQkvOf, Embedding, TokenRows, QueryTiles>,
+                       schedule::Bound<SelfQkvSchedule, SelfQkvOf<kLayer>, TokenRows, QueryTiles>>;
 
 template <int kLayer>
-using LayerEntries =
-    schedule::Sequence<SelfQkvEntry<kLayer>, schedule::Bound<SelfAttentionSchedule, SelfAttentionOf<kLayer>>,
-                       schedule::Bound<CrossQuerySchedule, CrossQueryOf<kLayer>>, CrossPassEntries<kLayer>,
-                       schedule::Bound<CrossProjectionSchedule, CrossProjectionOf<kLayer>>,
-                       schedule::Bound<MlpSchedule<last_layer(kLayer)>, MlpOf<kLayer>>>;
+using MlpEntry = std::conditional_t<last_layer(kLayer),
+                                    schedule::Bound<MlpSchedule<true>, MlpOf<kLayer>, TokenRows, ConditionedRows>,
+                                    schedule::Bound<MlpSchedule<false>, MlpOf<kLayer>, TokenRows>>;
+
+template <int kLayer>
+using LayerEntries = schedule::Sequence<
+    SelfQkvEntry<kLayer>, schedule::Bound<SelfAttentionSchedule, SelfAttentionOf<kLayer>, QueryTiles, TokenRows>,
+    schedule::Bound<CrossQuerySchedule, CrossQueryOf<kLayer>, TokenRows, QueryTiles>, CrossPassEntries<kLayer>,
+    schedule::Bound<CrossProjectionSchedule, CrossProjectionOf<kLayer>, StateRows, TokenRows>, MlpEntry<kLayer>>;
 
 template <int... kLayer>
 schedule::Sequence<LayerEntries<kLayer>...> layer_entries(std::integer_sequence<int, kLayer...>);
 
 using MemoryEntries = schedule::Sequence<schedule::Serial<PointerSetup>,
-                                         schedule::Bound<MemoryInputSchedule, schedule::Value<ConditioningArguments>,
-                                                         Bank, PointerPositions, KeyInputs, ValueRows>,
+                                         schedule::Bound<MemoryInputSchedule, schedule::Value<ConditioningValues>, Bank,
+                                                         PointerPositions, KeyInputs, ValueRows>,
                                          decltype(layer_entries(std::make_integer_sequence<int, kMemoryLayers>{}))>;
 
 struct HostCopy {
@@ -908,9 +943,9 @@ struct HostCopy {
 };
 
 using ConditioningGraph = schedule::Graph<
-    ConditioningArguments, ConditioningLayout,
+    ConditioningValues, ConditioningLayout,
     schedule::Sequence<schedule::Either<WithoutMemories,
-                                        schedule::Bound<NoMemorySchedule, schedule::Value<ConditioningArguments>,
+                                        schedule::Bound<NoMemorySchedule, schedule::Value<ConditioningValues>,
                                                         Embedding, ConditionedRows>,
                                         MemoryEntries>,
                        schedule::Serial<HostCopy>>>;
@@ -971,13 +1006,13 @@ runtime::Status run_memory_attention(runtime::Session & session, const MemoryAtt
     if (!conditioned->embedding && !runtime::allocate(conditioned->embedding, static_cast<size_t>(kTokens) * kHidden)) {
         return std::unexpected(runtime::Error::kNoMemory);
     }
-    const ConditioningArguments arguments{layers,          *own,
-                                          features,        bank,
-                                          conditioned,     a.memory_slots,
-                                          a.memory_times,  a.memories,
-                                          a.pointers,      a.pointer_distances,
-                                          a.pointer_count, a.distance_scale,
-                                          a.conditioned};
+    const ConditioningValues arguments{layers,          *own,
+                                       features,        bank,
+                                       conditioned,     a.memory_slots,
+                                       a.memory_times,  a.memories,
+                                       a.pointers,      a.pointer_distances,
+                                       a.pointer_count, a.distance_scale,
+                                       a.conditioned};
     const runtime::Status status = ConditioningGraph::run(use, arguments);
     if (!status) return status;
     conditioned->valid = true;

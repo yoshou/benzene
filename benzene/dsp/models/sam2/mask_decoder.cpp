@@ -155,18 +155,35 @@ struct KeyBlockUnits {
     }
 };
 
-struct ImageArguments {
-    const _Float16 * keys_pe16;
-    const _Float16 * keys16;
+struct ImageProjectionValues {
     const uint8_t * key_weights;
     const uint8_t * value_weights;
-    _Float16 * queries;
 };
 
+struct ImagePositionedKeyRows {
+    using Element = _Float16;
+};
+
+struct ImageKeyRows {
+    using Element = _Float16;
+};
+
+struct ImageQueryRows {
+    using Element = _Float16;
+};
+
+template <bool kQueries>
+using ImageUses = std::conditional_t<
+    kQueries,
+    schedule::Placed<ImageProjectionValues, Reads<ImagePositionedKeyRows>, Reads<ImageKeyRows>, Writes<ImageQueryRows>>,
+    schedule::Placed<ImageProjectionValues, Reads<ImagePositionedKeyRows>, Reads<ImageKeyRows>>>;
+
+template <bool kQueries>
 struct ImageLayout {
-    static const _Float16 * keys_pe16(const ImageArguments & a) { return a.keys_pe16; }
-    static const _Float16 * keys16(const ImageArguments & a) { return a.keys16; }
-    static _Float16 * queries(const ImageArguments & a) { return a.queries; }
+    using Uses = ImageUses<kQueries>;
+    static const _Float16 * keys_pe16(const Uses & a) { return a.template read<ImagePositionedKeyRows>(); }
+    static const _Float16 * keys16(const Uses & a) { return a.template read<ImageKeyRows>(); }
+    static _Float16 * queries(const Uses & a) { return a.template write<ImageQueryRows>(); }
 };
 
 struct ImageInputA : fp16::Buffer<kHidden / 32> {};
@@ -176,10 +193,10 @@ struct KeyQueryOutput : fp16::Buffer<kTiles> {};
 struct ValueOutput : fp16::Buffer<kInternal / 32> {};
 template <int kTiles>
 struct KeyQueryWeights : gemm_fp16::Weights<kHidden / 32, kTiles> {
-    static const uint8_t * source(const ImageArguments & a) { return a.key_weights; }
+    static const uint8_t * source(const ImageProjectionValues & a) { return a.key_weights; }
 };
 struct ValueWeights : gemm_fp16::Weights<kHidden / 32, kInternal / 32> {
-    static const uint8_t * source(const ImageArguments & a) { return a.value_weights; }
+    static const uint8_t * source(const ImageProjectionValues & a) { return a.value_weights; }
 };
 
 template <class L, class A>
@@ -258,31 +275,37 @@ struct ArrangeImage {
     }
 };
 
-template <bool kQueries>
+template <bool kQueries, class A = ImageUses<kQueries>, class L = ImageLayout<kQueries>>
 using ImageSchedule = schedule::Pipeline<
-    ImageArguments,
+    A,
     schedule::Chain<
-        schedule::Stage<GatherImage<ImageArguments, ImageLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<
-            schedule::Fuse<
-                gemm_fp16::Multiply<
-                    ImageInputA, KeyQueryWeights<ArrangeImage<ImageArguments, ImageLayout, kQueries>::kKeyQueryTiles>,
-                    KeyQueryOutput<ArrangeImage<ImageArguments, ImageLayout, kQueries>::kKeyQueryTiles>>,
-                gemm_fp16::Multiply<ImageInputB, ValueWeights, ValueOutput>>,
-            schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<ArrangeImage<ImageArguments, ImageLayout, kQueries>, schedule::OnWorkers<1>>>,
+        schedule::Stage<GatherImage<A, L>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<schedule::Fuse<gemm_fp16::Multiply<
+                                           ImageInputA, KeyQueryWeights<ArrangeImage<A, L, kQueries>::kKeyQueryTiles>,
+                                           KeyQueryOutput<ArrangeImage<A, L, kQueries>::kKeyQueryTiles>>,
+                                       gemm_fp16::Multiply<ImageInputB, ValueWeights, ValueOutput>>,
+                        schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<ArrangeImage<A, L, kQueries>, schedule::OnWorkers<1>>>,
     KeyBlockUnits>;
 
-struct TokenArguments {
-    const _Float16 * queries;
-    _Float16 * outputs;
+struct TokenAttentionValues {
     int count;
     int keys;
     int key_blocks;
 };
 
+struct TokenQueryInput {
+    using Element = _Float16;
+};
+
+struct TokenOutput {
+    using Element = _Float16;
+};
+
+using TokenUses = schedule::Placed<TokenAttentionValues, Reads<TokenQueryInput>, Writes<TokenOutput>>;
+
 struct HeadUnits {
-    static int units(const TokenArguments &) { return kHeads; }
+    static int units(const TokenAttentionValues &) { return kHeads; }
 };
 
 template <int kDimensions, int kWidth>
@@ -308,16 +331,16 @@ struct TokenBuffers {
 template <int kDimensions, int kWidth, class Keys, class Values>
 struct TokenLayout : TokenBuffers<kDimensions, kWidth> {
     static constexpr int kDTiles = 1;
-    static attention::KeyRange keys(const TokenArguments & a, int unit) {
+    static attention::KeyRange keys(const TokenAttentionValues & a, int unit) {
         const size_t first = static_cast<size_t>(unit) * a.key_blocks;
         return {(a.keys + 31) / 32, a.keys, first, first};
     }
     using KeyTiles = Keys;
     using ValueTiles = Values;
-    static int value_stride(const TokenArguments & a) { return a.key_blocks; }
-    static const _Float16 * queries(const TokenArguments & a) { return a.queries; }
-    static _Float16 * outputs(const TokenArguments & a) { return a.outputs; }
-    static int count(const TokenArguments & a) { return a.count; }
+    static int value_stride(const TokenAttentionValues & a) { return a.key_blocks; }
+    static const _Float16 * queries(const TokenUses & a) { return a.read<TokenQueryInput>(); }
+    static _Float16 * outputs(const TokenUses & a) { return a.write<TokenOutput>(); }
+    static int count(const TokenAttentionValues & a) { return a.count; }
 };
 
 template <class L, class A>
@@ -370,41 +393,39 @@ struct TokenOutputs {
 
 template <int kDimensions, int kWidth, class Keys, class Values>
 using TokenSchedule = schedule::Pipeline<
-    TokenArguments,
+    TokenUses,
     schedule::Chain<
-        schedule::Stage<
-            TokenQueries<TokenArguments, TokenLayout<kDimensions, kWidth, Keys, Values>, kDimensions, kWidth>,
-            schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::HeldScores<TokenArguments, TokenLayout<kDimensions, kWidth, Keys, Values>>,
+        schedule::Stage<TokenQueries<TokenUses, TokenLayout<kDimensions, kWidth, Keys, Values>, kDimensions, kWidth>,
+                        schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::HeldScores<TokenUses, TokenLayout<kDimensions, kWidth, Keys, Values>>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::Softmax<TokenArguments, TokenLayout<kDimensions, kWidth, Keys, Values>>,
+        schedule::Stage<attention::Softmax<TokenUses, TokenLayout<kDimensions, kWidth, Keys, Values>>,
                         schedule::OnWorkers<1>, schedule::Ring<3>>,
-        schedule::Stage<attention::HeldValues<TokenArguments, TokenLayout<kDimensions, kWidth, Keys, Values>>,
+        schedule::Stage<attention::HeldValues<TokenUses, TokenLayout<kDimensions, kWidth, Keys, Values>>,
                         schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<
-            TokenOutputs<TokenArguments, TokenLayout<kDimensions, kWidth, Keys, Values>, kDimensions, kWidth>,
-            schedule::OnWorkers<2>>>,
+        schedule::Stage<TokenOutputs<TokenUses, TokenLayout<kDimensions, kWidth, Keys, Values>, kDimensions, kWidth>,
+                        schedule::OnWorkers<2>>>,
     HeadUnits>;
 
-struct ImageToTokenArguments {
-    const _Float16 * queries;
+struct ImageToTokenValues {
     int keys;
     const uint8_t * output_weights;
-    _Float16 * keys16;
-    _Float16 * keys_pe16;
     const float * positions;
     const float * gamma;
     const float * beta;
 };
 
+using ImageToTokenUses =
+    schedule::Placed<ImageToTokenValues, Reads<ImageQueryRows>, Updates<ImageKeyRows>, Writes<ImagePositionedKeyRows>>;
+
 struct ImageToTokenLayout {
-    static const _Float16 * queries(const ImageToTokenArguments & a) { return a.queries; }
-    static int keys(const ImageToTokenArguments & a) { return a.keys; }
-    static _Float16 * keys16(const ImageToTokenArguments & a) { return a.keys16; }
-    static _Float16 * keys_pe16(const ImageToTokenArguments & a) { return a.keys_pe16; }
-    static const float * positions(const ImageToTokenArguments & a) { return a.positions; }
-    static const float * gamma(const ImageToTokenArguments & a) { return a.gamma; }
-    static const float * beta(const ImageToTokenArguments & a) { return a.beta; }
+    static const _Float16 * queries(const ImageToTokenUses & a) { return a.read<ImageQueryRows>(); }
+    static int keys(const ImageToTokenValues & a) { return a.keys; }
+    static _Float16 * keys16(const ImageToTokenUses & a) { return a.write<ImageKeyRows>(); }
+    static _Float16 * keys_pe16(const ImageToTokenUses & a) { return a.write<ImagePositionedKeyRows>(); }
+    static const float * positions(const ImageToTokenValues & a) { return a.positions; }
+    static const float * gamma(const ImageToTokenValues & a) { return a.gamma; }
+    static const float * beta(const ImageToTokenValues & a) { return a.beta; }
 };
 
 struct HeadQueries : fp16::Buffer<kHeads * 2> {};
@@ -414,7 +435,7 @@ struct HeadOutputs : fp16::Buffer<kHeads> {};
 struct ImageOutputInput : fp16::Buffer<kInternal / 32> {};
 struct ImageOutputTiles : fp16::Buffer<kHidden / 32> {};
 struct ImageOutputWeights : gemm_fp16::Weights<kInternal / 32, kHidden / 32> {
-    static const uint8_t * source(const ImageToTokenArguments & a) { return a.output_weights; }
+    static const uint8_t * source(const ImageToTokenValues & a) { return a.output_weights; }
 };
 
 template <class A, QueryLayout<A> L>
@@ -606,18 +627,17 @@ struct AccumulateNorm4 {
 };
 
 using ImageToTokenSchedule = schedule::Pipeline<
-    ImageToTokenArguments,
+    ImageToTokenUses,
     schedule::Chain<
-        schedule::Stage<CopyHeadQueries<ImageToTokenArguments, ImageToTokenLayout>, schedule::OnWorkers<0>,
+        schedule::Stage<CopyHeadQueries<ImageToTokenUses, ImageToTokenLayout>, schedule::OnWorkers<0>,
                         schedule::Ring<3>>,
         schedule::Stage<HeadScoresOf, schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<HeadSoftmax<ImageToTokenArguments, ImageToTokenLayout>, schedule::OnWorkers<1>,
-                        schedule::Ring<3>>,
+        schedule::Stage<HeadSoftmax<ImageToTokenUses, ImageToTokenLayout>, schedule::OnWorkers<1>, schedule::Ring<3>>,
         schedule::Stage<HeadValues, schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<HeadOutputsToTiles, schedule::OnWorkers<2>, schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<ImageOutputInput, ImageOutputWeights, ImageOutputTiles>,
                         schedule::OnDriver<2>, schedule::Ring<3>>,
-        schedule::Stage<AccumulateNorm4<ImageToTokenArguments, ImageToTokenLayout>, schedule::OnWorkers<3>>>,
+        schedule::Stage<AccumulateNorm4<ImageToTokenUses, ImageToTokenLayout>, schedule::OnWorkers<3>>>,
     KeyBlockUnits>;
 
 struct Choice {
@@ -625,30 +645,37 @@ struct Choice {
     float object_score;
 };
 
-struct UpscalingArguments {
-    const _Float16 * input;
+struct UpscalingValues {
     const uint8_t * weights;
-    const _Float16 * features;
-    _Float16 * output;
     const float * gamma;
     const float * beta;
-    const float * hyper;
-    const Choice * choice;
-    float * low_res;
     float * host_low_res;
 };
 
-template <int kGridSide, int kRowBlocks>
-struct GridBlockUnits {
-    static int units(const UpscalingArguments &) { return kGridSide * kGridSide / (32 * kRowBlocks); }
+struct UpscalingFeatures {
+    using Element = _Float16;
 };
 
-struct UpscalingLayout {
-    static const _Float16 * input(const UpscalingArguments & a) { return a.input; }
-    static const _Float16 * features(const UpscalingArguments & a) { return a.features; }
-    static _Float16 * output(const UpscalingArguments & a) { return a.output; }
-    static const float * gamma(const UpscalingArguments & a) { return a.gamma; }
-    static const float * beta(const UpscalingArguments & a) { return a.beta; }
+struct UpscalingHyper {
+    using Element = float;
+};
+
+struct UpscalingChoice {
+    using Element = Choice;
+};
+
+struct UpscalingLogits {
+    using Element = float;
+};
+
+using FirstUpscalingUses =
+    schedule::Placed<UpscalingValues, Reads<RowInput>, Reads<UpscalingFeatures>, Writes<RowOutput>>;
+using SecondUpscalingUses = schedule::Placed<UpscalingValues, Reads<RowInput>, Reads<UpscalingFeatures>,
+                                             Reads<UpscalingHyper>, Reads<UpscalingChoice>, Writes<UpscalingLogits>>;
+
+template <int kGridSide, int kRowBlocks>
+struct GridBlockUnits {
+    static int units(const UpscalingValues &) { return kGridSide * kGridSide / (32 * kRowBlocks); }
 };
 
 template <int kChannels, int kRowBlocks>
@@ -657,7 +684,7 @@ template <int kChannels, int kRowBlocks>
 struct UpscalingOutput : fp16::Buffer<kRowBlocks * kChannels / 32> {};
 template <int kInputChannels, int kOutputChannels, int kRowBlocks>
 struct UpscalingWeights : gemm_fp16::Weights<kInputChannels / 32, 4 * kOutputChannels / 32> {
-    static const uint8_t * source(const UpscalingArguments & a) { return a.weights; }
+    static const uint8_t * source(const UpscalingValues & a) { return a.weights; }
 };
 
 struct WriteFirstUpscaled {
@@ -666,7 +693,7 @@ struct WriteFirstUpscaled {
     static constexpr int kTiles = kChannels / 32;
     static constexpr int kGridSide = kGrid;
 
-    static void run(const UpscalingArguments & a, schedule::Unit unit,
+    static void run(const FirstUpscalingUses & a, schedule::Unit unit,
                     schedule::In<UpscalingOutput<4 * kChannels, 1>> tiles) {
         const Vector<float> gamma[2] = {vector::load(a.gamma), vector::load(a.gamma + 32)};
         const Vector<float> beta[2] = {vector::load(a.beta), vector::load(a.beta + 32)};
@@ -674,8 +701,8 @@ struct WriteFirstUpscaled {
         const int in_x0 = (unit.index % 2) * 32;
         const size_t row0 = static_cast<size_t>(2 * in_y) * (2 * kGridSide) + static_cast<size_t>(2 * in_x0);
         const size_t row1 = static_cast<size_t>(2 * in_y + 1) * (2 * kGridSide) + static_cast<size_t>(2 * in_x0);
-        const _Float16 * features = a.features;
-        _Float16 * output = a.output;
+        const _Float16 * features = a.read<UpscalingFeatures>();
+        _Float16 * output = a.write<RowOutput>();
         for (int line = 0; line < 16; line++) {
             const size_t col = static_cast<size_t>(4 * line);
             for (int tap = 0; tap < 4; tap++) {
@@ -705,12 +732,12 @@ struct WriteSecondUpscaledLogits {
     static constexpr int kGridSide = kUpscaledGrid;
     static constexpr int kRowBlocks = 4;
 
-    static void run(const UpscalingArguments & a, schedule::Unit unit,
+    static void run(const SecondUpscalingUses & a, schedule::Unit unit,
                     schedule::In<UpscalingOutput<4 * kChannels, kRowBlocks>> tiles) {
-        const bool absent = !(a.choice->object_score > 0.0f);
-        const Vector<float> hyper = vector::load(a.hyper);
-        const _Float16 * features = a.features;
-        float * low_res = a.low_res;
+        const bool absent = !(a.read<UpscalingChoice>()->object_score > 0.0f);
+        const Vector<float> hyper = vector::load(a.read<UpscalingHyper>());
+        const _Float16 * features = a.read<UpscalingFeatures>();
+        float * low_res = a.write<UpscalingLogits>();
         float * host_low_res = a.host_low_res;
         const Vector<float> no_object = Vector<float>::splat(kNoObjectScore);
         for (int block = 0; block < kRowBlocks; block++) {
@@ -762,40 +789,52 @@ struct WriteSecondUpscaledLogits {
     }
 };
 
-using FirstUpscalingSchedule = ProjectionPipeline<
-    UpscalingArguments,
-    GatherRows<UpscalingArguments, UpscalingLayout, UpscalingInput<kHidden, 1>, kHidden, 1>,
+using FirstUpscalingSchedule = RowProjectionSchedule<
+    FirstUpscalingUses,
+    GatherRows<FirstUpscalingUses, RowLayout<FirstUpscalingUses>, UpscalingInput<kHidden, 1>, kHidden, 1>,
     UpscalingInput<kHidden, 1>, UpscalingWeights<kHidden, 64, 1>, UpscalingOutput<4 * 64, 1>, WriteFirstUpscaled,
     GridBlockUnits<kGrid, 1>, 1>;
 
-using SecondUpscalingSchedule = ProjectionPipeline<
-    UpscalingArguments,
-    GatherRows<UpscalingArguments, UpscalingLayout, UpscalingInput<64, 4>, 64, 4>,
+using SecondUpscalingSchedule = RowProjectionSchedule<
+    SecondUpscalingUses, GatherRows<SecondUpscalingUses, RowLayout<SecondUpscalingUses>, UpscalingInput<64, 4>, 64, 4>,
     UpscalingInput<64, 4>, UpscalingWeights<64, kFeatS0Channels, 4>, UpscalingOutput<4 * kFeatS0Channels, 4>,
     WriteSecondUpscaledLogits, GridBlockUnits<kUpscaledGrid, 4>, 4>;
 
-struct MatrixArguments {
-    const float * x;
+struct MatrixValues {
     const float * matrix;
     int inputs;
     int outputs;
     int x_stride;
     int y_stride;
-    float * y;
     int rows;
-    bool accumulate;
     bool relu;
+    size_t x_offset = 0;
 };
+
+struct MatrixInput {
+    using Element = float;
+};
+
+struct MatrixOutput {
+    using Element = float;
+};
+
+template <bool kAccumulate>
+using MatrixUses = schedule::Placed<MatrixValues, Reads<MatrixInput>,
+                                    std::conditional_t<kAccumulate, Updates<MatrixOutput>, Writes<MatrixOutput>>>;
 
 constexpr int kMatrixRowBlock = 8;
 
+template <bool kAccumulate>
 struct MultiplyRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const MatrixArguments & a) {
+    static int units(const MatrixValues & a) {
         return ((a.rows + kMatrixRowBlock - 1) / kMatrixRowBlock) * (a.outputs / 32);
     }
 
-    static void run(const MatrixArguments & a, schedule::Unit unit) {
+    static void run(const MatrixUses<kAccumulate> & a, schedule::Unit unit) {
+        const float * rows = a.template read<MatrixInput>() + a.x_offset;
+        float * results = a.template write<MatrixOutput>();
         const int inputs = a.inputs;
         const int outputs = a.outputs;
         const int x_stride = a.x_stride;
@@ -816,11 +855,11 @@ struct MultiplyRows {
             vector::prefetch_to_l2(weights, 128, stride, static_cast<uint32_t>(inputs < 64 ? inputs : 64));
         }
         const Vector<float> bias = vector::load(a.matrix + static_cast<size_t>(inputs) * outputs + column);
-        const bool accumulate = a.accumulate;
+        const bool accumulate = kAccumulate;
         const bool relu = a.relu;
 
         if (count == 1) {
-            const float * x = a.x + static_cast<size_t>(first_row) * x_stride;
+            const float * x = rows + static_cast<size_t>(first_row) * x_stride;
             Vector<float> sum = bias;
             for (int i = 0; i < inputs; i++) {
                 if (windowed_prefetch && (i & 31) == 0 && i + 64 < inputs) {
@@ -831,13 +870,13 @@ struct MultiplyRows {
                 sum = sum + Vector<float>::splat(x[i]) * vector::load(weights + static_cast<size_t>(i) * outputs);
             }
             if (relu) sum = max(sum, Vector<float>::zero());
-            Vector<float> & y = vector::vector_at<float>(a.y + static_cast<size_t>(first_row) * y_stride + column);
+            Vector<float> & y = vector::vector_at<float>(results + static_cast<size_t>(first_row) * y_stride + column);
             y = accumulate ? y + sum : sum;
             return;
         }
 
         if (count == kMatrixRowBlock) {
-            const float * x0 = a.x + static_cast<size_t>(first_row) * x_stride;
+            const float * x0 = rows + static_cast<size_t>(first_row) * x_stride;
             const float * x1 = x0 + x_stride;
             const float * x2 = x1 + x_stride;
             const float * x3 = x2 + x_stride;
@@ -878,7 +917,7 @@ struct MultiplyRows {
             for (int r = 0; r < 8; r++) {
                 if (relu) sums[r] = max(sums[r], zero);
                 Vector<float> & y =
-                    vector::vector_at<float>(a.y + static_cast<size_t>(first_row + r) * y_stride + column);
+                    vector::vector_at<float>(results + static_cast<size_t>(first_row + r) * y_stride + column);
                 y = accumulate ? y + sums[r] : sums[r];
             }
             return;
@@ -894,19 +933,21 @@ struct MultiplyRows {
             }
             const Vector<float> w = vector::load(weights + static_cast<size_t>(i) * outputs);
             for (int r = 0; r < count; r++) {
-                sums[r] = sums[r] + Vector<float>::splat(a.x[static_cast<size_t>(first_row + r) * x_stride + i]) * w;
+                sums[r] = sums[r] + Vector<float>::splat(rows[static_cast<size_t>(first_row + r) * x_stride + i]) * w;
             }
         }
         const Vector<float> zero = Vector<float>::zero();
         for (int r = 0; r < count; r++) {
             if (relu) sums[r] = max(sums[r], zero);
-            Vector<float> & y = vector::vector_at<float>(a.y + static_cast<size_t>(first_row + r) * y_stride + column);
+            Vector<float> & y =
+                vector::vector_at<float>(results + static_cast<size_t>(first_row + r) * y_stride + column);
             y = accumulate ? y + sums[r] : sums[r];
         }
     }
 };
 
-using MatrixSchedule = schedule::WorkerPipeline<MatrixArguments, MultiplyRows>;
+template <bool kAccumulate>
+using MatrixSchedule = schedule::WorkerPipeline<MatrixUses<kAccumulate>, MultiplyRows<kAccumulate>>;
 
 void normalize_tokens(float * queries, int count, const float * gamma, const float * beta) {
     for (int r = 0; r < count; r++) {
@@ -941,7 +982,7 @@ void token_keys(const _Float16 * keys, const _Float16 * values, int count, Vecto
     }
 }
 
-struct DecoderArguments {
+struct DecoderValues {
     const LayerWeights * layers;
     LayerWeights decoder;
     LayerWeights heads;
@@ -961,42 +1002,42 @@ struct DecoderArguments {
     float * obj_ptr;
 };
 
-constexpr int token_count(const DecoderArguments & a) {
+constexpr int token_count(const DecoderValues & a) {
     return kOutputTokens + a.point_count + (a.point_count == 0 ? 2 : 1);
 }
 
 struct DecoderLayout {
-    static constexpr DecoderArguments planned() { return {}; }
+    static constexpr DecoderValues planned() { return {}; }
 };
 
 template <class... Edges>
-using Decoder = schedule::Placed<DecoderArguments, Edges...>;
+using Decoder = schedule::Placed<DecoderValues, Edges...>;
 
 struct ImageEmbedding {
     using Element = float;
-    static const float * address(const DecoderArguments & a) {
+    static const float * address(const DecoderValues & a) {
         return a.mask_prompt ? a.features->embedding.get() : a.conditioned->embedding.get();
     }
 };
 
 struct FeatS0 {
     using Element = _Float16;
-    static const _Float16 * address(const DecoderArguments & a) { return a.features->feat_s0.get(); }
+    static const _Float16 * address(const DecoderValues & a) { return a.features->feat_s0.get(); }
 };
 
 struct FeatS1 {
     using Element = _Float16;
-    static const _Float16 * address(const DecoderArguments & a) { return a.features->feat_s1.get(); }
+    static const _Float16 * address(const DecoderValues & a) { return a.features->feat_s1.get(); }
 };
 
 struct PromptMask {
     using Element = uint8_t;
-    static const uint8_t * address(const DecoderArguments & a) { return a.mask; }
+    static const uint8_t * address(const DecoderValues & a) { return a.mask; }
 };
 
 struct LowResLogits {
     using Element = float;
-    static float * address(const DecoderArguments & a) { return a.decoded->low_res.get(); }
+    static float * address(const DecoderValues & a) { return a.decoded->low_res.get(); }
 };
 
 struct KeyHalves : schedule::Tensor<_Float16> {
@@ -1331,17 +1372,17 @@ using TokenToImageSchedule = TokenSchedule<kHeadDimensions, kInternal, ImageKeys
 
 template <int kLayer, int kPart>
 struct LayerPart {
-    static const float * floats(const DecoderArguments & a) { return a.layers[kLayer].part<float>(kPart); }
+    static const float * floats(const DecoderValues & a) { return a.layers[kLayer].part<float>(kPart); }
 };
 
 template <int kPart>
 struct DecoderPart {
-    static const float * floats(const DecoderArguments & a) { return a.decoder.part<float>(kPart); }
+    static const float * floats(const DecoderValues & a) { return a.decoder.part<float>(kPart); }
 };
 
 template <int kPart>
 struct HeadPart {
-    static const float * floats(const DecoderArguments & a) { return a.heads.part<float>(kPart); }
+    static const float * floats(const DecoderValues & a) { return a.heads.part<float>(kPart); }
 };
 
 struct TokenSetup {
@@ -1353,7 +1394,7 @@ struct TokenSetup {
 };
 
 struct MaskArrival {
-    static void run(const DecoderArguments & a) {
+    static void run(const DecoderValues & a) {
         runtime::invalidate_host_input(a.mask, static_cast<size_t>(kImageSize) * kImageSize);
     }
 };
@@ -1456,125 +1497,85 @@ struct HostOutputs {
     }
 };
 
-template <class M, class X, class Y, int kInputs, int kOutputs, bool kAccumulate = false, bool kRelu = false,
-          int kXStride = kInputs, int kYStride = kOutputs>
+template <class M, int kInputs, int kOutputs, bool kRelu, int kXStride, int kYStride>
 struct LinearOf {
-    static MatrixArguments of(const Decoder<Reads<X>, std::conditional_t<kAccumulate, Updates<Y>, Writes<Y>>> & a) {
-        return {a.template read<X>(), M::floats(a),   kInputs,     kOutputs, kXStride,
-                kYStride,             a.template write<Y>(), token_count(a), kAccumulate, kRelu};
+    static MatrixValues of(const DecoderValues & a) {
+        return {M::floats(a), kInputs, kOutputs, kXStride, kYStride, token_count(a), kRelu};
     }
 };
 
+template <class M, class X, class Y, int kInputs, int kOutputs, bool kAccumulate = false, bool kRelu = false,
+          int kXStride = kInputs, int kYStride = kOutputs>
+using LinearEntry =
+    schedule::Bound<MatrixSchedule<kAccumulate>, LinearOf<M, kInputs, kOutputs, kRelu, kXStride, kYStride>, X, Y>;
+
 struct MaskDenseOf {
-    static MatrixArguments of(const Decoder<Reads<SecondScaledMask>, Writes<DenseRows>> & a) {
-        return {a.read<SecondScaledMask>(),
-                a.decoder.part<float>(decoder_part::kMaskScaling3),
-                16,
-                kHidden,
-                16,
-                kHidden,
-                a.write<DenseRows>(),
-                kTokens,
-                false,
-                false};
+    static MatrixValues of(const DecoderValues & a) {
+        return {a.decoder.part<float>(decoder_part::kMaskScaling3), 16, kHidden, 16, kHidden, kTokens, false};
+    }
+};
+
+template <class M, int kRow, int kOutputs, bool kRelu>
+struct HeadLayerOf {
+    static MatrixValues of(const DecoderValues & a) {
+        return {M::floats(a), kHidden, kOutputs, kHidden, kOutputs, 1, kRelu, static_cast<size_t>(kRow) * kHidden};
     }
 };
 
 template <class M, class X, int kRow, class Y, int kOutputs, bool kRelu>
-struct HeadLayerOf {
-    static MatrixArguments of(const Decoder<Reads<X>, Writes<Y>> & a) {
-        return {a.template read<X>() + kRow * kHidden,
-                M::floats(a),
-                kHidden,
-                kOutputs,
-                kHidden,
-                kOutputs,
-                a.template write<Y>(),
-                1,
-                false,
-                kRelu};
-    }
-};
+using HeadLayerEntry = schedule::Bound<MatrixSchedule<false>, HeadLayerOf<M, kRow, kOutputs, kRelu>, X, Y>;
 
 struct SelfAttentionOf {
-    static TokenArguments of(const Decoder<Reads<TokenQueryHalves>, Writes<TokenOutputHalves>> & a) {
+    static TokenAttentionValues of(const DecoderValues & a) {
         const int count = token_count(a);
-        return {a.read<TokenQueryHalves>(), a.write<TokenOutputHalves>(), count, count, 1};
+        return {count, count, 1};
     }
 };
 
 struct TokenToImageOf {
-    static TokenArguments of(const Decoder<Reads<TokenQueryHalves>, Writes<TokenOutputHalves>> & a) {
-        return {a.read<TokenQueryHalves>(), a.write<TokenOutputHalves>(), token_count(a), kTokens, kKeyBlocks};
-    }
+    static TokenAttentionValues of(const DecoderValues & a) { return {token_count(a), kTokens, kKeyBlocks}; }
 };
 
 template <int kLayer>
 struct ImageOf {
-    static ImageArguments of(const Decoder<Reads<PositionedKeyHalves>, Reads<KeyHalves>, Writes<ImageQueries>> & a) {
+    static ImageProjectionValues of(const DecoderValues & a) {
         const LayerWeights & layer = a.layers[kLayer];
-        return {a.read<PositionedKeyHalves>(), a.read<KeyHalves>(), layer.part<uint8_t>(layer_part::kImageKeyQuery),
-                layer.part<uint8_t>(layer_part::kImageValue), a.write<ImageQueries>()};
+        return {layer.part<uint8_t>(layer_part::kImageKeyQuery), layer.part<uint8_t>(layer_part::kImageValue)};
     }
 };
 
 struct FinalImageOf {
-    static ImageArguments of(const Decoder<Reads<PositionedKeyHalves>, Reads<KeyHalves>> & a) {
-        return {a.read<PositionedKeyHalves>(), a.read<KeyHalves>(), a.decoder.part<uint8_t>(decoder_part::kFinalKey),
-                a.decoder.part<uint8_t>(decoder_part::kFinalValue), nullptr};
+    static ImageProjectionValues of(const DecoderValues & a) {
+        return {a.decoder.part<uint8_t>(decoder_part::kFinalKey), a.decoder.part<uint8_t>(decoder_part::kFinalValue)};
     }
 };
 
 template <int kLayer>
 struct ImageToTokenOf {
-    static ImageToTokenArguments of(
-        const Decoder<Reads<ImageQueries>, Updates<KeyHalves>, Writes<PositionedKeyHalves>> & a) {
+    static ImageToTokenValues of(const DecoderValues & a) {
         const LayerWeights & layer = a.layers[kLayer];
-        return {a.template read<ImageQueries>(),
-                token_count(a),
-                layer.part<uint8_t>(layer_part::kImageOutput),
-                a.template write<KeyHalves>(),
-                a.template write<PositionedKeyHalves>(),
-                a.decoder.template part<float>(decoder_part::kDensePosition),
-                layer.part<float>(layer_part::kNorm4Gamma),
+        return {token_count(a), layer.part<uint8_t>(layer_part::kImageOutput),
+                a.decoder.part<float>(decoder_part::kDensePosition), layer.part<float>(layer_part::kNorm4Gamma),
                 layer.part<float>(layer_part::kNorm4Beta)};
     }
 };
 
 struct FirstUpscalingOf {
-    static UpscalingArguments of(const Decoder<Reads<KeyHalves>, Reads<FeatS1>, Writes<FirstUpscaled>> & a) {
-        return {a.read<KeyHalves>(),
-                a.decoder.part<uint8_t>(decoder_part::kUpscaling1),
-                a.read<FeatS1>(),
-                a.write<FirstUpscaled>(),
+    static UpscalingValues of(const DecoderValues & a) {
+        return {a.decoder.part<uint8_t>(decoder_part::kUpscaling1),
                 a.decoder.part<float>(decoder_part::kUpscalingNormGamma),
-                a.decoder.part<float>(decoder_part::kUpscalingNormBeta),
-                nullptr,
-                nullptr,
-                nullptr,
-                nullptr};
+                a.decoder.part<float>(decoder_part::kUpscalingNormBeta), nullptr};
     }
 };
 
 struct SecondUpscalingOf {
-    static UpscalingArguments of(
-        const Decoder<Reads<FirstUpscaled>, Reads<FeatS0>, Reads<HyperRow>, Reads<ChoiceRecord>, Writes<LowResLogits>> &
-            a) {
-        return {a.read<FirstUpscaled>(),
-                a.decoder.part<uint8_t>(decoder_part::kUpscaling2),
-                a.read<FeatS0>(),
-                nullptr,
-                nullptr,
-                nullptr,
-                a.read<HyperRow>(),
-                a.read<ChoiceRecord>(),
-                a.write<LowResLogits>(),
-                a.low_res};
+    static UpscalingValues of(const DecoderValues & a) {
+        return {a.decoder.part<uint8_t>(decoder_part::kUpscaling2), nullptr, nullptr, a.low_res};
     }
 };
 
 struct MaskPrompted : schedule::InputCondition {
-    static bool usable(const DecoderArguments & a) { return a.mask_prompt; }
+    static bool usable(const DecoderValues & a) { return a.mask_prompt; }
 };
 
 template <int kMask>
@@ -1588,50 +1589,46 @@ using SelfQueryInput = std::conditional_t<kLayer == 0, TokenRows, TokenSums>;
 template <int kLayer>
 using SelfAttentionEntries = schedule::Sequence<
     std::conditional_t<kLayer == 0, schedule::Sequence<>, schedule::Serial<SumTokens>>,
-    schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kSelfQuery>, SelfQueryInput<kLayer>,
-                                             TokenQueryRows, kHidden, kHidden>>,
-    schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kSelfKey>, SelfQueryInput<kLayer>,
-                                             TokenKeyRows, kHidden, kHidden>>,
-    schedule::Bound<MatrixSchedule,
-                    LinearOf<LayerPart<kLayer, layer_part::kSelfValue>, TokenRows, TokenValueRows, kHidden, kHidden>>,
-    schedule::Serial<SelfAttentionInputs>, schedule::Bound<SelfAttentionSchedule, SelfAttentionOf>,
+    LinearEntry<LayerPart<kLayer, layer_part::kSelfQuery>, SelfQueryInput<kLayer>, TokenQueryRows, kHidden, kHidden>,
+    LinearEntry<LayerPart<kLayer, layer_part::kSelfKey>, SelfQueryInput<kLayer>, TokenKeyRows, kHidden, kHidden>,
+    LinearEntry<LayerPart<kLayer, layer_part::kSelfValue>, TokenRows, TokenValueRows, kHidden, kHidden>,
+    schedule::Serial<SelfAttentionInputs>,
+    schedule::Bound<SelfAttentionSchedule, SelfAttentionOf, TokenQueryHalves, TokenOutputHalves>,
     schedule::Serial<WidenOutputs<kHidden>>,
-    schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kSelfOutput>, AttendedRows, TokenRows,
-                                             kHidden, kHidden, kLayer != 0>>,
+    LinearEntry<LayerPart<kLayer, layer_part::kSelfOutput>, AttendedRows, TokenRows, kHidden, kHidden, kLayer != 0>,
     schedule::Serial<
         NormalizeTokens<LayerPart<kLayer, layer_part::kNorm1Gamma>, LayerPart<kLayer, layer_part::kNorm1Beta>>>>;
 
 template <class Query, class Output>
-using TokenToImageEntries = schedule::Sequence<
-    schedule::Serial<SumTokens>,
-    schedule::Bound<MatrixSchedule, LinearOf<Query, TokenSums, TokenQueryRows, kHidden, kInternal>>,
-    schedule::Serial<TokenToImageQueries>, schedule::Bound<TokenToImageSchedule, TokenToImageOf>,
-    schedule::Serial<WidenOutputs<kInternal>>,
-    schedule::Bound<MatrixSchedule, LinearOf<Output, AttendedRows, TokenRows, kInternal, kHidden, true>>>;
+using TokenToImageEntries =
+    schedule::Sequence<schedule::Serial<SumTokens>, LinearEntry<Query, TokenSums, TokenQueryRows, kHidden, kInternal>,
+                       schedule::Serial<TokenToImageQueries>,
+                       schedule::Bound<TokenToImageSchedule, TokenToImageOf, TokenQueryHalves, TokenOutputHalves>,
+                       schedule::Serial<WidenOutputs<kInternal>>,
+                       LinearEntry<Output, AttendedRows, TokenRows, kInternal, kHidden, true>>;
 
 template <int kLayer>
-using MlpEntries = schedule::Sequence<
-    schedule::Serial<
-        NormalizeTokens<LayerPart<kLayer, layer_part::kNorm2Gamma>, LayerPart<kLayer, layer_part::kNorm2Beta>>>,
-    schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kFc1>, TokenRows, HiddenRows, kHidden,
-                                             kMlpHidden, false, true, kHidden, kMlpHiddenStride>>,
-    schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kFc2>, HiddenRows, TokenRows, kMlpHidden,
-                                             kHidden, true, false, kMlpHiddenStride, kHidden>>,
-    schedule::Serial<
-        NormalizeTokens<LayerPart<kLayer, layer_part::kNorm3Gamma>, LayerPart<kLayer, layer_part::kNorm3Beta>>>>;
+using MlpEntries = schedule::Sequence<schedule::Serial<NormalizeTokens<LayerPart<kLayer, layer_part::kNorm2Gamma>,
+                                                                       LayerPart<kLayer, layer_part::kNorm2Beta>>>,
+                                      LinearEntry<LayerPart<kLayer, layer_part::kFc1>, TokenRows, HiddenRows, kHidden,
+                                                  kMlpHidden, false, true, kHidden, kMlpHiddenStride>,
+                                      LinearEntry<LayerPart<kLayer, layer_part::kFc2>, HiddenRows, TokenRows,
+                                                  kMlpHidden, kHidden, true, false, kMlpHiddenStride, kHidden>,
+                                      schedule::Serial<NormalizeTokens<LayerPart<kLayer, layer_part::kNorm3Gamma>,
+                                                                       LayerPart<kLayer, layer_part::kNorm3Beta>>>>;
 
 template <int kLayer>
 using ImageToTokenEntries = schedule::Sequence<
     schedule::Serial<SumTokens>,
-    schedule::Bound<MatrixSchedule,
-                    LinearOf<LayerPart<kLayer, layer_part::kTokenKey>, TokenSums, TokenKeyRows, kHidden, kInternal>>,
-    schedule::Bound<MatrixSchedule, LinearOf<LayerPart<kLayer, layer_part::kTokenValue>, TokenRows, TokenValueRows,
-                                             kHidden, kInternal>>,
-    schedule::Serial<ImageToTokenInputs>, schedule::Bound<ImageToTokenSchedule, ImageToTokenOf<kLayer>>>;
+    LinearEntry<LayerPart<kLayer, layer_part::kTokenKey>, TokenSums, TokenKeyRows, kHidden, kInternal>,
+    LinearEntry<LayerPart<kLayer, layer_part::kTokenValue>, TokenRows, TokenValueRows, kHidden, kInternal>,
+    schedule::Serial<ImageToTokenInputs>,
+    schedule::Bound<ImageToTokenSchedule, ImageToTokenOf<kLayer>, ImageQueries, KeyHalves, PositionedKeyHalves>>;
 
 template <int kLayer>
 using LayerEntries = schedule::Sequence<
-    SelfAttentionEntries<kLayer>, schedule::Bound<ImageSchedule<true>, ImageOf<kLayer>>,
+    SelfAttentionEntries<kLayer>,
+    schedule::Bound<ImageSchedule<true>, ImageOf<kLayer>, PositionedKeyHalves, KeyHalves, ImageQueries>,
     TokenToImageEntries<LayerPart<kLayer, layer_part::kTokenQuery>, LayerPart<kLayer, layer_part::kTokenOutput>>,
     MlpEntries<kLayer>, ImageToTokenEntries<kLayer>>;
 
@@ -1639,17 +1636,16 @@ template <int... kLayer>
 schedule::Sequence<LayerEntries<kLayer>...> layer_entries(std::integer_sequence<int, kLayer...>);
 
 using FinalEntries = schedule::Sequence<
-    schedule::Bound<ImageSchedule<false>, FinalImageOf>,
+    schedule::Bound<ImageSchedule<false>, FinalImageOf, PositionedKeyHalves, KeyHalves>,
     TokenToImageEntries<DecoderPart<decoder_part::kFinalQuery>, DecoderPart<decoder_part::kFinalOutput>>,
     schedule::Serial<
         NormalizeTokens<DecoderPart<decoder_part::kFinalNormGamma>, DecoderPart<decoder_part::kFinalNormBeta>>>>;
 
 template <int kFirstPart, class X, int kRow, class Y, int kOutputs>
-using HeadEntries = schedule::Sequence<
-    schedule::Bound<MatrixSchedule, HeadLayerOf<HeadPart<kFirstPart>, X, kRow, HeadHiddenRow<0>, kHidden, true>>,
-    schedule::Bound<MatrixSchedule,
-                    HeadLayerOf<HeadPart<kFirstPart + 1>, HeadHiddenRow<0>, 0, HeadHiddenRow<1>, kHidden, true>>,
-    schedule::Bound<MatrixSchedule, HeadLayerOf<HeadPart<kFirstPart + 2>, HeadHiddenRow<1>, 0, Y, kOutputs, false>>>;
+using HeadEntries =
+    schedule::Sequence<HeadLayerEntry<HeadPart<kFirstPart>, X, kRow, HeadHiddenRow<0>, kHidden, true>,
+                       HeadLayerEntry<HeadPart<kFirstPart + 1>, HeadHiddenRow<0>, 0, HeadHiddenRow<1>, kHidden, true>,
+                       HeadLayerEntry<HeadPart<kFirstPart + 2>, HeadHiddenRow<1>, 0, Y, kOutputs, false>>;
 
 template <int kMask>
 using HyperHead = HeadEntries<head_part::kHypernetwork + 3 * kMask, ChosenTokenRow, 0, HyperRow, 32>;
@@ -1666,27 +1662,29 @@ struct HyperChoice<kMaskTokens - 1> {
 
 using MaskSourceEntries = schedule::Sequence<
     schedule::Serial<MaskArrival>,
-    schedule::Bound<DownsampleSchedule, schedule::Value<DecoderArguments>, PromptMask, DownsampledMask>,
-    schedule::Bound<FirstScalingSchedule, schedule::Value<DecoderArguments>, DownsampledMask, FirstScaledMask>,
-    schedule::Bound<SecondScalingSchedule, schedule::Value<DecoderArguments>, FirstScaledMask, SecondScaledMask>,
-    schedule::Bound<MatrixSchedule, MaskDenseOf>,
-    schedule::Bound<MaskSourceSchedule, schedule::Value<DecoderArguments>, ImageEmbedding, DenseRows, KeyHalves,
+    schedule::Bound<DownsampleSchedule, schedule::Value<DecoderValues>, PromptMask, DownsampledMask>,
+    schedule::Bound<FirstScalingSchedule, schedule::Value<DecoderValues>, DownsampledMask, FirstScaledMask>,
+    schedule::Bound<SecondScalingSchedule, schedule::Value<DecoderValues>, FirstScaledMask, SecondScaledMask>,
+    schedule::Bound<MatrixSchedule<false>, MaskDenseOf, SecondScaledMask, DenseRows>,
+    schedule::Bound<MaskSourceSchedule, schedule::Value<DecoderValues>, ImageEmbedding, DenseRows, KeyHalves,
                     PositionedKeyHalves>>;
 
 using MaskHeadEntries = schedule::Sequence<
     schedule::Serial<MaskAppearance>,
-    schedule::Bound<AntialiasRowsSchedule, schedule::Value<DecoderArguments>, PromptMask, AntialiasRows>,
-    schedule::Bound<AntialiasColumnsSchedule, schedule::Value<DecoderArguments>, AntialiasRows, LowResLogits>>;
+    schedule::Bound<AntialiasRowsSchedule, schedule::Value<DecoderValues>, PromptMask, AntialiasRows>,
+    schedule::Bound<AntialiasColumnsSchedule, schedule::Value<DecoderValues>, AntialiasRows, LowResLogits>>;
 
 using PointHeadEntries =
-    schedule::Sequence<typename HyperChoice<0>::Type, schedule::Bound<FirstUpscalingSchedule, FirstUpscalingOf>,
-                       schedule::Bound<SecondUpscalingSchedule, SecondUpscalingOf>>;
+    schedule::Sequence<typename HyperChoice<0>::Type,
+                       schedule::Bound<FirstUpscalingSchedule, FirstUpscalingOf, KeyHalves, FeatS1, FirstUpscaled>,
+                       schedule::Bound<SecondUpscalingSchedule, SecondUpscalingOf, FirstUpscaled, FeatS0, HyperRow,
+                                       ChoiceRecord, LowResLogits>>;
 
 using DecoderGraph = schedule::Graph<
-    DecoderArguments, DecoderLayout,
+    DecoderValues, DecoderLayout,
     schedule::Sequence<schedule::Serial<TokenSetup>,
                        schedule::Either<MaskPrompted, MaskSourceEntries,
-                                        schedule::Bound<PointSourceSchedule, schedule::Value<DecoderArguments>,
+                                        schedule::Bound<PointSourceSchedule, schedule::Value<DecoderValues>,
                                                         ImageEmbedding, KeyHalves, PositionedKeyHalves>>,
                        decltype(layer_entries(std::make_integer_sequence<int, kDecoderLayers>{})), FinalEntries,
                        HeadEntries<head_part::kIouHead, TokenRows, 1, IouScores, 32>,
@@ -1732,9 +1730,9 @@ runtime::Status run_mask_decoder(runtime::Session & session, const MaskDecoderAr
     }
     decoded->valid = false;
 
-    const DecoderArguments arguments{layers,    *decoder, *heads,   features,       conditioned, decoded,
-                                     a.mask,    a.points, a.labels, a.point_count,  mask_prompt, a.multimask,
-                                     a.low_res, a.ious,   a.chosen, a.object_score, a.obj_ptr};
+    const DecoderValues arguments{layers,    *decoder, *heads,   features,       conditioned, decoded,
+                                  a.mask,    a.points, a.labels, a.point_count,  mask_prompt, a.multimask,
+                                  a.low_res, a.ious,   a.chosen, a.object_score, a.obj_ptr};
     const runtime::Status status = DecoderGraph::run(use, arguments);
     if (!status) return status;
     decoded->valid = true;

@@ -79,15 +79,15 @@ template <int kCount>
     }
 }
 
-struct ThirdArguments {
-    const _Float16 * input;
+struct ThirdValues {
     const uint8_t * weights;
     const float * norm;
-    _Float16 * output;
 };
 
+using ThirdUses = schedule::Placed<ThirdValues, Reads<RowInput>, Writes<RowOutput>>;
+
 struct ThirdBlockUnits {
-    static int units(const ThirdArguments &) { return kGrid3 * kGrid3 / 32; }
+    static int units(const ThirdValues &) { return kGrid3 * kGrid3 / 32; }
 };
 
 struct ThirdTapTiles : fp16::Buffer<kThirdKTiles> {};
@@ -97,8 +97,8 @@ struct GeluBatchStaging : schedule::Staging<Vector<_Float16>, 16> {};
 struct GatherThirdTaps {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const ThirdArguments & a, schedule::Unit unit, schedule::Out<ThirdTapTiles> tiles) {
-        const _Float16 * input = a.input;
+    static void run(const ThirdUses & a, schedule::Unit unit, schedule::Out<ThirdTapTiles> tiles) {
+        const _Float16 * input = a.read<RowInput>();
         const Vector<_Float16> zero = Vector<_Float16>::zero();
         const Mask first96 = Mask::first_bytes(96);
         const Mask first64 = Mask::first_bytes(64);
@@ -145,16 +145,16 @@ struct GatherThirdTaps {
 };
 
 struct ThirdWeights : gemm_fp16::Weights<kThirdKTiles, kThirdNTiles> {
-    static const uint8_t * source(const ThirdArguments & a) { return a.weights; }
+    static const uint8_t * source(const ThirdValues & a) { return a.weights; }
 };
 
 struct NormalizeGeluThird {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const ThirdArguments & a, schedule::Unit unit, schedule::In<ThirdOutputTiles> in) {
+    static void run(const ThirdUses & a, schedule::Unit unit, schedule::In<ThirdOutputTiles> in) {
         const Vector<float> gamma[2] = {vector::load(a.norm), vector::load(a.norm + 32)};
         const Vector<float> beta[2] = {vector::load(a.norm + 64), vector::load(a.norm + 96)};
-        _Float16 * out = a.output + static_cast<size_t>(unit.index) * 32 * 64;
+        _Float16 * out = a.write<RowOutput>() + static_cast<size_t>(unit.index) * 32 * 64;
         for (int line = 0; line < 16; line++) {
             Vector<float> x[2][2];
             rows::tile_rows_f32<64>(in.data, line, x[0], x[1]);
@@ -168,39 +168,52 @@ struct NormalizeGeluThird {
 };
 
 using ThirdStridedSchedule = schedule::Pipeline<
-    ThirdArguments,
+    ThirdUses,
     schedule::Chain<schedule::Stage<GatherThirdTaps, schedule::OnWorkers<0>, schedule::Ring<3>>,
                     schedule::Stage<gemm_fp16::Multiply<ThirdTapTiles, ThirdWeights, ThirdOutputTiles>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<NormalizeGeluThird, schedule::OnWorkers<1>>>,
     ThirdBlockUnits>;
 
-struct EncoderArguments {
-    const _Float16 * input;
-    const _Float16 * residual;
+struct EncoderValues {
     const uint8_t * weights;
     const uint8_t * weights2;
     const float * gamma;
     const float * beta;
     const _Float16 * depthwise16;
     const float * depthwise_parameters;
-    _Float16 * output;
     const float * no_object;
 };
 
-struct EncoderLayout {
-    static const _Float16 * input(const EncoderArguments & a) { return a.input; }
-    static const _Float16 * residual(const EncoderArguments & a) { return a.residual; }
-    static const float * gamma(const EncoderArguments & a) { return a.gamma; }
-    static const float * beta(const EncoderArguments & a) { return a.beta; }
-    static const _Float16 * depthwise16(const EncoderArguments & a) { return a.depthwise16; }
-    static const float * depthwise_parameters(const EncoderArguments & a) { return a.depthwise_parameters; }
-    static _Float16 * output(const EncoderArguments & a) { return a.output; }
-    static const float * no_object(const EncoderArguments & a) { return a.no_object; }
+struct EncoderResidual {
+    using Element = _Float16;
+};
+
+template <bool kResidualRows>
+using EncoderUses =
+    std::conditional_t<kResidualRows,
+                       schedule::Placed<EncoderValues, Reads<RowInput>, Reads<EncoderResidual>, Writes<RowOutput>>,
+                       schedule::Placed<EncoderValues, Reads<RowInput>, Writes<RowOutput>>>;
+
+template <bool kResidualRows>
+struct EncoderLayout : RowLayout<EncoderUses<kResidualRows>> {
+    using Uses = EncoderUses<kResidualRows>;
+    static const _Float16 * residual(const Uses & a) {
+        if constexpr (kResidualRows) {
+            return a.template read<EncoderResidual>();
+        } else {
+            return a.template read<RowInput>();
+        }
+    }
+    static const float * gamma(const Uses & a) { return a.gamma; }
+    static const float * beta(const Uses & a) { return a.beta; }
+    static const _Float16 * depthwise16(const Uses & a) { return a.depthwise16; }
+    static const float * depthwise_parameters(const Uses & a) { return a.depthwise_parameters; }
+    static const float * no_object(const Uses & a) { return a.no_object; }
 };
 
 struct TokenBlockUnits {
-    static int units(const EncoderArguments &) { return kTokens / 32; }
+    static int units(const EncoderValues &) { return kTokens / 32; }
 };
 
 struct TapTiles : fp16::Buffer<kTapTiles> {};
@@ -217,11 +230,11 @@ struct MemoryTiles : fp16::Buffer<kMemoryDimensions / 32> {};
 
 template <int kK, int kN>
 struct EncoderWeights : gemm_fp16::Weights<kK, kN> {
-    static const uint8_t * source(const EncoderArguments & a) { return a.weights; }
+    static const uint8_t * source(const EncoderValues & a) { return a.weights; }
 };
 template <int kK, int kN>
 struct EncoderWeights2 : gemm_fp16::Weights<kK, kN> {
-    static const uint8_t * source(const EncoderArguments & a) { return a.weights2; }
+    static const uint8_t * source(const EncoderValues & a) { return a.weights2; }
 };
 
 template <class A, RowInputLayout<A> L>
@@ -272,15 +285,18 @@ struct NormalizeGelu {
 };
 
 using DownsamplerSchedule = schedule::Pipeline<
-    EncoderArguments,
+    EncoderUses<false>,
     schedule::Chain<
-        schedule::Stage<GatherTaps<EncoderArguments, EncoderLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<GatherTaps<EncoderUses<false>, EncoderLayout<false>>, schedule::OnWorkers<0>,
+                        schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<TapTiles, EncoderWeights<kTapTiles, kHiddenTiles>, DownsampledTiles>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<NormalizeGelu<EncoderArguments, EncoderLayout>, schedule::OnWorkers<1>, schedule::Ring<3>>,
+        schedule::Stage<NormalizeGelu<EncoderUses<false>, EncoderLayout<false>>, schedule::OnWorkers<1>,
+                        schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<NormalizedTiles, EncoderWeights2<kHiddenTiles, kHiddenTiles>, OutputTiles>,
                         schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteRows<EncoderArguments, EncoderLayout, OutputTiles, kHidden>, schedule::OnWorkers<2>>>,
+        schedule::Stage<WriteRows<EncoderUses<false>, EncoderLayout<false>, OutputTiles, kHidden>,
+                        schedule::OnWorkers<2>>>,
     TokenBlockUnits>;
 
 template <class L, class A>
@@ -315,9 +331,9 @@ struct WriteProjected {
 };
 
 using ProjectionSchedule =
-    ProjectionPipeline<EncoderArguments, GatherRows<EncoderArguments, EncoderLayout, PixelTiles, kHidden>, PixelTiles,
-                       EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles,
-                       WriteProjected<EncoderArguments, EncoderLayout>, TokenBlockUnits>;
+    RowProjectionSchedule<EncoderUses<true>, GatherRows<EncoderUses<true>, EncoderLayout<true>, PixelTiles, kHidden>,
+                          PixelTiles, EncoderWeights<kHiddenTiles, kHiddenTiles>, ProjectedTiles,
+                          WriteProjected<EncoderUses<true>, EncoderLayout<true>>, TokenBlockUnits>;
 
 struct DepthwiseStaging : schedule::Staging<Vector<float>, 4 * kHiddenTiles> {};
 
@@ -451,18 +467,18 @@ struct AccumulateFuser {
 };
 
 using FuserSchedule = schedule::Pipeline<
-    EncoderArguments,
-    schedule::Chain<
-        schedule::Stage<DepthwiseNorm<EncoderArguments, EncoderLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<
-            gemm_fp16::Multiply<FuserInputTiles, EncoderWeights<kHiddenTiles, kFuserTiles>, FuserHiddenTiles>,
-            schedule::OnDriver<0>, schedule::Ring<2>>,
-        schedule::Stage<activations::Gelu<FuserHiddenTiles, FuserActivatedTiles>, schedule::OnWorkers<1>,
-                        schedule::Ring<2>>,
-        schedule::Stage<
-            gemm_fp16::Multiply<FuserActivatedTiles, EncoderWeights2<kFuserTiles, kHiddenTiles>, FuserOutputTiles>,
-            schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<AccumulateFuser<EncoderArguments, EncoderLayout>, schedule::OnWorkers<2>>>,
+    EncoderUses<false>,
+    schedule::Chain<schedule::Stage<DepthwiseNorm<EncoderUses<false>, EncoderLayout<false>>, schedule::OnWorkers<0>,
+                                    schedule::Ring<3>>,
+                    schedule::Stage<gemm_fp16::Multiply<FuserInputTiles, EncoderWeights<kHiddenTiles, kFuserTiles>,
+                                                        FuserHiddenTiles>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<activations::Gelu<FuserHiddenTiles, FuserActivatedTiles>, schedule::OnWorkers<1>,
+                                    schedule::Ring<2>>,
+                    schedule::Stage<gemm_fp16::Multiply<FuserActivatedTiles, EncoderWeights2<kFuserTiles, kHiddenTiles>,
+                                                        FuserOutputTiles>,
+                                    schedule::OnDriver<1>, schedule::Ring<3>>,
+                    schedule::Stage<AccumulateFuser<EncoderUses<false>, EncoderLayout<false>>, schedule::OnWorkers<2>>>,
     TokenBlockUnits>;
 
 Vector<float> round_to_bfloat16(Vector<float> x) {
@@ -506,11 +522,11 @@ struct WriteMemory {
 };
 
 using OutputSchedule =
-    ProjectionPipeline<EncoderArguments, GatherRows<EncoderArguments, EncoderLayout, PixelTiles, kHidden>, PixelTiles,
-                       EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>, MemoryTiles,
-                       WriteMemory<EncoderArguments, EncoderLayout>, TokenBlockUnits>;
+    RowProjectionSchedule<EncoderUses<false>, GatherRows<EncoderUses<false>, EncoderLayout<false>, PixelTiles, kHidden>,
+                          PixelTiles, EncoderWeights<kHiddenTiles, kMemoryDimensions / 32>, MemoryTiles,
+                          WriteMemory<EncoderUses<false>, EncoderLayout<false>>, TokenBlockUnits>;
 
-struct EncodingArguments {
+struct EncodingValues {
     LayerWeights encoder;
     const FrameFeatures * features;
     const Decoded * decoded;
@@ -520,25 +536,25 @@ struct EncodingArguments {
 };
 
 struct EncodingLayout {
-    static constexpr EncodingArguments planned() { return {}; }
+    static constexpr EncodingValues planned() { return {}; }
 };
 
 template <class... Edges>
-using Encoding = schedule::Placed<EncodingArguments, Edges...>;
+using Encoding = schedule::Placed<EncodingValues, Edges...>;
 
 struct LowResLogits {
     using Element = float;
-    static const float * address(const EncodingArguments & a) { return a.decoded->low_res.get(); }
+    static const float * address(const EncodingValues & a) { return a.decoded->low_res.get(); }
 };
 
 struct EmbeddingHalves {
     using Element = _Float16;
-    static const _Float16 * address(const EncodingArguments & a) { return a.features->embedding_f16.get(); }
+    static const _Float16 * address(const EncodingValues & a) { return a.features->embedding_f16.get(); }
 };
 
 struct BankSlot {
     using Element = _Float16;
-    static _Float16 * address(const EncodingArguments & a) {
+    static _Float16 * address(const EncodingValues & a) {
         return a.bank->features.get() + static_cast<size_t>(a.slot) * kTokens * kMemoryDimensions;
     }
 };
@@ -827,32 +843,27 @@ using SecondStridedSchedule =
     schedule::WorkerPipeline<SecondStridedUses, SecondStrided, schedule::FixedUnits<kGrid2 * (kGrid2 / 64)>>;
 
 struct ThirdStridedOf {
-    static ThirdArguments of(const Encoding<Reads<SecondRows>, Writes<ThirdRows>> & a) {
-        return {a.read<SecondRows>(), a.encoder.part<uint8_t>(encoder_part::kDownsampler3),
-                a.encoder.part<float>(encoder_part::kDownsampler3Norm), a.write<ThirdRows>()};
+    static ThirdValues of(const EncodingValues & a) {
+        return {a.encoder.part<uint8_t>(encoder_part::kDownsampler3),
+                a.encoder.part<float>(encoder_part::kDownsampler3Norm)};
     }
 };
 
 struct DownsamplerOf {
-    static EncoderArguments of(const Encoding<Reads<ThirdRows>, Writes<DownsampledRows>> & a) {
-        EncoderArguments e{};
-        e.input = a.read<ThirdRows>();
+    static EncoderValues of(const EncodingValues & a) {
+        EncoderValues e{};
         e.weights = a.encoder.part<uint8_t>(encoder_part::kDownsampler4);
         e.weights2 = a.encoder.part<uint8_t>(encoder_part::kDownsamplerOutput);
         e.gamma = a.encoder.part<float>(encoder_part::kDownsampler4NormGamma);
         e.beta = a.encoder.part<float>(encoder_part::kDownsampler4NormBeta);
-        e.output = a.write<DownsampledRows>();
         return e;
     }
 };
 
 struct ProjectionOf {
-    static EncoderArguments of(const Encoding<Reads<EmbeddingHalves>, Reads<DownsampledRows>, Writes<PixelRows>> & a) {
-        EncoderArguments e{};
-        e.input = a.read<EmbeddingHalves>();
-        e.residual = a.read<DownsampledRows>();
+    static EncoderValues of(const EncodingValues & a) {
+        EncoderValues e{};
         e.weights = a.encoder.part<uint8_t>(encoder_part::kPixelProjection);
-        e.output = a.write<PixelRows>();
         return e;
     }
 };
@@ -862,30 +873,22 @@ constexpr int fuser_part(int block) {
 }
 
 template <int kBlock>
-using FuserInput = std::conditional_t<kBlock == 0, PixelRows, FusedRows<0>>;
-
-template <int kBlock>
 struct FuserOf {
-    static EncoderArguments of(const Encoding<Reads<FuserInput<kBlock>>, Writes<FusedRows<kBlock>>> & a) {
+    static EncoderValues of(const EncodingValues & a) {
         constexpr int kBase = fuser_part(kBlock);
-        EncoderArguments e{};
-        e.input = a.template read<FuserInput<kBlock>>();
-        e.residual = e.input;
-        e.output = a.template write<FusedRows<kBlock>>();
-        e.depthwise16 = a.encoder.template part<_Float16>(kBase);
-        e.depthwise_parameters = a.encoder.template part<float>(kBase + 1);
-        e.weights = a.encoder.template part<uint8_t>(kBase + 2);
-        e.weights2 = a.encoder.template part<uint8_t>(kBase + 3);
+        EncoderValues e{};
+        e.depthwise16 = a.encoder.part<_Float16>(kBase);
+        e.depthwise_parameters = a.encoder.part<float>(kBase + 1);
+        e.weights = a.encoder.part<uint8_t>(kBase + 2);
+        e.weights2 = a.encoder.part<uint8_t>(kBase + 3);
         return e;
     }
 };
 
 struct OutputOf {
-    static EncoderArguments of(const Encoding<Reads<FusedRows<1>>, Writes<BankSlot>> & a) {
-        EncoderArguments e{};
-        e.input = a.read<FusedRows<1>>();
+    static EncoderValues of(const EncodingValues & a) {
+        EncoderValues e{};
         e.weights = a.encoder.part<uint8_t>(encoder_part::kOutputProjection);
-        e.output = a.write<BankSlot>();
         e.no_object = a.decoded->object_score > 0.0f ? nullptr : a.encoder.part<float>(encoder_part::kNoObjectSpatial);
         return e;
     }
@@ -900,16 +903,18 @@ struct HostCopy {
 };
 
 using EncodingGraph = schedule::Graph<
-    EncodingArguments, EncodingLayout,
+    EncodingValues, EncodingLayout,
     schedule::Sequence<
-        schedule::Serial<FillGeluTable<EncodingArguments>>,
-        schedule::Bound<RowInterpolationSchedule, schedule::Value<EncodingArguments>, LowResLogits, InterpolatedRows>,
-        schedule::Bound<FirstMaskStridedSchedule, schedule::Value<EncodingArguments>, InterpolatedRows, FirstPlanes>,
-        schedule::Bound<SecondStridedSchedule, schedule::Value<EncodingArguments>, FirstPlanes, SecondRows>,
-        schedule::Bound<ThirdStridedSchedule, ThirdStridedOf>, schedule::Bound<DownsamplerSchedule, DownsamplerOf>,
-        schedule::Bound<ProjectionSchedule, ProjectionOf>, schedule::Bound<FuserSchedule, FuserOf<0>>,
-        schedule::Bound<FuserSchedule, FuserOf<1>>, schedule::Bound<OutputSchedule, OutputOf>,
-        schedule::Serial<HostCopy>>>;
+        schedule::Serial<FillGeluTable<EncodingValues>>,
+        schedule::Bound<RowInterpolationSchedule, schedule::Value<EncodingValues>, LowResLogits, InterpolatedRows>,
+        schedule::Bound<FirstMaskStridedSchedule, schedule::Value<EncodingValues>, InterpolatedRows, FirstPlanes>,
+        schedule::Bound<SecondStridedSchedule, schedule::Value<EncodingValues>, FirstPlanes, SecondRows>,
+        schedule::Bound<ThirdStridedSchedule, ThirdStridedOf, SecondRows, ThirdRows>,
+        schedule::Bound<DownsamplerSchedule, DownsamplerOf, ThirdRows, DownsampledRows>,
+        schedule::Bound<ProjectionSchedule, ProjectionOf, EmbeddingHalves, DownsampledRows, PixelRows>,
+        schedule::Bound<FuserSchedule, FuserOf<0>, PixelRows, FusedRows<0>>,
+        schedule::Bound<FuserSchedule, FuserOf<1>, FusedRows<0>, FusedRows<1>>,
+        schedule::Bound<OutputSchedule, OutputOf, FusedRows<1>, BankSlot>, schedule::Serial<HostCopy>>>;
 }
 
 runtime::Status run_memory_encoder(runtime::Session & session, const MemoryEncoderArguments & a) {
