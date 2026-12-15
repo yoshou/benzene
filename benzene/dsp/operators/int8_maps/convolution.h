@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #include "dsp/kernels/convolution_int8.h"
-#include "dsp/models/modules/int8_maps.h"
+#include "dsp/operators/int8_maps.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/vector/vector.h"

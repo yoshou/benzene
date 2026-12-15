@@ -2,7 +2,7 @@
 
 #include "dsp/kernels/convolution_w8a8.h"
 #include "dsp/models/modules/dpt_head/path.h"
-#include "dsp/models/modules/w8a8_maps.h"
+#include "dsp/operators/w8a8_maps.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/vector/prefetch.h"

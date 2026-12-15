@@ -61,8 +61,9 @@ Each layer builds strictly on the layers before it:
 | `schedule` | Compile-time scheduling: tile pipelines (`pipeline.h`), row/tile dataflows of nodes linked by ring buffers (`schedule::Dataflow`: `dataflow.h`, `dataflow/`) and `schedule::Graph` (`graph.h`, `graph/`) managing placed VTCM/DDR tensors and bounded packed DDR workspaces; shared storage, parameter and option declarations (`storage.h`, `primitive.h`, `options.h`) |
 | `tile` | HMX matrix-engine instructions, operand formats (int8 / fp16), accumulators, attention, layer norm |
 | `primitives` | Single-unit pipeline computations and resource budgets (GEMM, GEMV, int8/fp16 conv, int8 depthwise & max pool, attention, gated delta rule, activations) |
-| `kernels` | Operator schedules and entries built from the primitives (`gemm_w8a8`, `gemv`, `convolution_int8`, `convolution_w8a8`, `convolution_fp16`, `cnn_int8`, `gated_delta_rule`) |
-| `models/modules` | Shared network building blocks (ViT blocks with K/V head striping, segment attention, DPT head, camera head, int8/fp16 feature maps, heatmap/NMS/sorting) |
+| `kernels` | Schedules and entries built from the primitives (`gemm_w8a8`, `gemv`, `convolution_int8`, `convolution_w8a8`, `convolution_fp16`, `cnn_int8`, `gated_delta_rule`) |
+| `operators` | Graph operators over placed tensors (int8/w8a8/fp16 feature maps, GELU table) |
+| `models/modules` | Shared network building blocks (ViT blocks with K/V head striping, segment attention, DPT head, camera head, heatmap/NMS/sorting) |
 | `models` | Model-specific execution graphs (every RPC compute entry is a `schedule::Graph`) |
 | `rpc` | FastRPC entrypoints implementing `benzene/benzene.idl` |
 

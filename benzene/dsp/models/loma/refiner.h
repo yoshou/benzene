@@ -7,10 +7,10 @@
 
 #include "dsp/kernels/convolution_int8.h"
 #include "dsp/models/loma/graphs.h"
-#include "dsp/models/modules/int8_maps/convolution.h"
-#include "dsp/models/modules/int8_maps/depthwise.h"
-#include "dsp/models/modules/int8_maps/max_pool.h"
 #include "dsp/models/modules/layer_weights.h"
+#include "dsp/operators/int8_maps/convolution.h"
+#include "dsp/operators/int8_maps/depthwise.h"
+#include "dsp/operators/int8_maps/max_pool.h"
 #include "dsp/primitives/depthwise_int8.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"

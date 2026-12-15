@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-#include "dsp/models/modules/int8_maps.h"
+#include "dsp/operators/int8_maps.h"
 #include "dsp/primitives/depthwise_int8.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"

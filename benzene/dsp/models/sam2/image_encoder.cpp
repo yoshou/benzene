@@ -10,7 +10,7 @@
 #include "dsp/models/sam2/rows.h"
 #include "dsp/models/sam2/sam2.h"
 #include "dsp/models/sam2/state.h"
-#include "dsp/models/modules/gelu_table.h"
+#include "dsp/operators/gelu_table.h"
 #include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention/scores.h"
 #include "dsp/primitives/attention/softmax.h"

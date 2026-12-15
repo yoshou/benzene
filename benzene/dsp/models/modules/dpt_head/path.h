@@ -4,7 +4,7 @@
 
 #include "dsp/kernels/convolution_fp16.h"
 #include "dsp/models/modules/dpt_head/resample.h"
-#include "dsp/models/modules/fp16_maps.h"
+#include "dsp/operators/fp16_maps.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/layer_norm.h"

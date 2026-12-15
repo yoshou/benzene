@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #include "dsp/models/modules/layer_weights.h"
-#include "dsp/models/modules/gelu_table.h"
+#include "dsp/operators/gelu_table.h"
 #include "dsp/primitives/activations.h"
 #include "dsp/primitives/attention/scores.h"
 #include "dsp/primitives/attention/softmax.h"

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "dsp/models/modules/dpt_head/path.h"
-#include "dsp/models/modules/fp16_maps.h"
+#include "dsp/operators/fp16_maps.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/vector/vector.h"
 
