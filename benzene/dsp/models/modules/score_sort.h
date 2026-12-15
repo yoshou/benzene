@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 
 namespace benzene::models::score_sort {
@@ -53,33 +54,55 @@ struct SortedBand {
     const int32_t * positions;
 };
 
-struct SortJob {
-    float * scores;
-    int32_t * positions;
-    float * other_scores;
-    int32_t * other_positions;
-    const int * counts;
-    int capacity;
-    SortedBand * sorted;
+struct Scores {
+    using Element = float;
 };
 
-inline void sort_band(const SortJob & job, int band) {
-    const size_t offset = static_cast<size_t>(band) * job.capacity;
+struct Positions {
+    using Element = int32_t;
+};
+
+struct Counts {
+    using Element = int;
+};
+
+struct OtherScores {
+    using Element = float;
+};
+
+struct OtherPositions {
+    using Element = int32_t;
+};
+
+struct Sorted {
+    using Element = SortedBand;
+};
+
+struct SortValues {
+    int capacity;
+};
+
+using SortUses =
+    schedule::Placed<SortValues, schedule::Updates<Scores>, schedule::Updates<Positions>, schedule::Reads<Counts>,
+                     schedule::Writes<OtherScores>, schedule::Writes<OtherPositions>, schedule::Writes<Sorted>>;
+
+inline void sort_band(const SortUses & a, int band) {
+    const size_t offset = static_cast<size_t>(band) * a.capacity;
     float * sorted_scores;
     int32_t * sorted_positions;
-    sort_descending(job.scores + offset, job.positions + offset, job.other_scores + offset,
-                    job.other_positions + offset, job.counts[band], &sorted_scores, &sorted_positions);
-    job.sorted[band] = {sorted_scores, sorted_positions};
+    sort_descending(a.write<Scores>() + offset, a.write<Positions>() + offset, a.write<OtherScores>() + offset,
+                    a.write<OtherPositions>() + offset, a.read<Counts>()[band], &sorted_scores, &sorted_positions);
+    a.write<Sorted>()[band] = {sorted_scores, sorted_positions};
 }
 
 template <int kBands>
 struct SortBands {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static void run(const SortJob & a, schedule::Unit unit) { sort_band(a, unit.index); }
+    static void run(const SortUses & a, schedule::Unit unit) { sort_band(a, unit.index); }
 };
 
 template <int kBands>
-using SortSchedule = schedule::WorkerPipeline<SortJob, SortBands<kBands>, schedule::FixedUnits<kBands>>;
+using SortSchedule = schedule::WorkerPipeline<SortUses, SortBands<kBands>, schedule::FixedUnits<kBands>>;
 
 template <int kBands, class Emit>
 inline int merge_bands(const SortedBand * sorted, const int * counts, int max_keypoints, Emit && emit) {

@@ -870,7 +870,7 @@ void sample_descriptors(const SampleJob * job, int item) {
     }
 }
 
-struct GraphArguments {
+struct GraphValues {
     LayerWeights model;
     int height;
     int width;
@@ -885,21 +885,21 @@ struct GraphArguments {
 };
 
 struct GraphLayout {
-    static constexpr GraphArguments planned() {
-        return GraphArguments{{}, 480, 640, 1024, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    static constexpr GraphValues planned() {
+        return GraphValues{{}, 480, 640, 1024, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     }
 };
 
-constexpr size_t cell_count(const GraphArguments & a) {
+constexpr size_t cell_count(const GraphValues & a) {
     return static_cast<size_t>(a.height / 8) * (a.width / 8);
 }
 
-constexpr size_t band_capacity(const GraphArguments & a) {
+constexpr size_t band_capacity(const GraphValues & a) {
     return static_cast<size_t>(a.height) * a.width / 4 / 4;
 }
 
 struct Image : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return (static_cast<size_t>(a.height) + 2) * padded_image_row_bytes(a.width);
     }
 };
@@ -920,13 +920,11 @@ struct Scaling : schedule::Tensor<ImageScaling, schedule::Memory::kDdr> {
 };
 
 struct Block1First : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const GraphArguments & a) {
-        return (static_cast<size_t>(a.height) + 2) * a.width * 4;
-    }
+    static constexpr size_t bytes(const GraphValues & a) { return (static_cast<size_t>(a.height) + 2) * a.width * 4; }
 };
 
 struct HalfMap : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return (static_cast<size_t>(a.height / 2) + 2) * (a.width / 2) * 8;
     }
 };
@@ -935,57 +933,53 @@ struct Block1Second : HalfMap {};
 struct Block1Third : HalfMap {};
 
 struct DescriptorMap : schedule::Tensor<float> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return (cell_count(a) + kMapSlackPixels) * 64 * sizeof(float);
     }
 };
 
 struct ReliabilityRows : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return (cell_count(a) + kMapSlackPixels) * kReliabilityColumns * sizeof(float);
     }
 };
 
 struct Logits : schedule::Tensor<float> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return (cell_count(a) + kMapSlackPixels) * kLogitColumns * sizeof(float);
     }
 };
 
 struct Heatmap : schedule::Tensor<float> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return static_cast<size_t>(a.height) * cell_heatmap::stride(a.width) * sizeof(float);
     }
 };
 
 struct Reliability : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) { return (cell_count(a) + 32) * sizeof(float); }
+    static constexpr size_t bytes(const GraphValues & a) { return (cell_count(a) + 32) * sizeof(float); }
 };
 
 struct ColumnTaps : schedule::Tensor<SampleTaps, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) {
-        return static_cast<size_t>(a.width) * sizeof(SampleTaps);
-    }
+    static constexpr size_t bytes(const GraphValues & a) { return static_cast<size_t>(a.width) * sizeof(SampleTaps); }
 };
 
 struct RowTaps : schedule::Tensor<SampleTaps, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) {
-        return static_cast<size_t>(a.height) * sizeof(SampleTaps);
-    }
+    static constexpr size_t bytes(const GraphValues & a) { return static_cast<size_t>(a.height) * sizeof(SampleTaps); }
 };
 
 struct RowValues : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return static_cast<size_t>(kBands) * cell_heatmap::stride(a.width) * sizeof(float);
     }
 };
 
 struct BandScores : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) { return kBands * band_capacity(a) * sizeof(float); }
+    static constexpr size_t bytes(const GraphValues & a) { return kBands * band_capacity(a) * sizeof(float); }
 };
 
 struct BandPositions : schedule::Tensor<int32_t, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) { return kBands * band_capacity(a) * sizeof(int32_t); }
+    static constexpr size_t bytes(const GraphValues & a) { return kBands * band_capacity(a) * sizeof(int32_t); }
 };
 
 struct CandidateScores : BandScores {};
@@ -1007,17 +1001,17 @@ struct SelectedCount : schedule::Tensor<int, schedule::Memory::kDdr> {
 
 struct Keypoints {
     using Element = float;
-    static float * address(const GraphArguments & a) { return a.features->keypoints.get(); }
+    static float * address(const GraphValues & a) { return a.features->keypoints.get(); }
 };
 
 struct Descriptors {
     using Element = _Float16;
-    static _Float16 * address(const GraphArguments & a) { return a.features->descriptors.get(); }
+    static _Float16 * address(const GraphValues & a) { return a.features->descriptors.get(); }
 };
 
 template <int kDivisor, int kChannels>
 struct Map : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return (static_cast<size_t>(a.height / kDivisor) * (a.width / kDivisor) + kMapSlackPixels) * kChannels + 256;
     }
 };
@@ -1051,7 +1045,7 @@ using schedule::Updates;
 using schedule::Writes;
 
 template <class... Edges>
-using With = schedule::Placed<GraphArguments, Edges...>;
+using With = schedule::Placed<GraphValues, Edges...>;
 
 template <int kChannels, int kTaps, int kStride, int kColumns, int kRowBlocks>
 using Shape = convolution_int8::Shape<kChannels, kTaps, kStride, kColumns, false, kRowBlocks>;
@@ -1071,7 +1065,7 @@ struct ConvolutionValues {
 
 template <int kTensor, int kDivisor, int kZeroPoint = 0>
 struct ConvolutionOf {
-    static ConvolutionValues of(const GraphArguments & graph) {
+    static ConvolutionValues of(const GraphValues & graph) {
         return {graph.height / kDivisor,
                 graph.width / kDivisor,
                 graph.model.part<uint8_t>(kTensor),
@@ -1121,15 +1115,15 @@ void zero_row(uint8_t * row, size_t bytes) {
 }
 
 struct HalfRowUnits {
-    static int units(const GraphArguments & a) { return a.height / 2; }
+    static int units(const GraphValues & a) { return a.height / 2; }
 };
 
 struct CellRowUnits {
-    static int units(const GraphArguments & a) { return a.height / 8; }
+    static int units(const GraphValues & a) { return a.height / 8; }
 };
 
 struct ImageArrival {
-    static void run(const GraphArguments & a) {
+    static void run(const GraphValues & a) {
         runtime::invalidate_host_input(a.image, static_cast<size_t>(a.height) * a.width);
     }
 };
@@ -1227,7 +1221,7 @@ using Layer0Uses = With<Reads<Image>, Reads<Scaling>, Writes<Block1First>>;
 
 struct Layer0Rows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const GraphArguments & a) { return a.height; }
+    static int units(const GraphValues & a) { return a.height; }
     static void run(const Layer0Uses & a, schedule::Unit unit) {
         const size_t row_bytes = padded_image_row_bytes(a.width);
         const size_t map_row = static_cast<size_t>(a.width) * 4;
@@ -1289,7 +1283,7 @@ using Layer3Uses = With<Reads<Block1Third>, Reads<Image>, Reads<Scaling>, Writes
 
 struct Layer3Rows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const GraphArguments & a) { return a.height / 4; }
+    static int units(const GraphValues & a) { return a.height / 4; }
     static void run(const Layer3Uses & a, schedule::Unit unit) {
         const size_t map_row = static_cast<size_t>(a.width / 2) * 8;
         const size_t row_bytes = padded_image_row_bytes(a.width);
@@ -1328,7 +1322,7 @@ using HeatmapInputUses = With<Reads<DescriptorMap>, Writes<HeatmapInput>>;
 
 struct HeatmapInputCells {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const GraphArguments & a) {
+    static int units(const GraphValues & a) {
         return (static_cast<int>(cell_count(a)) + kHeatmapInputItemCells - 1) / kHeatmapInputItemCells;
     }
     static void run(const HeatmapInputUses & a, schedule::Unit unit) {
@@ -1355,14 +1349,14 @@ struct SpaceToDepthRows {
 using SpaceToDepthSchedule = schedule::WorkerPipeline<SpaceToDepthUses, SpaceToDepthRows, CellRowUnits>;
 
 struct HeatmapOf {
-    static cell_heatmap::Values of(const GraphArguments & a) { return {a.height, a.width}; }
+    static cell_heatmap::Values of(const GraphValues & a) { return {a.height, a.width}; }
 };
 
 using ReliabilityUses = With<Reads<ReliabilityRows>, Writes<Reliability>>;
 
 struct ReliabilityItems {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const GraphArguments & a) {
+    static int units(const GraphValues & a) {
         return (static_cast<int>(cell_count(a)) + kReliabilityItemCells - 1) / kReliabilityItemCells;
     }
     static void run(const ReliabilityUses & a, schedule::Unit unit) {
@@ -1391,7 +1385,7 @@ struct TapBands {
 using TapSchedule = schedule::WorkerPipeline<TapUses, TapBands, schedule::FixedUnits<kBands>>;
 
 struct CandidateRing : schedule::Staging<float> {
-    static size_t count(const GraphArguments & a) { return static_cast<size_t>(5) * cell_heatmap::stride(a.width); }
+    static size_t count(const GraphValues & a) { return static_cast<size_t>(5) * cell_heatmap::stride(a.width); }
 };
 
 using CandidateUses = With<Reads<Heatmap>, Reads<Reliability>, Reads<ColumnTaps>, Reads<RowTaps>, Writes<RowValues>,
@@ -1420,17 +1414,7 @@ struct CandidateBands {
 using CandidateSchedule = schedule::WorkerPipeline<CandidateUses, CandidateBands, schedule::FixedUnits<kBands>>;
 
 struct SortOf {
-    static score_sort::SortJob of(
-        const With<Updates<CandidateScores>, Updates<CandidatePositions>, Reads<CandidateCounts>,
-                   Writes<ScratchScores>, Writes<ScratchPositions>, Writes<SortedBands>> & a) {
-        return {a.write<CandidateScores>(),
-                a.write<CandidatePositions>(),
-                a.write<ScratchScores>(),
-                a.write<ScratchPositions>(),
-                a.read<CandidateCounts>(),
-                static_cast<int>(band_capacity(a)),
-                a.write<SortedBands>()};
-    }
+    static score_sort::SortValues of(const GraphValues & a) { return {static_cast<int>(band_capacity(a))}; }
 };
 
 struct KeypointMerge {
@@ -1455,7 +1439,7 @@ using NormalizeUses = With<Updates<DescriptorMap>>;
 
 struct NormalizedCells {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const GraphArguments & a) { return (static_cast<int>(cell_count(a)) + 31) / 32; }
+    static int units(const GraphValues & a) { return (static_cast<int>(cell_count(a)) + 31) / 32; }
     static void run(const NormalizeUses & a, schedule::Unit unit) {
         normalize_cells(a.write<DescriptorMap>(), static_cast<int>(cell_count(a)), unit.index);
     }
@@ -1488,14 +1472,14 @@ struct DescriptorCopy {
 };
 
 using XfeatGraph = schedule::Graph<
-    GraphArguments, GraphLayout,
+    GraphValues, GraphLayout,
     schedule::Sequence<
-        schedule::Serial<ImageArrival>, schedule::Bound<ImageSchedule, schedule::Value<GraphArguments>, Image>,
-        schedule::Bound<SumSchedule, schedule::Value<GraphArguments>, Image, BandSums>, schedule::Serial<ScalingSetup>,
-        schedule::Bound<Layer0Schedule, schedule::Value<GraphArguments>, Image, Scaling, Block1First>,
-        schedule::Bound<Layer1Schedule, schedule::Value<GraphArguments>, Block1First, Block1Second>,
-        schedule::Bound<Layer2Schedule, schedule::Value<GraphArguments>, Block1Second, Block1Third>,
-        schedule::Bound<Layer3Schedule, schedule::Value<GraphArguments>, Block1Third, Image, Scaling, Block2Input>,
+        schedule::Serial<ImageArrival>, schedule::Bound<ImageSchedule, schedule::Value<GraphValues>, Image>,
+        schedule::Bound<SumSchedule, schedule::Value<GraphValues>, Image, BandSums>, schedule::Serial<ScalingSetup>,
+        schedule::Bound<Layer0Schedule, schedule::Value<GraphValues>, Image, Scaling, Block1First>,
+        schedule::Bound<Layer1Schedule, schedule::Value<GraphValues>, Block1First, Block1Second>,
+        schedule::Bound<Layer2Schedule, schedule::Value<GraphValues>, Block1Second, Block1Third>,
+        schedule::Bound<Layer3Schedule, schedule::Value<GraphValues>, Block1Third, Image, Scaling, Block2Input>,
         Codes<Block2Shape, tensor::kBlock2Layer0, 4, Block2Input, Block2First, 128>,
         Codes<Block2Shape, tensor::kBlock2Layer1, 4, Block2First, Block2Second>,
         Codes<Shape<32, 9, 2, 64, 1>, tensor::kBlock3Layer0, 4, Block2Second, Block3First>,
@@ -1508,12 +1492,12 @@ using XfeatGraph = schedule::Graph<
         Codes<Block5Shape, tensor::kBlock5Layer1, 32, Block5First, Block5Second>,
         Codes<Block5Shape, tensor::kBlock5Layer2, 32, Block5Second, Block5Third>,
         Codes<Shape<128, 1, 1, 64, 1>, tensor::kBlock5Layer3, 32, Block5Third, X5>,
-        schedule::Bound<FusionSchedule, schedule::Value<GraphArguments>, X3, X4, X5, FusionInput>,
+        schedule::Bound<FusionSchedule, schedule::Value<GraphValues>, X3, X4, X5, FusionInput>,
         Codes<Block3Shape, tensor::kFusionLayer0, 8, FusionInput, FusionFirst>,
         Codes<Block3Shape, tensor::kFusionLayer1, 8, FusionFirst, FusionSecond>,
         Rows<PointwiseShape, tensor::kFusionLayer2, FusionSecond, DescriptorMap>,
-        schedule::Bound<HeatmapInputSchedule, schedule::Value<GraphArguments>, DescriptorMap, HeatmapInput>,
-        schedule::Bound<SpaceToDepthSchedule, schedule::Value<GraphArguments>, Image, KeypointInput>,
+        schedule::Bound<HeatmapInputSchedule, schedule::Value<GraphValues>, DescriptorMap, HeatmapInput>,
+        schedule::Bound<SpaceToDepthSchedule, schedule::Value<GraphValues>, Image, KeypointInput>,
         Codes<PointwiseShape, tensor::kHeatmapLayer0, 8, HeatmapInput, HeatmapFirst, 128>,
         Codes<PointwiseShape, tensor::kHeatmapLayer1, 8, HeatmapFirst, HeatmapSecond>,
         Rows<Shape<64, 1, 1, kReliabilityColumns, 1>, tensor::kHeatmapLayer2, HeatmapSecond, ReliabilityRows>,
@@ -1521,13 +1505,15 @@ using XfeatGraph = schedule::Graph<
         Codes<PointwiseShape, tensor::kKeypointLayer2, 8, KeypointSecond, KeypointThird>,
         Rows<Shape<64, 1, 1, kLogitColumns, 1>, tensor::kKeypointLayer3, KeypointThird, Logits>,
         schedule::Bound<cell_heatmap::Schedule, HeatmapOf, Logits, Heatmap>,
-        schedule::Bound<ReliabilitySchedule, schedule::Value<GraphArguments>, ReliabilityRows, Reliability>,
-        schedule::Bound<TapSchedule, schedule::Value<GraphArguments>, ColumnTaps, RowTaps>,
-        schedule::Bound<CandidateSchedule, schedule::Value<GraphArguments>, Heatmap, Reliability, ColumnTaps, RowTaps,
+        schedule::Bound<ReliabilitySchedule, schedule::Value<GraphValues>, ReliabilityRows, Reliability>,
+        schedule::Bound<TapSchedule, schedule::Value<GraphValues>, ColumnTaps, RowTaps>,
+        schedule::Bound<CandidateSchedule, schedule::Value<GraphValues>, Heatmap, Reliability, ColumnTaps, RowTaps,
                         RowValues, CandidateScores, CandidatePositions, CandidateCounts>,
-        schedule::Bound<score_sort::SortSchedule<kBands>, SortOf>, schedule::Serial<KeypointMerge>,
-        schedule::Bound<NormalizeSchedule, schedule::Value<GraphArguments>, DescriptorMap>,
-        schedule::Bound<SampleSchedule, schedule::Value<GraphArguments>, SelectedCount, DescriptorMap, Keypoints,
+        schedule::Bound<score_sort::SortSchedule<kBands>, SortOf, CandidateScores, CandidatePositions, CandidateCounts,
+                        ScratchScores, ScratchPositions, SortedBands>,
+        schedule::Serial<KeypointMerge>,
+        schedule::Bound<NormalizeSchedule, schedule::Value<GraphValues>, DescriptorMap>,
+        schedule::Bound<SampleSchedule, schedule::Value<GraphValues>, SelectedCount, DescriptorMap, Keypoints,
                         ColumnTaps, RowTaps, Descriptors>,
         schedule::Serial<DescriptorCopy>>>;
 }
@@ -1550,18 +1536,18 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const runtime::Status status =
         prepare_features(features, max_keypoints, protocol::xfeat::kDescriptorDimensions, height, width);
     if (!status) return status;
-    const GraphArguments graph_arguments{*model,
-                                         height,
-                                         width,
-                                         max_keypoints,
-                                         arguments.threshold,
-                                         arguments.image,
-                                         features,
-                                         arguments.keypoints,
-                                         arguments.scores,
-                                         arguments.descriptors,
-                                         arguments.count};
-    return XfeatGraph::run(use, graph_arguments);
+    const GraphValues graph_values{*model,
+                                   height,
+                                   width,
+                                   max_keypoints,
+                                   arguments.threshold,
+                                   arguments.image,
+                                   features,
+                                   arguments.keypoints,
+                                   arguments.scores,
+                                   arguments.descriptors,
+                                   arguments.count};
+    return XfeatGraph::run(use, graph_values);
 }
 
 }

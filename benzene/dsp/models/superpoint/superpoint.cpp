@@ -40,7 +40,7 @@ constexpr int kBands = runtime::kHvxThreads;
 constexpr int kLocateItemKeypoints = 32;
 constexpr int kRingRows = 10;
 
-struct GraphArguments {
+struct GraphValues {
     LayerWeights model;
     int height;
     int width;
@@ -55,16 +55,16 @@ struct GraphArguments {
 };
 
 struct GraphLayout {
-    static constexpr GraphArguments planned() {
-        return GraphArguments{{}, 480, 640, 1024, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    static constexpr GraphValues planned() {
+        return GraphValues{{}, 480, 640, 1024, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     }
 };
 
-constexpr size_t pixel_count(const GraphArguments & a) {
+constexpr size_t pixel_count(const GraphValues & a) {
     return static_cast<size_t>(a.height) * a.width;
 }
 
-constexpr size_t cell_count(const GraphArguments & a) {
+constexpr size_t cell_count(const GraphValues & a) {
     return pixel_count(a) / 64;
 }
 
@@ -72,39 +72,39 @@ constexpr int ring_stride(int stride) {
     return stride + 32;
 }
 
-constexpr size_t band_capacity(const GraphArguments & a) {
+constexpr size_t band_capacity(const GraphValues & a) {
     return pixel_count(a) / kBands;
 }
 
 struct NativeImage {
     using Element = uint8_t;
-    static const uint8_t * address(const GraphArguments & a) { return a.image; }
+    static const uint8_t * address(const GraphValues & a) { return a.image; }
 };
 
 struct NativeMap2b : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return cnn_int8::native_map_bytes(a.height / 4, a.width / 4, 64);
     }
 };
 
 struct NativeMap3b : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return cnn_int8::native_map_bytes(a.height / 8, a.width / 8, 128);
     }
 };
 
 struct NativeDescriptorMap : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return cnn_int8::native_map_bytes(a.height / 8, a.width / 8, 256);
     }
 };
 
 struct NativeLogits : schedule::Tensor<float> {
-    static constexpr size_t bytes(const GraphArguments & a) { return (cell_count(a) * 96 + 128) * sizeof(float); }
+    static constexpr size_t bytes(const GraphValues & a) { return (cell_count(a) * 96 + 128) * sizeof(float); }
 };
 
 struct PixelMap : schedule::Tensor<float> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return static_cast<size_t>(a.height) * cell_heatmap::stride(a.width) * sizeof(float);
     }
 };
@@ -115,11 +115,11 @@ struct Suppressed : PixelMap {};
 struct Pooled : PixelMap {};
 
 struct CandidateScores : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) { return kBands * band_capacity(a) * sizeof(float); }
+    static constexpr size_t bytes(const GraphValues & a) { return kBands * band_capacity(a) * sizeof(float); }
 };
 
 struct CandidateIndices : schedule::Tensor<int, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) { return kBands * band_capacity(a) * sizeof(int); }
+    static constexpr size_t bytes(const GraphValues & a) { return kBands * band_capacity(a) * sizeof(int); }
 };
 
 struct CandidateCounts : schedule::Tensor<int, schedule::Memory::kDdr> {
@@ -127,13 +127,13 @@ struct CandidateCounts : schedule::Tensor<int, schedule::Memory::kDdr> {
 };
 
 struct CandidateRows : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return static_cast<size_t>(kBands) * cell_heatmap::stride(a.width) * sizeof(float);
     }
 };
 
 struct GatheredScores : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) { return pixel_count(a) * sizeof(float); }
+    static constexpr size_t bytes(const GraphValues & a) { return pixel_count(a) * sizeof(float); }
 };
 
 struct Counts {
@@ -147,12 +147,12 @@ struct SelectedCounts : schedule::Tensor<Counts, schedule::Memory::kDdr> {
 
 struct Keypoints {
     using Element = float;
-    static float * address(const GraphArguments & a) { return a.features->keypoints.get(); }
+    static float * address(const GraphValues & a) { return a.features->keypoints.get(); }
 };
 
 struct Descriptors {
     using Element = _Float16;
-    static _Float16 * address(const GraphArguments & a) { return a.features->descriptors.get(); }
+    static _Float16 * address(const GraphValues & a) { return a.features->descriptors.get(); }
 };
 
 struct Corners {
@@ -161,25 +161,25 @@ struct Corners {
 };
 
 struct KeypointCorners : schedule::Tensor<Corners, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         return static_cast<size_t>(a.max_keypoints) * sizeof(Corners);
     }
 };
 
 struct CellRows : schedule::Tensor<int, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) { return cell_count(a) * sizeof(int); }
+    static constexpr size_t bytes(const GraphValues & a) { return cell_count(a) * sizeof(int); }
 };
 
 struct RowCells : schedule::Tensor<int, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const GraphArguments & a) { return cell_count(a) * sizeof(int); }
+    static constexpr size_t bytes(const GraphValues & a) { return cell_count(a) * sizeof(int); }
 };
 
 struct CompactRows : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const GraphArguments & a) { return (cell_count(a) + kCompactWidth) * 256; }
+    static constexpr size_t bytes(const GraphValues & a) { return (cell_count(a) + kCompactWidth) * 256; }
 };
 
 struct CellDescriptors : schedule::Tensor<float> {
-    static constexpr size_t bytes(const GraphArguments & a) {
+    static constexpr size_t bytes(const GraphValues & a) {
         const size_t corner_cells = 4 * static_cast<size_t>(a.max_keypoints);
         const size_t cells = cell_count(a) < corner_cells ? cell_count(a) : corner_cells;
         return (cells + kCompactWidth - 1) / kCompactWidth * kCompactWidth * 256 * sizeof(float);
@@ -191,7 +191,7 @@ using schedule::Updates;
 using schedule::Writes;
 
 template <class... Edges>
-using With = schedule::Placed<GraphArguments, Edges...>;
+using With = schedule::Placed<GraphValues, Edges...>;
 
 struct ConvolutionTag {};
 using ConvolutionValues = int8_maps::Values<ConvolutionTag>;
@@ -225,7 +225,7 @@ using StemSchedule = cnn::RowGraph<
     cnn::Convolution<StemUses, 3, Conv2a, Pool2>>;
 
 struct StemBackbone {
-    static StemValues of(const GraphArguments & a) {
+    static StemValues of(const GraphValues & a) {
         return {a.height,
                 a.width,
                 {cnn_weights(a.model, tensor::kConv1a, tensor::kConv1aOutput),
@@ -245,7 +245,7 @@ using Stage3Schedule =
                   cnn::Convolution<Stage3Uses, 0, Stage3Input, Conv3a>, cnn::Convolution<Stage3Uses, 1, Conv3a, Pool3>>;
 
 struct Stage3Backbone {
-    static Stage3Values of(const GraphArguments & a) {
+    static Stage3Values of(const GraphValues & a) {
         return {a.height / 4,
                 a.width / 4,
                 {cnn_weights(a.model, tensor::kConv3a, tensor::kConv3aOutput),
@@ -284,7 +284,7 @@ using Stage4HeadsSchedule = cnn::TileGraph<
     schedule::Node<cnn::WriteScores<Stage4Uses, Logits, Stage4LogitsPort>, schedule::OnWorkers<7>>>;
 
 struct Stage4AndHeads {
-    static Stage4Values of(const GraphArguments & a) {
+    static Stage4Values of(const GraphValues & a) {
         const auto head = cnn_weights(a.model, tensor::kDetectorAndDescriptorA, tensor::kDetectorAndDescriptorAOutput);
         constexpr int kDetectorBlocks = 256 / 32;
         const cnn::Weights descriptor{head.stream + kDetectorBlocks * 37 * cnn_int8::kTileBytes,
@@ -302,7 +302,7 @@ using DescriptorRows = schedule::Bound<int8_maps::RowsSchedule<RowsUses, Descrip
                                        CompactRows, CellDescriptors>;
 
 struct HeatmapOf {
-    static cell_heatmap::Values of(const GraphArguments & a) { return {a.height, a.width}; }
+    static cell_heatmap::Values of(const GraphValues & a) { return {a.height, a.width}; }
 };
 
 enum NmsPass : int { kInitialMaxima, kSuppression, kNewMaxima };
@@ -510,7 +510,7 @@ void nms_band(const NmsMaps<kPass> & maps, int height, int stride, int band, flo
 }
 
 struct NmsRing : schedule::Staging<float> {
-    static size_t count(const GraphArguments & a) {
+    static size_t count(const GraphValues & a) {
         return static_cast<size_t>(kRingRows + 2) * ring_stride(cell_heatmap::stride(a.width));
     }
 };
@@ -889,31 +889,29 @@ struct DescriptorCopy {
 
 using PostprocessEntries = schedule::Sequence<
     schedule::Bound<cell_heatmap::Schedule, HeatmapOf, NativeLogits, Heatmap>,
-    schedule::Bound<NmsSchedule<InitialMaximaUses, InitialMaximaLayout>, schedule::Value<GraphArguments>, Heatmap,
-                    Maxima>,
-    schedule::Bound<NmsSchedule<SuppressionUses, SuppressionLayout>, schedule::Value<GraphArguments>, Heatmap, Maxima,
+    schedule::Bound<NmsSchedule<InitialMaximaUses, InitialMaximaLayout>, schedule::Value<GraphValues>, Heatmap, Maxima>,
+    schedule::Bound<NmsSchedule<SuppressionUses, SuppressionLayout>, schedule::Value<GraphValues>, Heatmap, Maxima,
                     Suppressed, Pooled>,
-    schedule::Bound<NmsSchedule<NewMaximaUses, NewMaximaLayout>, schedule::Value<GraphArguments>, Suppressed, Pooled,
+    schedule::Bound<NmsSchedule<NewMaximaUses, NewMaximaLayout>, schedule::Value<GraphValues>, Suppressed, Pooled,
                     Maxima>,
-    schedule::Bound<NmsSchedule<SuppressionUses, SuppressionLayout>, schedule::Value<GraphArguments>, Heatmap, Maxima,
+    schedule::Bound<NmsSchedule<SuppressionUses, SuppressionLayout>, schedule::Value<GraphValues>, Heatmap, Maxima,
                     Suppressed, Pooled>,
-    schedule::Bound<NmsSchedule<NewMaximaUses, NewMaximaLayout>, schedule::Value<GraphArguments>, Suppressed, Pooled,
+    schedule::Bound<NmsSchedule<NewMaximaUses, NewMaximaLayout>, schedule::Value<GraphValues>, Suppressed, Pooled,
                     Maxima>,
-    schedule::Bound<CandidateSchedule, schedule::Value<GraphArguments>, Heatmap, Maxima, CandidateScores,
-                    CandidateIndices, CandidateCounts, CandidateRows>,
+    schedule::Bound<CandidateSchedule, schedule::Value<GraphValues>, Heatmap, Maxima, CandidateScores, CandidateIndices,
+                    CandidateCounts, CandidateRows>,
     schedule::Serial<KeypointSelection>,
-    schedule::Bound<CornerSchedule, schedule::Value<GraphArguments>, SelectedCounts, Keypoints, KeypointCorners>,
+    schedule::Bound<CornerSchedule, schedule::Value<GraphValues>, SelectedCounts, Keypoints, KeypointCorners>,
     schedule::Serial<CellCompaction>,
-    schedule::Bound<CompactSchedule, schedule::Value<GraphArguments>, SelectedCounts, NativeDescriptorMap, RowCells,
+    schedule::Bound<CompactSchedule, schedule::Value<GraphValues>, SelectedCounts, NativeDescriptorMap, RowCells,
                     CompactRows>,
-    DescriptorRows,
-    schedule::Bound<NormalizeSchedule, schedule::Value<GraphArguments>, SelectedCounts, CellDescriptors>,
-    schedule::Bound<SampleSchedule, schedule::Value<GraphArguments>, SelectedCounts, KeypointCorners, CellRows,
+    DescriptorRows, schedule::Bound<NormalizeSchedule, schedule::Value<GraphValues>, SelectedCounts, CellDescriptors>,
+    schedule::Bound<SampleSchedule, schedule::Value<GraphValues>, SelectedCounts, KeypointCorners, CellRows,
                     CellDescriptors, Descriptors>,
     schedule::Serial<DescriptorCopy>>;
 
 using SuperpointGraph =
-    schedule::Graph<GraphArguments, GraphLayout,
+    schedule::Graph<GraphValues, GraphLayout,
                     schedule::Sequence<schedule::Bound<StemSchedule, StemBackbone, NativeImage, NativeMap2b>,
                                        schedule::Bound<Stage3Schedule, Stage3Backbone, NativeMap2b, NativeMap3b>,
                                        schedule::Bound<Stage4HeadsSchedule, Stage4AndHeads, NativeMap3b,
@@ -942,19 +940,19 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
     const runtime::Status status =
         prepare_features(features, max_keypoints, protocol::superpoint::kDescriptorDimensions, height, width);
     if (!status) return status;
-    const GraphArguments graph_arguments{*model,
-                                         height,
-                                         width,
-                                         max_keypoints,
-                                         arguments.threshold,
-                                         arguments.image,
-                                         features,
-                                         arguments.keypoints,
-                                         arguments.scores,
-                                         arguments.descriptors,
-                                         arguments.count};
-    runtime::invalidate_host_input(arguments.image, pixel_count(graph_arguments));
-    return SuperpointGraph::run(use, graph_arguments);
+    const GraphValues graph_values{*model,
+                                   height,
+                                   width,
+                                   max_keypoints,
+                                   arguments.threshold,
+                                   arguments.image,
+                                   features,
+                                   arguments.keypoints,
+                                   arguments.scores,
+                                   arguments.descriptors,
+                                   arguments.count};
+    runtime::invalidate_host_input(arguments.image, pixel_count(graph_values));
+    return SuperpointGraph::run(use, graph_values);
 }
 
 }
