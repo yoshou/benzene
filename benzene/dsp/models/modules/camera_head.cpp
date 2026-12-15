@@ -3,6 +3,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "dsp/models/modules/layer_weights.h"
 #include "dsp/operators/gelu_table.h"
@@ -288,18 +289,33 @@ struct PoseOutput {
 
 using PoseSchedule = schedule::WorkerPipeline<PoseUses, PoseOutput>;
 
-struct QuadArguments {
-    const float * x;
-    const _Float16 * rows;
+struct QuadValues {
     const float * gamma;
     const float * beta;
     float epsilon;
     const float * modulation_scale;
     const _Float16 * scale;
-    float * row_scales;
-    _Float16 * hidden_rows;
     int count;
 };
+
+struct QuadInput {
+    using Element = float;
+};
+
+struct QuadInputRows {
+    using Element = _Float16;
+};
+
+struct QuadRowScales {
+    using Element = float;
+};
+
+struct QuadOutputRows {
+    using Element = _Float16;
+};
+
+template <class Input, class Output>
+using QuadUses = schedule::Placed<QuadValues, Reads<Input>, Writes<Output>>;
 
 template <int kK>
 struct QuadScratch : schedule::Staging<Vector<_Float16>, 4 * kK / 64> {};
@@ -311,14 +327,14 @@ inline int quad_rows(int count, int quad) {
 }
 
 template <int kK>
-void quantize_scratch(const QuadArguments & a, int quad, int rows, const Vector<_Float16> * scratch,
+void quantize_scratch(float * row_scales, int quad, int rows, const Vector<_Float16> * scratch,
                       Vector<uint8_t> * tiles) {
     const Vector<_Float16> * inputs[4];
     for (int r = 0; r < 4; r++) inputs[r] = scratch + r * (kK / 64);
     float scales[4];
     int8::quantize_quad<kK>(inputs, rows, tiles + static_cast<size_t>(quad / 16) * (kK / 32) * int8::kVectors + quad % 16,
                             scales);
-    for (int r = 0; r < 4; r++) a.row_scales[4 * quad + r] = scales[r];
+    for (int r = 0; r < 4; r++) row_scales[4 * quad + r] = scales[r];
 }
 
 template <int kK>
@@ -333,27 +349,30 @@ template <int kK>
 
 struct NormQuads {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    using Uses = QuadUses<QuadInput, QuadRowScales>;
 
-    static void run(const QuadArguments & a, schedule::Unit unit, schedule::Local<QuadScratch<kHidden>> scratch,
+    static void run(const Uses & a, schedule::Unit unit, schedule::Local<QuadScratch<kHidden>> scratch,
                     schedule::HeldOut<RowTilesRegion> tiles) {
         const int quad = unit.index;
         const int rows = quad_rows(a.count, quad);
         const Vector<float> * inputs[4];
         Vector<_Float16> * outputs[4];
         for (int r = 0; r < 4; r++) {
-            inputs[r] = vector::vectors(a.x + static_cast<size_t>(r < rows ? 4 * quad + r : 4 * quad) * kHidden);
+            inputs[r] = vector::vectors(a.read<QuadInput>() +
+                                        static_cast<size_t>(r < rows ? 4 * quad + r : 4 * quad) * kHidden);
             outputs[r] = scratch.data + r * (kHidden / 64);
         }
         tile::layer_norm_quad<kHidden / 32>(inputs, vector::vectors(a.gamma), vector::vectors(a.beta), a.epsilon,
                                             outputs);
-        quantize_scratch<kHidden>(a, quad, rows, scratch.data, tiles.data);
+        quantize_scratch<kHidden>(a.write<QuadRowScales>(), quad, rows, scratch.data, tiles.data);
     }
 };
 
 struct PoseEmbedQuads {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    using Uses = QuadUses<QuadInput, QuadRowScales>;
 
-    static void run(const QuadArguments & a, schedule::Unit unit, schedule::Local<QuadScratch<kHidden>> scratch,
+    static void run(const Uses & a, schedule::Unit unit, schedule::Local<QuadScratch<kHidden>> scratch,
                     schedule::HeldOut<RowTilesRegion> tiles) {
         const int quad = unit.index;
         const int rows = quad_rows(a.count, quad);
@@ -361,7 +380,7 @@ struct PoseEmbedQuads {
         const Vector<float> * bias = vector::vectors(a.beta);
         const Vector<float> * inv_scale = vector::vectors(a.modulation_scale);
         for (int r = 0; r < rows; r++) {
-            const float * prev = a.x + static_cast<size_t>(4 * quad + r) * kPoseValues;
+            const float * prev = a.read<QuadInput>() + static_cast<size_t>(4 * quad + r) * kPoseValues;
             Vector<float> p[kPoseValues];
             for (int k = 0; k < kPoseValues; k++) p[k] = Vector<float>::splat(prev[k]);
             Vector<_Float16> * dst = scratch.data + r * (kHidden / 64);
@@ -378,33 +397,36 @@ struct PoseEmbedQuads {
                 dst[v] = to_float16(y0, y1);
             }
         }
-        quantize_scratch<kHidden>(a, quad, rows, scratch.data, tiles.data);
+        quantize_scratch<kHidden>(a.write<QuadRowScales>(), quad, rows, scratch.data, tiles.data);
     }
 };
 
 struct ScaledQuads {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    using Uses = QuadUses<QuadInputRows, QuadRowScales>;
 
-    static void run(const QuadArguments & a, schedule::Unit unit, schedule::Local<QuadScratch<kHidden>> scratch,
+    static void run(const Uses & a, schedule::Unit unit, schedule::Local<QuadScratch<kHidden>> scratch,
                     schedule::HeldOut<RowTilesRegion> tiles) {
         const int quad = unit.index;
         const int rows = quad_rows(a.count, quad);
         const auto * scale = vector::vectors(a.scale);
         for (int r = 0; r < rows; r++) {
-            const Vector<_Float16> * in = vector::vectors(a.rows + static_cast<size_t>(4 * quad + r) * kHidden);
+            const Vector<_Float16> * in =
+                vector::vectors(a.read<QuadInputRows>() + static_cast<size_t>(4 * quad + r) * kHidden);
             for (int v = 0; v < kHidden / 64; v++) {
                 scratch.data[r * (kHidden / 64) + v] = in[v] * scale[v];
             }
         }
-        quantize_scratch<kHidden>(a, quad, rows, scratch.data, tiles.data);
+        quantize_scratch<kHidden>(a.write<QuadRowScales>(), quad, rows, scratch.data, tiles.data);
     }
 };
 
 template <int kK>
 struct GeluQuads {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    using Uses = QuadUses<QuadInput, QuadRowScales>;
 
-    static void run(const QuadArguments & a, schedule::Unit unit, schedule::HeldIn<activations::GeluTable> table,
+    static void run(const Uses & a, schedule::Unit unit, schedule::HeldIn<activations::GeluTable> table,
                     schedule::Local<GatherVectors> gathered, schedule::Local<QuadScratch<kK>> scratch,
                     schedule::HeldOut<RowTilesRegion> tiles) {
         const int quad = unit.index;
@@ -412,28 +434,29 @@ struct GeluQuads {
         const auto * scale = vector::vectors(a.scale);
         for (int v = 0; v < kK / 64; v++) {
             Vector<_Float16> x[4];
-            gather_gelu_quad<kK>(a.x, quad, rows, v, table.data, gathered.data, x);
+            gather_gelu_quad<kK>(a.read<QuadInput>(), quad, rows, v, table.data, gathered.data, x);
             for (int r = 0; r < rows; r++) {
                 scratch.data[r * (kK / 64) + v] = (gathered.data[r] + max(x[r], Vector<_Float16>::zero())) * scale[v];
             }
         }
-        quantize_scratch<kK>(a, quad, rows, scratch.data, tiles.data);
+        quantize_scratch<kK>(a.write<QuadRowScales>(), quad, rows, scratch.data, tiles.data);
     }
 };
 
 template <int kK>
 struct GeluRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    using Uses = QuadUses<QuadInput, QuadOutputRows>;
 
-    static void run(const QuadArguments & a, schedule::Unit unit, schedule::HeldIn<activations::GeluTable> table,
+    static void run(const Uses & a, schedule::Unit unit, schedule::HeldIn<activations::GeluTable> table,
                     schedule::Local<GatherVectors> gathered) {
         const int quad = unit.index;
         const int rows = quad_rows(a.count, quad);
         for (int v = 0; v < kK / 64; v++) {
             Vector<_Float16> x[4];
-            gather_gelu_quad<kK>(a.x, quad, rows, v, table.data, gathered.data, x);
+            gather_gelu_quad<kK>(a.read<QuadInput>(), quad, rows, v, table.data, gathered.data, x);
             for (int r = 0; r < rows; r++) {
-                vector::vectors(a.hidden_rows + static_cast<size_t>(4 * quad + r) * kK)[v] =
+                vector::vectors(a.write<QuadOutputRows>() + static_cast<size_t>(4 * quad + r) * kK)[v] =
                     gathered.data[r] + max(x[r], Vector<_Float16>::zero());
             }
         }
@@ -441,11 +464,11 @@ struct GeluRows {
 };
 
 struct QuadUnits {
-    static int units(const QuadArguments & a) { return (a.count + 3) / 4; }
+    static int units(const QuadValues & a) { return (a.count + 3) / 4; }
 };
 
 template <class S>
-using QuadSchedule = schedule::WorkerPipeline<QuadArguments, S, QuadUnits>;
+using QuadSchedule = schedule::WorkerPipeline<typename S::Uses, S, QuadUnits>;
 
 using NormQuadSchedule = QuadSchedule<NormQuads>;
 using PoseEmbedQuadSchedule = QuadSchedule<PoseEmbedQuads>;
@@ -457,88 +480,83 @@ struct TrunkValues : HeadValues {
     LayerWeights layer;
 };
 
-template <class... Edges>
-using Trunk = schedule::Placed<TrunkValues, Edges...>;
-
 template <int kGamma, int kBeta>
 struct BlockNormQuads {
-    static QuadArguments of(const Trunk<Reads<Residual>, Writes<RowScales>> & a) {
-        QuadArguments q{};
-        q.x = a.read<Residual>();
+    static QuadValues of(const TrunkValues & a) {
+        QuadValues q{};
         q.gamma = a.layer.part<float>(kGamma);
         q.beta = a.layer.part<float>(kBeta);
         q.epsilon = 1e-5f;
-        q.row_scales = a.write<RowScales>();
         q.count = a.count;
         return q;
     }
 };
 
 struct TrunkNormQuads {
-    static QuadArguments of(const Head<Reads<Residual>, Writes<RowScales>> & a) {
-        QuadArguments q{};
-        q.x = a.read<Residual>();
+    static QuadValues of(const HeadValues & a) {
+        QuadValues q{};
         q.gamma = a.head.part<float>(camera_part::kTrunkNormGamma);
         q.beta = a.head.part<float>(camera_part::kTrunkNormBeta);
         q.epsilon = 1e-5f;
-        q.row_scales = a.write<RowScales>();
         q.count = a.count;
         return q;
     }
 };
 
 struct PoseEmbedQuadsOf {
-    static QuadArguments of(const Head<Reads<Prediction>, Writes<RowScales>> & a) {
-        QuadArguments q{};
-        q.x = a.read<Prediction>();
+    static QuadValues of(const HeadValues & a) {
+        QuadValues q{};
         q.gamma = a.head.part<float>(camera_part::kPoseEmbedWeightsT);
         q.beta = a.head.part<float>(camera_part::kPoseEmbedBias);
         q.modulation_scale = a.head.part<float>(camera_part::kModulationInverseScale);
-        q.row_scales = a.write<RowScales>();
         q.count = a.count;
         return q;
     }
 };
 
 struct OutputQuads {
-    static QuadArguments of(const Trunk<Reads<AttentionRows>, Writes<RowScales>> & a) {
-        QuadArguments q{};
-        q.rows = a.read<AttentionRows>();
+    static QuadValues of(const TrunkValues & a) {
+        QuadValues q{};
         q.scale = a.layer.part<_Float16>(block_part::kOutputInverseScale);
-        q.row_scales = a.write<RowScales>();
         q.count = a.count;
         return q;
     }
 };
 
 struct HiddenQuads {
-    static QuadArguments of(const Trunk<Reads<Hidden>, Writes<RowScales>> & a) {
-        QuadArguments q{};
-        q.x = a.read<Hidden>();
+    static QuadValues of(const TrunkValues & a) {
+        QuadValues q{};
         q.scale = a.layer.part<_Float16>(block_part::kFc2InverseScale);
-        q.row_scales = a.write<RowScales>();
         q.count = a.count;
         return q;
     }
 };
 
 struct BranchQuads {
-    static QuadArguments of(const Head<Reads<Branch>, Writes<BranchRows>> & a) {
-        QuadArguments q{};
-        q.x = a.read<Branch>();
-        q.hidden_rows = a.write<BranchRows>();
+    static QuadValues of(const HeadValues & a) {
+        QuadValues q{};
         q.count = a.count;
         return q;
     }
 };
 
-struct GemmArguments {
+struct GemmValues {
     const float * column_scales;
     const float * bias;
-    const float * row_scales;
     int rows;
-    float * y;
 };
+
+struct GemmRowScales {
+    using Element = float;
+};
+
+struct GemmOutput {
+    using Element = float;
+};
+
+template <bool kKeeps>
+using GemmUses = schedule::Placed<GemmValues, Reads<GemmRowScales>,
+                                  std::conditional_t<kKeeps, Updates<GemmOutput>, Writes<GemmOutput>>>;
 
 template <int kK, int kGroup, int kSlotsValue>
 struct WeightStream : schedule::Stream<runtime::DmaBypass::kBoth> {
@@ -553,7 +571,7 @@ struct WeightStream : schedule::Stream<runtime::DmaBypass::kBoth> {
         constexpr uint32_t kBytes = static_cast<uint32_t>(kTransferBytes);
         return {0, stream + static_cast<size_t>(segment) * kBytes, kBytes, 1, kBytes, kBytes};
     }
-    static int segment(const GemmArguments &, int unit) { return unit; }
+    static int segment(const GemmValues &, int unit) { return unit; }
 };
 
 template <int kKValue, int kNValue, int kGroupValue, int kSlotsValue, bool kAccumulate>
@@ -564,10 +582,12 @@ struct GemmLayout {
     static constexpr int kRowBlocks = kMaximumTokens / 64;
     static constexpr int kUnits = (kN / 32) / kGroup;
     static_assert(kN % (32 * kGroup) == 0);
+    using Uses = GemmUses<kAccumulate>;
     using Weights = WeightStream<kK, kGroup, kSlotsValue>;
     struct Sums : int8::SumBuffer<kRowBlocks * kGroup> {};
-    static void write(const GemmArguments & a, int row, int column, Vector<float> v) {
-        Vector<float> & out = vector::vectors(a.y + static_cast<size_t>(row) * kN + column)[0];
+    static void write(const Uses & a, int row, int column, Vector<float> v) {
+        Vector<float> & out =
+            vector::vectors(a.template write<GemmOutput>() + static_cast<size_t>(row) * kN + column)[0];
         out = kAccumulate ? out + v : v;
     }
 };
@@ -576,7 +596,7 @@ template <class L>
 struct StreamGemmMultiply {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
 
-    static void run(const GemmArguments & a, schedule::HeldIn<RowTilesRegion> tiles,
+    static void run(const typename L::Uses & a, schedule::HeldIn<RowTilesRegion> tiles,
                     schedule::Streamed<typename L::Weights> weights, schedule::Out<typename L::Sums> sums) {
         tile::clear_integer_accumulator();
         const int row_blocks = (a.rows + 63) / 64;
@@ -591,7 +611,7 @@ template <class L>
 struct StreamGemmWrite {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const GemmArguments & a, schedule::Unit unit, schedule::In<typename L::Sums> sums) {
+    static void run(const typename L::Uses & a, schedule::Unit unit, schedule::In<typename L::Sums> sums) {
         const int rows = a.rows;
         for (int block = 0; block < L::kGroup; block++) {
             const int column = 32 * (unit.index * L::kGroup + block);
@@ -600,7 +620,7 @@ struct StreamGemmWrite {
             for (int quad = 0; 4 * quad < rows; quad++) {
                 Vector<float> values[4];
                 int8::quad_values(sums.data + (static_cast<size_t>(quad / 16) * L::kGroup + block) * int8::kSumVectors,
-                                  quad % 16, a.row_scales + 4 * quad, scale, bias, values);
+                                  quad % 16, a.template read<GemmRowScales>() + 4 * quad, scale, bias, values);
                 for (int r = 0; r < 4 && 4 * quad + r < rows; r++) L::write(a, 4 * quad + r, column, values[r]);
             }
         }
@@ -609,15 +629,15 @@ struct StreamGemmWrite {
 
 template <class L>
 struct StreamGemmUnits {
-    static int units(const GemmArguments &) { return L::kUnits; }
+    static int units(const GemmValues &) { return L::kUnits; }
 };
 
 template <class L>
-using StreamGemmSchedule = schedule::Pipeline<
-    GemmArguments,
-    schedule::Chain<schedule::Stage<StreamGemmMultiply<L>, schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<StreamGemmWrite<L>, schedule::OnWorkers<0>>>,
-    StreamGemmUnits<L>>;
+using StreamGemmSchedule =
+    schedule::Pipeline<typename L::Uses,
+                       schedule::Chain<schedule::Stage<StreamGemmMultiply<L>, schedule::OnDriver<0>, schedule::Ring<3>>,
+                                       schedule::Stage<StreamGemmWrite<L>, schedule::OnWorkers<0>>>,
+                       StreamGemmUnits<L>>;
 
 template <int kWeights, class L>
 struct BlockWeightFeed {
@@ -633,29 +653,17 @@ struct HeadWeightFeed {
     }
 };
 
-template <int kScales, int kBias, class Y>
+template <int kScales, int kBias>
 struct BlockGemm {
-    static GemmArguments of(const Trunk<Reads<RowScales>, Writes<Y>> & a) {
-        const TrunkValues & values = a;
-        return {values.layer.part<float>(kScales), values.layer.part<float>(kBias), a.template read<RowScales>(),
-                values.count, a.template write<Y>()};
+    static GemmValues of(const TrunkValues & a) {
+        return {a.layer.part<float>(kScales), a.layer.part<float>(kBias), a.count};
     }
 };
 
 template <int kScales, int kBias>
-struct ResidualGemm {
-    static GemmArguments of(const Trunk<Reads<RowScales>, Updates<Residual>> & a) {
-        return {a.layer.part<float>(kScales), a.layer.part<float>(kBias), a.read<RowScales>(), a.count,
-                a.write<Residual>()};
-    }
-};
-
-template <int kScales, int kBias, class Y>
 struct HeadGemm {
-    static GemmArguments of(const Head<Reads<RowScales>, Writes<Y>> & a) {
-        const HeadValues & values = a;
-        return {values.head.part<float>(kScales), values.head.part<float>(kBias), a.template read<RowScales>(),
-                values.count, a.template write<Y>()};
+    static GemmValues of(const HeadValues & a) {
+        return {a.head.part<float>(kScales), a.head.part<float>(kBias), a.count};
     }
 };
 
@@ -666,12 +674,12 @@ using Fc2Layout = GemmLayout<kMlpHidden, kHidden, 2, 3, true>;
 using ModulationLayout = GemmLayout<kHidden, 3 * kHidden, 4, 4, false>;
 using Branch1Layout = GemmLayout<kHidden, kBranchHidden, 4, 4, false>;
 
-using QkvGemm = BlockGemm<block_part::kQkvScales, block_part::kQkvBias, Qkv>;
-using OutputGemm = ResidualGemm<block_part::kOutputScales, block_part::kOutputBias>;
-using Fc1Gemm = BlockGemm<block_part::kFc1Scales, block_part::kFc1Bias, Hidden>;
-using Fc2Gemm = ResidualGemm<block_part::kFc2Scales, block_part::kFc2Bias>;
-using ModulationGemm = HeadGemm<camera_part::kModulationScales, camera_part::kModulationBias, Modulation>;
-using Branch1Gemm = HeadGemm<camera_part::kPoseBranch1Scales, camera_part::kPoseBranch1Bias, Branch>;
+using QkvGemm = BlockGemm<block_part::kQkvScales, block_part::kQkvBias>;
+using OutputGemm = BlockGemm<block_part::kOutputScales, block_part::kOutputBias>;
+using Fc1Gemm = BlockGemm<block_part::kFc1Scales, block_part::kFc1Bias>;
+using Fc2Gemm = BlockGemm<block_part::kFc2Scales, block_part::kFc2Bias>;
+using ModulationGemm = HeadGemm<camera_part::kModulationScales, camera_part::kModulationBias>;
+using Branch1Gemm = HeadGemm<camera_part::kPoseBranch1Scales, camera_part::kPoseBranch1Bias>;
 
 using KeyValueUses = Head<Reads<Qkv>, Writes<KeyTiles>, Writes<ValueTiles>>;
 
@@ -729,15 +737,14 @@ struct KeyValueTiles {
 
 using KeyValueSchedule = schedule::WorkerPipeline<KeyValueUses, KeyValueTiles>;
 
-struct AttentionArguments {
-    const AttentionUnit * units;
-    const float * qkv;
-    _Float16 * rows;
+struct AttentionValues {
     int groups;
     int group_tokens;
     int key_blocks;
     int count;
 };
+
+using AttentionUses = schedule::Placed<AttentionValues, Reads<AttentionUnits>, Reads<Qkv>, Writes<AttentionRows>>;
 
 struct HeadTiles {
     const _Float16 * keys;
@@ -760,7 +767,7 @@ struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
                 bytes,
                 bytes};
     }
-    static int segment(const AttentionArguments & a, int unit) { return a.units[unit].head; }
+    static int segment(const AttentionUses & a, int unit) { return a.read<AttentionUnits>()[unit].head; }
 };
 
 struct KeyValuesFeed {
@@ -776,19 +783,19 @@ struct AttentionLayout {
     struct Probabilities : fp16::Buffer<kMaximumBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
     using KeyValues = HeadKeyValues;
-    static size_t value_offset(const AttentionArguments & a) {
+    static size_t value_offset(const AttentionUses & a) {
         return static_cast<size_t>(a.groups) * a.key_blocks * kHeadTiles * 16;
     }
-    static attention::KeyRange keys(const AttentionArguments & a, int unit) {
-        const AttentionUnit & u = a.units[unit];
+    static attention::KeyRange keys(const AttentionUses & a, int unit) {
+        const AttentionUnit & u = a.read<AttentionUnits>()[unit];
         const size_t tiles = static_cast<size_t>(u.group) * a.key_blocks * kHeadTiles;
         return {(u.keys + 31) / 32, u.keys, tiles, tiles};
     }
-    static int value_stride(const AttentionArguments & a) { return a.key_blocks; }
-    static const AttentionUnit & unit(const AttentionArguments & a, int unit) { return a.units[unit]; }
-    static const float * qkv(const AttentionArguments & a) { return a.qkv; }
-    static _Float16 * rows(const AttentionArguments & a) { return a.rows; }
-    static int group_tokens(const AttentionArguments & a) { return a.group_tokens; }
+    static int value_stride(const AttentionUses & a) { return a.key_blocks; }
+    static const AttentionUnit & unit(const AttentionUses & a, int unit) { return a.read<AttentionUnits>()[unit]; }
+    static const float * qkv(const AttentionUses & a) { return a.read<Qkv>(); }
+    static _Float16 * rows(const AttentionUses & a) { return a.write<AttentionRows>(); }
+    static int group_tokens(const AttentionUses & a) { return a.group_tokens; }
 };
 
 template <class L, class A>
@@ -851,26 +858,24 @@ struct WriteRows {
 };
 
 struct TableUnits {
-    static int units(const AttentionArguments & a) { return a.count; }
+    static int units(const AttentionValues & a) { return a.count; }
 };
 
 using AttentionSchedule = schedule::Pipeline<
-    AttentionArguments,
+    AttentionUses,
     schedule::Chain<
-        schedule::Stage<LoadQueries<AttentionArguments, AttentionLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::StreamedScores<AttentionArguments, AttentionLayout>, schedule::OnDriver<0>,
+        schedule::Stage<LoadQueries<AttentionUses, AttentionLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::StreamedScores<AttentionUses, AttentionLayout>, schedule::OnDriver<0>,
                         schedule::Ring<3>>,
-        schedule::Stage<attention::Softmax<AttentionArguments, AttentionLayout>, schedule::OnWorkers<1>,
+        schedule::Stage<attention::Softmax<AttentionUses, AttentionLayout>, schedule::OnWorkers<1>, schedule::Ring<3>>,
+        schedule::Stage<attention::StreamedValues<AttentionUses, AttentionLayout>, schedule::OnDriver<1>,
                         schedule::Ring<3>>,
-        schedule::Stage<attention::StreamedValues<AttentionArguments, AttentionLayout>, schedule::OnDriver<1>,
-                        schedule::Ring<3>>,
-        schedule::Stage<WriteRows<AttentionArguments, AttentionLayout>, schedule::OnWorkers<2>>>,
+        schedule::Stage<WriteRows<AttentionUses, AttentionLayout>, schedule::OnWorkers<2>>>,
     TableUnits>;
 
 struct AttentionOf {
-    static AttentionArguments of(const Head<Reads<AttentionUnits>, Reads<Qkv>, Writes<AttentionRows>> & a) {
-        return {a.read<AttentionUnits>(), a.read<Qkv>(), a.write<AttentionRows>(), a.groups,
-                a.group_tokens,           a.key_blocks,  attention_unit_count(a)};
+    static AttentionValues of(const HeadValues & a) {
+        return {a.groups, a.group_tokens, a.key_blocks, attention_unit_count(a)};
     }
 };
 
@@ -884,17 +889,22 @@ struct TrunkBlock {
 
 using TrunkEntries = schedule::Sequence<
     schedule::Start<QkvLayout::Weights, BlockWeightFeed<block_part::kQkvWeights, QkvLayout>>,
-    schedule::Bound<NormQuadSchedule, BlockNormQuads<block_part::kNorm1Gamma, block_part::kNorm1Beta>>,
-    schedule::Bound<StreamGemmSchedule<QkvLayout>, QkvGemm>,
+    schedule::Bound<NormQuadSchedule, BlockNormQuads<block_part::kNorm1Gamma, block_part::kNorm1Beta>, Residual,
+                    RowScales>,
+    schedule::Bound<StreamGemmSchedule<QkvLayout>, QkvGemm, RowScales, Qkv>,
     schedule::Bound<KeyValueSchedule, schedule::Value<HeadValues>, Qkv, KeyTiles, ValueTiles>,
-    schedule::Start<HeadKeyValues, KeyValuesFeed>, schedule::Bound<AttentionSchedule, AttentionOf>,
+    schedule::Start<HeadKeyValues, KeyValuesFeed>,
+    schedule::Bound<AttentionSchedule, AttentionOf, AttentionUnits, Qkv, AttentionRows>,
     schedule::Start<OutputLayout::Weights, BlockWeightFeed<block_part::kOutputWeights, OutputLayout>>,
-    schedule::Bound<ScaledQuadSchedule, OutputQuads>, schedule::Bound<StreamGemmSchedule<OutputLayout>, OutputGemm>,
+    schedule::Bound<ScaledQuadSchedule, OutputQuads, AttentionRows, RowScales>,
+    schedule::Bound<StreamGemmSchedule<OutputLayout>, OutputGemm, RowScales, Residual>,
     schedule::Start<Fc1Layout::Weights, BlockWeightFeed<block_part::kFc1Weights, Fc1Layout>>,
-    schedule::Bound<NormQuadSchedule, BlockNormQuads<block_part::kNorm2Gamma, block_part::kNorm2Beta>>,
-    schedule::Bound<StreamGemmSchedule<Fc1Layout>, Fc1Gemm>,
+    schedule::Bound<NormQuadSchedule, BlockNormQuads<block_part::kNorm2Gamma, block_part::kNorm2Beta>, Residual,
+                    RowScales>,
+    schedule::Bound<StreamGemmSchedule<Fc1Layout>, Fc1Gemm, RowScales, Hidden>,
     schedule::Start<Fc2Layout::Weights, BlockWeightFeed<block_part::kFc2Weights, Fc2Layout>>,
-    schedule::Bound<GeluQuadSchedule, HiddenQuads>, schedule::Bound<StreamGemmSchedule<Fc2Layout>, Fc2Gemm>>;
+    schedule::Bound<GeluQuadSchedule, HiddenQuads, Hidden, RowScales>,
+    schedule::Bound<StreamGemmSchedule<Fc2Layout>, Fc2Gemm, RowScales, Residual>>;
 
 struct Iterations {
     static constexpr int count(const HeadValues &) { return protocol::camera_head::kIterations; }
@@ -906,13 +916,14 @@ struct Iteration {
 
 using IterationEntries = schedule::Sequence<
     schedule::Start<ModulationLayout::Weights, HeadWeightFeed<camera_part::kModulationWeights, ModulationLayout>>,
-    schedule::Bound<PoseEmbedQuadSchedule, PoseEmbedQuadsOf>,
-    schedule::Bound<StreamGemmSchedule<ModulationLayout>, ModulationGemm>,
+    schedule::Bound<PoseEmbedQuadSchedule, PoseEmbedQuadsOf, Prediction, RowScales>,
+    schedule::Bound<StreamGemmSchedule<ModulationLayout>, ModulationGemm, RowScales, Modulation>,
     schedule::Bound<ModulateSchedule, schedule::Value<HeadValues>, Modulation, NormalizedTokens, Residual>,
     schedule::Repeat<TrunkBlocks, schedule::With<TrunkBlock, TrunkEntries>>,
     schedule::Start<Branch1Layout::Weights, HeadWeightFeed<camera_part::kPoseBranch1Weights, Branch1Layout>>,
-    schedule::Bound<NormQuadSchedule, TrunkNormQuads>, schedule::Bound<StreamGemmSchedule<Branch1Layout>, Branch1Gemm>,
-    schedule::Bound<GeluRowSchedule, BranchQuads>,
+    schedule::Bound<NormQuadSchedule, TrunkNormQuads, Residual, RowScales>,
+    schedule::Bound<StreamGemmSchedule<Branch1Layout>, Branch1Gemm, RowScales, Branch>,
+    schedule::Bound<GeluRowSchedule, BranchQuads, Branch, BranchRows>,
     schedule::Bound<PoseSchedule, schedule::Value<IterationValues>, BranchRows, Prediction>>;
 
 using HeadGraph = schedule::Graph<
