@@ -3,6 +3,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "dsp/kernels/gemm_w8a8.h"
 #include "dsp/primitives/gemm_w8a8/stream.h"
@@ -128,14 +129,6 @@ struct NormTiles {
 template <int kK, class Norm, class Tiles, class... Map>
 using NormSchedule = schedule::WorkerPipeline<NormUses<kK, Norm, Map...>, NormTiles<kK, Norm, Tiles, Map...>>;
 
-struct Handover {
-    _Float16 * values;
-    uint16_t * maxima;
-    int blocks;
-    int groups;
-    int rows;
-};
-
 constexpr int kHandoverRanges = 8;
 
 constexpr int kHandoverPieceBlocks = 8;
@@ -239,7 +232,9 @@ enum class Activation : uint8_t { kReluSquared, kGelu };
 
 template <class L, class A>
 concept HiddenLayout = gemm_w8a8::ChunkLayout<L, A> && requires(const A & a) {
-    { L::handover(a) } -> std::convertible_to<const Handover &>;
+    { L::halves(a) } -> std::convertible_to<_Float16 *>;
+    { L::maxima(a) } -> std::convertible_to<uint16_t *>;
+    { L::maxima_rows(a) } -> std::convertible_to<int>;
     { L::row_scales(a) } -> std::convertible_to<const float *>;
     { L::column_scales(a) } -> std::convertible_to<const float *>;
     { L::bias(a) } -> std::convertible_to<const float *>;
@@ -255,17 +250,17 @@ struct WriteHidden {
         requires HiddenLayout<L, A>
     static void write(const A & a, schedule::Unit unit, schedule::Part<kParts> part,
                       schedule::In<gemm_w8a8::StreamSums<L>> in, const _Float16 * table) {
-        const Handover & h = L::handover(a);
         const int block = gemm_w8a8::stream_row_block<L>(a, unit.index);
         const int column_block = gemm_w8a8::stream_column_block<L>(a, unit.index);
         const int column = 32 * column_block;
-        uint16_t * maxima = h.maxima + static_cast<size_t>(column_block / L::kGroup) * h.rows + 64 * block;
+        uint16_t * maxima =
+            L::maxima(a) + static_cast<size_t>(column_block / L::kGroup) * L::maxima_rows(a) + 64 * block;
         const int first_quad = 16 * part.index / kParts;
         const int end_quad = 16 * (part.index + 1) / kParts;
         Vector<int16_t> part_maxima = Vector<int16_t>::zero();
         auto * sums = const_cast<Vector<uint8_t> *>(in.data);
         Vector<_Float16> * out =
-            vector::vectors(h.values + (static_cast<size_t>(block) * h.blocks + column_block) * 32 * 64);
+            vector::vectors(L::halves(a) + (static_cast<size_t>(block) * (L::kN / 32) + column_block) * 32 * 64);
         const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
         for (int quad = first_quad; quad < end_quad; quad++) {
             const float * row_scales = L::row_scales(a) + 64 * block + 4 * quad;
@@ -326,18 +321,34 @@ struct WriteHidden {
     }
 };
 
-struct GemmArguments {
-    float * row_scales;
+struct GemmValues {
+    int scales_offset;
     int rows;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
-    float * out;
+    size_t output_offset;
     int stride;
-    Handover handover;
+    int maxima_rows;
     const float * relu_smoothing;
     const _Float16 * gelu_smoothing;
 };
+
+struct GemmRowScales {
+    using Element = float;
+};
+
+struct GemmOutput {
+    using Element = float;
+};
+
+using HiddenUses = schedule::Placed<w8a8::ChunkArguments<GemmValues>, schedule::Reads<GemmRowScales>,
+                                    schedule::Writes<HandoverHalves>, schedule::Writes<HandoverMaxima>>;
+
+template <bool kAccumulate>
+using RowsUses =
+    schedule::Placed<w8a8::ChunkArguments<GemmValues>, schedule::Reads<GemmRowScales>,
+                     std::conditional_t<kAccumulate, schedule::Updates<GemmOutput>, schedule::Writes<GemmOutput>>>;
 
 template <int kKValue, int kNValue, int kGroupValue, int kSliceBlocksValue, int kChunkBlocksValue>
 struct Gemm {
@@ -346,16 +357,30 @@ struct Gemm {
     static constexpr int kGroup = kGroupValue;
     static constexpr int kSliceBlocks = kSliceBlocksValue;
     static constexpr int kChunkBlocks = kChunkBlocksValue;
-    static const uint8_t * stream(const GemmArguments & a) { return a.stream; }
-    static int rows(const GemmArguments & a) { return a.rows; }
-    static const float * row_scales(const GemmArguments & a) { return a.row_scales; }
-    static const float * column_scales(const GemmArguments & a) { return a.column_scales; }
-    static const float * bias(const GemmArguments & a) { return a.bias; }
-    static float * out(const GemmArguments & a) { return a.out; }
-    static int out_stride(const GemmArguments & a) { return a.stride; }
-    static const Handover & handover(const GemmArguments & a) { return a.handover; }
-    static const float * relu_smoothing(const GemmArguments & a) { return a.relu_smoothing; }
-    static const _Float16 * gelu_smoothing(const GemmArguments & a) { return a.gelu_smoothing; }
+    static const uint8_t * stream(const GemmValues & a) { return a.stream; }
+    static int rows(const GemmValues & a) { return a.rows; }
+    template <class A>
+    static const float * row_scales(const A & a) {
+        return a.template read<GemmRowScales>() + a.scales_offset;
+    }
+    static const float * column_scales(const GemmValues & a) { return a.column_scales; }
+    static const float * bias(const GemmValues & a) { return a.bias; }
+    template <class A>
+    static float * out(const A & a) {
+        return a.template write<GemmOutput>() + a.output_offset;
+    }
+    static int out_stride(const GemmValues & a) { return a.stride; }
+    template <class A>
+    static _Float16 * halves(const A & a) {
+        return a.template write<HandoverHalves>();
+    }
+    template <class A>
+    static uint16_t * maxima(const A & a) {
+        return a.template write<HandoverMaxima>();
+    }
+    static int maxima_rows(const GemmValues & a) { return a.maxima_rows; }
+    static const float * relu_smoothing(const GemmValues & a) { return a.relu_smoothing; }
+    static const _Float16 * gelu_smoothing(const GemmValues & a) { return a.gelu_smoothing; }
 };
 
 template <class A, class L>
@@ -420,20 +445,23 @@ struct GemmChunk {
     }
 };
 
-template <class L, class V, template <class, class> class Write, class Input, class RowScales, class... Map>
+template <class L, class V, class A, template <class, class> class Write, class... Ts>
+using GemmEntry = schedule::Bound<w8a8::StreamSchedule<A, L, Write>, GemmChunk<L, V>, Ts...>;
+
+template <class L, class V, class GemmBound, class Input, class RowScales, class... Map>
 using NormMultiplyEntries = schedule::Sequence<
     schedule::Start<w8a8::SliceStream<typename V::Gemm, L>, WeightsFeed<L, V>>,
     schedule::Repeat<StreamChunks<L, V>,
                      schedule::Bound<NormSchedule<L::kK, typename V::Norm, w8a8::ChunkTiles<L>, Map...>,
                                      NormChunk<L, V>, Input, Map..., RowScales>,
-                     schedule::Bound<w8a8::StreamSchedule<typename V::Gemm, L, Write>, GemmChunk<L, V>>>>;
+                     GemmBound>>;
 
-template <class L, class V, template <class, class> class Write, class Halves, class Maxima, class RowScales>
-using HandoverMultiplyEntries = schedule::Sequence<
-    schedule::Start<w8a8::SliceStream<typename V::Gemm, L>, WeightsFeed<L, V>>,
-    schedule::Repeat<
-        StreamChunks<L, V>,
-        schedule::Bound<HandoverSchedule<w8a8::ChunkTiles<L>>, HandoverChunk<L, V>, Halves, Maxima, RowScales>,
-        schedule::Bound<w8a8::StreamSchedule<typename V::Gemm, L, Write>, GemmChunk<L, V>>>>;
+template <class L, class V, class GemmBound, class Halves, class Maxima, class RowScales>
+using HandoverMultiplyEntries =
+    schedule::Sequence<schedule::Start<w8a8::SliceStream<typename V::Gemm, L>, WeightsFeed<L, V>>,
+                       schedule::Repeat<StreamChunks<L, V>,
+                                        schedule::Bound<HandoverSchedule<w8a8::ChunkTiles<L>>, HandoverChunk<L, V>,
+                                                        Halves, Maxima, RowScales>,
+                                        GemmBound>>;
 
 }

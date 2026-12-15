@@ -14,7 +14,6 @@ using tile::int8::deep_transfer;
 using tile::int8::kBytes;
 using tile::int8::kSumVectors;
 using tile::int8::kVectors;
-using tile::int8::multiply;
 using tile::int8::multiply_deep;
 using tile::int8::quad_values;
 using vector::Vector;
@@ -28,22 +27,6 @@ concept Shaped = requires {
 template <class L, class A>
 concept Layout = Shaped<L> && requires(const A & a) {
     { L::stream(a) } -> std::convertible_to<const uint8_t *>;
-};
-
-template <class L>
-concept GroupShaped = Shaped<L> && requires {
-    { L::kGroup } -> std::convertible_to<int>;
-    { L::kRowBlocks } -> std::convertible_to<int>;
-};
-
-template <class L, class A>
-concept GroupLayout = GroupShaped<L> && Layout<L, A> && requires(const A & a, int row, int column, Vector<float> v) {
-    { L::tiles(a) } -> std::convertible_to<const uint8_t *>;
-    { L::rows(a) } -> std::convertible_to<int>;
-    { L::row_scales(a) } -> std::convertible_to<const float *>;
-    { L::column_scales(a) } -> std::convertible_to<const float *>;
-    { L::bias(a) } -> std::convertible_to<const float *>;
-    L::write(a, row, column, v);
 };
 
 template <class L>
@@ -80,14 +63,5 @@ template <class L, class A>
 concept TokensLayout = OutputLayout<L, A> && requires(const A & a, int row) {
     { L::token(a, row) } -> std::convertible_to<int>;
 };
-
-template <class L, class A>
-concept GroupRunLayout = GroupLayout<L, A> && requires(const A & a) {
-    { L::first_block(a) } -> std::convertible_to<int>;
-    { L::blocks(a) } -> std::convertible_to<int>;
-};
-
-template <GroupShaped L>
-struct GroupSums : tile::int8::SumBuffer<L::kRowBlocks * L::kGroup> {};
 
 }

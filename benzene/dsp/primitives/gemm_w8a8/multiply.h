@@ -8,41 +8,6 @@
 
 namespace benzene::primitives::gemm_w8a8 {
 
-template <class A, GroupRunLayout<A> L>
-    requires(L::kRunBlocks > 0)
-struct GroupMultiply {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-    struct RowTiles : schedule::BoundedWeights<static_cast<size_t>(L::kRowBlocks) * (L::kK / 32) * kBytes,
-                                               runtime::DmaBypass::kBoth> {
-        static const uint8_t * source(const A & a) { return L::tiles(a); }
-        static uint32_t bytes(const A & a) {
-            return static_cast<uint32_t>((L::rows(a) + 63) / 64 * (L::kK / 32) * kBytes);
-        }
-    };
-    struct ColumnWeights : schedule::BoundedWeights<static_cast<size_t>(L::kRunBlocks) * column_block_bytes<L::kK>(),
-                                                    runtime::DmaBypass::kBoth> {
-        static const uint8_t * source(const A & a) {
-            return L::stream(a) + static_cast<size_t>(L::first_block(a)) * column_block_bytes<L::kK>();
-        }
-        static uint32_t bytes(const A & a) {
-            return static_cast<uint32_t>(static_cast<size_t>(L::blocks(a)) * column_block_bytes<L::kK>());
-        }
-    };
-
-    static void run(const A & a, schedule::Unit unit, schedule::Resident<RowTiles> tiles,
-                    schedule::Resident<ColumnWeights> weights, schedule::Out<GroupSums<L>> sums) {
-        tile::clear_integer_accumulator();
-        const int row_blocks = (L::rows(a) + 63) / 64;
-        const uint8_t * group =
-            weights.data + static_cast<size_t>(unit.index) * L::kGroup * column_block_bytes<L::kK>();
-        for (int rb = 0; rb < row_blocks; rb++) {
-            multiply<L::kK>(reinterpret_cast<const Vector<uint8_t> *>(tiles.data) +
-                                static_cast<size_t>(rb) * (L::kK / 32) * kVectors,
-                            group, L::kGroup, sums.data + static_cast<size_t>(rb) * L::kGroup * kSumVectors);
-        }
-    }
-};
-
 template <class A, class S, ChunkLayout<A> L>
     requires StreamLayout<L, S>
 struct StreamMultiply {

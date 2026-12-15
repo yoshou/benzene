@@ -6,27 +6,6 @@
 
 namespace benzene::primitives::gemm_w8a8 {
 
-template <class A, GroupRunLayout<A> L>
-struct GroupWrite {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const A & a, schedule::Unit unit, schedule::In<GroupSums<L>> sums) {
-        const int rows = L::rows(a);
-        for (int block = 0; block < L::kGroup; block++) {
-            const int column = 32 * (L::first_block(a) + unit.index * L::kGroup + block);
-            const Vector<float> scale = vector::load(L::column_scales(a) + column);
-            const Vector<float> bias =
-                L::bias(a) != nullptr ? vector::load(L::bias(a) + column) : Vector<float>::zero();
-            for (int quad = 0; 4 * quad < rows; quad++) {
-                Vector<float> values[4];
-                quad_values(sums.data + (static_cast<size_t>(quad / 16) * L::kGroup + block) * kSumVectors, quad % 16,
-                            L::row_scales(a) + 4 * quad, scale, bias, values);
-                for (int r = 0; r < 4 && 4 * quad + r < rows; r++) L::write(a, 4 * quad + r, column, values[r]);
-            }
-        }
-    }
-};
-
 template <class A, ChunkLayout<A> L, bool kAccumulate>
     requires RowsLayout<L, A>
 struct StreamWriteRows {
@@ -38,12 +17,14 @@ struct StreamWriteRows {
         const int column = 32 * stream_column_block<L>(a, unit.index);
         const int first_quad = 16 * part.index / kParts;
         const int end_quad = 16 * (part.index + 1) / kParts;
+        float * output = L::out(a);
+        const float * row_scales = L::row_scales(a);
         if (kAccumulate) {
             const int first = 64 * block + 4 * first_quad;
             const int end = 64 * block + 4 * end_quad < L::rows(a) ? 64 * block + 4 * end_quad : L::rows(a);
             if (first < end) {
-                vector::prefetch_to_l2(L::out(a) + static_cast<size_t>(first) * L::out_stride(a) + column,
-                                       128 * L::kGroup, 4 * L::out_stride(a), static_cast<uint32_t>(end - first));
+                vector::prefetch_to_l2(output + static_cast<size_t>(first) * L::out_stride(a) + column, 128 * L::kGroup,
+                                       4 * L::out_stride(a), static_cast<uint32_t>(end - first));
             }
         }
         for (int quad = first_quad; quad < end_quad; quad++) {
@@ -52,13 +33,13 @@ struct StreamWriteRows {
             const int rows = L::rows(a) - first < 4 ? L::rows(a) - first : 4;
             for (int b = 0; b < L::kGroup; b++) {
                 Vector<float> v[4];
-                quad_values(sums.data + static_cast<size_t>(b) * kSumVectors, quad, L::row_scales(a) + first,
+                quad_values(sums.data + static_cast<size_t>(b) * kSumVectors, quad, row_scales + first,
                             vector::load(L::column_scales(a) + column + 32 * b),
                             L::bias(a) != nullptr ? vector::load(L::bias(a) + column + 32 * b) : Vector<float>::zero(),
                             v);
                 for (int row = 0; row < rows; row++) {
                     Vector<float> * out =
-                        vector::vectors(L::out(a) + static_cast<size_t>(first + row) * L::out_stride(a) + column) + b;
+                        vector::vectors(output + static_cast<size_t>(first + row) * L::out_stride(a) + column) + b;
                     *out = kAccumulate ? *out + v[row] : v[row];
                 }
             }

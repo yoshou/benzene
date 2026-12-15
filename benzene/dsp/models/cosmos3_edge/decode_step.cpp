@@ -380,19 +380,19 @@ runtime::Result<LayerWeights> layer_4bit_in_model(const runtime::Session & sessi
     return LayerWeights{*blob, reference + 2};
 }
 
-gemv::CodesArguments layer_gemv(const DecodeWeights & layer, gemv::Format decode_format, int stream_part,
-                                int scales_part, int part_4bit, const gemv::Row & row, const gemv::Output & out, int k,
-                                int n, gemv::Codes * codes) {
+gemv::Values layer_gemv(const DecodeWeights & layer, gemv::Format decode_format, int stream_part, int scales_part,
+                        int part_4bit, int k, int n) {
     if (layer.blob_4bit != nullptr) {
-        return {{decode_format, k, n, layer.blob_4bit + layer.offsets_4bit[part_4bit], nullptr, row, out}, codes};
+        return {decode_format, k, n, layer.blob_4bit + layer.offsets_4bit[part_4bit], nullptr};
     }
-    return {{gemv::Format::kInt8, k, n, layer.weights.part<uint8_t>(stream_part),
-             layer.weights.part<float>(scales_part), row, out},
-            codes};
+    return {gemv::Format::kInt8, k, n, layer.weights.part<uint8_t>(stream_part),
+            layer.weights.part<float>(scales_part)};
 }
 
-gemv::Row normalized(const float * x, const float * gamma) {
-    return {gemv::Row::Kind::kNormalized, x, gamma, 1e-5f, nullptr, nullptr};
+gemv::Values normalized(gemv::Values values, const float * gamma) {
+    values.gamma = gamma;
+    values.epsilon = 1e-5f;
+    return values;
 }
 
 void prefetch_row_parameters(const float * parameters) {
@@ -432,8 +432,8 @@ struct ClearCodes {
     }
 };
 
-template <class V>
-using GemvEntries = schedule::Sequence<schedule::Serial<ClearCodes>, schedule::Bound<gemv::Schedule, V>>;
+template <class P, class V, class... Ts>
+using GemvEntries = schedule::Sequence<schedule::Serial<ClearCodes>, schedule::Bound<P, V, Ts...>>;
 
 struct DecodeLayers {
     static constexpr int count(const DecodeStepValues & a) { return a.layer_count; }
@@ -477,19 +477,17 @@ struct PrefetchNext {
 
 template <int kWidth>
 struct LayerGemvPlan {
-    static gemv::CodesArguments plan(const DecodeLayerValues & a) {
+    static gemv::Values plan(const DecodeLayerValues & a) {
         const auto format = a.layer.blob_4bit != nullptr ? a.decode_format : gemv::Format::kInt8;
-        return {{.format = format, .k = kWidth}, nullptr};
+        return {.format = format, .k = kWidth};
     }
 };
 
 struct QkvGemv : LayerGemvPlan<kLlmHidden> {
-    static gemv::CodesArguments of(const DecodeLayer<Reads<DecodeRow>, Writes<QkvRow>, Updates<GemvCodes>> & a) {
-        const DecodeLayerValues & values = a;
-        return layer_gemv(
-            values.layer, values.decode_format, layer_part::kQkvWeights, layer_part::kQkvScales, q4_part::kQkv,
-            normalized(a.read<DecodeRow>(), values.layer.weights.part<float>(layer_part::kInputNormGamma)),
-            {a.write<QkvRow>(), gemv::Epilogue::kStore, nullptr}, kLlmHidden, kQkvColumns, a.write<GemvCodes>());
+    static gemv::Values of(const DecodeLayerValues & a) {
+        return normalized(layer_gemv(a.layer, a.decode_format, layer_part::kQkvWeights, layer_part::kQkvScales,
+                                     q4_part::kQkv, kLlmHidden, kQkvColumns),
+                          a.layer.weights.part<float>(layer_part::kInputNormGamma));
     }
 };
 
@@ -518,55 +516,42 @@ struct MergeChunks {
 };
 
 struct OutputGemv : LayerGemvPlan<kQueryWidth> {
-    static gemv::CodesArguments of(const DecodeLayer<Reads<HeadRows>, Updates<DecodeRow>, Updates<GemvCodes>> & a) {
-        const DecodeLayerValues & values = a;
-        return layer_gemv(values.layer, values.decode_format, layer_part::kOutputWeights, layer_part::kOutputScales,
-                          q4_part::kOutput,
-                          {gemv::Row::Kind::kHalves, nullptr, nullptr, 0.0f, a.read<HeadRows>(),
-                           values.layer.weights.part<_Float16>(layer_part::kOutputInverseScale)},
-                          {a.write<DecodeRow>(), gemv::Epilogue::kAccumulate, nullptr}, kQueryWidth, kLlmHidden,
-                          a.write<GemvCodes>());
+    static gemv::Values of(const DecodeLayerValues & a) {
+        gemv::Values values = layer_gemv(a.layer, a.decode_format, layer_part::kOutputWeights,
+                                         layer_part::kOutputScales, q4_part::kOutput, kQueryWidth, kLlmHidden);
+        values.row_smoothing = a.layer.weights.part<_Float16>(layer_part::kOutputInverseScale);
+        return values;
     }
 };
 
 struct Fc1Gemv : LayerGemvPlan<kLlmHidden> {
-    static gemv::CodesArguments of(const DecodeLayer<Reads<DecodeRow>, Writes<MlpRow>, Updates<GemvCodes>> & a) {
-        const DecodeLayerValues & values = a;
-        return layer_gemv(
-            values.layer, values.decode_format, layer_part::kFc1Weights, layer_part::kFc1Scales, q4_part::kFc1,
-            normalized(a.read<DecodeRow>(), values.layer.weights.part<float>(layer_part::kPostAttentionNormGamma)),
-            {a.write<MlpRow>(), gemv::Epilogue::kReluSquared,
-             values.layer.weights.part<float>(layer_part::kFc2InverseScale)},
-            kLlmHidden, kLlmMlpHidden, a.write<GemvCodes>());
+    static gemv::Values of(const DecodeLayerValues & a) {
+        gemv::Values values = normalized(layer_gemv(a.layer, a.decode_format, layer_part::kFc1Weights,
+                                                    layer_part::kFc1Scales, q4_part::kFc1, kLlmHidden, kLlmMlpHidden),
+                                         a.layer.weights.part<float>(layer_part::kPostAttentionNormGamma));
+        values.epilogue = gemv::Epilogue::kReluSquared;
+        values.output_smoothing = a.layer.weights.part<float>(layer_part::kFc2InverseScale);
+        return values;
     }
 };
 
 struct Fc2Gemv : LayerGemvPlan<kLlmMlpHidden> {
-    static gemv::CodesArguments of(const DecodeLayer<Reads<MlpRow>, Updates<DecodeRow>, Updates<GemvCodes>> & a) {
-        const DecodeLayerValues & values = a;
-        return layer_gemv(values.layer, values.decode_format, layer_part::kFc2Weights, layer_part::kFc2Scales,
-                          q4_part::kFc2, {gemv::Row::Kind::kValues, a.read<MlpRow>(), nullptr, 0.0f, nullptr, nullptr},
-                          {a.write<DecodeRow>(), gemv::Epilogue::kAccumulate, nullptr}, kLlmMlpHidden, kLlmHidden,
-                          a.write<GemvCodes>());
+    static gemv::Values of(const DecodeLayerValues & a) {
+        return layer_gemv(a.layer, a.decode_format, layer_part::kFc2Weights, layer_part::kFc2Scales, q4_part::kFc2,
+                          kLlmMlpHidden, kLlmHidden);
     }
 };
 
 struct HeadGemv {
-    static gemv::CodesArguments plan(const DecodeStepValues & a) {
-        return {{.format = a.decode_format, .k = kLlmHidden}, nullptr};
-    }
-    static gemv::CodesArguments of(const Decode<Reads<DecodeRow>, Writes<Logits>, Updates<GemvCodes>> & a) {
-        const DecodeStepValues & values = a;
-        return {{values.decode_format,
-                 kLlmHidden,
-                 values.columns,
-                 values.head_stream,
-                 values.head_scales,
-                 normalized(a.read<DecodeRow>(), values.head_gamma),
-                 {a.write<Logits>(), gemv::Epilogue::kStore, nullptr}},
-                a.write<GemvCodes>()};
+    static gemv::Values plan(const DecodeStepValues & a) { return {.format = a.decode_format, .k = kLlmHidden}; }
+    static gemv::Values of(const DecodeStepValues & a) {
+        return normalized({a.decode_format, kLlmHidden, a.columns, a.head_stream, a.head_scales}, a.head_gamma);
     }
 };
+
+using NormalizedGemv = gemv::Schedule<gemv::RowKind::kNormalized, false>;
+using HalvesGemv = gemv::Schedule<gemv::RowKind::kHalves, true>;
+using ValuesGemv = gemv::Schedule<gemv::RowKind::kValues, true>;
 
 struct DecodeOutputs {
     static runtime::Status run(runtime::Session & session, const Decode<Reads<Logits>> & a) {
@@ -574,18 +559,22 @@ struct DecodeOutputs {
     }
 };
 
-using DecodeLayerEntries = schedule::Sequence<
-    schedule::Serial<PrefetchPart<layer_part::kOutputInverseScale>>, GemvEntries<QkvGemv>, schedule::Serial<RopeAppend>,
-    schedule::Bound<DecodeAttentionSchedule, DecodeAttentionOf, QkvRow, Partials>, schedule::Serial<MergeChunks>,
-    schedule::Serial<PrefetchPart<layer_part::kPostAttentionNormGamma>>, GemvEntries<OutputGemv>, GemvEntries<Fc1Gemv>,
-    schedule::Serial<PrefetchNext>, GemvEntries<Fc2Gemv>>;
+using DecodeLayerEntries =
+    schedule::Sequence<schedule::Serial<PrefetchPart<layer_part::kOutputInverseScale>>,
+                       GemvEntries<NormalizedGemv, QkvGemv, DecodeRow, QkvRow, GemvCodes>, schedule::Serial<RopeAppend>,
+                       schedule::Bound<DecodeAttentionSchedule, DecodeAttentionOf, QkvRow, Partials>,
+                       schedule::Serial<MergeChunks>,
+                       schedule::Serial<PrefetchPart<layer_part::kPostAttentionNormGamma>>,
+                       GemvEntries<HalvesGemv, OutputGemv, HeadRows, DecodeRow, GemvCodes>,
+                       GemvEntries<NormalizedGemv, Fc1Gemv, DecodeRow, MlpRow, GemvCodes>,
+                       schedule::Serial<PrefetchNext>, GemvEntries<ValuesGemv, Fc2Gemv, MlpRow, DecodeRow, GemvCodes>>;
 
 using DecodeStepGraph = schedule::Graph<
     DecodeStepValues, DecodeStepLayout,
     schedule::Sequence<schedule::Serial<DecodeInputs>, schedule::Serial<PrefetchFirst>,
                        schedule::Repeat<DecodeLayers, schedule::With<DecodeLayerOf, DecodeLayerEntries>>,
-                       GemvEntries<HeadGemv>, schedule::Serial<DecodeOutputs>>>;
-
+                       GemvEntries<NormalizedGemv, HeadGemv, DecodeRow, Logits, GemvCodes>,
+                       schedule::Serial<DecodeOutputs>>>;
 }
 
 runtime::Status run_decode_step(runtime::Session & session, const DecodeStepArguments & arguments) {

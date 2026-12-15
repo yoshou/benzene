@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cstddef>
+#include <utility>
 
 #include "dsp/primitives/gemm_w8a8/multiply.h"
 #include "dsp/primitives/gemm_w8a8/write.h"
@@ -8,61 +8,8 @@
 
 namespace benzene::kernels::gemm_w8a8 {
 
-using primitives::gemm_w8a8::GroupLayout;
-using primitives::gemm_w8a8::GroupShaped;
 using primitives::gemm_w8a8::StreamLayout;
 using primitives::gemm_w8a8::StreamShaped;
-
-template <class A>
-struct RunArguments : A {
-    int first_block;
-    int blocks;
-};
-
-template <GroupShaped L>
-struct Runs : L {
-    static constexpr int kRunBlocks = [] {
-        constexpr size_t kRunBytes = size_t{6} << 20;
-        return static_cast<int>(kRunBytes / primitives::gemm_w8a8::column_block_bytes<L::kK>()) / L::kGroup * L::kGroup;
-    }();
-    template <class A>
-    static int first_block(const RunArguments<A> & a) {
-        return a.first_block;
-    }
-    template <class A>
-    static int blocks(const RunArguments<A> & a) {
-        return a.blocks;
-    }
-};
-
-template <GroupShaped L>
-struct RunUnits {
-    template <class A>
-    static int units(const RunArguments<A> & a) {
-        return Runs<L>::blocks(a) / L::kGroup;
-    }
-};
-
-template <class A, GroupLayout<A> L>
-using GroupSchedule =
-    schedule::Pipeline<RunArguments<A>,
-                       schedule::Chain<schedule::Stage<primitives::gemm_w8a8::GroupMultiply<RunArguments<A>, Runs<L>>,
-                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
-                                       schedule::Stage<primitives::gemm_w8a8::GroupWrite<RunArguments<A>, Runs<L>>,
-                                                       schedule::OnWorkers<0>>>,
-                       RunUnits<L>>;
-
-template <GroupShaped L>
-constexpr int kRuns = (L::kN / 32 + Runs<L>::kRunBlocks - 1) / Runs<L>::kRunBlocks;
-
-template <class L, class A>
-    requires GroupLayout<L, A>
-RunArguments<A> run_arguments(const A & a, int run) {
-    constexpr int kRunBlocks = Runs<L>::kRunBlocks;
-    static_assert(L::kN % (32 * L::kGroup) == 0 && kRunBlocks > 0);
-    const int first = run * kRunBlocks;
-    return {a, first, L::kN / 32 - first < kRunBlocks ? L::kN / 32 - first : kRunBlocks};
-}
 
 template <class A>
 struct ChunkArguments : A {
@@ -70,6 +17,12 @@ struct ChunkArguments : A {
     int row_blocks;
     int first_segment;
 };
+
+template <class S>
+S chunk_source(const ChunkArguments<S> &);
+
+template <class A>
+using ChunkSource = decltype(chunk_source(std::declval<const A &>()));
 
 template <StreamShaped L>
 struct Chunks : L {
@@ -112,12 +65,12 @@ struct ChunkUnits {
     }
 };
 
-template <class A, StreamLayout<A> L, template <class, class> class Write>
+template <class A, StreamLayout<ChunkSource<A>> L, template <class, class> class Write>
 using StreamSchedule = schedule::Pipeline<
-    ChunkArguments<A>,
-    schedule::Chain<schedule::Stage<primitives::gemm_w8a8::StreamMultiply<ChunkArguments<A>, A, Chunks<L>>,
+    A,
+    schedule::Chain<schedule::Stage<primitives::gemm_w8a8::StreamMultiply<A, ChunkSource<A>, Chunks<L>>,
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
-                    schedule::Stage<Write<ChunkArguments<A>, Chunks<L>>, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                    schedule::Stage<Write<A, Chunks<L>>, schedule::OnWorkers<0>, schedule::Split<4>>>,
     ChunkUnits<L>>;
 
 template <class L, class A>

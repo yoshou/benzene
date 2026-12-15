@@ -4,6 +4,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "dsp/schedule/lane.h"
 #include "dsp/schedule/primitive.h"
@@ -34,33 +35,29 @@ struct Codes {
     std::atomic<int> ready;
 };
 
-struct Row {
-    enum class Kind : uint8_t { kValues, kNormalized, kHalves };
-    Kind kind;
-    const float * values;
-    const float * gamma;
-    float epsilon;
-    const _Float16 * halves;
-    const _Float16 * smoothing;
-};
+enum class RowKind : uint8_t { kValues, kNormalized, kHalves };
 
-enum class Epilogue : uint8_t { kStore, kAccumulate, kReluSquared };
+template <RowKind kRow>
+using RowElement = std::conditional_t<kRow == RowKind::kHalves, _Float16, float>;
 
-struct Output {
-    float * y;
-    Epilogue epilogue;
-    const float * smoothing;
-};
+enum class Epilogue : uint8_t { kStore, kReluSquared };
 
 template <class L, class A>
 concept Layout = requires(const A & a) {
+    { L::kRow } -> std::convertible_to<RowKind>;
+    { L::kAccumulate } -> std::convertible_to<bool>;
     { L::format(a) } -> std::convertible_to<Format>;
     { L::k(a) } -> std::convertible_to<int>;
     { L::n(a) } -> std::convertible_to<int>;
     { L::stream(a) } -> std::convertible_to<const uint8_t *>;
     { L::column_scales(a) } -> std::convertible_to<const float *>;
-    { L::row(a) } -> std::convertible_to<const Row &>;
-    { L::out(a) } -> std::convertible_to<const Output &>;
+    { L::row(a) } -> std::convertible_to<const RowElement<L::kRow> *>;
+    { L::gamma(a) } -> std::convertible_to<const float *>;
+    { L::epsilon(a) } -> std::convertible_to<float>;
+    { L::row_smoothing(a) } -> std::convertible_to<const _Float16 *>;
+    { L::out(a) } -> std::convertible_to<float *>;
+    { L::epilogue(a) } -> std::convertible_to<Epilogue>;
+    { L::output_smoothing(a) } -> std::convertible_to<const float *>;
     { L::codes(a) } -> std::convertible_to<Codes *>;
 };
 
@@ -113,41 +110,43 @@ struct Multiply {
         return q4_block_bytes(format == Format::kQ4Group128 ? 128 : 32, k);
     }
 
-    [[gnu::always_inline]] static void write(const Output & out, int block, Vector<float> v) {
-        Vector<float> & y = vector::vectors(out.y)[block];
-        if (out.epilogue == Epilogue::kAccumulate) {
+    [[gnu::always_inline]] static void write(const A & a, int block, Vector<float> v) {
+        Vector<float> & y = vector::vectors(L::out(a))[block];
+        if constexpr (L::kAccumulate) {
             y = y + v;
-        } else if (out.epilogue == Epilogue::kReluSquared) {
+        } else if (L::epilogue(a) == Epilogue::kReluSquared) {
             const Vector<float> positive = max(v, Vector<float>::zero());
-            y = positive * positive * vector::load(out.smoothing + 32 * block);
+            y = positive * positive * vector::load(L::output_smoothing(a) + 32 * block);
         } else {
             y = v;
         }
     }
 
     static void quantize_row(const A & a) {
-        const Row & row = L::row(a);
         const int k = L::k(a);
         const Format format = L::format(a);
         Codes * codes = L::codes(a);
         Vector<_Float16> * h = vector::vectors(codes->halves);
         const Vector<int16_t> magnitude = Vector<int16_t>::splat(0x7fff);
         Vector<int16_t> maximum = Vector<int16_t>::zero();
-        if (row.kind == Row::Kind::kHalves) {
+        if constexpr (L::kRow == RowKind::kHalves) {
+            const _Float16 * halves = L::row(a);
+            const _Float16 * smoothing = L::row_smoothing(a);
             for (int v = 0; v < k / 64; v++) {
-                h[v] = vector::vectors(row.halves)[v] * vector::vectors(row.smoothing)[v];
+                h[v] = vector::vectors(halves)[v] * vector::vectors(smoothing)[v];
                 maximum = max(maximum, vector::reinterpret<int16_t>(h[v]) & magnitude);
             }
-        } else if (row.kind == Row::Kind::kNormalized) {
-            const Vector<float> * values = vector::vectors(row.values);
-            const Vector<float> scale = tile::rms_scale(values, k / 32, row.epsilon);
+        } else if constexpr (L::kRow == RowKind::kNormalized) {
+            const Vector<float> * values = vector::vectors(L::row(a));
+            const float * gamma = L::gamma(a);
+            const Vector<float> scale = tile::rms_scale(values, k / 32, L::epsilon(a));
             for (int v = 0; v < k / 64; v++) {
-                h[v] = to_float16(values[2 * v] * scale * vector::load(row.gamma + 64 * v),
-                                  values[2 * v + 1] * scale * vector::load(row.gamma + 64 * v + 32));
+                h[v] = to_float16(values[2 * v] * scale * vector::load(gamma + 64 * v),
+                                  values[2 * v + 1] * scale * vector::load(gamma + 64 * v + 32));
                 maximum = max(maximum, vector::reinterpret<int16_t>(h[v]) & magnitude);
             }
         } else {
-            const Vector<float> * values = vector::vectors(row.values);
+            const Vector<float> * values = vector::vectors(L::row(a));
             for (int v = 0; v < k / 64; v++) {
                 h[v] = to_float16(values[2 * v], values[2 * v + 1]);
                 maximum = max(maximum, vector::reinterpret<int16_t>(h[v]) & magnitude);
@@ -247,7 +246,7 @@ struct Multiply {
                 if (offset + bytes == tiles) {
                     const int column_block = first + static_cast<int>((x - 1) / tiles);
                     const Vector<int32_t> sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
-                    write(L::out(a), column_block,
+                    write(a, column_block,
                           to_float(sum) * vector::load(L::column_scales(a) + 32 * column_block) * row_scale);
                 }
             }
@@ -287,7 +286,7 @@ struct Multiply {
             ring.pop();
             for (int block = first + g * per_group; block < group_end(g); block++) {
                 const uint8_t * weights = lane.slot(g) + static_cast<size_t>(block - first - g * per_group) * bytes;
-                write(L::out(a), block, q4_block<kGroup>(a, weights));
+                write(a, block, q4_block<kGroup>(a, weights));
             }
         }
     }

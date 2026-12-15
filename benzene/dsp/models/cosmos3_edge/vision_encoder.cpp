@@ -216,16 +216,20 @@ struct ProjectorMaxima : schedule::Tensor<uint16_t> {
     static constexpr int kCount = kProjectorRows * kProjectorGroups;
 };
 
-struct VisionQkvArguments {
-    float * row_scales;
+struct OutputTokens {
+    using Element = float;
+    static float * address(const VisionEncoderValues & a) { return a.y; }
+};
+
+struct VisionQkvValues {
     int rows;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
-    _Float16 * queries;
-    _Float16 * keys;
-    _Float16 * values;
 };
+
+using VisionQkvUses = schedule::Placed<w8a8::ChunkArguments<VisionQkvValues>, Reads<VisionRowScales>,
+                                       Writes<VisionQueryTiles>, Writes<VisionKeyTiles>, Writes<VisionValueTiles>>;
 
 struct VisionQkvLayout {
     static constexpr int kK = kVisionHidden;
@@ -233,14 +237,14 @@ struct VisionQkvLayout {
     static constexpr int kGroup = 4;
     static constexpr int kSliceBlocks = kVisionHidden / 32;
     static constexpr int kChunkBlocks = kGroupRows / 64;
-    static const uint8_t * stream(const VisionQkvArguments & a) { return a.stream; }
-    static float * row_scales(const VisionQkvArguments & a) { return a.row_scales; }
-    static int rows(const VisionQkvArguments & a) { return a.rows; }
-    static const float * column_scales(const VisionQkvArguments & a) { return a.column_scales; }
-    static const float * bias(const VisionQkvArguments & a) { return a.bias; }
-    static _Float16 * queries(const VisionQkvArguments & a) { return a.queries; }
-    static _Float16 * keys(const VisionQkvArguments & a) { return a.keys; }
-    static _Float16 * values(const VisionQkvArguments & a) { return a.values; }
+    static const uint8_t * stream(const VisionQkvValues & a) { return a.stream; }
+    static const float * row_scales(const VisionQkvUses & a) { return a.read<VisionRowScales>(); }
+    static int rows(const VisionQkvValues & a) { return a.rows; }
+    static const float * column_scales(const VisionQkvValues & a) { return a.column_scales; }
+    static const float * bias(const VisionQkvValues & a) { return a.bias; }
+    static _Float16 * queries(const VisionQkvUses & a) { return a.write<VisionQueryTiles>(); }
+    static _Float16 * keys(const VisionQkvUses & a) { return a.write<VisionKeyTiles>(); }
+    static _Float16 * values(const VisionQkvUses & a) { return a.write<VisionValueTiles>(); }
 };
 
 template <class L, class A>
@@ -588,20 +592,15 @@ struct GroupOf {
     }
 };
 
-using VisionQkvMultiply = NormMultiply<kVisionHidden, LayerNorm, VisionQkvArguments>;
+using VisionQkvMultiply = NormMultiply<kVisionHidden, LayerNorm, VisionQkvValues>;
 
 struct VisionQkvOf {
     static VisionQkvMultiply of(const Group<Writes<VisionRowScales>, Writes<VisionQueryTiles>, Writes<VisionKeyTiles>,
                                             Writes<VisionValueTiles>> & a) {
         const GroupValues & values = a;
-        const VisionQkvArguments qkv{a.write<VisionRowScales>(),
-                                     values.layout_rows,
-                                     values.layer.part<uint8_t>(vision_part::kQkvWeights),
-                                     values.layer.part<float>(vision_part::kQkvScales),
-                                     values.layer.part<float>(vision_part::kQkvBias),
-                                     a.write<VisionQueryTiles>(),
-                                     a.write<VisionKeyTiles>(),
-                                     a.write<VisionValueTiles>()};
+        const VisionQkvValues qkv{values.layout_rows, values.layer.part<uint8_t>(vision_part::kQkvWeights),
+                                  values.layer.part<float>(vision_part::kQkvScales),
+                                  values.layer.part<float>(vision_part::kQkvBias)};
         return {{LayerNorm{values.layer.part<float>(vision_part::kNorm1Gamma),
                            values.layer.part<float>(vision_part::kNorm1Beta), 1e-6f},
                  values.layout_rows, static_cast<size_t>(values.first_patch) * kVisionHidden, 0, values.group},
@@ -635,8 +634,11 @@ struct VisionHead {
     }
 };
 
+using VisionQkvGemm = GemmEntry<VisionQkvLayout, VisionQkvMultiply, VisionQkvUses, WriteVisionQkv, VisionRowScales,
+                                VisionQueryTiles, VisionKeyTiles, VisionValueTiles>;
+
 using GroupEntries = schedule::Sequence<
-    schedule::With<VisionQkvOf, NormMultiplyEntries<VisionQkvLayout, VisionQkvMultiply, WriteVisionQkv, VisionRows,
+    schedule::With<VisionQkvOf, NormMultiplyEntries<VisionQkvLayout, VisionQkvMultiply, VisionQkvGemm, VisionRows,
                                                     VisionRowScales, GroupTables>>,
     schedule::With<VisionAttentionOf, schedule::Start<VisionKeyValues, VisionFeed>,
                    schedule::Repeat<VisionHeads, schedule::Bound<VisionAttentionSchedule, VisionHead, VisionQueryTiles,
@@ -684,7 +686,7 @@ using VisionLayerEntries = schedule::Sequence<
 struct TailValues : BatchValues {
     int first_patch;
     int tokens;
-    float * output;
+    size_t output_offset;
 };
 
 template <class... Edges>
@@ -693,24 +695,22 @@ using Tail = schedule::Placed<TailValues, Edges...>;
 struct TailOf {
     static TailValues of(const BatchValues & a, int index) {
         const GroupPlan & plan = a.plan->groups[a.first_group + index];
-        return {a, plan.first_patch, plan.patches / 4, a.y + static_cast<size_t>(plan.input_patch / 4) * kOutputWidth};
+        return {a, plan.first_patch, plan.patches / 4, static_cast<size_t>(plan.input_patch / 4) * kOutputWidth};
     }
 };
 
-using TailFc1Multiply = NormMultiply<kTokenWidth, TailNorm, GemmArguments>;
+using TailFc1Multiply = NormMultiply<kTokenWidth, TailNorm, GemmValues>;
 
 struct TailFc1Of {
     static TailFc1Multiply of(
         const Tail<Writes<VisionRowScales>, Writes<ProjectorHalves>, Writes<ProjectorMaxima>> & a) {
         const TailValues & values = a;
-        GemmArguments fc1{};
-        fc1.row_scales = a.write<VisionRowScales>();
+        GemmValues fc1{};
         fc1.rows = values.tokens;
         fc1.stream = values.tail.part<uint8_t>(tail_part::kFc1Weights);
         fc1.column_scales = values.tail.part<float>(tail_part::kFc1Scales);
         fc1.bias = values.tail.part<float>(tail_part::kFc1Bias);
-        fc1.handover = {a.write<ProjectorHalves>(), a.write<ProjectorMaxima>(), kProjectorHidden / 32, kProjectorGroups,
-                        kProjectorRows};
+        fc1.maxima_rows = kProjectorRows;
         fc1.gelu_smoothing = values.tail.part<_Float16>(tail_part::kFc2InverseScale);
         return {{TailNorm{values.tail.part<float>(tail_part::kPostNormGamma),
                           values.tail.part<float>(tail_part::kPostNormBeta),
@@ -722,18 +722,17 @@ struct TailFc1Of {
     }
 };
 
-using TailFc2Multiply = HandoverMultiply<GemmArguments>;
+using TailFc2Multiply = HandoverMultiply<GemmValues>;
 
 struct TailFc2Of {
     static TailFc2Multiply of(const Tail<Writes<VisionRowScales>> & a) {
         const TailValues & values = a;
-        GemmArguments fc2{};
-        fc2.row_scales = a.write<VisionRowScales>();
+        GemmValues fc2{};
         fc2.rows = values.tokens;
         fc2.stream = values.tail.part<uint8_t>(tail_part::kFc2Weights);
         fc2.column_scales = values.tail.part<float>(tail_part::kFc2Scales);
         fc2.bias = values.tail.part<float>(tail_part::kFc2Bias);
-        fc2.out = values.output;
+        fc2.output_offset = values.output_offset;
         fc2.stride = kOutputWidth;
         return {{kProjectorHidden / 32, kProjectorGroups, kProjectorRows, values.tokens},
                 fc2,
@@ -741,10 +740,14 @@ struct TailFc2Of {
     }
 };
 
+using TailFc1Gemm =
+    GemmEntry<TailFc1, TailFc1Multiply, HiddenUses, Gelu, VisionRowScales, ProjectorHalves, ProjectorMaxima>;
+using TailFc2Gemm = GemmEntry<TailFc2, TailFc2Multiply, RowsUses<false>, Assign, VisionRowScales, OutputTokens>;
+
 using TailEntries = schedule::Sequence<
     schedule::Serial<FillGeluTable<TailValues, vector::GeluForm::kErf, ErfGeluTable>>,
-    schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, Gelu, VisionRows, VisionRowScales>>,
-    schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, Assign, ProjectorHalves,
+    schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, TailFc1Gemm, VisionRows, VisionRowScales>>,
+    schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, TailFc2Gemm, ProjectorHalves,
                                                       ProjectorMaxima, VisionRowScales>>>;
 
 using BatchEntries =
