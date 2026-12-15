@@ -16,21 +16,14 @@ struct PatchNormValues : Geometry {
     const float * beta;
 };
 
-struct PatchNormArguments {
-    float * x;
-    const float * gamma;
-    const float * beta;
-    int tokens_per_frame;
-    int special_tokens;
-    int tokens;
-};
+using PatchNormUses = schedule::Placed<PatchNormValues, schedule::Updates<Tokens<kHidden>>>;
 
 struct PatchNormLayout {
-    static float * x(const PatchNormArguments & a) { return a.x; }
-    static const float * gamma(const PatchNormArguments & a) { return a.gamma; }
-    static const float * beta(const PatchNormArguments & a) { return a.beta; }
-    static int tokens_per_frame(const PatchNormArguments & a) { return a.tokens_per_frame; }
-    static int special_tokens(const PatchNormArguments & a) { return a.special_tokens; }
+    static float * x(const PatchNormUses & a) { return a.write<Tokens<kHidden>>(); }
+    static const float * gamma(const PatchNormUses & a) { return a.gamma; }
+    static const float * beta(const PatchNormUses & a) { return a.beta; }
+    static int tokens_per_frame(const PatchNormUses & a) { return a.tokens_per_frame; }
+    static int special_tokens(const PatchNormUses & a) { return a.special_tokens; }
 };
 
 template <class L, class A>
@@ -55,19 +48,13 @@ struct PatchNorm {
 };
 
 struct PatchNormUnits {
-    static int units(const PatchNormArguments & a) { return a.tokens; }
+    static int units(const PatchNormValues & a) { return a.tokens; }
 };
 
 using PatchNormSchedule =
-    schedule::WorkerPipeline<PatchNormArguments, PatchNorm<PatchNormArguments, PatchNormLayout>, PatchNormUnits>;
+    schedule::WorkerPipeline<PatchNormUses, PatchNorm<PatchNormUses, PatchNormLayout>, PatchNormUnits>;
 
-struct PatchNormOf {
-    static PatchNormArguments of(const schedule::Placed<PatchNormValues, schedule::Updates<Tokens<kHidden>>> & a) {
-        return {a.write<Tokens<kHidden>>(), a.gamma, a.beta, a.tokens_per_frame, a.special_tokens, a.tokens};
-    }
-};
-
-using PatchNormEntries = schedule::Bound<PatchNormSchedule, PatchNormOf>;
+using PatchNormEntries = schedule::Bound<PatchNormSchedule, schedule::Value<PatchNormValues>, Tokens<kHidden>>;
 
 struct Dinov2Values : Geometry {
     const LayerWeights * blocks;

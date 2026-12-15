@@ -34,15 +34,7 @@ struct GroupTiles {
     size_t cache_bytes;
 };
 
-struct GroupPassArguments {
-    const _Float16 * queries;
-    const float * gates;
-    _Float16 * outputs;
-    float * state;
-    const Segment * segments;
-    const KeyRange * ranges;
-    const UnitBlock * units;
-    const float * scales;
+struct GroupPassValues {
     int layout_rows;
     int blocks[2];
     size_t block_bytes;
@@ -85,7 +77,7 @@ struct GroupKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
                         bytes(static_cast<size_t>(s.cache_capacity) * fp16::kBytes)};
         }
     }
-    static int segment(const GroupPassArguments & a, int) { return a.group_index; }
+    static int segment(const GroupPassValues & a, int) { return a.group_index; }
 };
 
 template <Segmenting S, int kChoice>
@@ -103,10 +95,19 @@ struct UnitOf {
     int index;
 };
 
-template <int kPassBlocksValue, class W>
+template <Segmenting S>
+using GroupPassUses =
+    typename S::Weights::template Uses<GroupPassValues, schedule::Reads<vision_transformer::QueryTiles<kHidden>>,
+                                       schedule::Updates<vision_transformer::AttentionRows<kHidden>>,
+                                       schedule::Updates<vision_transformer::AttentionState>,
+                                       schedule::Reads<SegmentsOf<S>>, schedule::Reads<RangesOf<S>>,
+                                       schedule::Reads<UnitBlocks>>;
+
+template <int kPassBlocksValue, class W, Segmenting S>
 struct GroupPassLayout {
     static constexpr int kDTiles = kHeadTiles;
     static constexpr int kPassBlocks = kPassBlocksValue;
+    using Uses = GroupPassUses<S>;
     using Queries = segment_attention::Queries;
     struct Scores : fp16::Buffer<kPassBlocks> {};
     struct Probabilities : fp16::Buffer<kPassBlocks + 1> {};
@@ -114,39 +115,43 @@ struct GroupPassLayout {
 
     using KeyValues = W;
 
-    static const _Float16 * queries(const GroupPassArguments & a) { return a.queries; }
-    static const float * gates(const GroupPassArguments & a) { return a.gates; }
-    static _Float16 * outputs(const GroupPassArguments & a) { return a.outputs; }
-    static float * state(const GroupPassArguments & a) { return a.state; }
-    static const Segment * segments(const GroupPassArguments & a) { return a.segments; }
-    static const UnitBlock * units(const GroupPassArguments & a) { return a.units; }
-    static int layout_rows(const GroupPassArguments & a) { return a.layout_rows; }
-    static int pass(const GroupPassArguments & a) { return a.pass; }
+    static const _Float16 * queries(const Uses & a) {
+        return a.template read<vision_transformer::QueryTiles<kHidden>>();
+    }
+    static const float * gates(const Uses & a) { return S::Weights::gates(a); }
+    static const float * scales(const Uses & a) { return S::Weights::scales(a); }
+    static _Float16 * outputs(const Uses & a) { return a.template write<vision_transformer::AttentionRows<kHidden>>(); }
+    static float * state(const Uses & a) { return a.template write<vision_transformer::AttentionState>(); }
+    static const Segment * segments(const Uses & a) { return a.template read<SegmentsOf<S>>(); }
+    static const KeyRange * ranges(const Uses & a) { return a.template read<RangesOf<S>>(); }
+    static const UnitBlock * units(const Uses & a) { return a.template read<UnitBlocks>(); }
+    static int layout_rows(const Uses & a) { return a.layout_rows; }
+    static int pass(const Uses & a) { return a.pass; }
 
-    static UnitOf unit_of(const GroupPassArguments & a, int unit) {
+    static UnitOf unit_of(const Uses & a, int unit) {
         return {a.head + unit / a.head_units, a.pass_unit + unit % a.head_units};
     }
 
-    static float * pass_statistics(const GroupPassArguments & a, int block) {
-        return a.state + static_cast<size_t>(a.layout_rows) * kHeadDimensions + static_cast<size_t>(block) * 4 * 32;
+    static float * pass_statistics(const Uses & a, int block) {
+        return state(a) + static_cast<size_t>(a.layout_rows) * kHeadDimensions + static_cast<size_t>(block) * 4 * 32;
     }
 
-    static attention::KeySpans spans(const GroupPassArguments & a, int unit, const uint8_t * slot) {
+    static attention::KeySpans spans(const Uses & a, int unit, const uint8_t * slot) {
         const UnitOf u = unit_of(a, unit);
         const uintptr_t keys =
             reinterpret_cast<uintptr_t>(slot) + static_cast<size_t>(u.head - a.head) * 2 * a.part_bytes;
         const uintptr_t sources[2][2] = {{keys, keys + a.block_bytes},
                                          {keys + a.part_bytes, keys + a.part_bytes + a.block_bytes}};
-        const int segment = a.units[u.index].segment;
-        const Segment & s = a.segments[segment];
+        const int segment = units(a)[u.index].segment;
+        const Segment & s = segments(a)[segment];
         const int window = a.pass * kPassBlocks;
         attention::KeySpans k;
         k.count = 0;
-        k.scale = a.scales != nullptr ? a.scales[segment * kHeads + u.head] : 1.0f;
+        k.scale = scales(a) != nullptr ? scales(a)[segment * kHeads + u.head] : 1.0f;
         int first = 0;
 #pragma clang loop vectorize(disable)
         for (int r = 0; r < s.range_count; r++) {
-            const KeyRange & range = a.ranges[s.range_first + r];
+            const KeyRange & range = ranges(a)[s.range_first + r];
             const int blocks = (range.keys + 31) / 32;
             const int begin = first > window ? first : window;
             const int end = first + blocks < window + kPassBlocks ? first + blocks : window + kPassBlocks;
@@ -167,9 +172,9 @@ struct GroupPassLayout {
         return k;
     }
 
-    static float * statistics(const GroupPassArguments & a, int unit) {
-        const UnitBlock & at = a.units[unit_of(a, unit).index];
-        return a.segments[at.segment].passes > 1 ? pass_statistics(a, at.block) : nullptr;
+    static float * statistics(const Uses & a, int unit) {
+        const UnitBlock & at = units(a)[unit_of(a, unit).index];
+        return segments(a)[at.segment].passes > 1 ? pass_statistics(a, at.block) : nullptr;
     }
 };
 
@@ -246,22 +251,21 @@ struct WriteRows {
 };
 
 struct GroupPassUnits {
-    static int units(const GroupPassArguments & a) { return a.group * a.head_units; }
+    static int units(const GroupPassValues & a) { return a.group * a.head_units; }
 };
 
-template <int kPassBlocks, int kScoreRing, class W>
+template <int kPassBlocks, int kScoreRing, class W, Segmenting S>
 using GroupPassSchedule = schedule::Pipeline<
-    GroupPassArguments,
+    GroupPassUses<S>,
     schedule::Chain<
-        schedule::Stage<LoadQueries<GroupPassArguments, GroupPassLayout<kPassBlocks, W>>, schedule::OnWorkers<0>,
+        schedule::Stage<LoadQueries<GroupPassUses<S>, GroupPassLayout<kPassBlocks, W, S>>, schedule::OnWorkers<0>,
                         schedule::Ring<3>>,
-        schedule::Stage<attention::SpanScores<GroupPassArguments, GroupPassLayout<kPassBlocks, W>>,
+        schedule::Stage<attention::SpanScores<GroupPassUses<S>, GroupPassLayout<kPassBlocks, W, S>>,
                         schedule::OnDriver<0>, schedule::Ring<kScoreRing>>,
-        schedule::Stage<attention::SpanSoftmax<GroupPassArguments, GroupPassLayout<kPassBlocks, W>>,
+        schedule::Stage<attention::SpanSoftmax<GroupPassUses<S>, GroupPassLayout<kPassBlocks, W, S>>,
                         schedule::OnWorkers<1>, schedule::Ring<kScoreRing>>,
-        schedule::Stage<attention::SpanValues<GroupPassArguments, GroupPassLayout<kPassBlocks, W>>,
+        schedule::Stage<attention::SpanValues<GroupPassUses<S>, GroupPassLayout<kPassBlocks, W, S>>,
                         schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteRows<GroupPassArguments, GroupPassLayout<kPassBlocks, W>>, schedule::OnWorkers<2>>>,
+        schedule::Stage<WriteRows<GroupPassUses<S>, GroupPassLayout<kPassBlocks, W, S>>, schedule::OnWorkers<2>>>,
     GroupPassUnits>;
-
 }

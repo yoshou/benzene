@@ -630,17 +630,10 @@ struct GateScaleOf {
 };
 
 struct LayerQkv {
-    static vt::QkvArguments of(const Layer<Reads<AggregatorTokens>, Reads<LayoutTokens>, Reads<RopePositions>,
-                                           Writes<vt::RowScales>, Writes<vt::QueryTiles<kHidden>>,
-                                           Writes<vt::KeyTiles<kHidden>>, Writes<vt::ValueTiles<kHidden>>> & a) {
-        const LayerValues & values = a;
-        return vt::block_qkv(values, a.read<AggregatorTokens>(), a.read<LayoutTokens>(), values.frame_layout_rows,
-                             1e-5f, values.layer.part<float>(vt_part::kQkNorm),
-                             vt::Rope{kRopeAxes,
-                                      a.read<RopePositions>(),
-                                      {kRopeTables[0].data(), kRopeTables[1].data(), kRopeTables[2].data()}},
-                             a.write<vt::RowScales>(), a.write<vt::QueryTiles<kHidden>>(),
-                             a.write<vt::KeyTiles<kHidden>>(), a.write<vt::ValueTiles<kHidden>>());
+    static vt::QkvValues of(const LayerValues & a) {
+        return vt::block_qkv(
+            a, a.frame_layout_rows, 1e-5f, a.layer.part<float>(vt_part::kQkNorm),
+            vt::Rope{kRopeAxes, {kRopeTables[0].data(), kRopeTables[1].data(), kRopeTables[2].data()}});
     }
 };
 
@@ -684,19 +677,15 @@ struct CopyValueRows {
 using ValueRowSchedule = schedule::WorkerPipeline<ValueRowUses, CopyValueRows>;
 
 struct CacheOf {
-    static segment_attention::CacheArguments of(
-        const Layer<Reads<vt::KeyTiles<kHidden>>, Reads<vt::ValueTiles<kHidden>>> & a) {
-        const LayerValues & values = a;
-        return {a.read<vt::KeyTiles<kHidden>>(),
-                a.read<vt::ValueTiles<kHidden>>(),
-                values.cache_keys,
-                values.cache_values,
-                values.frame_layout_rows / 32,
-                values.padded_frame_tokens / 32,
-                values.patch_tiles,
+    static segment_attention::CacheValues of(const LayerValues & a) {
+        return {a.cache_keys,
+                a.cache_values,
+                a.frame_layout_rows / 32,
+                a.padded_frame_tokens / 32,
+                a.patch_tiles,
                 kKvCacheFrames,
-                values.frames,
-                values.frames_seen};
+                a.frames,
+                a.frames_seen};
     }
 };
 
@@ -712,11 +701,9 @@ using KeepSchedule = vt::HalfRowsSchedule<kHidden, kKeepItemRows, true>;
 
 template <int kHalf>
 struct KeepOf {
-    static vt::HalfRowsArguments of(const Layer<Reads<AggregatorTokens>> & a) {
-        const LayerValues & values = a;
-        const int rows = values.frames * values.patch_tokens;
-        return {a.read<AggregatorTokens>(), values.kept_rows + kHalf * kHidden, rows, kKeptWidth,
-                values.patch_tokens,        values.tokens_per_frame};
+    static vt::HalfRowsValues of(const LayerValues & a) {
+        return {a.frames * a.patch_tokens, kKeptWidth, a.kept_rows + kHalf * kHidden, 0, a.patch_tokens,
+                a.tokens_per_frame};
     }
 };
 
@@ -770,7 +757,7 @@ struct ReadoutSum {
 
 template <int kHalf>
 using KeepEntries = schedule::Sequence<
-    schedule::Bound<KeepSchedule, KeepOf<kHalf>>,
+    schedule::Bound<KeepSchedule, KeepOf<kHalf>, AggregatorTokens>,
     schedule::Either<
         LastKept, schedule::Sequence<schedule::Bound<PoseSchedule, PoseOf<kHalf>>, schedule::Serial<ReadoutSum<kHalf>>>,
         schedule::Sequence<>>>;
@@ -789,12 +776,14 @@ using SegmentEntries = schedule::Sequence<
         schedule::Sequence<>>>;
 
 template <int kHalf>
-using LayerEntries =
-    schedule::With<LayerOf<kHalf>, schedule::Bound<vt::QkvSchedule<3, kHidden, false>, LayerQkv>,
-                   SegmentEntries<kHalf == 1>, vt::FrameProjectionEntry<kHidden, TokenRows, AggregatorTokens>,
-                   schedule::Bound<segment_attention::CacheSchedule, CacheOf>,
-                   vt::MlpEntries<kHidden, 1e-5f, AggregatorTokens, vt::BlockMlpParts>,
-                   schedule::Either<Keeping, KeepEntries<kHalf>, schedule::Sequence<>>>;
+using LayerEntries = schedule::With<
+    LayerOf<kHalf>,
+    schedule::Bound<vt::QkvSchedule<3, kHidden, false, true>, LayerQkv, AggregatorTokens, LayoutTokens, RopePositions,
+                    vt::RowScales, vt::QueryTiles<kHidden>, vt::KeyTiles<kHidden>, vt::ValueTiles<kHidden>>,
+    SegmentEntries<kHalf == 1>, vt::FrameProjectionEntry<kHidden, TokenRows, AggregatorTokens>,
+    schedule::Bound<segment_attention::CacheSchedule, CacheOf, vt::KeyTiles<kHidden>, vt::ValueTiles<kHidden>>,
+    vt::MlpEntries<kHidden, 1e-5f, AggregatorTokens, vt::BlockMlpParts>,
+    schedule::Either<Keeping, KeepEntries<kHalf>, schedule::Sequence<>>>;
 
 struct KdaKept {
     static bool usable(const PairValues & a) { return a.kept >= 0; }

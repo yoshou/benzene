@@ -9,6 +9,8 @@ namespace benzene::models::segment_attention {
 struct Unweighted {
     template <class N, class... Edges>
     using Uses = schedule::Placed<N, Edges...>;
+    template <class P, class V, class... Ts>
+    using Entry = schedule::Bound<P, V, Ts...>;
     template <class P>
     static const float * scales(const P &) {
         return nullptr;
@@ -23,6 +25,8 @@ template <class T>
 struct ScaledBy {
     template <class N, class... Edges>
     using Uses = schedule::Placed<N, Edges..., schedule::Reads<T>>;
+    template <class P, class V, class... Ts>
+    using Entry = schedule::Bound<P, V, Ts..., T>;
     template <class P>
     static const float * scales(const P & a) {
         return a.template read<T>();
@@ -37,6 +41,8 @@ template <class T>
 struct GatedBy {
     template <class N, class... Edges>
     using Uses = schedule::Placed<N, Edges..., schedule::Reads<T>>;
+    template <class P, class V, class... Ts>
+    using Entry = schedule::Bound<P, V, Ts..., T>;
     template <class P>
     static const float * scales(const P &) {
         return nullptr;
@@ -46,11 +52,6 @@ struct GatedBy {
         return a.template read<T>();
     }
 };
-
-template <Segmenting S>
-using SegmentsOf = SegmentTable<S::kMaximumSegments>;
-template <Segmenting S>
-using RangesOf = RangeTable<S::kMaximumRanges>;
 
 template <Segmenting S>
 struct Tables {
@@ -103,25 +104,12 @@ struct Passes {
 };
 
 template <Segmenting S>
-using PassUses = typename S::Weights::template Uses<Planned<S>, schedule::Reads<SegmentsOf<S>>,
-                                                    schedule::Reads<RangesOf<S>>, schedule::Reads<UnitBlocks>>;
-
-template <Segmenting S>
 struct GroupPass {
-    static GroupPassArguments of(const PassUses<S> & a, int group, int pass) {
-        const Planned<S> & values = a;
-        const Plan & plan = values.plan;
+    static GroupPassValues of(const Planned<S> & a, int group, int pass) {
+        const Plan & plan = a.plan;
         const int blocks = plan.layout_rows / 32;
         const size_t block_bytes = static_cast<size_t>(blocks) * kHeadTiles * fp16::kBytes;
-        GroupPassArguments b{};
-        b.queries = values.queries;
-        b.gates = S::Weights::gates(a);
-        b.outputs = values.outputs;
-        b.state = values.state;
-        b.segments = a.template read<SegmentsOf<S>>();
-        b.ranges = a.template read<RangesOf<S>>();
-        b.units = a.template read<UnitBlocks>();
-        b.scales = S::Weights::scales(a);
+        GroupPassValues b{};
         b.layout_rows = plan.layout_rows;
         b.blocks[0] = blocks;
         b.blocks[1] = plan.shape.cache_blocks;
@@ -147,9 +135,12 @@ using GroupEntries = schedule::Sequence<
     schedule::Start<GroupKeyValueSlots<S, kChoice>, GroupFeed<S, GroupKeyValueSlots<S, kChoice>>>,
     schedule::Repeat<
         Groups<S>,
-        schedule::Repeat<Passes<S>, schedule::Bound<GroupPassSchedule<kChoicePassBlocks[kChoice], kChoiceRings[kChoice],
-                                                                      GroupKeyValueSlots<S, kChoice>>,
-                                                    GroupPass<S>>>>>;
+        schedule::Repeat<
+            Passes<S>,
+            typename S::Weights::template Entry<
+                GroupPassSchedule<kChoicePassBlocks[kChoice], kChoiceRings[kChoice], GroupKeyValueSlots<S, kChoice>, S>,
+                GroupPass<S>, vision_transformer::QueryTiles<kHidden>, vision_transformer::AttentionRows<kHidden>,
+                vision_transformer::AttentionState, SegmentsOf<S>, RangesOf<S>, UnitBlocks>>>>;
 
 template <Segmenting S, int kChoice>
 struct ChoiceChain {

@@ -15,15 +15,16 @@ namespace gemm_fp16 = primitives::gemm_fp16;
 using vector::Vector;
 using vector::VectorPair;
 
-struct EmbeddingArguments {
+struct PatchEmbeddingValues {
     const _Float16 * patches;
     int patches_per_frame;
     int count;
     int tokens_per_frame;
     int special_tokens;
     const uint8_t * stream;
-    float * x;
 };
+
+using PatchEmbeddingUses = schedule::Placed<PatchEmbeddingValues, schedule::Writes<Tokens<kHidden>>>;
 
 template <int kInputsValue>
 struct EmbeddingLayout {
@@ -31,14 +32,14 @@ struct EmbeddingLayout {
     static constexpr int kTiles = kInputs / 32;
     struct Input : fp16::Buffer<kTiles> {};
     struct Stream : gemm_fp16::Weights<kTiles, kHidden / 32> {
-        static const uint8_t * source(const EmbeddingArguments & a) { return a.stream; }
+        static const uint8_t * source(const PatchEmbeddingValues & a) { return a.stream; }
     };
-    static const _Float16 * patches(const EmbeddingArguments & a) { return a.patches; }
-    static int patches_per_frame(const EmbeddingArguments & a) { return a.patches_per_frame; }
-    static int count(const EmbeddingArguments & a) { return a.count; }
-    static int tokens_per_frame(const EmbeddingArguments & a) { return a.tokens_per_frame; }
-    static int special_tokens(const EmbeddingArguments & a) { return a.special_tokens; }
-    static float * x(const EmbeddingArguments & a) { return a.x; }
+    static const _Float16 * patches(const PatchEmbeddingUses & a) { return a.patches; }
+    static int patches_per_frame(const PatchEmbeddingUses & a) { return a.patches_per_frame; }
+    static int count(const PatchEmbeddingUses & a) { return a.count; }
+    static int tokens_per_frame(const PatchEmbeddingUses & a) { return a.tokens_per_frame; }
+    static int special_tokens(const PatchEmbeddingUses & a) { return a.special_tokens; }
+    static float * x(const PatchEmbeddingUses & a) { return a.write<Tokens<kHidden>>(); }
 };
 
 struct EmbeddingOutput : fp16::Buffer<kHidden / 32> {};
@@ -110,19 +111,19 @@ struct WritePatchRows {
 };
 
 struct PatchBlockUnits {
-    static int units(const EmbeddingArguments & a) { return (a.count + 31) / 32; }
+    static int units(const PatchEmbeddingValues & a) { return (a.count + 31) / 32; }
 };
 
 template <int kInputs>
 using EmbeddingSchedule = schedule::Pipeline<
-    EmbeddingArguments,
+    PatchEmbeddingUses,
     schedule::Chain<
-        schedule::Stage<GatherPatches<EmbeddingArguments, EmbeddingLayout<kInputs>>, schedule::OnWorkers<0>,
+        schedule::Stage<GatherPatches<PatchEmbeddingUses, EmbeddingLayout<kInputs>>, schedule::OnWorkers<0>,
                         schedule::Ring<3>>,
         schedule::Stage<gemm_fp16::Multiply<typename EmbeddingLayout<kInputs>::Input,
                                             typename EmbeddingLayout<kInputs>::Stream, EmbeddingOutput>,
                         schedule::OnDriver<0>, schedule::Ring<3>>,
-        schedule::Stage<WritePatchRows<EmbeddingArguments, EmbeddingLayout<kInputs>>, schedule::OnWorkers<1>>>,
+        schedule::Stage<WritePatchRows<PatchEmbeddingUses, EmbeddingLayout<kInputs>>, schedule::OnWorkers<1>>>,
     PatchBlockUnits>;
 
 struct EmbeddingValues : Geometry {
@@ -136,28 +137,20 @@ template <class... Edges>
 using Embedding = schedule::Placed<EmbeddingValues, Edges...>;
 
 struct PatchEmbedding {
-    static EmbeddingArguments of(const Embedding<schedule::Writes<Tokens<kHidden>>> & a) {
+    static PatchEmbeddingValues of(const EmbeddingValues & a) {
         const int patch_count = a.patch_rows * a.patch_columns;
-        return {a.patches,        patch_count, a.frames * patch_count,    a.tokens_per_frame,
-                a.special_tokens, a.weights,   a.write<Tokens<kHidden>>()};
+        return {a.patches, patch_count, a.frames * patch_count, a.tokens_per_frame, a.special_tokens, a.weights};
     }
 };
 
-struct InputTokenArguments {
-    float * x;
-    const float * positions;
-    const float * special_tokens;
-    int tokens_per_frame;
-    int special_token_count;
-    int tokens;
-};
+using InputTokenUses = Embedding<schedule::Updates<Tokens<kHidden>>>;
 
 struct InputTokenLayout {
-    static float * x(const InputTokenArguments & a) { return a.x; }
-    static const float * positions(const InputTokenArguments & a) { return a.positions; }
-    static const float * special_tokens(const InputTokenArguments & a) { return a.special_tokens; }
-    static int tokens_per_frame(const InputTokenArguments & a) { return a.tokens_per_frame; }
-    static int special_token_count(const InputTokenArguments & a) { return a.special_token_count; }
+    static float * x(const InputTokenUses & a) { return a.write<Tokens<kHidden>>(); }
+    static const float * positions(const InputTokenUses & a) { return a.positions; }
+    static const float * special_tokens(const InputTokenUses & a) { return a.special_token_values; }
+    static int tokens_per_frame(const InputTokenUses & a) { return a.tokens_per_frame; }
+    static int special_token_count(const InputTokenUses & a) { return a.special_tokens; }
 };
 
 template <class L, class A>
@@ -190,21 +183,14 @@ struct InputTokens {
 };
 
 struct InputTokenUnits {
-    static int units(const InputTokenArguments & a) { return a.tokens; }
+    static int units(const EmbeddingValues & a) { return a.tokens; }
 };
 
 using InputTokenSchedule =
-    schedule::WorkerPipeline<InputTokenArguments, InputTokens<InputTokenArguments, InputTokenLayout>, InputTokenUnits>;
-
-struct InputTokenValues {
-    static InputTokenArguments of(const Embedding<schedule::Updates<Tokens<kHidden>>> & a) {
-        return {a.write<Tokens<kHidden>>(), a.positions,      a.special_token_values,
-                a.tokens_per_frame,         a.special_tokens, a.tokens};
-    }
-};
+    schedule::WorkerPipeline<InputTokenUses, InputTokens<InputTokenUses, InputTokenLayout>, InputTokenUnits>;
 
 template <int kInputs>
-using EmbeddingEntries = schedule::Sequence<schedule::Bound<EmbeddingSchedule<kInputs>, PatchEmbedding>,
-                                            schedule::Bound<InputTokenSchedule, InputTokenValues>>;
-
+using EmbeddingEntries =
+    schedule::Sequence<schedule::Bound<EmbeddingSchedule<kInputs>, PatchEmbedding, Tokens<kHidden>>,
+                       schedule::Bound<InputTokenSchedule, schedule::Value<EmbeddingValues>, Tokens<kHidden>>>;
 }

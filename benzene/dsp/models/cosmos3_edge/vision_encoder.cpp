@@ -656,36 +656,22 @@ struct VisionOutputOf {
 };
 
 struct VisionFc1Of {
-    static vt::Fc1Arguments of(const VisionLayer<Reads<VisionRows>, Writes<VisionRowScales>, Writes<VisionHiddenTiles>,
-                                                 Writes<VisionHiddenScales>> & a) {
-        const VisionLayerValues & values = a;
-        return {a.read<VisionRows>(),
-                0,
-                values.patches,
-                values.layer.part<float>(vision_part::kNorm2Gamma),
-                values.layer.part<float>(vision_part::kNorm2Beta),
+    static vt::Fc1Values of(const VisionLayerValues & a) {
+        return {0,
+                a.patches,
+                a.layer.part<float>(vision_part::kNorm2Gamma),
+                a.layer.part<float>(vision_part::kNorm2Beta),
                 1e-6f,
-                a.write<VisionRowScales>(),
-                values.layer.part<uint8_t>(vision_part::kFc1Weights),
-                values.layer.part<float>(vision_part::kFc1Scales),
-                values.layer.part<float>(vision_part::kFc1Bias),
-                a.write<VisionHiddenTiles>(),
-                a.write<VisionHiddenScales>()};
+                a.layer.part<uint8_t>(vision_part::kFc1Weights),
+                a.layer.part<float>(vision_part::kFc1Scales),
+                a.layer.part<float>(vision_part::kFc1Bias)};
     }
 };
 
 struct VisionFc2Of {
-    static vt::Fc2Arguments of(
-        const VisionLayer<Reads<VisionHiddenTiles>, Reads<VisionHiddenScales>, Updates<VisionRows>> & a) {
-        const VisionLayerValues & values = a;
-        return {a.read<VisionHiddenTiles>(),
-                a.read<VisionHiddenScales>(),
-                0,
-                values.patches,
-                values.layer.part<uint8_t>(vision_part::kFc2Weights),
-                values.layer.part<float>(vision_part::kFc2Scales),
-                values.layer.part<float>(vision_part::kFc2Bias),
-                a.write<VisionRows>()};
+    static vt::Fc2Values of(const VisionLayerValues & a) {
+        return {0, a.patches, a.layer.part<uint8_t>(vision_part::kFc2Weights),
+                a.layer.part<float>(vision_part::kFc2Scales), a.layer.part<float>(vision_part::kFc2Bias)};
     }
 };
 
@@ -695,8 +681,10 @@ using VisionLayerEntries = schedule::Sequence<
                                    VisionAttentionRows, VisionRowScales, VisionRows>>,
     schedule::Serial<
         vt::LoadMlpTables<kVisionMlpHidden, vision_part::kFc2InverseScale, vector::GeluForm::kTanh, VisionLayerValues>>,
-    schedule::Bound<vt::Fc1Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc1Of>,
-    schedule::Bound<vt::Fc2Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc2Of>>;
+    schedule::Bound<vt::Fc1Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc1Of, VisionRows, VisionRowScales,
+                    VisionHiddenTiles, VisionHiddenScales>,
+    schedule::Bound<vt::Fc2Schedule<kVisionHidden, kVisionMlpHidden>, VisionFc2Of, VisionHiddenTiles,
+                    VisionHiddenScales, VisionRows>>;
 
 struct TailValues : BatchValues {
     int first_patch;

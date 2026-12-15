@@ -15,7 +15,7 @@ template <class Rows = FrameRows>
 struct Dinov2BlockForm {
     static constexpr int kWidth = kHidden;
     static constexpr float kEpsilon = 1e-6f;
-    using Qkv = PlainQkv<kWidth, FrameRows, kEpsilon>;
+    using Qkv = PlainQkvEntry<kWidth, FrameRows, kEpsilon>;
     using Attention = AttentionEntries<FrameAttention<kWidth>, Rows, kWidth>;
     using Projection = FrameProjectionEntry<kWidth>;
 };
@@ -28,7 +28,7 @@ template <>
 struct BlockForm<BlockKind::kFrame> {
     static constexpr int kWidth = kHidden;
     static constexpr float kEpsilon = 1e-5f;
-    using Qkv = RopeQkv<FrameRows, FramePositions, kEpsilon>;
+    using Qkv = RopeQkvEntry<FrameRows, FramePositions, kEpsilon>;
     using Attention = AttentionEntries<FrameAttention<kWidth>, FrameRows, kWidth>;
     using Projection = FrameProjectionEntry<kWidth>;
 };
@@ -36,14 +36,13 @@ template <>
 struct BlockForm<BlockKind::kGlobal> {
     static constexpr int kWidth = kHidden;
     static constexpr float kEpsilon = 1e-5f;
-    using Qkv = RopeQkv<GlobalRows, GlobalPositions, kEpsilon>;
+    using Qkv = RopeQkvEntry<GlobalRows, GlobalPositions, kEpsilon>;
     using Attention = AttentionEntries<GlobalAttention<kWidth>, GlobalRows, kWidth>;
     using Projection = GlobalProjectionEntry<kWidth>;
 };
 
 template <class Form>
-using BlockEntries = schedule::Sequence<schedule::Bound<QkvSchedule<3, Form::kWidth, true>, typename Form::Qkv>,
-                                        typename Form::Attention, typename Form::Projection,
+using BlockEntries = schedule::Sequence<typename Form::Qkv, typename Form::Attention, typename Form::Projection,
                                         MlpEntries<Form::kWidth, Form::kEpsilon, Tokens<Form::kWidth>, BlockMlpParts>>;
 
 using Dinov2BlockEntries = BlockEntries<BlockForm<BlockKind::kDinov2>>;

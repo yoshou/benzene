@@ -25,32 +25,26 @@ struct FramePositionTable {
     }
 };
 
-template <int kWidth, float kEpsilon>
+template <float kEpsilon>
 struct TableRopeQkv {
-    static vision_transformer::QkvArguments of(
-        const schedule::Placed<
-            RopeBlockValues, schedule::Reads<vision_transformer::Tokens<kWidth>>,
-            schedule::Reads<vision_transformer::FrameRows>, schedule::Reads<vision_transformer::FramePositions>,
-            schedule::Writes<vision_transformer::RowScales>, schedule::Writes<vision_transformer::QueryTiles<kWidth>>,
-            schedule::Writes<vision_transformer::KeyTiles<kWidth>>,
-            schedule::Writes<vision_transformer::ValueTiles<kWidth>>> & a) {
-        const RopeBlockValues & values = a;
-        return vision_transformer::block_qkv(
-            values, a.template read<vision_transformer::Tokens<kWidth>>(),
-            a.template read<vision_transformer::FrameRows>(), values.frame_layout_rows, kEpsilon, nullptr,
-            vision_transformer::Rope{2, a.template read<vision_transformer::FramePositions>(), {values.rope_table}},
-            a.template write<vision_transformer::RowScales>(),
-            a.template write<vision_transformer::QueryTiles<kWidth>>(),
-            a.template write<vision_transformer::KeyTiles<kWidth>>(),
-            a.template write<vision_transformer::ValueTiles<kWidth>>());
+    static vision_transformer::QkvValues of(const RopeBlockValues & a) {
+        return vision_transformer::block_qkv(a, a.frame_layout_rows, kEpsilon, nullptr,
+                                             vision_transformer::Rope{2, {a.rope_table}});
     }
 };
+
+template <int kWidth, float kEpsilon>
+using TableRopeQkvEntry = schedule::Bound<vision_transformer::QkvSchedule<3, kWidth, true, true>,
+                                          TableRopeQkv<kEpsilon>, vision_transformer::Tokens<kWidth>,
+                                          vision_transformer::FrameRows, vision_transformer::FramePositions,
+                                          vision_transformer::RowScales, vision_transformer::QueryTiles<kWidth>,
+                                          vision_transformer::KeyTiles<kWidth>, vision_transformer::ValueTiles<kWidth>>;
 
 template <int kWidthValue, float kEpsilonValue>
 struct TableRopeForm {
     static constexpr int kWidth = kWidthValue;
     static constexpr float kEpsilon = kEpsilonValue;
-    using Qkv = TableRopeQkv<kWidth, kEpsilon>;
+    using Qkv = TableRopeQkvEntry<kWidth, kEpsilon>;
     using Attention = vision_transformer::AttentionEntries<vision_transformer::FrameAttention<kWidth>,
                                                            vision_transformer::FrameRows, kWidth>;
     using Projection = vision_transformer::FrameProjectionEntry<kWidth>;

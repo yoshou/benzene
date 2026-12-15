@@ -136,19 +136,20 @@ struct Keeping {
 
 template <int kHalf>
 struct KeepOf {
-    static vision_transformer::HalfRowsArguments of(
-        const schedule::Placed<PairBlockValues, Reads<vision_transformer::Tokens<kHidden>>> & a) {
-        return {a.read<vision_transformer::Tokens<kHidden>>(), a.kept_rows + static_cast<size_t>(kHalf) * kHidden,
-                a.tokens, kKeptOutputWidth};
+    static vision_transformer::HalfRowsValues of(const PairBlockValues & a) {
+        return {a.tokens, kKeptOutputWidth, a.kept_rows + static_cast<size_t>(kHalf) * kHidden};
     }
 };
 
 template <int kHalf>
-using PairEntries = schedule::With<
-    PairBlock<kHalf>,
-    vision_transformer::BlockEntries<vision_transformer::BlockForm<kHalf == 0 ? BlockKind::kFrame : BlockKind::kGlobal>>,
-    schedule::Either<Keeping, schedule::Bound<vision_transformer::HalfRowsSchedule<kHidden, kKeepItemRows>, KeepOf<kHalf>>,
-                     schedule::Sequence<>>>;
+using PairEntries =
+    schedule::With<PairBlock<kHalf>,
+                   vision_transformer::BlockEntries<
+                       vision_transformer::BlockForm<kHalf == 0 ? BlockKind::kFrame : BlockKind::kGlobal>>,
+                   schedule::Either<Keeping,
+                                    schedule::Bound<vision_transformer::HalfRowsSchedule<kHidden, kKeepItemRows>,
+                                                    KeepOf<kHalf>, vision_transformer::Tokens<kHidden>>,
+                                    schedule::Sequence<>>>;
 
 struct KeptCopy {
     static runtime::Status run(runtime::Session & session, const AggregatorArguments & a) {

@@ -227,38 +227,23 @@ struct LayerOf {
 };
 
 struct FrameQkv {
-    static vt::QkvArguments of(
-        const Layer<Reads<vt::Tokens<kHidden>>, Reads<vt::FrameRows>, Reads<vt::FramePositions>, Writes<vt::RowScales>,
-                    Writes<vt::QueryTiles<kHidden>>, Writes<vt::KeyTiles<kHidden>>, Writes<vt::ValueTiles<kHidden>>,
-                    Writes<GateRows>> & a) {
-        const LayerValues & values = a;
-        vt::QkvArguments q = vt::block_qkv(
-            values, a.read<vt::Tokens<kHidden>>(), a.read<vt::FrameRows>(), values.frame_layout_rows, kBlockEpsilon,
-            values.layer.part<float>(vt_part::kQkNorm),
-            vt::Rope{2, a.read<vt::FramePositions>(), {vt::kRopeTable.data()}}, a.write<vt::RowScales>(),
-            a.write<vt::QueryTiles<kHidden>>(), a.write<vt::KeyTiles<kHidden>>(), a.write<vt::ValueTiles<kHidden>>());
-        q.gates = a.write<GateRows>();
-        return q;
+    static vt::QkvValues of(const LayerValues & a) {
+        return vt::block_qkv(a, a.frame_layout_rows, kBlockEpsilon, a.layer.part<float>(vt_part::kQkNorm),
+                             vt::Rope{2, {vt::kRopeTable.data()}});
     }
 };
 
 struct GlobalQkv {
-    static vt::QkvArguments of(
-        const Layer<Reads<vt::Tokens<kHidden>>, Reads<vt::FrameRows>, Reads<RopePositions>, Writes<vt::RowScales>,
-                    Writes<vt::QueryTiles<kHidden>>, Writes<vt::KeyTiles<kHidden>>, Writes<vt::ValueTiles<kHidden>>,
-                    Writes<GateRows>> & a) {
-        const LayerValues & values = a;
-        vt::QkvArguments q = vt::block_qkv(
-            values, a.read<vt::Tokens<kHidden>>(), a.read<vt::FrameRows>(), values.frame_layout_rows, kBlockEpsilon,
-            values.layer.part<float>(vt_part::kQkNorm),
-            vt::Rope{
-                kRopeAxes, a.read<RopePositions>(), {values.time_rope, kRowRopeTable.data(), kColumnRopeTable.data()}},
-            a.write<vt::RowScales>(), a.write<vt::QueryTiles<kHidden>>(), a.write<vt::KeyTiles<kHidden>>(),
-            a.write<vt::ValueTiles<kHidden>>());
-        q.gates = a.write<GateRows>();
-        return q;
+    static vt::QkvValues of(const LayerValues & a) {
+        return vt::block_qkv(a, a.frame_layout_rows, kBlockEpsilon, a.layer.part<float>(vt_part::kQkNorm),
+                             vt::Rope{kRopeAxes, {a.time_rope, kRowRopeTable.data(), kColumnRopeTable.data()}});
     }
 };
+
+template <class Q, class Positions>
+using GatedQkvEntry =
+    schedule::Bound<vt::QkvSchedule<4, kHidden, false, true>, Q, vt::Tokens<kHidden>, vt::FrameRows, Positions,
+                    vt::RowScales, vt::QueryTiles<kHidden>, vt::KeyTiles<kHidden>, vt::ValueTiles<kHidden>, GateRows>;
 
 struct CachedFrame {
     int tokens;
@@ -295,30 +280,18 @@ struct GlobalSegments {
 using GatedFrameSegments = FrameSegments<segment_attention::GatedBy<GateRows>>;
 
 struct CacheOf {
-    static segment_attention::CacheArguments of(
-        const Layer<Reads<vt::KeyTiles<kHidden>>, Reads<vt::ValueTiles<kHidden>>> & a) {
-        const LayerValues & values = a;
-        const int tiles = values.padded_frame_tokens / 32;
-        return {a.read<vt::KeyTiles<kHidden>>(),
-                a.read<vt::ValueTiles<kHidden>>(),
-                values.cache_keys,
-                values.cache_values,
-                tiles,
-                tiles,
-                tiles,
-                kKvCacheFrames,
-                values.frames,
-                values.frames_seen};
+    static segment_attention::CacheValues of(const LayerValues & a) {
+        const int tiles = a.padded_frame_tokens / 32;
+        return {a.cache_keys, a.cache_values, tiles, tiles, tiles, kKvCacheFrames, a.frames, a.frames_seen};
     }
 };
 
-using KeepSchedule = vt::HalfRowsSchedule<kHidden, kKeepItemRows>;
+using KeepSchedule = vt::HalfRowsSchedule<kHidden, kKeepItemRows, false, true, true>;
 
 template <int kHalf>
 struct KeepOf {
-    static vt::HalfRowsArguments of(const Layer<Reads<vt::Tokens<kHidden>>, Updates<OutputRows>> & a) {
-        const LayerValues & values = a;
-        return {a.read<vt::Tokens<kHidden>>(), a.write<OutputRows>() + kHalf * kHidden, values.tokens, kOutputWidth};
+    static vt::HalfRowsValues of(const LayerValues & a) {
+        return {a.tokens, kOutputWidth, nullptr, static_cast<size_t>(kHalf) * kHidden};
     }
 };
 
@@ -327,16 +300,20 @@ struct Kept {
 };
 
 using FrameLayerEntries = schedule::Sequence<
-    schedule::Bound<vt::QkvSchedule<4, kHidden, false>, FrameQkv>,
+    GatedQkvEntry<FrameQkv, vt::FramePositions>,
     schedule::With<segment_attention::PlanOf<GatedFrameSegments>, segment_attention::Entries<GatedFrameSegments>>,
     vt::FrameProjectionEntry<kHidden>, BlockMlpEntries,
-    schedule::Either<Kept, schedule::Bound<KeepSchedule, KeepOf<0>>, schedule::Sequence<>>>;
+    schedule::Either<Kept, schedule::Bound<KeepSchedule, KeepOf<0>, vt::Tokens<kHidden>, OutputRows>,
+                     schedule::Sequence<>>>;
 
 using GlobalLayerEntries = schedule::Sequence<
-    schedule::Bound<vt::QkvSchedule<4, kHidden, false>, GlobalQkv>,
+    GatedQkvEntry<GlobalQkv, RopePositions>,
     schedule::With<segment_attention::PlanOf<GlobalSegments>, segment_attention::Entries<GlobalSegments>>,
-    vt::FrameProjectionEntry<kHidden>, schedule::Bound<segment_attention::CacheSchedule, CacheOf>, BlockMlpEntries,
-    schedule::Either<Kept, schedule::Bound<KeepSchedule, KeepOf<1>>, schedule::Sequence<>>>;
+    vt::FrameProjectionEntry<kHidden>,
+    schedule::Bound<segment_attention::CacheSchedule, CacheOf, vt::KeyTiles<kHidden>, vt::ValueTiles<kHidden>>,
+    BlockMlpEntries,
+    schedule::Either<Kept, schedule::Bound<KeepSchedule, KeepOf<1>, vt::Tokens<kHidden>, OutputRows>,
+                     schedule::Sequence<>>>;
 
 struct OutputCopy {
     static runtime::Status run(runtime::Session & session, const Frame<Reads<OutputRows>> & a) {

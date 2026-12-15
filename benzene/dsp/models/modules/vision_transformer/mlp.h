@@ -36,20 +36,39 @@ struct HiddenScales : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t bytes(const Geometry & g) { return (mlp_chunk_rows(g) + 64) * sizeof(float); }
 };
 
-struct Fc1Arguments {
-    const float * x;
+struct Fc1Values {
     int first_token;
     int tokens;
     const float * gamma;
     const float * beta;
     float epsilon;
-    float * row_scales;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
-    uint8_t * hidden_tiles;
-    float * hidden_scales;
 };
+
+struct MlpInput {
+    using Element = float;
+};
+
+struct MlpRowScales {
+    using Element = float;
+};
+
+struct MlpHiddenTiles {
+    using Element = uint8_t;
+};
+
+struct MlpHiddenScales {
+    using Element = float;
+};
+
+struct MlpOutput {
+    using Element = float;
+};
+
+using Fc1Uses = schedule::Placed<Fc1Values, schedule::Reads<MlpInput>, schedule::Writes<MlpRowScales>,
+                                 schedule::Writes<MlpHiddenTiles>, schedule::Writes<MlpHiddenScales>>;
 
 template <int kM>
 struct Smoothing : schedule::Region<Vector<_Float16>, kM / 32> {};
@@ -61,18 +80,18 @@ struct Fc1Layout {
     static constexpr int kN = kM;
     struct Tiles : int8::Buffer<kH / 32> {};
     struct Sums : int8::SumBuffer<kM / 32> {};
-    static const uint8_t * stream(const Fc1Arguments & a) { return a.stream; }
-    static const float * gamma(const Fc1Arguments & a) { return a.gamma; }
-    static const float * beta(const Fc1Arguments & a) { return a.beta; }
-    static float epsilon(const Fc1Arguments & a) { return a.epsilon; }
-    static const float * x(const Fc1Arguments & a) { return a.x; }
-    static float * row_scales(const Fc1Arguments & a) { return a.row_scales; }
-    static int token(const Fc1Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
-    static int tokens(const Fc1Arguments & a) { return a.tokens; }
-    static const float * column_scales(const Fc1Arguments & a) { return a.column_scales; }
-    static const float * bias(const Fc1Arguments & a) { return a.bias; }
-    static uint8_t * hidden_tiles(const Fc1Arguments & a) { return a.hidden_tiles; }
-    static float * hidden_scales(const Fc1Arguments & a) { return a.hidden_scales; }
+    static const uint8_t * stream(const Fc1Uses & a) { return a.stream; }
+    static const float * gamma(const Fc1Uses & a) { return a.gamma; }
+    static const float * beta(const Fc1Uses & a) { return a.beta; }
+    static float epsilon(const Fc1Uses & a) { return a.epsilon; }
+    static const float * x(const Fc1Uses & a) { return a.read<MlpInput>(); }
+    static float * row_scales(const Fc1Uses & a) { return a.write<MlpRowScales>(); }
+    static int token(const Fc1Uses & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
+    static int tokens(const Fc1Uses & a) { return a.tokens; }
+    static const float * column_scales(const Fc1Uses & a) { return a.column_scales; }
+    static const float * bias(const Fc1Uses & a) { return a.bias; }
+    static uint8_t * hidden_tiles(const Fc1Uses & a) { return a.write<MlpHiddenTiles>(); }
+    static float * hidden_scales(const Fc1Uses & a) { return a.write<MlpHiddenScales>(); }
 };
 
 template <class L, class A>
@@ -179,30 +198,29 @@ struct Fc1Hidden {
 };
 
 struct Fc1RowUnits {
-    static int units(const Fc1Arguments & a) { return row_units(a.tokens); }
+    static int units(const Fc1Values & a) { return row_units(a.tokens); }
 };
 
 template <int kH, int kM>
 using Fc1Schedule = schedule::Pipeline<
-    Fc1Arguments,
-    schedule::Chain<
-        schedule::Stage<NormTiles<Fc1Arguments, Fc1Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Split<4>,
-                        schedule::Ring<(kM > 4096 ? 3 : 6)>>,
-        schedule::Stage<gemm_w8a8::DeepMultiply<Fc1Arguments, Fc1Layout<kH, kM>>, schedule::OnDriver<0>,
-                        schedule::Ring<(kM > 4096 ? 2 : 3)>>,
-        schedule::Stage<Fc1Hidden<Fc1Arguments, Fc1Layout<kH, kM>>, schedule::OnWorkers<1>, schedule::Split<4>>>,
+    Fc1Uses,
+    schedule::Chain<schedule::Stage<NormTiles<Fc1Uses, Fc1Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Split<4>,
+                                    schedule::Ring<(kM > 4096 ? 3 : 6)>>,
+                    schedule::Stage<gemm_w8a8::DeepMultiply<Fc1Uses, Fc1Layout<kH, kM>>, schedule::OnDriver<0>,
+                                    schedule::Ring<(kM > 4096 ? 2 : 3)>>,
+                    schedule::Stage<Fc1Hidden<Fc1Uses, Fc1Layout<kH, kM>>, schedule::OnWorkers<1>, schedule::Split<4>>>,
     Fc1RowUnits>;
 
-struct Fc2Arguments {
-    const uint8_t * hidden_tiles;
-    const float * hidden_scales;
+struct Fc2Values {
     int first_token;
     int tokens;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
-    float * x;
 };
+
+using Fc2Uses = schedule::Placed<Fc2Values, schedule::Reads<MlpHiddenTiles>, schedule::Reads<MlpHiddenScales>,
+                                 schedule::Updates<MlpOutput>>;
 
 template <int kH, int kM>
 struct Fc2Layout {
@@ -210,14 +228,14 @@ struct Fc2Layout {
     static constexpr int kN = kH;
     struct Tiles : int8::Buffer<kM / 32> {};
     struct Sums : int8::SumBuffer<kH / 32> {};
-    static const uint8_t * stream(const Fc2Arguments & a) { return a.stream; }
-    static const float * row_scales(const Fc2Arguments & a) { return a.hidden_scales; }
-    static const float * column_scales(const Fc2Arguments & a) { return a.column_scales; }
-    static const float * bias(const Fc2Arguments & a) { return a.bias; }
-    static float * out(const Fc2Arguments & a) { return a.x; }
-    static int out_stride(const Fc2Arguments &) { return kH; }
-    static int token(const Fc2Arguments & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
-    static const uint8_t * hidden_tiles(const Fc2Arguments & a) { return a.hidden_tiles; }
+    static const uint8_t * stream(const Fc2Uses & a) { return a.stream; }
+    static const float * row_scales(const Fc2Uses & a) { return a.read<MlpHiddenScales>(); }
+    static const float * column_scales(const Fc2Uses & a) { return a.column_scales; }
+    static const float * bias(const Fc2Uses & a) { return a.bias; }
+    static float * out(const Fc2Uses & a) { return a.write<MlpOutput>(); }
+    static int out_stride(const Fc2Uses &) { return kH; }
+    static int token(const Fc2Uses & a, int row) { return row < a.tokens ? a.first_token + row : -1; }
+    static const uint8_t * hidden_tiles(const Fc2Uses & a) { return a.read<MlpHiddenTiles>(); }
 };
 
 template <class L, class A>
@@ -238,19 +256,18 @@ struct LoadHiddenTiles {
 };
 
 struct Fc2RowUnits {
-    static int units(const Fc2Arguments & a) { return row_units(a.tokens); }
+    static int units(const Fc2Values & a) { return row_units(a.tokens); }
 };
 
 template <int kH, int kM>
-using Fc2Schedule =
-    schedule::Pipeline<Fc2Arguments,
-                       schedule::Chain<schedule::Stage<LoadHiddenTiles<Fc2Arguments, Fc2Layout<kH, kM>>,
-                                                       schedule::OnWorkers<0>, schedule::Ring<3>>,
-                                       schedule::Stage<gemm_w8a8::DeepMultiply<Fc2Arguments, Fc2Layout<kH, kM>>,
-                                                       schedule::OnDriver<0>, schedule::Ring<3>>,
-                                       schedule::Stage<gemm_w8a8::DeepWriteRows<Fc2Arguments, Fc2Layout<kH, kM>, true>,
-                                                       schedule::OnWorkers<1>, schedule::Split<4>>>,
-                       Fc2RowUnits>;
+using Fc2Schedule = schedule::Pipeline<
+    Fc2Uses,
+    schedule::Chain<
+        schedule::Stage<LoadHiddenTiles<Fc2Uses, Fc2Layout<kH, kM>>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<gemm_w8a8::DeepMultiply<Fc2Uses, Fc2Layout<kH, kM>>, schedule::OnDriver<0>, schedule::Ring<3>>,
+        schedule::Stage<gemm_w8a8::DeepWriteRows<Fc2Uses, Fc2Layout<kH, kM>, true>, schedule::OnWorkers<1>,
+                        schedule::Split<4>>>,
+    Fc2RowUnits>;
 
 struct BlockMlpParts {
     static constexpr int kNorm2Gamma = block_part::kNorm2Gamma;
@@ -300,54 +317,40 @@ constexpr int mlp_chunk_tokens(int tokens) {
     return (tokens + 64 * chunks - 1) / (64 * chunks) * 64;
 }
 
-template <int kWidth, float kEpsilon, class X, MlpParts P>
+template <float kEpsilon, MlpParts P>
 struct MlpFc1 {
-    static Fc1Arguments of(const Block<schedule::Reads<X>, schedule::Writes<RowScales>,
-                                       schedule::Writes<HiddenTiles<kWidth>>, schedule::Writes<HiddenScales>> & a,
-                           int chunk) {
-        const BlockValues & values = a;
-        const int chunk_tokens = mlp_chunk_tokens(values.tokens);
+    static Fc1Values of(const BlockValues & a, int chunk) {
+        const int chunk_tokens = mlp_chunk_tokens(a.tokens);
         const int first = chunk * chunk_tokens;
-        const int tokens = values.tokens - first < chunk_tokens ? values.tokens - first : chunk_tokens;
-        return {a.template read<X>(),
-                first,
+        const int tokens = a.tokens - first < chunk_tokens ? a.tokens - first : chunk_tokens;
+        return {first,
                 tokens,
-                values.layer.part<float>(P::kNorm2Gamma),
-                values.layer.part<float>(P::kNorm2Beta),
+                a.layer.part<float>(P::kNorm2Gamma),
+                a.layer.part<float>(P::kNorm2Beta),
                 kEpsilon,
-                a.template write<RowScales>(),
-                values.layer.part<uint8_t>(P::kFc1Weights),
-                values.layer.part<float>(P::kFc1Scales),
-                values.layer.part<float>(P::kFc1Bias),
-                a.template write<HiddenTiles<kWidth>>(),
-                a.template write<HiddenScales>()};
+                a.layer.part<uint8_t>(P::kFc1Weights),
+                a.layer.part<float>(P::kFc1Scales),
+                a.layer.part<float>(P::kFc1Bias)};
     }
 };
 
-template <int kWidth, class X, MlpParts P>
+template <MlpParts P>
 struct MlpFc2 {
-    static Fc2Arguments of(
-        const Block<schedule::Reads<HiddenTiles<kWidth>>, schedule::Reads<HiddenScales>, schedule::Updates<X>> & a,
-        int chunk) {
-        const BlockValues & values = a;
-        const int chunk_tokens = mlp_chunk_tokens(values.tokens);
+    static Fc2Values of(const BlockValues & a, int chunk) {
+        const int chunk_tokens = mlp_chunk_tokens(a.tokens);
         const int first = chunk * chunk_tokens;
-        const int tokens = values.tokens - first < chunk_tokens ? values.tokens - first : chunk_tokens;
-        return {a.template read<HiddenTiles<kWidth>>(),
-                a.template read<HiddenScales>(),
-                first,
-                tokens,
-                values.layer.part<uint8_t>(P::kFc2Weights),
-                values.layer.part<float>(P::kFc2Scales),
-                values.layer.part<float>(P::kFc2Bias),
-                a.template write<X>()};
+        const int tokens = a.tokens - first < chunk_tokens ? a.tokens - first : chunk_tokens;
+        return {first, tokens, a.layer.part<uint8_t>(P::kFc2Weights), a.layer.part<float>(P::kFc2Scales),
+                a.layer.part<float>(P::kFc2Bias)};
     }
 };
 
 template <int kWidth, float kEpsilon, class X, MlpParts P>
-using MlpEntries = schedule::Sequence<
-    schedule::Serial<LoadMlpTables<4 * kWidth, P::kFc2InverseScale>>,
-    schedule::Repeat<MlpChunks, schedule::Bound<Fc1Schedule<kWidth, 4 * kWidth>, MlpFc1<kWidth, kEpsilon, X, P>>,
-                     schedule::Bound<Fc2Schedule<kWidth, 4 * kWidth>, MlpFc2<kWidth, X, P>>>>;
-
+using MlpEntries =
+    schedule::Sequence<schedule::Serial<LoadMlpTables<4 * kWidth, P::kFc2InverseScale>>,
+                       schedule::Repeat<MlpChunks,
+                                        schedule::Bound<Fc1Schedule<kWidth, 4 * kWidth>, MlpFc1<kEpsilon, P>, X,
+                                                        RowScales, HiddenTiles<kWidth>, HiddenScales>,
+                                        schedule::Bound<Fc2Schedule<kWidth, 4 * kWidth>, MlpFc2<P>, HiddenTiles<kWidth>,
+                                                        HiddenScales, X>>>;
 }

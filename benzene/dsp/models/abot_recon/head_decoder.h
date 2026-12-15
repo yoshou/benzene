@@ -71,21 +71,17 @@ struct HeadBlock {
 };
 
 struct HeadQkv {
-    static vt::QkvArguments of(
-        const schedule::Placed<vt::BlockValues, Reads<vt::Tokens<kHidden>>, Reads<vt::FrameRows>,
-                               Reads<vt::FramePositions>, Writes<vt::RowScales>, Writes<vt::QueryTiles<kHidden>>,
-                               Writes<vt::KeyTiles<kHidden>>, Writes<vt::ValueTiles<kHidden>>> & a) {
-        const vt::BlockValues & values = a;
-        return vt::block_qkv(values, a.read<vt::Tokens<kHidden>>(), a.read<vt::FrameRows>(), values.frame_layout_rows,
-                             kBlockEpsilon, nullptr, vt::Rope{2, a.read<vt::FramePositions>(), {vt::kRopeTable.data()}},
-                             a.write<vt::RowScales>(), a.write<vt::QueryTiles<kHidden>>(),
-                             a.write<vt::KeyTiles<kHidden>>(), a.write<vt::ValueTiles<kHidden>>());
+    static vt::QkvValues of(const vt::BlockValues & a) {
+        return vt::block_qkv(a, a.frame_layout_rows, kBlockEpsilon, nullptr, vt::Rope{2, {vt::kRopeTable.data()}});
     }
 };
 
-using HeadBlockEntries = schedule::Sequence<schedule::Bound<vt::QkvSchedule<3, kHidden, false>, HeadQkv>,
-                                            FrameAttentionEntries<segment_attention::Unweighted>,
-                                            vt::FrameProjectionEntry<kHidden>, BlockMlpEntries>;
+using HeadBlockEntries =
+    schedule::Sequence<schedule::Bound<vt::QkvSchedule<3, kHidden, false, true>, HeadQkv, vt::Tokens<kHidden>,
+                                       vt::FrameRows, vt::FramePositions, vt::RowScales, vt::QueryTiles<kHidden>,
+                                       vt::KeyTiles<kHidden>, vt::ValueTiles<kHidden>>,
+                       FrameAttentionEntries<segment_attention::Unweighted>, vt::FrameProjectionEntry<kHidden>,
+                       BlockMlpEntries>;
 
 struct HeadRows : schedule::Tensor<_Float16> {
     static constexpr size_t bytes(const vt::Geometry & g) {
@@ -101,9 +97,7 @@ struct HeadOutputRows : schedule::Tensor<_Float16> {
 };
 
 struct HalfOf {
-    static vt::HalfRowsArguments of(const Head<Reads<vt::Tokens<kHidden>>, Writes<HeadRows>> & a) {
-        return {a.read<vt::Tokens<kHidden>>(), a.write<HeadRows>(), a.tokens, kHidden};
-    }
+    static vt::HalfRowsValues of(const HeadValues & a) { return {a.tokens, kHidden}; }
 };
 
 template <int kWidth>
@@ -118,7 +112,7 @@ using HeadDecoderEntries = schedule::Sequence<
     schedule::Bound<vt::ProjectionSchedule<kOutputWidth, kHidden, false>, InputProjection, DecoderRows, vt::RowScales,
                     vt::Tokens<kHidden>>,
     schedule::Repeat<HeadBlocks, schedule::With<HeadBlock, HeadBlockEntries>>,
-    schedule::Bound<vt::HalfRowsSchedule<kHidden, kRowItemTokens>, HalfOf>,
+    schedule::Bound<vt::HalfRowsSchedule<kHidden, kRowItemTokens, false, true>, HalfOf, vt::Tokens<kHidden>, HeadRows>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHidden, 1, 1, 1, kWidth, 4, false, true>, conv::ToRows<kWidth>,
                                   OutputOf<kWidth>, HeadRows, HeadOutputRows<kWidth>>>;
 

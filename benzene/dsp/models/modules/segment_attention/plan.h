@@ -265,23 +265,22 @@ struct UnitBlocks : schedule::Tensor<UnitBlock, schedule::Memory::kDdr> {
 };
 
 template <Segmenting S>
+using SegmentsOf = SegmentTable<S::kMaximumSegments>;
+template <Segmenting S>
+using RangesOf = RangeTable<S::kMaximumRanges>;
+
+template <Segmenting S>
 struct Planned : S::Block {
     Plan plan;
-    const _Float16 * queries;
-    _Float16 * outputs;
-    float * state;
 };
 
 template <Segmenting S>
 struct PlanOf {
     static Planned<S> of(
-        const schedule::Placed<typename S::Block, schedule::Reads<vision_transformer::QueryTiles<kHidden>>,
-                               schedule::Writes<vision_transformer::AttentionRows<kHidden>>,
+        const schedule::Placed<typename S::Block, schedule::Writes<vision_transformer::AttentionRows<kHidden>>,
                                schedule::Writes<vision_transformer::AttentionState>> & a) {
         const typename S::Block & b = a;
-        return {b, plan_of<S>(S::values(b)), a.template read<vision_transformer::QueryTiles<kHidden>>(),
-                a.template write<vision_transformer::AttentionRows<kHidden>>(),
-                a.template write<vision_transformer::AttentionState>()};
+        return {b, plan_of<S>(S::values(b))};
     }
 };
 

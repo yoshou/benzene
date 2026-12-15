@@ -1,6 +1,8 @@
 #pragma once
 
 #include <concepts>
+#include <cstdint>
+#include <type_traits>
 
 #include "dsp/models/modules/vision_transformer/norm.h"
 #include "dsp/models/modules/vision_transformer/tensors.h"
@@ -18,52 +20,111 @@ namespace benzene::models::vision_transformer {
 using vector::VectorPair;
 using Words = fp16::Words;
 
-struct QkvArguments {
-    const float * x;
-    const int * rows;
+struct QkvValues {
     int layout_rows;
     const float * gamma;
     const float * beta;
     float epsilon;
-    float * row_scales;
     const uint8_t * stream;
     const float * column_scales;
     const float * bias;
     const float * qk_norm;
     Rope rope;
-    _Float16 * queries;
-    _Float16 * keys;
-    _Float16 * values;
-    float * gates;
     int blocks;
 };
 
-template <int kGroupsValue, int kWidth, bool kHeadStripes>
+struct QkvInput {
+    using Element = float;
+};
+
+struct QkvRowMap {
+    using Element = int;
+};
+
+struct QkvPositions {
+    using Element = int16_t;
+};
+
+struct QkvRowScales {
+    using Element = float;
+};
+
+struct QkvQueryTiles {
+    using Element = _Float16;
+};
+
+struct QkvKeyTiles {
+    using Element = _Float16;
+};
+
+struct QkvValueTiles {
+    using Element = _Float16;
+};
+
+struct QkvGates {
+    using Element = float;
+};
+
+template <bool kPositioned, class... Gates>
+using QkvPlaced = std::conditional_t<
+    kPositioned,
+    schedule::Placed<QkvValues, schedule::Reads<QkvInput>, schedule::Reads<QkvRowMap>, schedule::Reads<QkvPositions>,
+                     schedule::Writes<QkvRowScales>, schedule::Writes<QkvQueryTiles>, schedule::Writes<QkvKeyTiles>,
+                     schedule::Writes<QkvValueTiles>, Gates...>,
+    schedule::Placed<QkvValues, schedule::Reads<QkvInput>, schedule::Reads<QkvRowMap>, schedule::Writes<QkvRowScales>,
+                     schedule::Writes<QkvQueryTiles>, schedule::Writes<QkvKeyTiles>, schedule::Writes<QkvValueTiles>,
+                     Gates...>>;
+
+template <bool kPositioned, bool kGated>
+using QkvUses = std::conditional_t<kGated, QkvPlaced<kPositioned, schedule::Writes<QkvGates>>, QkvPlaced<kPositioned>>;
+
+template <int kGroupsValue, int kWidth, bool kHeadStripes, bool kPositioned>
 struct QkvLayout {
     static constexpr int kGroups = kGroupsValue;
     static constexpr int kHidden = kWidth;
     static constexpr int kK = kWidth;
     static constexpr int kN = kGroups * kWidth;
+    using Uses = QkvUses<kPositioned, kGroups == 4>;
     struct Tiles : int8::Buffer<kHidden / 32> {};
     struct Sums : int8::SumBuffer<kGroups * kHidden / 32> {};
-    static const uint8_t * stream(const QkvArguments & a) { return a.stream; }
-    static const float * gamma(const QkvArguments & a) { return a.gamma; }
-    static const float * beta(const QkvArguments & a) { return a.beta; }
-    static float epsilon(const QkvArguments & a) { return a.epsilon; }
-    static const float * x(const QkvArguments & a) { return a.x; }
-    static float * row_scales(const QkvArguments & a) { return a.row_scales; }
-    static int token(const QkvArguments & a, int row) { return row < a.layout_rows ? a.rows[row] : -1; }
-    static int layout_rows(const QkvArguments & a) { return a.layout_rows; }
-    static const float * column_scales(const QkvArguments & a) { return a.column_scales; }
-    static const float * bias(const QkvArguments & a) { return a.bias; }
-    static const float * qk_norm(const QkvArguments & a) { return a.qk_norm; }
-    static const Rope & rope(const QkvArguments & a) { return a.rope; }
-    static _Float16 * queries(const QkvArguments & a) { return a.queries; }
-    static _Float16 * keys(const QkvArguments & a) { return a.keys; }
-    static _Float16 * values(const QkvArguments & a) { return a.values; }
-    static float * gates(const QkvArguments & a) { return a.gates; }
-    static int blocks(const QkvArguments & a) { return a.blocks; }
-    static HeadStripes<> stripes(const QkvArguments & a) {
+    static const uint8_t * stream(const Uses & a) { return a.stream; }
+    static const float * gamma(const Uses & a) { return a.gamma; }
+    static const float * beta(const Uses & a) { return a.beta; }
+    static float epsilon(const Uses & a) { return a.epsilon; }
+    static const float * x(const Uses & a) { return a.template read<QkvInput>(); }
+    static float * row_scales(const Uses & a) { return a.template write<QkvRowScales>(); }
+    static int token(const Uses & a, int row) { return row < a.layout_rows ? a.template read<QkvRowMap>()[row] : -1; }
+    static int layout_rows(const Uses & a) { return a.layout_rows; }
+    static const float * column_scales(const Uses & a) { return a.column_scales; }
+    static const float * bias(const Uses & a) { return a.bias; }
+    static const float * qk_norm(const Uses & a) { return a.qk_norm; }
+    static const Rope & rope(const Uses & a) {
+        if constexpr (kPositioned) {
+            return a.rope;
+        } else {
+            static constexpr Rope kNone{};
+            return kNone;
+        }
+    }
+    static const int16_t * positions(const Uses & a) {
+        if constexpr (kPositioned) {
+            return a.template read<QkvPositions>();
+        } else {
+            return nullptr;
+        }
+    }
+    static _Float16 * queries(const Uses & a) { return a.template write<QkvQueryTiles>(); }
+    static _Float16 * keys(const Uses & a) { return a.template write<QkvKeyTiles>(); }
+    static _Float16 * values(const Uses & a) { return a.template write<QkvValueTiles>(); }
+    static float * gates(const Uses & a) {
+        if constexpr (kGroups == 4) {
+            return a.template write<QkvGates>();
+        } else {
+            return nullptr;
+        }
+    }
+    static int blocks(const Uses & a) { return a.blocks; }
+    static HeadStripes<> stripes(const Uses & a) {
         if constexpr (kHeadStripes) {
             return head_stripes<kWidth / kHeadDimensions>(a.blocks);
         } else {
@@ -115,17 +176,17 @@ struct QkvLayout {
 }
 
 template <int kAxes>
-[[gnu::always_inline]] inline void rope_lanes(const Rope & rope, int row, int t, Vector<float> & cosines,
-                                              Vector<float> & sines) {
+[[gnu::always_inline]] inline void rope_lanes(const Rope & rope, const int16_t * positions, int row, int t,
+                                              Vector<float> & cosines, Vector<float> & sines) {
     if constexpr (kAxes == 2) {
-        const float * angles = rope.tables[0] + static_cast<size_t>(rope.positions[2 * row + t]) * kRopeTableValues;
+        const float * angles = rope.tables[0] + static_cast<size_t>(positions[2 * row + t]) * kRopeTableValues;
         cosines = vector::load(angles);
         sines = vector::load(angles + 32);
         return;
     }
 #pragma clang loop unroll(full)
     for (int axis = 0; axis < 3; axis++) {
-        const float * angles = rope.tables[axis] + (static_cast<size_t>(rope.positions[3 * row + axis]) * 2 + t) * 64;
+        const float * angles = rope.tables[axis] + (static_cast<size_t>(positions[3 * row + axis]) * 2 + t) * 64;
         cosines = axis == 0 ? vector::load(angles) : cosines * vector::load(angles);
         sines = axis == 0 ? vector::load(angles + 32) : sines + vector::load(angles + 32);
     }
@@ -143,6 +204,7 @@ concept QkvOutputLayout = gemm_w8a8::DeepLayout<L, A> && requires(const A & a) {
     { L::bias(a) } -> std::convertible_to<const float *>;
     { L::qk_norm(a) } -> std::convertible_to<const float *>;
     { L::rope(a) } -> std::convertible_to<const Rope &>;
+    { L::positions(a) } -> std::convertible_to<const int16_t *>;
     { L::queries(a) } -> std::convertible_to<_Float16 *>;
     { L::keys(a) } -> std::convertible_to<_Float16 *>;
     { L::values(a) } -> std::convertible_to<_Float16 *>;
@@ -291,7 +353,7 @@ struct QkvTiles {
                         for (int t = 0; t < 2; t++) {
                             Vector<float> cosines;
                             Vector<float> sines;
-                            rope_lanes<kAxes>(L::rope(a), row, t, cosines, sines);
+                            rope_lanes<kAxes>(L::rope(a), L::positions(a), row, t, cosines, sines);
                             v[p][t][r] = v[p][t][r] * cosines + rotate_right_bytes(v[p][t][r], 64) * sines;
                         }
                     }
@@ -326,70 +388,56 @@ struct QkvTiles {
 };
 
 struct QkvRowUnits {
-    static int units(const QkvArguments & a) { return row_units(a.layout_rows); }
+    static int units(const QkvValues & a) { return row_units(a.layout_rows); }
 };
 
-template <int kGroups, int kWidth, bool kHeadStripes>
+template <int kGroups, int kWidth, bool kHeadStripes, bool kPositioned = false>
 using QkvSchedule = schedule::Pipeline<
-    QkvArguments,
-    schedule::Chain<schedule::Stage<NormTiles<QkvArguments, QkvLayout<kGroups, kWidth, kHeadStripes>>,
+    QkvUses<kPositioned, kGroups == 4>,
+    schedule::Chain<schedule::Stage<NormTiles<QkvUses<kPositioned, kGroups == 4>,
+                                              QkvLayout<kGroups, kWidth, kHeadStripes, kPositioned>>,
                                     schedule::OnWorkers<1>, schedule::Split<4>, schedule::Ring<12>>,
-                    schedule::Stage<gemm_w8a8::DeepMultiply<QkvArguments, QkvLayout<kGroups, kWidth, kHeadStripes>>,
+                    schedule::Stage<gemm_w8a8::DeepMultiply<QkvUses<kPositioned, kGroups == 4>,
+                                                            QkvLayout<kGroups, kWidth, kHeadStripes, kPositioned>>,
                                     schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<QkvTiles<QkvArguments, QkvLayout<kGroups, kWidth, kHeadStripes>>,
+                    schedule::Stage<QkvTiles<QkvUses<kPositioned, kGroups == 4>,
+                                             QkvLayout<kGroups, kWidth, kHeadStripes, kPositioned>>,
                                     schedule::OnWorkers<0>, schedule::Split<4>>>,
     QkvRowUnits>;
 
-inline QkvArguments block_qkv(const BlockValues & a, const float * x, const int * rows, int layout_rows, float epsilon,
-                              const float * qk_norm, const Rope & rope, float * row_scales, _Float16 * queries,
-                              _Float16 * keys, _Float16 * values) {
-    QkvArguments q{};
-    q.x = x;
-    q.rows = rows;
-    q.layout_rows = layout_rows;
-    q.gamma = a.layer.part<float>(block_part::kNorm1Gamma);
-    q.beta = a.layer.part<float>(block_part::kNorm1Beta);
-    q.epsilon = epsilon;
-    q.row_scales = row_scales;
-    q.stream = a.layer.part<uint8_t>(block_part::kQkvWeights);
-    q.column_scales = a.layer.part<float>(block_part::kQkvScales);
-    q.bias = a.layer.part<float>(block_part::kQkvBias);
-    q.qk_norm = qk_norm;
-    q.rope = rope;
-    q.queries = queries;
-    q.keys = keys;
-    q.values = values;
-    q.gates = nullptr;
-    q.blocks = layout_rows / 32;
-    return q;
+inline QkvValues block_qkv(const BlockValues & a, int layout_rows, float epsilon, const float * qk_norm,
+                           const Rope & rope) {
+    return {layout_rows,
+            a.layer.part<float>(block_part::kNorm1Gamma),
+            a.layer.part<float>(block_part::kNorm1Beta),
+            epsilon,
+            a.layer.part<uint8_t>(block_part::kQkvWeights),
+            a.layer.part<float>(block_part::kQkvScales),
+            a.layer.part<float>(block_part::kQkvBias),
+            qk_norm,
+            rope,
+            layout_rows / 32};
 }
 
-template <int kWidth, class Rows, float kEpsilon>
+template <class Rows, float kEpsilon>
 struct PlainQkv {
-    static QkvArguments of(const Block<schedule::Reads<Tokens<kWidth>>, schedule::Reads<Rows>,
-                                       schedule::Writes<RowScales>, schedule::Writes<QueryTiles<kWidth>>,
-                                       schedule::Writes<KeyTiles<kWidth>>, schedule::Writes<ValueTiles<kWidth>>> & a) {
-        const BlockValues & values = a;
-        return block_qkv(values, a.template read<Tokens<kWidth>>(), a.template read<Rows>(), Rows::layout_rows(values),
-                         kEpsilon, nullptr, Rope{}, a.template write<RowScales>(),
-                         a.template write<QueryTiles<kWidth>>(), a.template write<KeyTiles<kWidth>>(),
-                         a.template write<ValueTiles<kWidth>>());
+    static QkvValues of(const BlockValues & a) { return block_qkv(a, Rows::layout_rows(a), kEpsilon, nullptr, Rope{}); }
+};
+
+template <class Rows, float kEpsilon>
+struct RopeQkv {
+    static QkvValues of(const BlockValues & a) {
+        return block_qkv(a, Rows::layout_rows(a), kEpsilon, a.layer.part<float>(block_part::kQkNorm),
+                         Rope{2, {kRopeTable.data()}});
     }
 };
+
+template <int kWidth, class Rows, float kEpsilon>
+using PlainQkvEntry = schedule::Bound<QkvSchedule<3, kWidth, true>, PlainQkv<Rows, kEpsilon>, Tokens<kWidth>, Rows,
+                                      RowScales, QueryTiles<kWidth>, KeyTiles<kWidth>, ValueTiles<kWidth>>;
 
 template <class Rows, class Positions, float kEpsilon>
-struct RopeQkv {
-    static QkvArguments of(
-        const Block<schedule::Reads<Tokens<kHidden>>, schedule::Reads<Rows>, schedule::Reads<Positions>,
-                    schedule::Writes<RowScales>, schedule::Writes<QueryTiles<kHidden>>,
-                    schedule::Writes<KeyTiles<kHidden>>, schedule::Writes<ValueTiles<kHidden>>> & a) {
-        const BlockValues & values = a;
-        return block_qkv(values, a.template read<Tokens<kHidden>>(), a.template read<Rows>(), Rows::layout_rows(values),
-                         kEpsilon, values.layer.part<float>(block_part::kQkNorm),
-                         Rope{2, a.template read<Positions>(), {kRopeTable.data()}}, a.template write<RowScales>(),
-                         a.template write<QueryTiles<kHidden>>(), a.template write<KeyTiles<kHidden>>(),
-                         a.template write<ValueTiles<kHidden>>());
-    }
-};
-
+using RopeQkvEntry =
+    schedule::Bound<QkvSchedule<3, kHidden, true, true>, RopeQkv<Rows, kEpsilon>, Tokens<kHidden>, Rows, Positions,
+                    RowScales, QueryTiles<kHidden>, KeyTiles<kHidden>, ValueTiles<kHidden>>;
 }

@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "dsp/models/modules/vision_transformer/head_stripes.h"
+#include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/fp16.h"
 #include "dsp/vector/vector.h"
@@ -15,9 +16,7 @@ namespace fp16 = tile::fp16;
 using vision_transformer::kHeads;
 using vision_transformer::kHeadTiles;
 
-struct CacheArguments {
-    const _Float16 * keys;
-    const _Float16 * values;
+struct CacheValues {
     uint8_t * cache_keys;
     uint8_t * cache_values;
     int stride;
@@ -28,16 +27,26 @@ struct CacheArguments {
     int frames_seen;
 };
 
+struct CacheKeyTiles {
+    using Element = _Float16;
+};
+
+struct CacheValueTiles {
+    using Element = _Float16;
+};
+
+using CacheUses = schedule::Placed<CacheValues, schedule::Reads<CacheKeyTiles>, schedule::Reads<CacheValueTiles>>;
+
 struct CacheLayout {
-    static const _Float16 * keys(const CacheArguments & a) { return a.keys; }
-    static const _Float16 * values(const CacheArguments & a) { return a.values; }
-    static uint8_t * cache_keys(const CacheArguments & a) { return a.cache_keys; }
-    static uint8_t * cache_values(const CacheArguments & a) { return a.cache_values; }
-    static int stride(const CacheArguments & a) { return a.stride; }
-    static int frame_blocks(const CacheArguments & a) { return a.frame_blocks; }
-    static int blocks(const CacheArguments & a) { return a.blocks; }
-    static int cache_frames(const CacheArguments & a) { return a.cache_frames; }
-    static int frames_seen(const CacheArguments & a) { return a.frames_seen; }
+    static const _Float16 * keys(const CacheUses & a) { return a.read<CacheKeyTiles>(); }
+    static const _Float16 * values(const CacheUses & a) { return a.read<CacheValueTiles>(); }
+    static uint8_t * cache_keys(const CacheUses & a) { return a.cache_keys; }
+    static uint8_t * cache_values(const CacheUses & a) { return a.cache_values; }
+    static int stride(const CacheUses & a) { return a.stride; }
+    static int frame_blocks(const CacheUses & a) { return a.frame_blocks; }
+    static int blocks(const CacheUses & a) { return a.blocks; }
+    static int cache_frames(const CacheUses & a) { return a.cache_frames; }
+    static int frames_seen(const CacheUses & a) { return a.frames_seen; }
 };
 
 template <class L, class A>
@@ -87,9 +96,8 @@ struct CopyToCache {
 };
 
 struct CacheUnits {
-    static int units(const CacheArguments & a) { return a.frames * kHeads; }
+    static int units(const CacheValues & a) { return a.frames * kHeads; }
 };
 
-using CacheSchedule = schedule::WorkerPipeline<CacheArguments, CopyToCache<CacheArguments, CacheLayout>, CacheUnits>;
-
+using CacheSchedule = schedule::WorkerPipeline<CacheUses, CopyToCache<CacheUses, CacheLayout>, CacheUnits>;
 }

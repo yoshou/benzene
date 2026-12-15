@@ -160,7 +160,7 @@ struct PairBlock {
 struct GlobalForm {
     static constexpr int kWidth = kNarrowWidth;
     static constexpr float kEpsilon = kMatcherEpsilon;
-    using Qkv = vision_transformer::PlainQkv<kWidth, vision_transformer::GlobalRows, kEpsilon>;
+    using Qkv = vision_transformer::PlainQkvEntry<kWidth, vision_transformer::GlobalRows, kEpsilon>;
     using Attention = vision_transformer::AttentionEntries<vision_transformer::GlobalAttention<kWidth>,
                                                            vision_transformer::GlobalRows, kWidth>;
     using Projection = vision_transformer::GlobalProjectionEntry<kWidth>;
@@ -588,10 +588,13 @@ struct HostCoarse {
     }
 };
 
+struct HostMatched {
+    using Element = _Float16;
+    static _Float16 * address(const MatchValues & a) { return a.host_matched; }
+};
+
 struct HalfRowOf {
-    static vision_transformer::HalfRowsArguments of(const Match<Reads<MatchedRows>> & a) {
-        return {a.read<MatchedRows>(), a.host_matched, a.tokens, rv::kMatchWidth};
-    }
+    static vision_transformer::HalfRowsValues of(const MatchValues & a) { return {a.tokens, rv::kMatchWidth}; }
 };
 
 struct HostMatching {
@@ -618,7 +621,8 @@ using MatchEntries = schedule::Sequence<
                    schedule::Bound<dpt_head::FusedLastSchedule<false>, CoarseOf>>,
     schedule::Serial<HostCoarse>,
     schedule::Either<HostMatching,
-                     schedule::Bound<vision_transformer::HalfRowsSchedule<rv::kMatchWidth, 16>, HalfRowOf>,
+                     schedule::Bound<vision_transformer::HalfRowsSchedule<rv::kMatchWidth, 16, false, true>, HalfRowOf,
+                                     MatchedRows, HostMatched>,
                      schedule::Sequence<>>>;
 
 using MatchGraph = schedule::Graph<MatchValues, MatchLayout, MatchEntries>;

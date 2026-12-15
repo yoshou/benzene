@@ -16,7 +16,6 @@ constexpr int kMlpChunkTokens = 16384;
 
 struct Rope {
     int axes;
-    const int16_t * positions;
     const float * tables[3];
 };
 

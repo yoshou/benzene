@@ -27,10 +27,7 @@ constexpr bool long_pass(int segment_blocks) {
     return segment_blocks > kPassBlocks && segment_blocks <= kLongPassBlocks;
 }
 
-struct AttentionArguments {
-    const _Float16 * queries;
-    _Float16 * outputs;
-    float * state;
+struct AttentionValues {
     int head;
     int blocks;
     int segment_blocks;
@@ -53,37 +50,42 @@ struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
         return head_transfer(s.keys, s.values, s.stripes, head, part, 0,
                              static_cast<size_t>(s.stripes.blocks) * kHeadTiles * fp16::kBytes);
     }
-    static int segment(const AttentionArguments & a, int) { return a.head; }
+    static int segment(const AttentionValues & a, int) { return a.head; }
 };
 
-template <int kPassBlocksValue, class KeyValuesStream = HeadKeyValues>
+template <int kWidth>
+using AttentionUses = schedule::Placed<AttentionValues, schedule::Reads<QueryTiles<kWidth>>,
+                                       schedule::Updates<AttentionRows<kWidth>>, schedule::Updates<AttentionState>>;
+
+template <int kPassBlocksValue, int kWidth, class KeyValuesStream = HeadKeyValues>
 struct AttentionLayout {
     static constexpr int kDTiles = kHeadTiles;
     static constexpr int kPass = kPassBlocksValue;
+    using Uses = AttentionUses<kWidth>;
     struct Queries : fp16::Buffer<kHeadTiles + 1> {};
     struct Scores : fp16::Buffer<kPass> {};
     struct Probabilities : fp16::Buffer<kPass + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
-    static attention::KeyRange keys(const AttentionArguments & a, int unit) {
+    static attention::KeyRange keys(const Uses & a, int unit) {
         const int first = unit / a.segment_blocks * a.segment_blocks + a.pass_first;
         int keys = a.segment_tokens - 32 * a.pass_first;
         keys = keys < 32 * kPass ? keys : 32 * kPass;
         return {(keys + 31) / 32, keys, static_cast<size_t>(first) * kHeadTiles, static_cast<size_t>(first)};
     }
     using KeyValues = KeyValuesStream;
-    static size_t value_offset(const AttentionArguments & a) { return static_cast<size_t>(a.blocks) * kHeadTiles * 16; }
-    static int value_stride(const AttentionArguments & a) { return a.blocks; }
-    static const _Float16 * queries(const AttentionArguments & a) { return a.queries; }
-    static _Float16 * outputs(const AttentionArguments & a) { return a.outputs; }
-    static float * state(const AttentionArguments & a) { return a.state; }
-    static int head(const AttentionArguments & a) { return a.head; }
-    static int blocks(const AttentionArguments & a) { return a.blocks; }
-    static int segment_blocks(const AttentionArguments & a) { return a.segment_blocks; }
-    static int pass_first(const AttentionArguments & a) { return a.pass_first; }
-    static bool single(const AttentionArguments & a) { return a.single; }
-    static bool first_pass(const AttentionArguments & a) { return a.first_pass; }
-    static float * pass_statistics(const AttentionArguments & a, int block) {
-        return a.state + static_cast<size_t>(a.blocks) * 32 * kHeadDimensions + static_cast<size_t>(block) * 4 * 32;
+    static size_t value_offset(const Uses & a) { return static_cast<size_t>(a.blocks) * kHeadTiles * 16; }
+    static int value_stride(const Uses & a) { return a.blocks; }
+    static const _Float16 * queries(const Uses & a) { return a.template read<QueryTiles<kWidth>>(); }
+    static _Float16 * outputs(const Uses & a) { return a.template write<AttentionRows<kWidth>>(); }
+    static float * state(const Uses & a) { return a.template write<AttentionState>(); }
+    static int head(const Uses & a) { return a.head; }
+    static int blocks(const Uses & a) { return a.blocks; }
+    static int segment_blocks(const Uses & a) { return a.segment_blocks; }
+    static int pass_first(const Uses & a) { return a.pass_first; }
+    static bool single(const Uses & a) { return a.single; }
+    static bool first_pass(const Uses & a) { return a.first_pass; }
+    static float * pass_statistics(const Uses & a, int block) {
+        return state(a) + static_cast<size_t>(a.blocks) * 32 * kHeadDimensions + static_cast<size_t>(block) * 4 * 32;
     }
 };
 
@@ -175,22 +177,24 @@ struct WriteHeadRows {
 };
 
 struct HeadBlockUnits {
-    static int units(const AttentionArguments & a) { return a.blocks; }
+    static int units(const AttentionValues & a) { return a.blocks; }
 };
 
 template <int kPass, int kRing, int kWidth, class KeyValuesStream = HeadKeyValues>
 using AttentionSchedule = schedule::Pipeline<
-    AttentionArguments,
+    AttentionUses<kWidth>,
     schedule::Chain<
-        schedule::Stage<LoadQueries<AttentionArguments, AttentionLayout<kPass, KeyValuesStream>>,
+        schedule::Stage<LoadQueries<AttentionUses<kWidth>, AttentionLayout<kPass, kWidth, KeyValuesStream>>,
                         schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::StreamedScores<AttentionArguments, AttentionLayout<kPass, KeyValuesStream>>,
-                        schedule::OnDriver<0>, schedule::Ring<kRing>>,
-        schedule::Stage<PassSoftmax<AttentionArguments, AttentionLayout<kPass, KeyValuesStream>>,
+        schedule::Stage<
+            attention::StreamedScores<AttentionUses<kWidth>, AttentionLayout<kPass, kWidth, KeyValuesStream>>,
+            schedule::OnDriver<0>, schedule::Ring<kRing>>,
+        schedule::Stage<PassSoftmax<AttentionUses<kWidth>, AttentionLayout<kPass, kWidth, KeyValuesStream>>,
                         schedule::OnWorkers<1>, schedule::Ring<kRing>>,
-        schedule::Stage<attention::StreamedValues<AttentionArguments, AttentionLayout<kPass, KeyValuesStream>>,
-                        schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteHeadRows<AttentionArguments, AttentionLayout<kPass, KeyValuesStream>, kWidth>,
+        schedule::Stage<
+            attention::StreamedValues<AttentionUses<kWidth>, AttentionLayout<kPass, kWidth, KeyValuesStream>>,
+            schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<WriteHeadRows<AttentionUses<kWidth>, AttentionLayout<kPass, kWidth, KeyValuesStream>, kWidth>,
                         schedule::OnWorkers<2>>>,
     HeadBlockUnits>;
 
@@ -201,12 +205,8 @@ struct HeadKeyValueSlots : HeadKeyValues {
     }
 };
 
-inline AttentionArguments block_attention(const _Float16 * queries, _Float16 * outputs, float * state, int layout_rows,
-                                          int segment_blocks, int segment_tokens) {
-    AttentionArguments b{};
-    b.queries = queries;
-    b.outputs = outputs;
-    b.state = state;
+inline AttentionValues block_attention(int layout_rows, int segment_blocks, int segment_tokens) {
+    AttentionValues b{};
     b.blocks = layout_rows / 32;
     b.segment_blocks = segment_blocks;
     b.segment_tokens = segment_tokens;
@@ -216,33 +216,25 @@ inline AttentionArguments block_attention(const _Float16 * queries, _Float16 * o
 
 template <int kWidth>
 struct FrameAttention {
-    static AttentionArguments of(
-        const Block<schedule::Reads<QueryTiles<kWidth>>, schedule::Writes<AttentionRows<kWidth>>,
-                    schedule::Writes<AttentionState>> & a) {
-        const BlockValues & values = a;
-        return block_attention(a.template read<QueryTiles<kWidth>>(), a.template write<AttentionRows<kWidth>>(),
-                               a.template write<AttentionState>(), FrameRows::layout_rows(values),
-                               FrameRows::segment_blocks(values), values.tokens_per_frame);
+    static AttentionValues of(
+        const Block<schedule::Writes<AttentionRows<kWidth>>, schedule::Writes<AttentionState>> & a) {
+        return block_attention(FrameRows::layout_rows(a), FrameRows::segment_blocks(a), a.tokens_per_frame);
     }
 };
 
 template <int kWidth>
 struct GlobalAttention {
-    static AttentionArguments of(
-        const Block<schedule::Reads<QueryTiles<kWidth>>, schedule::Writes<AttentionRows<kWidth>>,
-                    schedule::Writes<AttentionState>> & a) {
-        const BlockValues & values = a;
-        return block_attention(a.template read<QueryTiles<kWidth>>(), a.template write<AttentionRows<kWidth>>(),
-                               a.template write<AttentionState>(), GlobalRows::layout_rows(values),
-                               GlobalRows::segment_blocks(values), values.tokens);
+    static AttentionValues of(
+        const Block<schedule::Writes<AttentionRows<kWidth>>, schedule::Writes<AttentionState>> & a) {
+        return block_attention(GlobalRows::layout_rows(a), GlobalRows::segment_blocks(a), a.tokens);
     }
 };
 
 template <class W, int kWidth>
 struct KeyValuesFeed {
-    static schedule::StreamFeed<W> of(const schedule::Placed<AttentionArguments, schedule::Reads<KeyTiles<kWidth>>,
+    static schedule::StreamFeed<W> of(const schedule::Placed<AttentionValues, schedule::Reads<KeyTiles<kWidth>>,
                                                              schedule::Reads<ValueTiles<kWidth>>> & a) {
-        const AttentionArguments & values = a;
+        const AttentionValues & values = a;
         return {HeadTiles{a.template read<KeyTiles<kWidth>>(), a.template read<ValueTiles<kWidth>>(),
                           head_stripes<kWidth / kHeadDimensions>(values.blocks)},
                 kWidth / kHeadDimensions};
@@ -250,25 +242,25 @@ struct KeyValuesFeed {
 };
 
 struct LongPasses {
-    static bool usable(const AttentionArguments & a) { return long_pass(a.segment_blocks); }
+    static bool usable(const AttentionValues & a) { return long_pass(a.segment_blocks); }
 };
 
 template <int kWidth>
 struct Heads {
-    static constexpr int count(const AttentionArguments &) { return kWidth / kHeadDimensions; }
+    static constexpr int count(const AttentionValues &) { return kWidth / kHeadDimensions; }
 };
 
 template <int kPassBlocksValue>
 struct HeadPasses {
-    static constexpr int count(const AttentionArguments & a, int) {
+    static constexpr int count(const AttentionValues & a, int) {
         return (a.segment_blocks + kPassBlocksValue - 1) / kPassBlocksValue;
     }
 };
 
 template <int kPassBlocksValue>
 struct HeadPass {
-    static AttentionArguments of(const AttentionArguments & a, int head, int pass) {
-        AttentionArguments b = a;
+    static AttentionValues of(const AttentionValues & a, int head, int pass) {
+        AttentionValues b = a;
         b.head = head;
         b.pass_first = pass * kPassBlocksValue;
         b.first_pass = pass == 0;
@@ -277,11 +269,11 @@ struct HeadPass {
 };
 
 template <int kPassBlocksValue, int kRing, class W, int kWidth>
-using HeadEntries =
-    schedule::Repeat<Heads<kWidth>,
-                     schedule::Repeat<HeadPasses<kPassBlocksValue>,
-                                      schedule::Bound<AttentionSchedule<kPassBlocksValue, kRing, kWidth, W>,
-                                                      HeadPass<kPassBlocksValue>>>>;
+using HeadEntries = schedule::Repeat<
+    Heads<kWidth>,
+    schedule::Repeat<HeadPasses<kPassBlocksValue>,
+                     schedule::Bound<AttentionSchedule<kPassBlocksValue, kRing, kWidth, W>, HeadPass<kPassBlocksValue>,
+                                     QueryTiles<kWidth>, AttentionRows<kWidth>, AttentionState>>>;
 
 template <int kPassBlocksValue, int kRing, class W, int kWidth>
 using PassEntries =
