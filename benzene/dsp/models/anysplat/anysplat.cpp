@@ -54,15 +54,13 @@ static_assert(kMergerInputs == kMergerKernel * kMergerStrip && 3 * kMergerKernel
 static_assert(protocol::vggt::kKeptOutputs == dpt_head::kKeptOutputs);
 
 struct GaussianValues : dpt_head::TrunkValues {
+    const _Float16 * kept[dpt_head::kKeptOutputs];
     const _Float16 * pixel_values;
     const uint8_t * image;
     const uint8_t * merger_weights;
     const uint8_t * output_weights;
     _Float16 * out;
 };
-
-template <class... Edges>
-using Gaussian = schedule::Placed<GaussianValues, Edges...>;
 
 struct GaussianLayout {
     static constexpr GaussianValues planned() {
@@ -85,24 +83,25 @@ struct HostImage {
     }
 };
 
-struct MergerResampleArguments {
+struct MergerResampleValues {
     const uint8_t * image;
     const _Float16 * pixel_values;
     const uint8_t * merger_weights;
-    const _Float16 * head_features;
-    const ColumnSource * columns;
-    const _Float16 * col_pos_halves;
     const float * row_positions;
     int input_rows;
     int input_columns;
     int height;
     int width;
-    _Float16 * out;
 };
 
+using MergerResampleUses = schedule::Placed<MergerResampleValues, Reads<HeadFeatures>, Reads<ColumnSources>,
+                                            Reads<ColumnPositionHalves>, Writes<ImageFeatures>>;
+
 struct MergerResampleUnits {
-    static int segments(const MergerResampleArguments & a) { return (a.width + 31) / 32; }
-    static int units(const MergerResampleArguments & a) { return (a.height + kMergerRows - 1) / kMergerRows * segments(a); }
+    static int segments(const MergerResampleValues & a) { return (a.width + 31) / 32; }
+    static int units(const MergerResampleValues & a) {
+        return (a.height + kMergerRows - 1) / kMergerRows * segments(a);
+    }
 };
 
 struct MergerActivations : fp16::Buffer<kMergerInputRows> {};
@@ -112,7 +111,7 @@ struct MergerIm2col {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const MergerResampleArguments & a, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const MergerResampleUses & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::Out<MergerActivations> activations) {
         const int segs = MergerResampleUnits::segments(a);
         const int origin_y = unit.index / segs * kMergerRows;
@@ -188,8 +187,8 @@ struct MergerMultiply {
     struct ColumnWeights
         : schedule::ProgressiveWeights<static_cast<size_t>(kMergerColumnBlocks) * kMergerColumnBlockBytes,
                                        runtime::DmaBypass::kBoth> {
-        static int transfers(const MergerResampleArguments &) { return kMergerColumnBlocks; }
-        static schedule::Transfer transfer(const MergerResampleArguments & a, int block) {
+        static int transfers(const MergerResampleValues &) { return kMergerColumnBlocks; }
+        static schedule::Transfer transfer(const MergerResampleValues & a, int block) {
             constexpr uint32_t kBytes = static_cast<uint32_t>(kMergerColumnBlockBytes);
             return {static_cast<size_t>(block) * kBytes,
                     a.merger_weights + static_cast<size_t>(block) * kBytes,
@@ -200,7 +199,7 @@ struct MergerMultiply {
         }
     };
 
-    static void run(const MergerResampleArguments & a, schedule::Unit unit, schedule::In<MergerActivations> activations,
+    static void run(const MergerResampleUses & a, schedule::Unit unit, schedule::In<MergerActivations> activations,
                     schedule::Resident<ColumnWeights> weights, schedule::Out<MergerOutputs> outputs) {
         tile::clear_fp16_accumulator();
         const int segs = MergerResampleUnits::segments(a);
@@ -304,7 +303,7 @@ struct MergerResampleWrite {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     struct VerticalSlice : schedule::Staging<Vector<_Float16>, 64 * 2> {};
 
-    static void run(const MergerResampleArguments & a, schedule::Unit unit, schedule::In<MergerOutputs> outputs,
+    static void run(const MergerResampleUses & a, schedule::Unit unit, schedule::In<MergerOutputs> outputs,
                     schedule::Local<VerticalSlice> vertical) {
         const int segs = MergerResampleUnits::segments(a);
         const int origin_y = unit.index / segs * kMergerRows;
@@ -316,9 +315,10 @@ struct MergerResampleWrite {
 
         const int input_rows = a.input_rows;
         const int input_columns = a.input_columns;
-        const _Float16 * head = a.head_features;
-        const ColumnSource * columns = a.columns;
-        const Vector<_Float16> * col_pos = vector::vectors(a.col_pos_halves);
+        const _Float16 * head = a.read<HeadFeatures>();
+        const ColumnSource * columns = a.read<ColumnSources>();
+        const Vector<_Float16> * col_pos = vector::vectors(a.read<ColumnPositionHalves>());
+        _Float16 * out = a.write<ImageFeatures>();
 
         const int x0_min = columns[origin_x].first;
         const int x1_max = columns[origin_x + count - 1].second;
@@ -347,7 +347,7 @@ struct MergerResampleWrite {
             const Vector<_Float16> * tiles =
                 outputs.data + static_cast<size_t>(row) * kMergerColumnBlocks * fp16::kVectors;
             Vector<_Float16> * dst =
-                vector::vectors(a.out + (static_cast<size_t>(oy) * width + origin_x) * kHeadFeatures);
+                vector::vectors(out + (static_cast<size_t>(oy) * width + origin_x) * kHeadFeatures);
 
             if (span <= 64) {
                 if (y0 == y1) {
@@ -365,38 +365,26 @@ struct MergerResampleWrite {
 };
 
 using MergerResampleSchedule = schedule::Pipeline<
-    MergerResampleArguments,
-    schedule::Chain<schedule::Stage<MergerIm2col, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<conv::kRing>>,
-                    schedule::Stage<MergerMultiply, schedule::OnDriver<0>, schedule::Ring<conv::kRing>>,
-                    schedule::Stage<MergerResampleWrite, schedule::OnWorkers<1>>>,
+    MergerResampleUses,
+    schedule::Chain<
+        schedule::Stage<MergerIm2col, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<conv::kRing>>,
+        schedule::Stage<MergerMultiply, schedule::OnDriver<0>, schedule::Ring<conv::kRing>>,
+        schedule::Stage<MergerResampleWrite, schedule::OnWorkers<1>>>,
     MergerResampleUnits>;
 
-struct MergerTableOf {
-    static dpt_head::ResampleArguments of(
-        const Gaussian<Writes<ColumnSources>, Writes<ColumnPositionHalves>> & a) {
-        return dpt_head::image_resample(a, nullptr, nullptr, a.write<ColumnSources>(),
-                                        a.write<ColumnPositionHalves>(), false);
-    }
-};
-
 struct MergerResampleOf {
-    static MergerResampleArguments of(const Gaussian<Reads<HeadFeatures>, Reads<ColumnSources>,
-                                                     Reads<ColumnPositionHalves>, Writes<ImageFeatures>> & a) {
+    static MergerResampleValues of(const GaussianValues & a) {
         const float * col_pos =
             a.positions != nullptr ? a.positions + dpt_head::position_offset(a, dpt_head::kKeptOutputs) : nullptr;
         const float * row_pos = col_pos != nullptr ? col_pos + static_cast<size_t>(a.width) * 64 : nullptr;
         return {a.image,
                 a.pixel_values,
                 a.merger_weights,
-                a.read<HeadFeatures>(),
-                a.read<ColumnSources>(),
-                a.read<ColumnPositionHalves>(),
                 row_pos,
                 dpt_head::PathGrid<1>::rows(a),
                 dpt_head::PathGrid<1>::columns(a),
                 a.height,
-                a.width,
-                a.write<ImageFeatures>()};
+                a.width};
     }
 };
 
@@ -417,8 +405,9 @@ struct GaussianOutputOf {
 
 using GaussianEntries = schedule::Sequence<
     dpt_head::TrunkEntries<kKeptOutputWidth>, schedule::Serial<HostImage>,
-    schedule::With<MergerTableOf, schedule::Serial<dpt_head::ColumnSourceTable>>,
-    schedule::Bound<MergerResampleSchedule, MergerResampleOf>,
+    schedule::With<dpt_head::ImageOf, schedule::Serial<dpt_head::ColumnSourceTable<true>>>,
+    schedule::Bound<MergerResampleSchedule, MergerResampleOf, HeadFeatures, ColumnSources, ColumnPositionHalves,
+                    ImageFeatures>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 3, 3, 1, kHeadFeatures, 8>, FeatureRows, GaussianHiddenOf,
                                   ImageFeatures, GaussianHidden>,
     fp16_maps::ConvolutionEntries<conv::Shape<kHeadFeatures, 1, 1, 1, kGaussianOutputChannels, 4, false, true>,
@@ -451,8 +440,10 @@ runtime::Status run_gaussian_head(runtime::Session & session, const GaussianHead
     static_cast<dpt_head::Geometry &>(values) =
         dpt_head::image_geometry(kept.patch_rows, kept.patch_columns, kPatchSize);
     values.head = &head;
-    for (int k = 0; k < dpt_head::kKeptOutputs; k++) values.kept[k] = kept.outputs[k];
-    values.first_token = arguments.frame * kept.tokens_per_frame + kSpecialTokens;
+    for (int k = 0; k < dpt_head::kKeptOutputs; k++) {
+        values.kept[k] = kept.outputs[k];
+        values.first_token[k] = arguments.frame * kept.tokens_per_frame + kSpecialTokens;
+    }
     values.norm_gamma = own.part<float>(head_part::kNormGamma);
     values.norm_beta = own.part<float>(head_part::kNormBeta);
     values.positions = arguments.position_tables;

@@ -45,28 +45,27 @@ struct HiddenAmax : AmaxMap<LayerGrid<kLayer>> {};
 
 struct Path1Amax : AmaxMap<PathGrid<1>> {};
 
-struct Path1Fp16Arguments {
-    const _Float16 * input;
+struct Path1Fp16Values {
     int height;
     int width;
     const uint8_t * weights;
     const float * out_inv_s;
-    _Float16 * out;
-    uint16_t * out_amax;
 };
+
+using Path1Fp16Uses = schedule::Placed<Path1Fp16Values, Reads<Upsampled<1>>, Writes<Path<1>>, Writes<Path1Amax>>;
 
 using Path1Fp16Shape = conv::Shape<kFeatures, 1, 1, 1, kFeatures, 8, false, true>;
 
 struct Path1Fp16Layout : conv::Runs<Path1Fp16Shape> {
-    static const _Float16 * input(const Path1Fp16Arguments & a) { return a.input; }
-    static int height(const Path1Fp16Arguments & a) { return a.height; }
-    static int width(const Path1Fp16Arguments & a) { return a.width; }
-    static int output_height(const Path1Fp16Arguments & a) { return a.height; }
-    static int output_width(const Path1Fp16Arguments & a) { return a.width; }
-    static const uint8_t * stream(const Path1Fp16Arguments & a) { return a.weights; }
-    static int first_block(const Path1Fp16Arguments &) { return 0; }
-    static int blocks(const Path1Fp16Arguments &) { return kFeatures / 32; }
-    static void write(const Path1Fp16Arguments &, const conv::Position &, int, Vector<_Float16>, int) {}
+    static const _Float16 * input(const Path1Fp16Uses & a) { return a.read<Upsampled<1>>(); }
+    static int height(const Path1Fp16Values & a) { return a.height; }
+    static int width(const Path1Fp16Values & a) { return a.width; }
+    static int output_height(const Path1Fp16Values & a) { return a.height; }
+    static int output_width(const Path1Fp16Values & a) { return a.width; }
+    static const uint8_t * stream(const Path1Fp16Values & a) { return a.weights; }
+    static int first_block(const Path1Fp16Values &) { return 0; }
+    static int blocks(const Path1Fp16Values &) { return kFeatures / 32; }
+    static void write(const Path1Fp16Values &, const conv::Position &, int, Vector<_Float16>, int) {}
 };
 
 struct Path1Fp16WriteScaledAmax {
@@ -74,11 +73,13 @@ struct Path1Fp16WriteScaledAmax {
     static constexpr int kPairs = kFeatures / 64;
 
     template <int kParts>
-    static void run(const Path1Fp16Arguments & a, schedule::Unit unit, schedule::Part<kParts> part,
+    static void run(const Path1Fp16Uses & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<primitives::convolution_fp16::Outputs<Path1Fp16Layout>> outputs) {
         const int first_row = Path1Fp16Shape::kRows * part.index / kParts;
         const int end_row = Path1Fp16Shape::kRows * (part.index + 1) / kParts;
         const int pixels = a.height * a.width;
+        _Float16 * out = a.write<Path<1>>();
+        uint16_t * out_amax = a.write<Path1Amax>();
         const int unit_pixel = unit.index * 32 * Path1Fp16Shape::kRows;
         Vector<_Float16> inv_s[kPairs];
 #pragma clang loop unroll(full)
@@ -97,7 +98,7 @@ struct Path1Fp16WriteScaledAmax {
             int line = 0;
             for (; 2 * line + 4 <= count; line += 2) {
                 const int px = row_pixel + 2 * line;
-                auto * dst0 = vector::vectors(a.out + static_cast<size_t>(px) * kFeatures);
+                auto * dst0 = vector::vectors(out + static_cast<size_t>(px) * kFeatures);
                 auto * dst1 = dst0 + kPairs;
                 auto * dst2 = dst1 + kPairs;
                 auto * dst3 = dst2 + kPairs;
@@ -126,15 +127,15 @@ struct Path1Fp16WriteScaledAmax {
                 }
                 uint16_t bits[4];
                 vector::max_f16_magnitude_bits_of_four(m0, m1, m2, m3, bits);
-                a.out_amax[px] = bits[0];
-                a.out_amax[px + 1] = bits[1];
-                a.out_amax[px + 2] = bits[2];
-                a.out_amax[px + 3] = bits[3];
+                out_amax[px] = bits[0];
+                out_amax[px + 1] = bits[1];
+                out_amax[px + 2] = bits[2];
+                out_amax[px + 3] = bits[3];
             }
             for (; 2 * line < count; line++) {
                 const int px = row_pixel + 2 * line;
                 const bool has_odd = 2 * line + 1 < count;
-                auto * dst0 = vector::vectors(a.out + static_cast<size_t>(px) * kFeatures);
+                auto * dst0 = vector::vectors(out + static_cast<size_t>(px) * kFeatures);
                 auto * dst1 = dst0 + kPairs;
                 Vector<int16_t> m0 = Vector<int16_t>::zero();
                 Vector<int16_t> m1 = Vector<int16_t>::zero();
@@ -152,34 +153,27 @@ struct Path1Fp16WriteScaledAmax {
                         m1 = max(m1, vector::reinterpret<int16_t>(v1) & magnitude);
                     }
                 }
-                a.out_amax[px] = vector::max_f16_magnitude_bits(m0);
-                if (has_odd) a.out_amax[px + 1] = vector::max_f16_magnitude_bits(m1);
+                out_amax[px] = vector::max_f16_magnitude_bits(m0);
+                if (has_odd) out_amax[px + 1] = vector::max_f16_magnitude_bits(m1);
             }
         }
     }
 };
 
 using Path1Fp16Schedule = schedule::Pipeline<
-    Path1Fp16Arguments,
-    schedule::Chain<
-        schedule::Stage<primitives::convolution_fp16::Im2col<Path1Fp16Arguments, Path1Fp16Layout>,
-                        schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<conv::kRing>>,
-        schedule::Stage<primitives::convolution_fp16::Multiply<Path1Fp16Arguments, Path1Fp16Layout>,
-                        schedule::OnDriver<0>, schedule::Ring<conv::kRing>>,
-        schedule::Stage<Path1Fp16WriteScaledAmax, schedule::OnWorkers<1>, schedule::Split<4>>>,
+    Path1Fp16Uses,
+    schedule::Chain<schedule::Stage<primitives::convolution_fp16::Im2col<Path1Fp16Uses, Path1Fp16Layout>,
+                                    schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<conv::kRing>>,
+                    schedule::Stage<primitives::convolution_fp16::Multiply<Path1Fp16Uses, Path1Fp16Layout>,
+                                    schedule::OnDriver<0>, schedule::Ring<conv::kRing>>,
+                    schedule::Stage<Path1Fp16WriteScaledAmax, schedule::OnWorkers<1>, schedule::Split<4>>>,
     conv::RunUnits<Path1Fp16Layout>>;
 
 struct Path1Fp16Of {
-    static Path1Fp16Arguments of(
-        const Trunk<Reads<Upsampled<1>>, Writes<Path<1>>, Writes<Path1Amax>> & a) {
-        const TrunkValues & v = a;
-        return {a.read<Upsampled<1>>(),
-                PathGrid<1>::rows(v),
-                PathGrid<1>::columns(v),
-                convolution_weights(*v.head, convolution::kRefine1Output),
-                w8a8_convolution_inverse_smooth(*v.head, convolution::kOutputConv1),
-                a.write<Path<1>>(),
-                a.write<Path1Amax>()};
+    static Path1Fp16Values of(const TrunkValues & a) {
+        return {PathGrid<1>::rows(a), PathGrid<1>::columns(a),
+                convolution_weights(*a.head, convolution::kRefine1Output),
+                w8a8_convolution_inverse_smooth(*a.head, convolution::kOutputConv1)};
     }
 };
 
@@ -270,7 +264,7 @@ struct W8a8ProjectionOf<kOutput, kNextConv, true> {
 
 template <int kWidth, int kOutput, int kNextConv = -1>
 using W8a8ProjectionEntries = schedule::Sequence<
-    schedule::Bound<TokenNormSchedule<kWidth>, TokenNormOf<kOutput, kWidth>>,
+    TokenNormEntry<kOutput, kWidth, KeptTokens<kOutput>>,
     w8a8_maps::ConvolutionEntries<conv_w8a8::Shape<kWidth, 1, 1, 1, kProjectChannels[kOutput], 2>,
                                   ToPositionedRowsW8a8<kProjectChannels[kOutput]>, W8a8ProjectionOf<kOutput, kNextConv>,
                                   NormalizedTokens<kWidth>, ProjectedMap<kOutput>>>;
@@ -388,18 +382,18 @@ using W8a8FusedResidualUnitEntries = schedule::Sequence<
 
 using W8a8Refine4Entries =
     schedule::Sequence<W8a8ResidualUnitEntries<convolution::kRefine4Unit2Conv1, 4, LayerFeatures<4>, Refined<4>>,
-                       ResampleEntries<kFeatures, UpsampleOf<4>>, PathEntries<4, convolution::kRefine4Output>>;
+                       UpsampleEntries<4>, PathEntries<4, convolution::kRefine4Output>>;
 
 template <int kLayer, int kFirst>
 using W8a8RefineEntries = schedule::Sequence<
     W8a8FusedResidualUnitEntries<kFirst, kLayer, LayerFeatures<kLayer>, Path<kLayer + 1>, Fused<kLayer>>,
-    W8a8ResidualUnitEntries<kFirst + 2, kLayer, Fused<kLayer>, Refined<kLayer>>,
-    ResampleEntries<kFeatures, UpsampleOf<kLayer>>, PathEntries<kLayer, kFirst + 4>>;
+    W8a8ResidualUnitEntries<kFirst + 2, kLayer, Fused<kLayer>, Refined<kLayer>>, UpsampleEntries<kLayer>,
+    PathEntries<kLayer, kFirst + 4>>;
 
 using W8a8Refine1Entries = schedule::Sequence<
     W8a8FusedResidualUnitEntries<convolution::kRefine1Unit1Conv1, 1, LayerFeatures<1>, Path<2>, Fused<1>>,
-    W8a8ResidualUnitEntries<convolution::kRefine1Unit2Conv1, 1, Fused<1>, Refined<1>>,
-    ResampleEntries<kFeatures, UpsampleOf<1>>, schedule::Bound<Path1Fp16Schedule, Path1Fp16Of>>;
+    W8a8ResidualUnitEntries<convolution::kRefine1Unit2Conv1, 1, Fused<1>, Refined<1>>, UpsampleEntries<1>,
+    schedule::Bound<Path1Fp16Schedule, Path1Fp16Of, Upsampled<1>, Path<1>, Path1Amax>>;
 
 template <int kChannels, int kRows, int kConvolution, class In, class InAmax, int kLayer>
 using W8a8LayerRnEntries = w8a8_maps::ConvolutionEntries<

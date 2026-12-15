@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "dsp/models/modules/dpt_head.h"
 #include "dsp/schedule/graph.h"
@@ -135,10 +136,18 @@ struct ColumnPositionHalves : schedule::Tensor<_Float16, schedule::Memory::kDdr>
     }
 };
 
+template <int kOutput>
+struct KeptTokens {
+    using Element = _Float16;
+    template <class G>
+    static const _Float16 * address(const G & a) {
+        return a.kept[kOutput];
+    }
+};
+
 struct TrunkValues : Geometry {
     const HeadWeights * head;
-    const _Float16 * kept[kKeptOutputs];
-    int first_token;
+    int first_token[kKeptOutputs];
     const float * norm_gamma;
     const float * norm_beta;
     const float * positions;
@@ -146,6 +155,9 @@ struct TrunkValues : Geometry {
 
 template <class... Edges>
 using Trunk = schedule::Placed<TrunkValues, Edges...>;
+
+template <class T, bool kKeeps>
+using OutputEdge = std::conditional_t<kKeeps, Updates<T>, Writes<T>>;
 
 constexpr size_t position_offset(const Geometry & g, int output) {
     size_t offset = 0;

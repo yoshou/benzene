@@ -28,21 +28,30 @@ fp16_maps::Values<W> convolution_values(const TrunkValues & a, int which, const 
             out};
 }
 
-struct TokenNormArguments {
-    const _Float16 * tokens;
+struct TokenNormValues {
+    size_t input_offset;
     const float * gamma;
     const float * beta;
-    _Float16 * normalized;
     int count;
 };
+
+struct TokenNormInput {
+    using Element = _Float16;
+};
+
+struct TokenNormOutput {
+    using Element = _Float16;
+};
+
+using TokenNormUses = schedule::Placed<TokenNormValues, Reads<TokenNormInput>, Writes<TokenNormOutput>>;
 
 template <int kWidthValue>
 struct TokenNormLayout {
     static constexpr int kWidth = kWidthValue;
-    static const _Float16 * tokens(const TokenNormArguments & a) { return a.tokens; }
-    static const float * gamma(const TokenNormArguments & a) { return a.gamma; }
-    static const float * beta(const TokenNormArguments & a) { return a.beta; }
-    static _Float16 * normalized(const TokenNormArguments & a) { return a.normalized; }
+    static const _Float16 * tokens(const TokenNormUses & a) { return a.read<TokenNormInput>() + a.input_offset; }
+    static const float * gamma(const TokenNormValues & a) { return a.gamma; }
+    static const float * beta(const TokenNormValues & a) { return a.beta; }
+    static _Float16 * normalized(const TokenNormUses & a) { return a.write<TokenNormOutput>(); }
 };
 
 template <class L, class A>
@@ -68,22 +77,24 @@ struct TokenNorm {
 };
 
 struct TokenUnits {
-    static int units(const TokenNormArguments & a) { return a.count; }
+    static int units(const TokenNormValues & a) { return a.count; }
 };
 
 template <int kWidth>
 using TokenNormSchedule =
-    schedule::WorkerPipeline<TokenNormArguments, TokenNorm<TokenNormArguments, TokenNormLayout<kWidth>>, TokenUnits>;
+    schedule::WorkerPipeline<TokenNormUses, TokenNorm<TokenNormUses, TokenNormLayout<kWidth>>, TokenUnits>;
 
 template <int kOutput, int kWidth>
 struct TokenNormOf {
-    static TokenNormArguments of(const Trunk<Writes<NormalizedTokens<kWidth>>> & a) {
-        const TrunkValues & values = a;
-        return {values.kept[kOutput] + static_cast<size_t>(values.first_token) * kWidth, values.norm_gamma,
-                values.norm_beta, a.template write<NormalizedTokens<kWidth>>(),
-                values.patch_rows * values.patch_columns};
+    static TokenNormValues of(const TrunkValues & a) {
+        return {static_cast<size_t>(a.first_token[kOutput]) * kWidth, a.norm_gamma, a.norm_beta,
+                a.patch_rows * a.patch_columns};
     }
 };
+
+template <int kOutput, int kWidth, class Kept>
+using TokenNormEntry =
+    schedule::Bound<TokenNormSchedule<kWidth>, TokenNormOf<kOutput, kWidth>, Kept, NormalizedTokens<kWidth>>;
 
 template <int kConvolution, class InputGrid, class OutputGrid, class W>
 struct RowsOf {

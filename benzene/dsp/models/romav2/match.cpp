@@ -33,6 +33,7 @@ namespace convolution = protocol::dpt_head::convolution;
 namespace attention = primitives::attention;
 namespace fp16 = tile::fp16;
 using schedule::Reads;
+using schedule::Updates;
 using schedule::Writes;
 using vector::Vector;
 using vector::VectorPair;
@@ -198,22 +199,33 @@ struct MatchedOf {
 
 enum class TileKind { kQueries, kKeys, kValues };
 
-struct TileArguments {
-    const float * rows;
+struct TileValues {
     int count;
     int blocks;
-    _Float16 * tiles;
+    size_t row_offset;
 };
+
+struct TileSource {
+    using Element = float;
+};
+
+struct TileTarget {
+    using Element = _Float16;
+};
+
+using TileUses = schedule::Placed<TileValues, Reads<TileSource>, Writes<TileTarget>>;
 
 struct TileRows : schedule::Staging<Vector<_Float16>, 32 * rv::kMatchWidth / 64> {};
 
 template <TileKind kKind, bool kNormalized>
 struct BlockTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const TileArguments & a) { return a.blocks; }
+    static int units(const TileValues & a) { return a.blocks; }
 
-    static void run(const TileArguments & a, schedule::Unit unit, schedule::Local<TileRows> scratch) {
+    static void run(const TileUses & a, schedule::Unit unit, schedule::Local<TileRows> scratch) {
         const int block = unit.index;
+        const float * source = a.read<TileSource>() + a.row_offset;
+        _Float16 * target = a.write<TileTarget>();
         auto * rows = reinterpret_cast<_Float16 *>(scratch.data);
         for (int r = 0; r < 32; r++) {
             const int row = 32 * block + r;
@@ -222,7 +234,7 @@ struct BlockTiles {
                 for (int k = 0; k < rv::kMatchWidth / 64; k++) out[k] = Vector<_Float16>::zero();
                 continue;
             }
-            const auto * in = vector::vectors(a.rows + static_cast<size_t>(row) * rv::kMatchWidth);
+            const auto * in = vector::vectors(source + static_cast<size_t>(row) * rv::kMatchWidth);
             Vector<float> scale = Vector<float>::splat(1.0f);
             if constexpr (kNormalized) {
                 Vector<float> squares = Vector<float>::zero();
@@ -237,7 +249,7 @@ struct BlockTiles {
             const _Float16 * chunk_rows = rows + 64 * chunk;
             if constexpr (kKind == TileKind::kKeys) {
                 auto * tiles =
-                    vector::vectors(a.tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
+                    vector::vectors(target + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
                 for (int line = 0; line < 16; line++) {
                     const VectorPair<_Float16> lines = fp16::lines_of_rows(
                         vector::vectors(chunk_rows + static_cast<size_t>(2 * line) * rv::kMatchWidth)[0],
@@ -247,11 +259,11 @@ struct BlockTiles {
                 }
             } else if constexpr (kKind == TileKind::kQueries) {
                 auto * first =
-                    vector::vectors(a.tiles + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
+                    vector::vectors(target + (static_cast<size_t>(block) * kMatchTiles + 2 * chunk) * fp16::kHalfwords);
                 fp16::transpose_row_block(chunk_rows, rv::kMatchWidth, first, first + fp16::kVectors);
             } else {
                 auto * first =
-                    vector::vectors(a.tiles + (static_cast<size_t>(2 * chunk) * a.blocks + block) * fp16::kHalfwords);
+                    vector::vectors(target + (static_cast<size_t>(2 * chunk) * a.blocks + block) * fp16::kHalfwords);
                 fp16::transpose_row_block(chunk_rows, rv::kMatchWidth, first,
                                           first + static_cast<size_t>(a.blocks) * fp16::kVectors);
             }
@@ -260,31 +272,17 @@ struct BlockTiles {
 };
 
 template <TileKind kKind, bool kNormalized>
-using TileSchedule = schedule::WorkerPipeline<TileArguments, BlockTiles<kKind, kNormalized>>;
+using TileSchedule = schedule::WorkerPipeline<TileUses, BlockTiles<kKind, kNormalized>>;
 
-struct QueryTilesOf {
-    static TileArguments of(const Match<Reads<MatchedRows>, Writes<MatchQueryTiles>> & a) {
-        return {a.read<MatchedRows>(), a.tokens_per_frame, a.padded_frame_tokens / 32, a.write<MatchQueryTiles>()};
+template <int kFrame>
+struct FrameTilesOf {
+    static TileValues of(const MatchValues & a) {
+        return {a.tokens_per_frame, a.padded_frame_tokens / 32,
+                static_cast<size_t>(kFrame) * a.tokens_per_frame * rv::kMatchWidth};
     }
 };
 
-struct KeyTilesOf {
-    static TileArguments of(const Match<Reads<MatchedRows>, Writes<MatchKeyTiles>> & a) {
-        return {a.read<MatchedRows>() + static_cast<size_t>(a.tokens_per_frame) * rv::kMatchWidth, a.tokens_per_frame,
-                a.padded_frame_tokens / 32, a.write<MatchKeyTiles>()};
-    }
-};
-
-struct ValueTilesOf {
-    static TileArguments of(const Match<Reads<FourierFeatures>, Writes<MatchValueTiles>> & a) {
-        return {a.read<FourierFeatures>(), a.tokens_per_frame, a.padded_frame_tokens / 32, a.write<MatchValueTiles>()};
-    }
-};
-
-struct MatchAttentionArguments {
-    const _Float16 * queries;
-    float * state;
-    float * outputs;
+struct MatchAttentionValues {
     float score_scale;
     int query_count;
     int query_blocks;
@@ -292,6 +290,9 @@ struct MatchAttentionArguments {
     int pass;
     int passes;
 };
+
+using MatchAttentionUses =
+    schedule::Placed<MatchAttentionValues, Reads<MatchQueryTiles>, Updates<MatchState>, Updates<MatchEmbedding>>;
 
 struct MatchTiles {
     const _Float16 * keys;
@@ -318,7 +319,7 @@ struct MatchKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
                 static_cast<uint32_t>(static_cast<size_t>(kPassBlocks) * fp16::kBytes),
                 static_cast<uint32_t>(static_cast<size_t>(s.key_blocks) * fp16::kBytes)};
     }
-    static int segment(const MatchAttentionArguments & a, int) { return a.pass; }
+    static int segment(const MatchAttentionValues & a, int) { return a.pass; }
 };
 
 struct MatchAttentionLayout {
@@ -328,24 +329,24 @@ struct MatchAttentionLayout {
     struct Probabilities : fp16::Buffer<kPassBlocks + 1> {};
     struct Outputs : fp16::Buffer<kMatchTiles> {};
     using KeyValues = MatchKeyValues;
-    static attention::KeyRange keys(const MatchAttentionArguments & a, int) {
+    static attention::KeyRange keys(const MatchAttentionValues & a, int) {
         int keys = a.key_count - 32 * kPassBlocks * a.pass;
         keys = keys < 32 * kPassBlocks ? keys : 32 * kPassBlocks;
         return {(keys + 31) / 32, keys, 0, 0};
     }
-    static size_t value_offset(const MatchAttentionArguments &) {
+    static size_t value_offset(const MatchAttentionValues &) {
         return static_cast<size_t>(kPassBlocks) * kMatchTiles * fp16::kVectors;
     }
-    static int value_stride(const MatchAttentionArguments &) { return kPassBlocks; }
-    static const _Float16 * queries(const MatchAttentionArguments & a) { return a.queries; }
-    static float * state(const MatchAttentionArguments & a) { return a.state; }
-    static float * outputs(const MatchAttentionArguments & a) { return a.outputs; }
-    static float score_scale(const MatchAttentionArguments & a) { return a.score_scale; }
-    static int query_count(const MatchAttentionArguments & a) { return a.query_count; }
-    static int pass(const MatchAttentionArguments & a) { return a.pass; }
-    static int passes(const MatchAttentionArguments & a) { return a.passes; }
-    static float * block_statistics(const MatchAttentionArguments & a, int block) {
-        return a.state + static_cast<size_t>(a.query_blocks) * 32 * rv::kMatchWidth +
+    static int value_stride(const MatchAttentionValues &) { return kPassBlocks; }
+    static const _Float16 * queries(const MatchAttentionUses & a) { return a.read<MatchQueryTiles>(); }
+    static float * state(const MatchAttentionUses & a) { return a.write<MatchState>(); }
+    static float * outputs(const MatchAttentionUses & a) { return a.write<MatchEmbedding>(); }
+    static float score_scale(const MatchAttentionValues & a) { return a.score_scale; }
+    static int query_count(const MatchAttentionValues & a) { return a.query_count; }
+    static int pass(const MatchAttentionValues & a) { return a.pass; }
+    static int passes(const MatchAttentionValues & a) { return a.passes; }
+    static float * block_statistics(const MatchAttentionUses & a, int block) {
+        return a.write<MatchState>() + static_cast<size_t>(a.query_blocks) * 32 * rv::kMatchWidth +
                static_cast<size_t>(block) * kStatisticValues;
     }
 };
@@ -445,30 +446,26 @@ struct MatchRows {
 };
 
 struct QueryBlockUnits {
-    static int units(const MatchAttentionArguments & a) { return a.query_blocks; }
+    static int units(const MatchAttentionValues & a) { return a.query_blocks; }
 };
 
 using MatchSchedule = schedule::Pipeline<
-    MatchAttentionArguments,
-    schedule::Chain<schedule::Stage<MatchQueries<MatchAttentionArguments, MatchAttentionLayout>, schedule::OnWorkers<0>,
+    MatchAttentionUses,
+    schedule::Chain<schedule::Stage<MatchQueries<MatchAttentionUses, MatchAttentionLayout>, schedule::OnWorkers<0>,
                                     schedule::Ring<3>>,
-                    schedule::Stage<attention::StreamedScores<MatchAttentionArguments, MatchAttentionLayout>,
+                    schedule::Stage<attention::StreamedScores<MatchAttentionUses, MatchAttentionLayout>,
                                     schedule::OnDriver<0>, schedule::Ring<4>>,
-                    schedule::Stage<MatchSoftmax<MatchAttentionArguments, MatchAttentionLayout>, schedule::OnWorkers<1>,
+                    schedule::Stage<MatchSoftmax<MatchAttentionUses, MatchAttentionLayout>, schedule::OnWorkers<1>,
                                     schedule::Ring<4>>,
-                    schedule::Stage<attention::StreamedValues<MatchAttentionArguments, MatchAttentionLayout>,
+                    schedule::Stage<attention::StreamedValues<MatchAttentionUses, MatchAttentionLayout>,
                                     schedule::OnDriver<1>, schedule::Ring<3>>,
-                    schedule::Stage<MatchRows<MatchAttentionArguments, MatchAttentionLayout>, schedule::OnWorkers<2>>>,
+                    schedule::Stage<MatchRows<MatchAttentionUses, MatchAttentionLayout>, schedule::OnWorkers<2>>>,
     QueryBlockUnits>;
 
 struct MatchAttention {
-    static MatchAttentionArguments of(
-        const Match<Reads<MatchQueryTiles>, Writes<MatchState>, Writes<MatchEmbedding>> & a) {
+    static MatchAttentionValues of(const Match<Writes<MatchState>, Writes<MatchEmbedding>> & a) {
         const int blocks = a.padded_frame_tokens / 32;
-        MatchAttentionArguments b{};
-        b.queries = a.read<MatchQueryTiles>();
-        b.state = a.write<MatchState>();
-        b.outputs = a.write<MatchEmbedding>();
+        MatchAttentionValues b{};
         b.score_scale = 1.4426950408889634f / a.matcher.part<float>(matcher_part::kTemperature)[0];
         b.query_count = a.tokens_per_frame;
         b.query_blocks = blocks;
@@ -480,25 +477,27 @@ struct MatchAttention {
 
 struct MatchKeyValueFeed {
     static schedule::StreamFeed<MatchKeyValues> of(
-        const schedule::Placed<MatchAttentionArguments, Reads<MatchKeyTiles>, Reads<MatchValueTiles>> & a) {
+        const schedule::Placed<MatchAttentionValues, Reads<MatchKeyTiles>, Reads<MatchValueTiles>> & a) {
         return {MatchTiles{a.read<MatchKeyTiles>(), a.read<MatchValueTiles>(), (a.key_count + 31) / 32}, a.passes};
     }
 };
 
 struct MatchPasses {
-    static constexpr int count(const MatchAttentionArguments & a) { return a.passes; }
+    static constexpr int count(const MatchAttentionValues & a) { return a.passes; }
 };
 
 struct MatchPass {
-    static MatchAttentionArguments of(const MatchAttentionArguments & a, int pass) {
-        MatchAttentionArguments b = a;
+    static MatchAttentionValues of(const MatchAttentionValues & a, int pass) {
+        MatchAttentionValues b = a;
         b.pass = pass;
         return b;
     }
 };
 
-using MatchAttentionEntries = schedule::With<MatchAttention, schedule::Start<MatchKeyValues, MatchKeyValueFeed>,
-                                             schedule::Repeat<MatchPasses, schedule::Bound<MatchSchedule, MatchPass>>>;
+using MatchAttentionEntries =
+    schedule::With<MatchAttention, schedule::Start<MatchKeyValues, MatchKeyValueFeed>,
+                   schedule::Repeat<MatchPasses, schedule::Bound<MatchSchedule, MatchPass, MatchQueryTiles, MatchState,
+                                                                 MatchEmbedding>>>;
 
 using DptTokenUses = Match<Reads<PairFeatures>, Reads<MatchedRows>, Reads<MatchEmbedding>, Writes<DptTokens>>;
 
@@ -524,23 +523,17 @@ struct DptTokenRows {
 
 using DptTokenSchedule = schedule::WorkerPipeline<DptTokenUses, DptTokenRows>;
 
+template <int kOutput>
+using PairTokens = DptTokens;
+
 struct TrunkOf {
-    static dpt_head::TrunkValues plan(const MatchValues & a) {
+    static dpt_head::TrunkValues of(const MatchValues & a) {
+        const LayerWeights & misc = a.head->parts[convolution::kCount];
         dpt_head::TrunkValues values{};
         static_cast<dpt_head::Geometry &>(values) = a;
-        return values;
-    }
-    static dpt_head::TrunkValues of(const Match<Reads<DptTokens>> & a) {
-        const _Float16 * first = a.read<DptTokens>();
-        const _Float16 * second = first + static_cast<size_t>(a.tokens_per_frame) * rv::kDinov3Hidden;
-        const LayerWeights & misc = a.head->parts[convolution::kCount];
-        auto values = plan(a);
         values.head = a.head;
-        values.kept[0] = first;
-        values.kept[1] = first;
-        values.kept[2] = second;
-        values.kept[3] = second;
-        values.first_token = 0;
+        values.first_token[2] = a.tokens_per_frame;
+        values.first_token[3] = a.tokens_per_frame;
         values.norm_gamma = misc.part<float>(prediction_part::kNormGamma);
         values.norm_beta = misc.part<float>(prediction_part::kNormBeta);
         values.positions = nullptr;
@@ -548,34 +541,14 @@ struct TrunkOf {
     }
 };
 
-struct CoarseImageOf : dpt_head::ImagePlan {
-    static dpt_head::ResampleArguments of(
-        const dpt_head::Trunk<Reads<dpt_head::HeadFeatures>, Writes<dpt_head::ImageFeatures>,
-                              Writes<dpt_head::ColumnSources>> & a) {
-        return {a.read<dpt_head::HeadFeatures>(),
-                a.write<dpt_head::ImageFeatures>(),
-                a.write<dpt_head::ColumnSources>(),
-                nullptr,
-                nullptr,
-                dpt_head::PathGrid<1>::rows(a),
-                dpt_head::PathGrid<1>::columns(a),
-                a.height,
-                a.width,
-                false};
-    }
-};
-
 struct CoarseOf {
-    static dpt_head::FusedLastArguments of(
-        const dpt_head::Trunk<Reads<dpt_head::ImageFeatures>, Writes<CoarseMaps>> & a) {
+    static dpt_head::FusedLastValues of(const dpt_head::TrunkValues & a) {
         const LayerWeights & misc = a.head->parts[convolution::kCount];
-        return {a.read<dpt_head::ImageFeatures>(),
-                a.height,
+        return {a.height,
                 a.width,
                 dpt_head::convolution_weights(*a.head, convolution::kOutputConv2),
                 misc.part<float>(prediction_part::kLastConvWeights),
                 misc.part<float>(prediction_part::kLastConvBias),
-                a.write<CoarseMaps>(),
                 rv::kCoarseChannels};
     }
 };
@@ -611,14 +584,16 @@ using MatchEntries = schedule::Sequence<
     schedule::Bound<FinalNormSchedule, schedule::Value<MatchValues>, Tokens<kNarrowWidth>, MatcherRows>,
     schedule::Bound<vision_transformer::ProjectionSchedule<kNarrowWidth, rv::kMatchWidth, false>, MatchedOf,
                     MatcherRows, RowScales, MatchedRows>,
-    schedule::Bound<TileSchedule<TileKind::kQueries, true>, QueryTilesOf>,
-    schedule::Bound<TileSchedule<TileKind::kKeys, true>, KeyTilesOf>,
-    schedule::Bound<TileSchedule<TileKind::kValues, false>, ValueTilesOf>, MatchAttentionEntries,
+    schedule::Bound<TileSchedule<TileKind::kQueries, true>, FrameTilesOf<0>, MatchedRows, MatchQueryTiles>,
+    schedule::Bound<TileSchedule<TileKind::kKeys, true>, FrameTilesOf<1>, MatchedRows, MatchKeyTiles>,
+    schedule::Bound<TileSchedule<TileKind::kValues, false>, FrameTilesOf<0>, FourierFeatures, MatchValueTiles>,
+    MatchAttentionEntries,
     schedule::Bound<DptTokenSchedule, schedule::Value<MatchValues>, PairFeatures, MatchedRows, MatchEmbedding,
                     DptTokens>,
-    schedule::With<TrunkOf, dpt_head::TrunkEntries<rv::kDinov3Hidden>,
-                   dpt_head::ResampleEntries<dpt_head::kHeadFeatures, CoarseImageOf>,
-                   schedule::Bound<dpt_head::FusedLastSchedule<false>, CoarseOf>>,
+    schedule::With<TrunkOf, dpt_head::TrunkEntries<rv::kDinov3Hidden, PairTokens>,
+                   dpt_head::ResampleEntries<dpt_head::kHeadFeatures, dpt_head::ImageOf, dpt_head::HeadFeatures,
+                                             dpt_head::ImageFeatures>,
+                   schedule::Bound<dpt_head::FusedLastSchedule<false>, CoarseOf, dpt_head::ImageFeatures, CoarseMaps>>,
     schedule::Serial<HostCoarse>,
     schedule::Either<HostMatching,
                      schedule::Bound<vision_transformer::HalfRowsSchedule<rv::kMatchWidth, 16, false, true>, HalfRowOf,

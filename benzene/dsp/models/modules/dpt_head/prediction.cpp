@@ -6,8 +6,9 @@ namespace {
 
 template <int kWidth>
 using PredictionEntries =
-    schedule::Sequence<TrunkEntries<kWidth>, ResampleEntries<kHeadFeatures, ImageOf>,
-                       schedule::Bound<FusedLastSchedule<true>, FusedPredictionOf>>;
+    schedule::Sequence<TrunkEntries<kWidth>,
+                       PositionedResampleEntries<kHeadFeatures, ImageOf, HeadFeatures, ImageFeatures>,
+                       FusedPredictionEntry>;
 
 using PredictionGraph = schedule::Graph<
     FrameValues, FrameLayout,

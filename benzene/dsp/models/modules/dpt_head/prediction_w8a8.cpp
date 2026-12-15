@@ -6,8 +6,9 @@ namespace {
 
 template <int kWidth>
 using W8a8PredictionEntries =
-    schedule::Sequence<W8a8TrunkEntries<kWidth>, ResampleEntries<kHeadFeatures, ImageOf>,
-                       schedule::Bound<FusedLastSchedule<true>, FusedPredictionOf>>;
+    schedule::Sequence<W8a8TrunkEntries<kWidth>,
+                       PositionedResampleEntries<kHeadFeatures, ImageOf, HeadFeatures, ImageFeatures>,
+                       FusedPredictionEntry>;
 
 using W8a8PredictionGraph = schedule::Graph<
     FrameValues, FrameLayout,

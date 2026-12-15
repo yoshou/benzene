@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 #include "dsp/models/modules/dpt_head/path.h"
 #include "dsp/schedule/graph.h"
 #include "dsp/schedule/pipeline.h"
@@ -10,25 +12,42 @@ namespace benzene::models::dpt_head {
 
 struct PredictionValues : TrunkValues {
     int channels;
-    float * out;
+    size_t output_offset;
 };
 
-struct LastConvolutionArguments {
-    const float * hidden_rows;
+struct LastConvolutionValues {
     const float * weights;
     const float * bias;
-    float * out;
     int channels;
     int pixels;
+    size_t output_offset = 0;
 };
 
+struct LastConvolutionInput {
+    using Element = float;
+};
+
+struct LastConvolutionOutput {
+    using Element = float;
+};
+
+template <bool kKeeps>
+using LastConvolutionUses =
+    schedule::Placed<LastConvolutionValues, Reads<LastConvolutionInput>, OutputEdge<LastConvolutionOutput, kKeeps>>;
+
 struct LastConvolutionLayout {
-    static const float * hidden_rows(const LastConvolutionArguments & a) { return a.hidden_rows; }
-    static const float * weights(const LastConvolutionArguments & a) { return a.weights; }
-    static const float * bias(const LastConvolutionArguments & a) { return a.bias; }
-    static float * out(const LastConvolutionArguments & a) { return a.out; }
-    static int channels(const LastConvolutionArguments & a) { return a.channels; }
-    static int pixels(const LastConvolutionArguments & a) { return a.pixels; }
+    template <class A>
+    static const float * hidden_rows(const A & a) {
+        return a.template read<LastConvolutionInput>();
+    }
+    static const float * weights(const LastConvolutionValues & a) { return a.weights; }
+    static const float * bias(const LastConvolutionValues & a) { return a.bias; }
+    template <class A>
+    static float * out(const A & a) {
+        return a.template write<LastConvolutionOutput>() + a.output_offset;
+    }
+    static int channels(const LastConvolutionValues & a) { return a.channels; }
+    static int pixels(const LastConvolutionValues & a) { return a.pixels; }
 };
 
 template <class L, class A>
@@ -126,44 +145,58 @@ struct LastConvolution {
 };
 
 struct PixelBlockUnits {
-    static int units(const LastConvolutionArguments & a) { return (a.pixels + 31) / 32; }
+    static int units(const LastConvolutionValues & a) { return (a.pixels + 31) / 32; }
 };
 
-template <bool kActivate = true>
-using LastConvolutionSchedule = schedule::WorkerPipeline<
-    LastConvolutionArguments, LastConvolution<LastConvolutionArguments, LastConvolutionLayout, kActivate>,
-    PixelBlockUnits>;
+template <bool kActivate = true, bool kKeeps = false>
+using LastConvolutionSchedule =
+    schedule::WorkerPipeline<LastConvolutionUses<kKeeps>,
+                             LastConvolution<LastConvolutionUses<kKeeps>, LastConvolutionLayout, kActivate>,
+                             PixelBlockUnits>;
 
-struct FusedLastArguments {
-    const _Float16 * input;
+struct FusedLastValues {
     int height;
     int width;
     const uint8_t * conv_weights;
     const float * last_weights;
     const float * last_bias;
-    float * out;
     int channels;
+    size_t output_offset = 0;
 };
+
+struct FusedLastInput {
+    using Element = _Float16;
+};
+
+struct FusedLastOutput {
+    using Element = float;
+};
+
+template <bool kKeeps>
+using FusedLastUses = schedule::Placed<FusedLastValues, Reads<FusedLastInput>, OutputEdge<FusedLastOutput, kKeeps>>;
 
 using FusedLastShape = conv::Shape<kHeadFeatures, 3, 3, 1, kHiddenFeatures, 8>;
 
 struct FusedLastLayout : conv::Runs<FusedLastShape> {
-    static const _Float16 * input(const FusedLastArguments & a) { return a.input; }
-    static int height(const FusedLastArguments & a) { return a.height; }
-    static int width(const FusedLastArguments & a) { return a.width; }
-    static int output_height(const FusedLastArguments & a) { return a.height; }
-    static int output_width(const FusedLastArguments & a) { return a.width; }
-    static const uint8_t * stream(const FusedLastArguments & a) { return a.conv_weights; }
-    static int first_block(const FusedLastArguments &) { return 0; }
-    static int blocks(const FusedLastArguments &) { return 1; }
-    static void write(const FusedLastArguments &, const conv::Position &, int, Vector<_Float16>, int) {}
+    template <class A>
+    static const _Float16 * input(const A & a) {
+        return a.template read<FusedLastInput>();
+    }
+    static int height(const FusedLastValues & a) { return a.height; }
+    static int width(const FusedLastValues & a) { return a.width; }
+    static int output_height(const FusedLastValues & a) { return a.height; }
+    static int output_width(const FusedLastValues & a) { return a.width; }
+    static const uint8_t * stream(const FusedLastValues & a) { return a.conv_weights; }
+    static int first_block(const FusedLastValues &) { return 0; }
+    static int blocks(const FusedLastValues &) { return 1; }
+    static void write(const FusedLastValues &, const conv::Position &, int, Vector<_Float16>, int) {}
 };
 
-template <bool kActivate>
+template <bool kActivate, bool kKeeps>
 struct FusedLastWrite {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
-    static void run(const FusedLastArguments & a, schedule::Unit unit,
+    static void run(const FusedLastUses<kKeeps> & a, schedule::Unit unit,
                     schedule::In<primitives::convolution_fp16::Outputs<FusedLastLayout>> outputs) {
         const conv::Position origin = primitives::convolution_fp16::unit_origin<FusedLastLayout>(a, unit.index);
         const int width = a.width;
@@ -171,6 +204,7 @@ struct FusedLastWrite {
         const int channels = a.channels;
         const int count = width - origin.x < 32 ? width - origin.x : 32;
         if (count <= 0) return;
+        float * out = a.template write<FusedLastOutput>() + a.output_offset;
         for (int row = 0; row < FusedLastShape::kRows; row++) {
             const int y = origin.y + row;
             if (y >= height) break;
@@ -183,35 +217,32 @@ struct FusedLastWrite {
                 hidden[2 * line] = max(to_float32(pair.low()).low(), Vector<float>::zero());
                 hidden[2 * line + 1] = max(to_float32(pair.high()).low(), Vector<float>::zero());
             }
-            write_last_convolution_pixels<kActivate>(
-                hidden, count, a.last_weights, a.last_bias, channels,
-                a.out + (static_cast<size_t>(y) * width + origin.x) * channels);
+            write_last_convolution_pixels<kActivate>(hidden, count, a.last_weights, a.last_bias, channels,
+                                                     out + (static_cast<size_t>(y) * width + origin.x) * channels);
         }
     }
 };
 
-template <bool kActivate>
+template <bool kActivate, bool kKeeps = false>
 using FusedLastSchedule = schedule::Pipeline<
-    FusedLastArguments,
-    schedule::Chain<
-        schedule::Stage<primitives::convolution_fp16::Im2col<FusedLastArguments, FusedLastLayout>,
-                        schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<conv::kRing>>,
-        schedule::Stage<primitives::convolution_fp16::Multiply<FusedLastArguments, FusedLastLayout>,
-                        schedule::OnDriver<0>, schedule::Ring<conv::kRing>>,
-        schedule::Stage<FusedLastWrite<kActivate>, schedule::OnWorkers<1>>>,
+    FusedLastUses<kKeeps>,
+    schedule::Chain<schedule::Stage<primitives::convolution_fp16::Im2col<FusedLastUses<kKeeps>, FusedLastLayout>,
+                                    schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<conv::kRing>>,
+                    schedule::Stage<primitives::convolution_fp16::Multiply<FusedLastUses<kKeeps>, FusedLastLayout>,
+                                    schedule::OnDriver<0>, schedule::Ring<conv::kRing>>,
+                    schedule::Stage<FusedLastWrite<kActivate, kKeeps>, schedule::OnWorkers<1>>>,
     conv::RunUnits<FusedLastLayout>>;
 
 struct FusedPredictionOf {
-    static FusedLastArguments of(const schedule::Placed<PredictionValues, Reads<ImageFeatures>> & a) {
+    static FusedLastValues of(const PredictionValues & a) {
         const LayerWeights & misc = a.head->parts[convolution::kCount];
-        return {a.read<ImageFeatures>(),
-                a.height,
+        return {a.height,
                 a.width,
                 convolution_weights(*a.head, convolution::kOutputConv2),
                 misc.part<float>(prediction_part::kLastConvWeights),
                 misc.part<float>(prediction_part::kLastConvBias),
-                a.out,
-                a.channels};
+                a.channels,
+                a.output_offset};
     }
 };
 
@@ -226,14 +257,10 @@ using HiddenEntries =
                                   ImageFeatures, HiddenRows>;
 
 struct LastConvolutionOf {
-    static LastConvolutionArguments of(const schedule::Placed<PredictionValues, Reads<HiddenRows>> & a) {
+    static LastConvolutionValues of(const PredictionValues & a) {
         const LayerWeights & misc = a.head->parts[convolution::kCount];
-        return {a.read<HiddenRows>(),
-                misc.part<float>(prediction_part::kLastConvWeights),
-                misc.part<float>(prediction_part::kLastConvBias),
-                a.out,
-                a.channels,
-                a.height * a.width};
+        return {misc.part<float>(prediction_part::kLastConvWeights), misc.part<float>(prediction_part::kLastConvBias),
+                a.channels, a.height * a.width, a.output_offset};
     }
 };
 
@@ -247,6 +274,14 @@ struct FrameValues : Geometry {
     const float * positions;
     float * out;
 };
+
+struct PredictionOutput {
+    using Element = float;
+    static float * address(const FrameValues & a) { return a.out; }
+};
+
+using FusedPredictionEntry =
+    schedule::Bound<FusedLastSchedule<true, true>, FusedPredictionOf, ImageFeatures, PredictionOutput>;
 
 struct FrameLayout {
     static constexpr FrameValues planned() {
@@ -267,13 +302,12 @@ struct Frame {
         PredictionValues values{};
         static_cast<Geometry &>(values) = a;
         values.head = a.head;
-        for (int k = 0; k < kKeptOutputs; k++) values.kept[k] = a.kept[k];
-        values.first_token = frame * a.frame_tokens + a.first_token;
+        for (int k = 0; k < kKeptOutputs; k++) values.first_token[k] = frame * a.frame_tokens + a.first_token;
         values.norm_gamma = misc.part<float>(prediction_part::kNormGamma);
         values.norm_beta = misc.part<float>(prediction_part::kNormBeta);
         values.positions = a.positions;
         values.channels = a.channels;
-        values.out = a.out + static_cast<size_t>(frame) * a.height * a.width * a.channels;
+        values.output_offset = static_cast<size_t>(frame) * a.height * a.width * a.channels;
         return values;
     }
 };

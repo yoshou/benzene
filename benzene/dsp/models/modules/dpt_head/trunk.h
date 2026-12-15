@@ -41,9 +41,9 @@ struct ProjectionOf {
     }
 };
 
-template <int kWidth, int kOutput>
+template <int kWidth, int kOutput, class Kept>
 using ProjectionEntries = schedule::Sequence<
-    schedule::Bound<TokenNormSchedule<kWidth>, TokenNormOf<kOutput, kWidth>>,
+    TokenNormEntry<kOutput, kWidth, Kept>,
     fp16_maps::ConvolutionEntries<conv::Shape<kWidth, 1, 1, 1, kProjectChannels[kOutput], 1, false, true>,
                                   ToPositionedRows<kProjectChannels[kOutput]>, ProjectionOf<kOutput>,
                                   NormalizedTokens<kWidth>, ProjectedMap<kOutput>>>;
@@ -94,23 +94,23 @@ using FusedResidualUnitEntries = schedule::Sequence<
 
 using Refine4Entries =
     schedule::Sequence<ResidualUnitEntries<convolution::kRefine4Unit2Conv1, 4, LayerFeatures<4>, Refined<4>>,
-                       ResampleEntries<kFeatures, UpsampleOf<4>>, PathEntries<4, convolution::kRefine4Output>>;
+                       UpsampleEntries<4>, PathEntries<4, convolution::kRefine4Output>>;
 
 template <int kLayer, int kFirst>
 using RefineEntries =
     schedule::Sequence<FusedResidualUnitEntries<kFirst, kLayer, LayerFeatures<kLayer>, Path<kLayer + 1>, Fused<kLayer>>,
-                       ResidualUnitEntries<kFirst + 2, kLayer, Fused<kLayer>, Refined<kLayer>>,
-                       ResampleEntries<kFeatures, UpsampleOf<kLayer>>, PathEntries<kLayer, kFirst + 4>>;
+                       ResidualUnitEntries<kFirst + 2, kLayer, Fused<kLayer>, Refined<kLayer>>, UpsampleEntries<kLayer>,
+                       PathEntries<kLayer, kFirst + 4>>;
 
 template <int kChannels, int kRows, int kConvolution, class In, int kLayer>
 using LayerRnEntries = fp16_maps::ConvolutionEntries<
     conv::Shape<kChannels, 3, 3, 1, kFeatures, kRows, false, true>, conv::ToRows<kFeatures>,
     RowsOf<kConvolution, LayerGrid<kLayer>, LayerGrid<kLayer>, conv::ToRows<kFeatures>>, In, LayerFeatures<kLayer>>;
 
-template <int kWidth>
+template <int kWidth, template <int> class Kept = KeptTokens>
 using TrunkEntries = schedule::Sequence<
-    ProjectionEntries<kWidth, 0>, ProjectionEntries<kWidth, 1>, ProjectionEntries<kWidth, 2>,
-    ProjectionEntries<kWidth, 3>,
+    ProjectionEntries<kWidth, 0, Kept<0>>, ProjectionEntries<kWidth, 1, Kept<1>>, ProjectionEntries<kWidth, 2, Kept<2>>,
+    ProjectionEntries<kWidth, 3, Kept<3>>,
     fp16_maps::ConvolutionEntries<conv::Shape<256, 1, 1, 1, 16 * 256, 1, false, true>, conv::ToTransposed<4, 256>,
                                   TransposedOf<convolution::kResize0, 4, 0>, ProjectedMap<0>, ResizedMap<1>>,
     fp16_maps::ConvolutionEntries<conv::Shape<512, 1, 1, 1, 4 * 512, 1, false, true>, conv::ToTransposed<2, 512>,
@@ -124,9 +124,8 @@ using TrunkEntries = schedule::Sequence<
     LayerRnEntries<1024, 1, convolution::kLayer4Rn, ResizedMap<4>, 4>, Refine4Entries,
     RefineEntries<3, convolution::kRefine3Unit1Conv1>, RefineEntries<2, convolution::kRefine2Unit1Conv1>,
     RefineEntries<1, convolution::kRefine1Unit1Conv1>,
-    fp16_maps::ConvolutionEntries<conv::Shape<kFeatures, 3, 3, 1, kHeadFeatures, 8>, conv::ToRows<kHeadFeatures>,
-                                  RowsOf<convolution::kOutputConv1, PathGrid<1>, PathGrid<1>,
-                                         conv::ToRows<kHeadFeatures>>,
-                                  Path<1>, HeadFeatures>>;
-
+    fp16_maps::ConvolutionEntries<
+        conv::Shape<kFeatures, 3, 3, 1, kHeadFeatures, 8>, conv::ToRows<kHeadFeatures>,
+        RowsOf<convolution::kOutputConv1, PathGrid<1>, PathGrid<1>, conv::ToRows<kHeadFeatures>>, Path<1>,
+        HeadFeatures>>;
 }

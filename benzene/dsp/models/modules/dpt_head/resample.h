@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <type_traits>
 
 #include "dsp/models/modules/dpt_head/tensors.h"
 #include "dsp/schedule/pipeline.h"
@@ -10,34 +11,52 @@
 
 namespace benzene::models::dpt_head {
 
-struct ResampleArguments {
-    const _Float16 * source;
-    _Float16 * destination;
-    ColumnSource * columns;
+struct ResampleValues {
     const float * column_positions;
     const float * row_positions;
     int input_rows;
     int input_columns;
     int output_rows;
     int output_columns;
-    bool accumulate;
-    _Float16 * column_position_halves = nullptr;
 };
 
-template <int kChannelsValue>
+struct ResampleSource {
+    using Element = _Float16;
+};
+
+struct ResampleDestination {
+    using Element = _Float16;
+};
+
+template <bool kPositioned, bool kAccumulate>
+using ResampleUses = std::conditional_t<
+    kPositioned,
+    schedule::Placed<ResampleValues, Reads<ResampleSource>, OutputEdge<ResampleDestination, kAccumulate>,
+                     Reads<ColumnSources>, Reads<ColumnPositionHalves>>,
+    schedule::Placed<ResampleValues, Reads<ResampleSource>, OutputEdge<ResampleDestination, kAccumulate>,
+                     Reads<ColumnSources>>>;
+
+template <int kChannelsValue, bool kPositioned, bool kAccumulate>
 struct ResampleLayout {
     static constexpr int kChannels = kChannelsValue;
-    static const _Float16 * source(const ResampleArguments & a) { return a.source; }
-    static _Float16 * destination(const ResampleArguments & a) { return a.destination; }
-    static const ColumnSource * columns(const ResampleArguments & a) { return a.columns; }
-    static const float * column_positions(const ResampleArguments & a) { return a.column_positions; }
-    static const _Float16 * column_position_halves(const ResampleArguments & a) { return a.column_position_halves; }
-    static const float * row_positions(const ResampleArguments & a) { return a.row_positions; }
-    static int input_rows(const ResampleArguments & a) { return a.input_rows; }
-    static int input_columns(const ResampleArguments & a) { return a.input_columns; }
-    static int output_rows(const ResampleArguments & a) { return a.output_rows; }
-    static int output_columns(const ResampleArguments & a) { return a.output_columns; }
-    static bool accumulate(const ResampleArguments & a) { return a.accumulate; }
+    using Uses = ResampleUses<kPositioned, kAccumulate>;
+    static const _Float16 * source(const Uses & a) { return a.template read<ResampleSource>(); }
+    static _Float16 * destination(const Uses & a) { return a.template write<ResampleDestination>(); }
+    static const ColumnSource * columns(const Uses & a) { return a.template read<ColumnSources>(); }
+    static const float * column_positions(const ResampleValues & a) { return a.column_positions; }
+    static const _Float16 * column_position_halves(const Uses & a) {
+        if constexpr (kPositioned) {
+            return a.template read<ColumnPositionHalves>();
+        } else {
+            return nullptr;
+        }
+    }
+    static const float * row_positions(const ResampleValues & a) { return a.row_positions; }
+    static int input_rows(const ResampleValues & a) { return a.input_rows; }
+    static int input_columns(const ResampleValues & a) { return a.input_columns; }
+    static int output_rows(const ResampleValues & a) { return a.output_rows; }
+    static int output_columns(const ResampleValues & a) { return a.output_columns; }
+    static bool accumulate(const ResampleValues &) { return kAccumulate; }
 };
 
 template <class L, class A>
@@ -158,16 +177,24 @@ struct ResampleRows {
 };
 
 struct OutputRowUnits {
-    static int units(const ResampleArguments & a) { return a.output_rows; }
+    static int units(const ResampleValues & a) { return a.output_rows; }
 };
 
-template <int kChannels>
-using ResampleSchedule =
-    schedule::WorkerPipeline<ResampleArguments, ResampleRows<ResampleArguments, ResampleLayout<kChannels>>,
-                             OutputRowUnits>;
+template <int kChannels, bool kPositioned, bool kAccumulate>
+using ResampleSchedule = schedule::WorkerPipeline<
+    ResampleUses<kPositioned, kAccumulate>,
+    ResampleRows<ResampleUses<kPositioned, kAccumulate>, ResampleLayout<kChannels, kPositioned, kAccumulate>>,
+    OutputRowUnits>;
 
+template <bool kPositioned>
 struct ColumnSourceTable {
-    static void run(const ResampleArguments & a) {
+    using Uses =
+        std::conditional_t<kPositioned,
+                           schedule::Placed<ResampleValues, Writes<ColumnSources>, Writes<ColumnPositionHalves>>,
+                           schedule::Placed<ResampleValues, Writes<ColumnSources>>>;
+
+    static void run(const Uses & a) {
+        ColumnSource * columns = a.template write<ColumnSources>();
         for (int ox = 0; ox < a.output_columns; ox++) {
             const float fx = a.output_columns > 1 ? static_cast<float>(ox) * static_cast<float>(a.input_columns - 1) /
                                                         static_cast<float>(a.output_columns - 1)
@@ -175,83 +202,55 @@ struct ColumnSourceTable {
             const int x0 = static_cast<int>(fx);
             const int x1 = x0 + 1 < a.input_columns ? x0 + 1 : x0;
             const float lx = fx - static_cast<float>(x0);
-            a.columns[ox] = {static_cast<int16_t>(x0), static_cast<int16_t>(x1), static_cast<_Float16>(1.0f - lx),
-                             static_cast<_Float16>(lx)};
+            columns[ox] = {static_cast<int16_t>(x0), static_cast<int16_t>(x1), static_cast<_Float16>(1.0f - lx),
+                           static_cast<_Float16>(lx)};
         }
-        if (a.column_positions != nullptr && a.column_position_halves != nullptr) {
-            auto * dst = vector::vectors(a.column_position_halves);
-            for (int ox = 0; ox < a.output_columns; ox++) {
-                const float * table = a.column_positions + static_cast<size_t>(ox) * 64;
-                dst[ox] = to_float16(vector::load_unaligned(table), vector::load_unaligned(table + 32));
+        if constexpr (kPositioned) {
+            if (a.column_positions != nullptr) {
+                auto * dst = vector::vectors(a.template write<ColumnPositionHalves>());
+                for (int ox = 0; ox < a.output_columns; ox++) {
+                    const float * table = a.column_positions + static_cast<size_t>(ox) * 64;
+                    dst[ox] = to_float16(vector::load_unaligned(table), vector::load_unaligned(table + 32));
+                }
             }
         }
     }
 };
 
-template <int kChannels, class Of>
+template <int kChannels, class Of, class Source, class Destination, bool kAccumulate = false>
 using ResampleEntries =
-    schedule::With<Of, schedule::Serial<ColumnSourceTable>,
-                   schedule::Bound<ResampleSchedule<kChannels>, schedule::Value<ResampleArguments>>>;
+    schedule::With<Of, schedule::Serial<ColumnSourceTable<false>>,
+                   schedule::Bound<ResampleSchedule<kChannels, false, kAccumulate>, schedule::Value<ResampleValues>,
+                                   Source, Destination, ColumnSources>>;
+
+template <int kChannels, class Of, class Source, class Destination, bool kAccumulate = false>
+using PositionedResampleEntries =
+    schedule::With<Of, schedule::Serial<ColumnSourceTable<true>>,
+                   schedule::Bound<ResampleSchedule<kChannels, true, kAccumulate>, schedule::Value<ResampleValues>,
+                                   Source, Destination, ColumnSources, ColumnPositionHalves>>;
 
 template <int kLayer>
 struct UpsampleOf {
-    static ResampleArguments plan(const TrunkValues & a) {
-        return {.input_columns = LayerGrid<kLayer>::columns(a)};
-    }
-    static ResampleArguments of(
-        const Trunk<Reads<Refined<kLayer>>, Writes<Upsampled<kLayer>>, Writes<ColumnSources>> & a) {
-        const TrunkValues & values = a;
-        return {a.template read<Refined<kLayer>>(),
-                a.template write<Upsampled<kLayer>>(),
-                a.template write<ColumnSources>(),
+    static ResampleValues of(const TrunkValues & a) {
+        return {nullptr,
                 nullptr,
-                nullptr,
-                LayerGrid<kLayer>::rows(values),
-                LayerGrid<kLayer>::columns(values),
-                PathGrid<kLayer>::rows(values),
-                PathGrid<kLayer>::columns(values),
-                false};
+                LayerGrid<kLayer>::rows(a),
+                LayerGrid<kLayer>::columns(a),
+                PathGrid<kLayer>::rows(a),
+                PathGrid<kLayer>::columns(a)};
     }
 };
 
-inline ResampleArguments image_resample(const TrunkValues & a, const _Float16 * source, _Float16 * destination,
-                                        ColumnSource * columns, _Float16 * column_position_halves, bool accumulate) {
-    const float * column_positions = a.positions != nullptr ? a.positions + position_offset(a, kKeptOutputs) : nullptr;
-    const float * row_positions =
-        column_positions != nullptr ? column_positions + static_cast<size_t>(a.width) * 64 : nullptr;
-    return {source,
-            destination,
-            columns,
-            column_positions,
-            row_positions,
-            PathGrid<1>::rows(a),
-            PathGrid<1>::columns(a),
-            a.height,
-            a.width,
-            accumulate,
-            column_position_halves};
-}
+template <int kLayer>
+using UpsampleEntries = ResampleEntries<kFeatures, UpsampleOf<kLayer>, Refined<kLayer>, Upsampled<kLayer>>;
 
-struct ImagePlan {
-    static ResampleArguments plan(const TrunkValues & a) {
-        return {.input_columns = PathGrid<1>::columns(a)};
+struct ImageOf {
+    static ResampleValues of(const TrunkValues & a) {
+        const float * column_positions =
+            a.positions != nullptr ? a.positions + position_offset(a, kKeptOutputs) : nullptr;
+        const float * row_positions =
+            column_positions != nullptr ? column_positions + static_cast<size_t>(a.width) * 64 : nullptr;
+        return {column_positions, row_positions, PathGrid<1>::rows(a), PathGrid<1>::columns(a), a.height, a.width};
     }
 };
-
-struct ImageOf : ImagePlan {
-    static ResampleArguments of(
-        const Trunk<Reads<HeadFeatures>, Writes<ImageFeatures>, Writes<ColumnSources>, Writes<ColumnPositionHalves>> & a) {
-        return image_resample(a, a.read<HeadFeatures>(), a.write<ImageFeatures>(), a.write<ColumnSources>(),
-                              a.write<ColumnPositionHalves>(), false);
-    }
-};
-
-struct ImageSumOf : ImagePlan {
-    static ResampleArguments of(const Trunk<Reads<HeadFeatures>, Updates<ImageFeatures>, Writes<ColumnSources>,
-                                            Writes<ColumnPositionHalves>> & a) {
-        return image_resample(a, a.read<HeadFeatures>(), a.write<ImageFeatures>(), a.write<ColumnSources>(),
-                              a.write<ColumnPositionHalves>(), true);
-    }
-};
-
 }
