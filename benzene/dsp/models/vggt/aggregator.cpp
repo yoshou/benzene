@@ -55,7 +55,7 @@ constexpr int kept_output(int pair) {
     return -1;
 }
 
-struct AggregatorArguments : vision_transformer::Geometry {
+struct AggregatorValues : vision_transformer::Geometry {
     const LayerWeights * blocks;
     LayerWeights tail;
     const _Float16 * patches;
@@ -66,11 +66,11 @@ struct AggregatorArguments : vision_transformer::Geometry {
 };
 
 template <class... Edges>
-using Aggregator = schedule::Placed<AggregatorArguments, Edges...>;
+using Aggregator = schedule::Placed<AggregatorValues, Edges...>;
 
 struct AggregatorLayout {
-    static constexpr AggregatorArguments planned() {
-        AggregatorArguments a{};
+    static constexpr AggregatorValues planned() {
+        AggregatorValues a{};
         static_cast<vision_transformer::Geometry &>(a) =
             vision_transformer::frame_geometry(8, kSpecialTokens + 28 * 37, 28, 37, kSpecialTokens);
         return a;
@@ -78,7 +78,7 @@ struct AggregatorLayout {
 };
 
 struct Dinov2Of {
-    static vision_transformer::Dinov2Values of(const AggregatorArguments & a) {
+    static vision_transformer::Dinov2Values of(const AggregatorValues & a) {
         return {a,
                 a.blocks,
                 a.patches,
@@ -94,7 +94,7 @@ using SpecialTokenUses = Aggregator<Updates<vision_transformer::Tokens<kHidden>>
 
 struct SpecialTokens {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const AggregatorArguments & a) { return a.frames * kSpecialTokens; }
+    static int units(const AggregatorValues & a) { return a.frames * kSpecialTokens; }
 
     static void run(const SpecialTokenUses & a, schedule::Unit unit) {
         const int frame = unit.index / kSpecialTokens;
@@ -114,7 +114,7 @@ struct SpecialTokens {
 using SpecialTokenSchedule = schedule::WorkerPipeline<SpecialTokenUses, SpecialTokens>;
 
 struct AggregatorPairs {
-    static constexpr int count(const AggregatorArguments &) { return kAggregatorPairs; }
+    static constexpr int count(const AggregatorValues &) { return kAggregatorPairs; }
 };
 
 struct PairBlockValues : vision_transformer::BlockValues {
@@ -124,7 +124,7 @@ struct PairBlockValues : vision_transformer::BlockValues {
 
 template <int kHalf>
 struct PairBlock {
-    static PairBlockValues of(const AggregatorArguments & a, int pair) {
+    static PairBlockValues of(const AggregatorValues & a, int pair) {
         const int kept = kept_output(pair);
         return {{a, a.blocks[kDinov2Blocks + 2 * pair + kHalf]}, kept, a.kept_rows[kept >= 0 ? kept : 0]};
     }
@@ -152,7 +152,7 @@ using PairEntries =
                                     schedule::Sequence<>>>;
 
 struct KeptCopy {
-    static runtime::Status run(runtime::Session & session, const AggregatorArguments & a) {
+    static runtime::Status run(runtime::Session & session, const AggregatorValues & a) {
         if (a.host_kept == nullptr) return {};
         const size_t values = static_cast<size_t>(a.tokens) * kKeptOutputWidth;
         for (int k = 0; k < kKeptOutputs; k++) {
@@ -165,14 +165,13 @@ struct KeptCopy {
 };
 
 using AggregatorGraph = schedule::Graph<
-    AggregatorArguments, AggregatorLayout,
+    AggregatorValues, AggregatorLayout,
     schedule::Sequence<
         schedule::Serial<vision_transformer::FrameRowTables>, schedule::Serial<vision_transformer::GlobalRowTable>,
         schedule::Serial<vision_transformer::RopePositionTables>,
         schedule::With<Dinov2Of,
                        vision_transformer::Dinov2Entries<kPatchInputs, vision_transformer::FrameRows, kDinov2Blocks>>,
-        schedule::Bound<SpecialTokenSchedule, schedule::Value<AggregatorArguments>,
-                        vision_transformer::Tokens<kHidden>>,
+        schedule::Bound<SpecialTokenSchedule, schedule::Value<AggregatorValues>, vision_transformer::Tokens<kHidden>>,
         schedule::Repeat<AggregatorPairs, PairEntries<0>, PairEntries<1>>, schedule::Serial<KeptCopy>>>;
 
 KeptTokens * valid_kept(runtime::Session & session) {
@@ -211,7 +210,7 @@ runtime::Status run_transformer(runtime::Session & session, const TransformerArg
         if (kept_rows[k] == nullptr) return std::unexpected(runtime::Error::kNoMemory);
     }
     kept->geometry = geometry;
-    AggregatorArguments a{};
+    AggregatorValues a{};
     static_cast<vision_transformer::Geometry &>(a) = geometry;
     a.blocks = blocks;
     a.tail = *tail;

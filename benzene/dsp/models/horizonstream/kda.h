@@ -260,21 +260,7 @@ struct PrepareTokens {
 using PrepareSchedule = schedule::WorkerPipeline<PrepareUses, PrepareTokens>;
 
 struct RecurrenceOf {
-    static kernels::gated_delta_rule::Arguments of(
-        const schedule::Placed<ChunkValues, Reads<QueryRows>, Reads<KeyRows>, Reads<ValueRows>, Reads<DecayRows>,
-                               Reads<BetaRows>, Writes<RecurrentRows>> & a) {
-        const ChunkValues & values = a;
-        return {values.rows,
-                kHidden,
-                a.template read<QueryRows>(),
-                a.template read<KeyRows>(),
-                a.template read<ValueRows>(),
-                a.template read<DecayRows>(),
-                a.template read<BetaRows>(),
-                kHeads,
-                values.recurrent_state,
-                a.template write<RecurrentRows>()};
-    }
+    static kernels::gated_delta_rule::Values of(const ChunkValues & a) { return {a.rows, a.recurrent_state}; }
 };
 
 using GatingUses = schedule::Placed<ChunkValues, Reads<RecurrentRows>, Reads<GateRows>, Writes<GatedRows>>;
@@ -362,7 +348,8 @@ using Entries = schedule::Sequence<
             RowsGemmEntries<kLowRank, kHidden, kda_part::kOutputGateWeights, GateRankRows, GateRows>,
             schedule::Bound<PrepareSchedule, schedule::Value<ChunkValues>, ProjectionRows, LowRankRows, QueryRows,
                             KeyRows, ValueRows, DecayRows, BetaRows>,
-            schedule::Bound<kernels::gated_delta_rule::Schedule, RecurrenceOf>,
+            schedule::Bound<kernels::gated_delta_rule::Schedule<kHidden, kHeads>, RecurrenceOf, QueryRows, KeyRows,
+                            ValueRows, DecayRows, BetaRows, RecurrentRows>,
             schedule::Bound<GatingSchedule, schedule::Value<ChunkValues>, RecurrentRows, GateRows, GatedRows>,
             schedule::Bound<vt::ProjectionSchedule<kHidden, kHidden, true>, OutputProjectionOf, GatedRows,
                             vt::RowScales, X>,

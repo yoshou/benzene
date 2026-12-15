@@ -519,22 +519,21 @@ struct GateTables {
     }
 };
 
-struct GateSumArguments {
-    const float * x;
-    const GateSegment * segments;
+struct GateSumValues {
     const float * gamma;
     const float * beta;
-    float * sums;
     int parts;
 };
+
+using GateSumUses = schedule::Placed<GateSumValues, Reads<AggregatorTokens>, Reads<GateSegments>, Writes<GateSums>>;
 
 struct SumGateParts {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     struct NormalizedRow : schedule::Scratch<Vector<float>, kVectors> {};
-    static int units(const GateSumArguments & a) { return a.parts; }
+    static int units(const GateSumValues & a) { return a.parts; }
 
-    static void run(const GateSumArguments & a, schedule::Unit unit, schedule::Local<NormalizedRow> scratch) {
-        const GateSegment * segments = a.segments;
+    static void run(const GateSumUses & a, schedule::Unit unit, schedule::Local<NormalizedRow> scratch) {
+        const GateSegment * segments = a.read<GateSegments>();
         const int part = unit.index;
         int segment = 0;
         while (segments[segment].part_end <= part) segment++;
@@ -548,53 +547,50 @@ struct SumGateParts {
         Vector<float> sum[kVectors];
         for (int c = 0; c < kVectors; c++) sum[c] = Vector<float>::zero();
         for (int token = first; token < end; token++) {
-            tile::layer_norm_row<kVectors>(vector::vectors(a.x + static_cast<size_t>(token) * kHidden), normalized,
-                                           gamma, beta, 1e-5f);
+            tile::layer_norm_row<kVectors>(
+                vector::vectors(a.read<AggregatorTokens>() + static_cast<size_t>(token) * kHidden), normalized, gamma,
+                beta, 1e-5f);
             for (int c = 0; c < kVectors; c++) sum[c] = sum[c] + normalized[c];
         }
-        auto * out = vector::vectors(a.sums + static_cast<size_t>(part) * kHidden);
+        auto * out = vector::vectors(a.write<GateSums>() + static_cast<size_t>(part) * kHidden);
         for (int c = 0; c < kVectors; c++) out[c] = sum[c];
     }
 };
 
-using GateSumSchedule = schedule::WorkerPipeline<GateSumArguments, SumGateParts>;
+using GateSumSchedule = schedule::WorkerPipeline<GateSumUses, SumGateParts>;
 
 template <bool kGlobal>
 struct GateSumOf {
-    static GateSumArguments of(const Layer<Reads<AggregatorTokens>, Reads<GateSegments>, Writes<GateSums>> & a) {
-        const LayerValues & values = a;
-        return {a.read<AggregatorTokens>(),
-                a.read<GateSegments>(),
-                values.layer.part<float>(vt_part::kNorm1Gamma),
-                values.layer.part<float>(vt_part::kNorm1Beta),
-                a.write<GateSums>(),
-                gate_parts<kGlobal>(segment_values(values)).parts};
+    static GateSumValues of(const LayerValues & a) {
+        return {a.layer.part<float>(vt_part::kNorm1Gamma), a.layer.part<float>(vt_part::kNorm1Beta),
+                gate_parts<kGlobal>(segment_values(a)).parts};
     }
 };
 
-struct GateScaleArguments {
-    const GateSegment * segments;
-    const float * sums;
+struct GateScaleValues {
     const float * weights;
     const float * bias;
-    float * scales;
     int count;
     bool shared;
 };
 
+using GateScaleUses = schedule::Placed<GateScaleValues, Reads<GateSegments>, Reads<GateSums>, Writes<GateScales>>;
+
 struct FinishGates {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const GateScaleArguments & a) { return a.count; }
+    static int units(const GateScaleValues & a) { return a.count; }
 
-    static void run(const GateScaleArguments & a, schedule::Unit unit) {
+    static void run(const GateScaleUses & a, schedule::Unit unit) {
         const int segment = unit.index;
         const bool shared = a.shared;
         if (shared && segment > 0) return;
-        const GateSegment & s = a.segments[segment];
+        const GateSegment & s = a.read<GateSegments>()[segment];
+        const float * sums = a.read<GateSums>();
+        float * scales = a.write<GateScales>();
         Vector<float> sum[kVectors];
         for (int c = 0; c < kVectors; c++) sum[c] = Vector<float>::zero();
         for (int part = s.part_first; part < s.part_end; part++) {
-            const auto * partial = vector::vectors(a.sums + static_cast<size_t>(part) * kHidden);
+            const auto * partial = vector::vectors(sums + static_cast<size_t>(part) * kHidden);
             for (int c = 0; c < kVectors; c++) sum[c] = sum[c] + partial[c];
         }
         alignas(128) float means[kHidden];
@@ -606,26 +602,20 @@ struct FinishGates {
             for (int c = 0; c < kHidden; c++) logit += row[c] * means[c];
             const float gate = 1.0f / (1.0f + expf(-logit));
             for (int t = shared ? 0 : segment; t < (shared ? a.count : segment + 1); t++) {
-                a.scales[t * kHeads + h] = gate;
+                scales[t * kHeads + h] = gate;
             }
         }
     }
 };
 
-using GateScaleSchedule = schedule::WorkerPipeline<GateScaleArguments, FinishGates>;
+using GateScaleSchedule = schedule::WorkerPipeline<GateScaleUses, FinishGates>;
 
 template <bool kGlobal>
 struct GateScaleOf {
-    static GateScaleArguments of(const Layer<Reads<GateSegments>, Reads<GateSums>, Writes<GateScales>> & a) {
-        const LayerValues & values = a;
-        const SegmentValues v = segment_values(values);
-        return {a.read<GateSegments>(),
-                a.read<GateSums>(),
-                values.layer.part<float>(block_part::kGateWeights),
-                values.layer.part<float>(block_part::kGateBias),
-                a.write<GateScales>(),
-                gate_parts<kGlobal>(v).segments,
-                shared_gates<kGlobal>(v)};
+    static GateScaleValues of(const LayerValues & a) {
+        const SegmentValues v = segment_values(a);
+        return {a.layer.part<float>(block_part::kGateWeights), a.layer.part<float>(block_part::kGateBias),
+                gate_parts<kGlobal>(v).segments, shared_gates<kGlobal>(v)};
     }
 };
 
@@ -707,38 +697,38 @@ struct KeepOf {
     }
 };
 
-struct PoseArguments {
-    const float * x;
-    float * pose;
+struct PoseValues {
     int rows;
     int window;
     int patch_tokens;
     int frame_tokens;
+    size_t output_offset;
 };
+
+using PoseUses = schedule::Placed<PoseValues, Reads<AggregatorTokens>, Updates<PoseRows>>;
 
 struct KeepPoseRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const PoseArguments & a) { return a.rows; }
+    static int units(const PoseValues & a) { return a.rows; }
 
-    static void run(const PoseArguments & a, schedule::Unit unit) {
+    static void run(const PoseUses & a, schedule::Unit unit) {
         const int f = unit.index / a.window;
         const int slot = unit.index % a.window;
         const int token = f * a.frame_tokens + a.patch_tokens + slot * kPoseTokens;
-        const auto * in = vector::vectors(a.x + static_cast<size_t>(token) * kHidden);
-        auto * out = vector::vectors(a.pose + static_cast<size_t>(unit.index) * kKeptWidth);
+        const auto * in = vector::vectors(a.read<AggregatorTokens>() + static_cast<size_t>(token) * kHidden);
+        auto * out =
+            vector::vectors(a.write<PoseRows>() + a.output_offset + static_cast<size_t>(unit.index) * kKeptWidth);
         for (int k = 0; k < kVectors; k++) out[k] = in[k];
     }
 };
 
-using PoseSchedule = schedule::WorkerPipeline<PoseArguments, KeepPoseRows>;
+using PoseSchedule = schedule::WorkerPipeline<PoseUses, KeepPoseRows>;
 
 template <int kHalf>
 struct PoseOf {
-    static PoseArguments of(const Layer<Reads<AggregatorTokens>, Updates<PoseRows>> & a) {
-        const LayerValues & values = a;
-        return {a.read<AggregatorTokens>(),    a.write<PoseRows>() + kHalf * kHidden,
-                values.frames * values.window, values.window,
-                values.patch_tokens,           values.tokens_per_frame};
+    static PoseValues of(const LayerValues & a) {
+        return {a.frames * a.window, a.window, a.patch_tokens, a.tokens_per_frame,
+                static_cast<size_t>(kHalf) * kHidden};
     }
 };
 
@@ -758,14 +748,16 @@ struct ReadoutSum {
 template <int kHalf>
 using KeepEntries = schedule::Sequence<
     schedule::Bound<KeepSchedule, KeepOf<kHalf>, AggregatorTokens>,
-    schedule::Either<
-        LastKept, schedule::Sequence<schedule::Bound<PoseSchedule, PoseOf<kHalf>>, schedule::Serial<ReadoutSum<kHalf>>>,
-        schedule::Sequence<>>>;
+    schedule::Either<LastKept,
+                     schedule::Sequence<schedule::Bound<PoseSchedule, PoseOf<kHalf>, AggregatorTokens, PoseRows>,
+                                        schedule::Serial<ReadoutSum<kHalf>>>,
+                     schedule::Sequence<>>>;
 
 template <bool kGlobal>
 using SegmentEntries = schedule::Sequence<
-    schedule::Serial<GateTables<kGlobal>>, schedule::Bound<GateSumSchedule, GateSumOf<kGlobal>>,
-    schedule::Bound<GateScaleSchedule, GateScaleOf<kGlobal>>,
+    schedule::Serial<GateTables<kGlobal>>,
+    schedule::Bound<GateSumSchedule, GateSumOf<kGlobal>, AggregatorTokens, GateSegments, GateSums>,
+    schedule::Bound<GateScaleSchedule, GateScaleOf<kGlobal>, GateSegments, GateSums, GateScales>,
     schedule::With<segment_attention::PlanOf<Segments<kGlobal>>, segment_attention::Entries<Segments<kGlobal>>>,
     std::conditional_t<
         kGlobal,

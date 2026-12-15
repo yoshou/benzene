@@ -144,22 +144,31 @@ struct FloatRows {
 
 using FloatSchedule = schedule::WorkerPipeline<FloatUses, FloatRows>;
 
-struct DenseArguments {
+struct DenseValues {
     const float * weights;
     const float * bias;
-    const float * x;
-    float * y;
     int in;
     int out;
     bool relu;
 };
 
+struct DenseInput {
+    using Element = float;
+};
+
+struct DenseOutput {
+    using Element = float;
+};
+
+using DenseUses = schedule::Placed<DenseValues, Reads<DenseInput>, Writes<DenseOutput>>;
+
 struct DenseRows {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const DenseArguments & a) { return (a.out + kDenseItemRows - 1) / kDenseItemRows; }
+    static int units(const DenseValues & a) { return (a.out + kDenseItemRows - 1) / kDenseItemRows; }
 
-    static void run(const DenseArguments & a, schedule::Unit unit) {
-        const auto * x = vector::vectors(a.x);
+    static void run(const DenseUses & a, schedule::Unit unit) {
+        const auto * x = vector::vectors(a.read<DenseInput>());
+        float * y = a.write<DenseOutput>();
         const int vectors = a.in / 32;
         const int end = (unit.index + 1) * kDenseItemRows < a.out ? (unit.index + 1) * kDenseItemRows : a.out;
         for (int o = unit.index * kDenseItemRows; o < end; o++) {
@@ -172,12 +181,12 @@ struct DenseRows {
             }
             if (vectors % 2 != 0) first = first + row[vectors - 1] * x[vectors - 1];
             const float sum = vector::horizontal_sum(first + second) + a.bias[o];
-            a.y[o] = a.relu && sum < 0.0f ? 0.0f : sum;
+            y[o] = a.relu && sum < 0.0f ? 0.0f : sum;
         }
     }
 };
 
-using DenseSchedule = schedule::WorkerPipeline<DenseArguments, DenseRows>;
+using DenseSchedule = schedule::WorkerPipeline<DenseUses, DenseRows>;
 
 struct CameraWeights {
     static const LayerWeights & layer(const CameraValues & a) { return a.camera; }
@@ -189,19 +198,16 @@ struct TemporalWeights {
     static const LayerWeights & layer(const CameraValues & a) { return a.temporal; }
 };
 
-template <class W, int kWeights, int kBias, class In, class Out, int kIn, int kOut, bool kRelu>
+template <class W, int kWeights, int kBias, int kIn, int kOut, bool kRelu>
 struct DenseOf {
-    static DenseArguments of(const Camera<Reads<In>, Writes<Out>> & a) {
+    static DenseValues of(const CameraValues & a) {
         const LayerWeights & layer = W::layer(a);
-        return {layer.part<float>(kWeights),
-                layer.part<float>(kBias),
-                a.template read<In>(),
-                a.template write<Out>(),
-                kIn,
-                kOut,
-                kRelu};
+        return {layer.part<float>(kWeights), layer.part<float>(kBias), kIn, kOut, kRelu};
     }
 };
+
+template <class W, int kWeights, int kBias, class In, class Out, int kIn, int kOut, bool kRelu>
+using DenseEntry = schedule::Bound<DenseSchedule, DenseOf<W, kWeights, kBias, kIn, kOut, kRelu>, In, Out>;
 
 template <class W, int kFirst>
 void normalize_input(const CameraValues & values, const float * x, int n, float * y) {
@@ -218,10 +224,9 @@ struct Normalize {
 };
 
 template <class W, int kFirst, class Out, int kIn>
-using MlpRows = schedule::Sequence<
-    schedule::Bound<DenseSchedule,
-                    DenseOf<W, kFirst + 2, kFirst + 3, NormalizedInput, MlpHidden, kIn, kDescriptor, true>>,
-    schedule::Bound<DenseSchedule, DenseOf<W, kFirst + 4, kFirst + 5, MlpHidden, Out, kDescriptor, kDescriptor, true>>>;
+using MlpRows =
+    schedule::Sequence<DenseEntry<W, kFirst + 2, kFirst + 3, NormalizedInput, MlpHidden, kIn, kDescriptor, true>,
+                       DenseEntry<W, kFirst + 4, kFirst + 5, MlpHidden, Out, kDescriptor, kDescriptor, true>>;
 
 template <class W, int kFirst, class In, class Out, int kIn>
 using NormMlpEntries =
@@ -615,28 +620,25 @@ struct FinishCamera {
 using RefinerEntries = schedule::Sequence<
     NormMlpEntries<RefinerWeights, refiner_part::kDescriptorNormGamma, PairFeatures, DescriptorFeature, kPair>,
     schedule::Serial<MeanPairs>, NormMlpEntries<RefinerWeights, refiner_part::kQueryNormGamma, FramePair, Query, kPair>,
-    schedule::Bound<DenseSchedule,
-                    DenseOf<RefinerWeights, refiner_part::kAttentionQueryWeights, refiner_part::kAttentionQueryBias,
-                            Query, QueryProjection, kDescriptor, kDescriptor, false>>,
+    DenseEntry<RefinerWeights, refiner_part::kAttentionQueryWeights, refiner_part::kAttentionQueryBias, Query,
+               QueryProjection, kDescriptor, kDescriptor, false>,
     schedule::Serial<KeyQueryRows>,
     schedule::Bound<ScoreSchedule, schedule::Value<CameraValues>, CameraTokens, KeyQueries, ScoreConstants, Scores>,
     schedule::Serial<ScoreSoftmax>,
     schedule::Bound<SumSchedule, schedule::Value<CameraValues>, CameraTokens, Scores, WeightedSums>,
     schedule::Serial<HeadValueRows>,
-    schedule::Bound<DenseSchedule,
-                    DenseOf<RefinerWeights, refiner_part::kAttentionOutputWeights, refiner_part::kAttentionOutputBias,
-                            HeadOutputs, Attended, kDescriptor, kDescriptor, false>>,
+    DenseEntry<RefinerWeights, refiner_part::kAttentionOutputWeights, refiner_part::kAttentionOutputBias, HeadOutputs,
+               Attended, kDescriptor, kDescriptor, false>,
     schedule::Serial<FuseInputs>,
     NormMlpEntries<TemporalWeights, temporal_part::kFuseNormGamma, FuseInput, Fused, 2 * kDescriptor>,
     schedule::Serial<TemporalResidual>>;
 
-using PoseEntries = schedule::Sequence<
-    schedule::Serial<DescriptorPairs>,
-    schedule::Bound<DenseSchedule, DenseOf<CameraWeights, camera_part::kPairWeights1, camera_part::kPairBias1,
-                                           PairFeatures, MlpHidden, kPair, kDescriptor, true>>,
-    schedule::Bound<DenseSchedule, DenseOf<CameraWeights, camera_part::kPairWeights2, camera_part::kPairBias2,
-                                           MlpHidden, PoseHidden, kDescriptor, kDescriptor, true>>,
-    RefinerEntries, schedule::Serial<ComposePose>>;
+using PoseEntries = schedule::Sequence<schedule::Serial<DescriptorPairs>,
+                                       DenseEntry<CameraWeights, camera_part::kPairWeights1, camera_part::kPairBias1,
+                                                  PairFeatures, MlpHidden, kPair, kDescriptor, true>,
+                                       DenseEntry<CameraWeights, camera_part::kPairWeights2, camera_part::kPairBias2,
+                                                  MlpHidden, PoseHidden, kDescriptor, kDescriptor, true>,
+                                       RefinerEntries, schedule::Serial<ComposePose>>;
 
 using CameraGraph = schedule::Graph<
     CameraValues, CameraLayout,
