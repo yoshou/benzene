@@ -6,6 +6,7 @@
 
 #include "dsp/models/modules/vision_transformer.h"
 #include "dsp/runtime/dma_ring.h"
+#include "dsp/schedule/graph/tensors.h"
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/fp16.h"
 
@@ -103,9 +104,23 @@ constexpr HeadStripes<kDTiles> head_stripes(int blocks) {
     return {kHeads, blocks, stripe, 1 << halvings};
 }
 
+struct HeadKeySource {
+    using Element = _Float16;
+};
+
+struct HeadValueSource {
+    using Element = _Float16;
+};
+
 template <int kDTiles = kHeadTiles>
-inline schedule::Transfer head_transfer(const _Float16 * keys, const _Float16 * values, const HeadStripes<kDTiles> & s,
-                                        int head, int part, size_t key_offset, size_t value_offset) {
+using HeadSource =
+    schedule::Placed<HeadStripes<kDTiles>, schedule::Reads<HeadKeySource>, schedule::Reads<HeadValueSource>>;
+
+template <int kDTiles = kHeadTiles>
+inline schedule::Transfer head_transfer(const HeadSource<kDTiles> & s, int head, int part, size_t key_offset,
+                                        size_t value_offset) {
+    const _Float16 * keys = s.template read<HeadKeySource>();
+    const _Float16 * values = s.template read<HeadValueSource>();
     if (s.count == 1) {
         const uint32_t bytes = static_cast<uint32_t>(s.blocks) * kDTiles * fp16::kBytes;
         return {part == 0 ? key_offset : value_offset,

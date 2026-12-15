@@ -79,15 +79,11 @@ struct Tables {
 
 template <Segmenting S, class W>
 struct GroupFeed {
-    static schedule::StreamFeed<W> of(
-        const schedule::Placed<Planned<S>, schedule::Reads<vision_transformer::KeyTiles<kHidden>>,
-                               schedule::Reads<vision_transformer::ValueTiles<kHidden>>> & a) {
+    static schedule::StreamFeed<W> of(const Planned<S> & a) {
         const Plan & plan = a.plan;
         const int blocks = plan.layout_rows / 32;
-        return {GroupTiles{a.template read<vision_transformer::KeyTiles<kHidden>>(),
-                           a.template read<vision_transformer::ValueTiles<kHidden>>(), S::cache_keys(a),
-                           S::cache_values(a), plan.cache_capacity, plan.choice.group, blocks, plan.shape.cache_blocks,
-                           static_cast<size_t>(blocks) * kHeadTiles * fp16::kBytes,
+        return {GroupTiles{S::cache_keys(a), S::cache_values(a), plan.cache_capacity, plan.choice.group, blocks,
+                           plan.shape.cache_blocks, static_cast<size_t>(blocks) * kHeadTiles * fp16::kBytes,
                            static_cast<size_t>(plan.shape.cache_blocks) * kHeadTiles * fp16::kBytes},
                 kHeads / plan.choice.group};
     }
@@ -132,7 +128,8 @@ struct Chosen {
 
 template <Segmenting S, int kChoice>
 using GroupEntries = schedule::Sequence<
-    schedule::Start<GroupKeyValueSlots<S, kChoice>, GroupFeed<S, GroupKeyValueSlots<S, kChoice>>>,
+    schedule::Start<GroupKeyValueSlots<S, kChoice>, GroupFeed<S, GroupKeyValueSlots<S, kChoice>>,
+                    vision_transformer::KeyTiles<kHidden>, vision_transformer::ValueTiles<kHidden>>,
     schedule::Repeat<
         Groups<S>,
         schedule::Repeat<

@@ -22,8 +22,6 @@ using vector::VectorPair;
 using Words = fp16::Words;
 
 struct GroupTiles {
-    const _Float16 * keys;
-    const _Float16 * values;
     const uint8_t * cache_keys;
     const uint8_t * cache_values;
     int cache_capacity;
@@ -47,10 +45,20 @@ struct GroupPassValues {
     int pass_unit;
 };
 
+struct GroupKeySource {
+    using Element = _Float16;
+};
+
+struct GroupValueSource {
+    using Element = _Float16;
+};
+
 struct GroupKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
-    using Source = GroupTiles;
+    using Source = schedule::Placed<GroupTiles, schedule::Reads<GroupKeySource>, schedule::Reads<GroupValueSource>>;
     static int transfers(const Source & s, int) { return s.group * (s.cache_blocks > 0 ? 4 : 2); }
     static schedule::Transfer transfer(const Source & s, int g, int index) {
+        const _Float16 * own_keys = s.read<GroupKeySource>();
+        const _Float16 * own_values = s.read<GroupValueSource>();
         const int parts = s.cache_blocks > 0 ? 4 : 2;
         const int h = index / parts;
         const int head = g * s.group + h;
@@ -61,9 +69,9 @@ struct GroupKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
         const auto bytes = [](size_t n) { return static_cast<uint32_t>(n); };
         switch (index % parts) {
             case 0:
-                return {keys, s.keys + own, bytes(s.block_bytes), 1, bytes(s.block_bytes), bytes(s.block_bytes)};
+                return {keys, own_keys + own, bytes(s.block_bytes), 1, bytes(s.block_bytes), bytes(s.block_bytes)};
             case 1:
-                return {keys + part_bytes,    s.values + own,      bytes(s.block_bytes), 1,
+                return {keys + part_bytes,    own_values + own,    bytes(s.block_bytes), 1,
                         bytes(s.block_bytes), bytes(s.block_bytes)};
             case 2:
                 return {keys + s.block_bytes, s.cache_keys + cached, bytes(s.cache_bytes), 1,

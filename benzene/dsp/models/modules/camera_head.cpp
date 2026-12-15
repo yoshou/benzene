@@ -747,13 +747,19 @@ struct AttentionValues {
 using AttentionUses = schedule::Placed<AttentionValues, Reads<AttentionUnits>, Reads<Qkv>, Writes<AttentionRows>>;
 
 struct HeadTiles {
-    const _Float16 * keys;
-    const _Float16 * values;
     size_t halfwords;
 };
 
+struct HeadKeySource {
+    using Element = _Float16;
+};
+
+struct HeadValueSource {
+    using Element = _Float16;
+};
+
 struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
-    using Source = HeadTiles;
+    using Source = schedule::Placed<HeadTiles, Reads<HeadKeySource>, Reads<HeadValueSource>>;
     static constexpr schedule::Slots<HeadKeyValues> slots(const HeadValues & a) {
         return {2, 2 * head_halfwords(a) * sizeof(_Float16)};
     }
@@ -761,7 +767,7 @@ struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
     static schedule::Transfer transfer(const Source & s, int head, int part) {
         const uint32_t bytes = static_cast<uint32_t>(s.halfwords * sizeof(_Float16));
         return {static_cast<size_t>(part) * bytes,
-                (part == 0 ? s.keys : s.values) + head * s.halfwords,
+                (part == 0 ? s.read<HeadKeySource>() : s.read<HeadValueSource>()) + head * s.halfwords,
                 bytes,
                 1,
                 bytes,
@@ -771,8 +777,8 @@ struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
 };
 
 struct KeyValuesFeed {
-    static schedule::StreamFeed<HeadKeyValues> of(const Head<Reads<KeyTiles>, Reads<ValueTiles>> & a) {
-        return {HeadTiles{a.read<KeyTiles>(), a.read<ValueTiles>(), head_halfwords(a)}, kHeads};
+    static schedule::StreamFeed<HeadKeyValues> of(const HeadValues & a) {
+        return {HeadTiles{head_halfwords(a)}, kHeads};
     }
 };
 
@@ -893,7 +899,7 @@ using TrunkEntries = schedule::Sequence<
                     RowScales>,
     schedule::Bound<StreamGemmSchedule<QkvLayout>, QkvGemm, RowScales, Qkv>,
     schedule::Bound<KeyValueSchedule, schedule::Value<HeadValues>, Qkv, KeyTiles, ValueTiles>,
-    schedule::Start<HeadKeyValues, KeyValuesFeed>,
+    schedule::Start<HeadKeyValues, KeyValuesFeed, KeyTiles, ValueTiles>,
     schedule::Bound<AttentionSchedule, AttentionOf, AttentionUnits, Qkv, AttentionRows>,
     schedule::Start<OutputLayout::Weights, BlockWeightFeed<block_part::kOutputWeights, OutputLayout>>,
     schedule::Bound<ScaledQuadSchedule, OutputQuads, AttentionRows, RowScales>,

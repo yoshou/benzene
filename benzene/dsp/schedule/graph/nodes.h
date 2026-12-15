@@ -62,7 +62,7 @@ struct Value {
 
 template <class W>
 struct StreamFeed {
-    typename W::Source source;
+    detail::SourceValues<W> source;
     int segments;
 };
 
@@ -74,7 +74,12 @@ concept Feeding = requires {
 template <class W>
 concept StreamTensor = detail::IsStream<W>::value;
 
-template <StreamTensor W, Feeding<W> V>
+template <class W, class... Ts>
+concept SourceTensors =
+    (detail::size(detail::SourcePorts<W>{}) == sizeof...(Ts)) && detail::kPortElements<detail::SourcePorts<W>, Ts...>;
+
+template <StreamTensor W, Feeding<W> V, class... Ts>
+    requires SourceTensors<W, Ts...>
 struct Start {};
 
 template <class C>
@@ -143,8 +148,8 @@ template <class F>
 constexpr bool kNode<Serial<F>> = true;
 template <class P, class V, class... Ts>
 constexpr bool kNode<Bound<P, V, Ts...>> = true;
-template <class W, class V>
-constexpr bool kNode<Start<W, V>> = true;
+template <class W, class V, class... Ts>
+constexpr bool kNode<Start<W, V, Ts...>> = true;
 template <class C>
 constexpr bool kNode<Break<C>> = true;
 template <class... Es>
@@ -290,11 +295,12 @@ struct Entry<Serial<F>> {
     static void need(const C &, size_t *, I...) {}
 };
 
-template <class W, class V>
-struct Entry<Start<W, V>> {
-    using Edges = ConcatLists<typename EdgesOf<V>::Type, List<Writes<W>>>;
+template <class W, class V, class... Ts>
+struct Entry<Start<W, V, Ts...>> {
+    using Edges =
+        ConcatLists<typename BoundEdges<typename W::Source, Ts...>::Type, typename EdgesOf<V>::Type, List<Writes<W>>>;
     using Held = List<W>;
-    using Uses = ConcatLists<typename EdgesOf<V>::Tensors, Held>;
+    using Uses = ConcatLists<List<Ts...>, typename EdgesOf<V>::Tensors, Held>;
     static constexpr int kLeaves = 1;
     static constexpr int kLoops = 0;
     static constexpr int kNodes = 1;
@@ -308,6 +314,7 @@ struct Entry<Start<W, V>> {
     static constexpr void name(N & names, int node, int parent) {
         names.open(node, parent, false);
         put_type<V>(names);
+        put_tensors(names, List<Ts...>{});
         names.close(node);
     }
     template <class F>
@@ -324,7 +331,7 @@ struct Entry<Start<W, V>> {
         runtime::Session & session = context.session_at(leaf);
         const StreamFeed<W> feed = call(context, &V::of, indices...);
         if (feed.segments < 0) return std::unexpected(runtime::Error::kBadParameter);
-        context.template start<W>(session, feed);
+        context.template start<W>(session, ported<typename W::Source, Ts...>(context, feed.source), feed.segments);
         context.marks().end(node);
         return Flow::kNext;
     }
@@ -397,8 +404,8 @@ struct Scoped {
         return outer.template stream<W>();
     }
     template <class W>
-    void start(runtime::Session & session, const StreamFeed<W> & feed) const {
-        outer.template start<W>(session, feed);
+    void start(runtime::Session & session, const typename W::Source & source, int segments) const {
+        outer.template start<W>(session, source, segments);
     }
     template <int kLeaf>
     [[gnu::always_inline]] size_t vtcm_budget() const {
@@ -485,8 +492,8 @@ struct Entry<Sequence<Es...>> {
     struct StartedBefore {
         using Type = List<>;
     };
-    template <size_t kEntry, class W, class V, size_t kAt>
-    struct StartedBefore<kEntry, Start<W, V>, kAt> {
+    template <size_t kEntry, size_t kAt, class W, class V, class... Ts>
+    struct StartedBefore<kEntry, Start<W, V, Ts...>, kAt> {
         using Type = std::conditional_t<(kAt < kEntry && used_from<W>(kEntry, std::index_sequence_for<Es...>{})),
                                         List<W>, List<>>;
     };

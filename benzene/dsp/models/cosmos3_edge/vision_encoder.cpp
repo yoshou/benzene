@@ -614,11 +614,8 @@ struct VisionAttentionOf {
 };
 
 struct VisionFeed {
-    static schedule::StreamFeed<VisionKeyValues> of(
-        const schedule::Placed<VisionAttentionValues, Reads<VisionKeyTiles>, Reads<VisionValueTiles>> & a) {
-        return {{a.read<VisionKeyTiles>(), a.read<VisionValueTiles>(),
-                 vt::head_stripes<kVisionHeads, kVisionHeadTiles, 3, false>(a.layout_rows / 32)},
-                kVisionHeads};
+    static schedule::StreamFeed<VisionKeyValues> of(const VisionAttentionValues & a) {
+        return {vt::head_stripes<kVisionHeads, kVisionHeadTiles, 3, false>(a.layout_rows / 32), kVisionHeads};
     }
 };
 
@@ -640,7 +637,7 @@ using VisionQkvGemm = GemmEntry<VisionQkvLayout, VisionQkvMultiply, VisionQkvUse
 using GroupEntries = schedule::Sequence<
     schedule::With<VisionQkvOf, NormMultiplyEntries<VisionQkvLayout, VisionQkvMultiply, VisionQkvGemm, VisionRows,
                                                     VisionRowScales, GroupTables>>,
-    schedule::With<VisionAttentionOf, schedule::Start<VisionKeyValues, VisionFeed>,
+    schedule::With<VisionAttentionOf, schedule::Start<VisionKeyValues, VisionFeed, VisionKeyTiles, VisionValueTiles>,
                    schedule::Repeat<VisionHeads, schedule::Bound<VisionAttentionSchedule, VisionHead, VisionQueryTiles,
                                                                  GroupTables, VisionAttentionRows>>>>;
 

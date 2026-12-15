@@ -37,18 +37,11 @@ struct AttentionValues {
     bool first_pass;
 };
 
-struct HeadTiles {
-    const _Float16 * keys;
-    const _Float16 * values;
-    HeadStripes<> stripes;
-};
-
 struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
-    using Source = HeadTiles;
-    static int transfers(const Source & s, int) { return head_transfers(s.stripes); }
+    using Source = HeadSource<>;
+    static int transfers(const Source & s, int) { return head_transfers(s); }
     [[gnu::always_inline]] static schedule::Transfer transfer(const Source & s, int head, int part) {
-        return head_transfer(s.keys, s.values, s.stripes, head, part, 0,
-                             static_cast<size_t>(s.stripes.blocks) * kHeadTiles * fp16::kBytes);
+        return head_transfer(s, head, part, 0, static_cast<size_t>(s.blocks) * kHeadTiles * fp16::kBytes);
     }
     static int segment(const AttentionValues & a, int) { return a.head; }
 };
@@ -232,12 +225,8 @@ struct GlobalAttention {
 
 template <class W, int kWidth>
 struct KeyValuesFeed {
-    static schedule::StreamFeed<W> of(const schedule::Placed<AttentionValues, schedule::Reads<KeyTiles<kWidth>>,
-                                                             schedule::Reads<ValueTiles<kWidth>>> & a) {
-        const AttentionValues & values = a;
-        return {HeadTiles{a.template read<KeyTiles<kWidth>>(), a.template read<ValueTiles<kWidth>>(),
-                          head_stripes<kWidth / kHeadDimensions>(values.blocks)},
-                kWidth / kHeadDimensions};
+    static schedule::StreamFeed<W> of(const AttentionValues & a) {
+        return {head_stripes<kWidth / kHeadDimensions>(a.blocks), kWidth / kHeadDimensions};
     }
 };
 
@@ -277,7 +266,8 @@ using HeadEntries = schedule::Repeat<
 
 template <int kPassBlocksValue, int kRing, class W, int kWidth>
 using PassEntries =
-    schedule::Sequence<schedule::Start<W, KeyValuesFeed<W, kWidth>>, HeadEntries<kPassBlocksValue, kRing, W, kWidth>>;
+    schedule::Sequence<schedule::Start<W, KeyValuesFeed<W, kWidth>, KeyTiles<kWidth>, ValueTiles<kWidth>>,
+                       HeadEntries<kPassBlocksValue, kRing, W, kWidth>>;
 
 template <class V, class Rows, int kWidth>
 using AttentionEntries =

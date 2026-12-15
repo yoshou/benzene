@@ -25,24 +25,16 @@ inline void row_pair_lines(const Words (&rows)[32], Vector<_Float16> * first, Ve
     }
 }
 
-template <int kDTiles>
-struct HeadTiles {
-    const _Float16 * keys;
-    const _Float16 * values;
-    vt::HeadStripes<kDTiles> stripes;
-};
-
 inline const Vector<_Float16> * tiles_at(const uint8_t * slot, size_t tiles) {
     return reinterpret_cast<const Vector<_Float16> *>(reinterpret_cast<uintptr_t>(slot) + tiles * fp16::kBytes);
 }
 
 template <class A, int A::* kHead, int kDTiles>
 struct HeadKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
-    using Source = HeadTiles<kDTiles>;
-    static int transfers(const Source & s, int) { return vt::head_transfers<kDTiles>(s.stripes); }
+    using Source = vt::HeadSource<kDTiles>;
+    static int transfers(const Source & s, int) { return vt::head_transfers<kDTiles>(s); }
     static schedule::Transfer transfer(const Source & s, int head, int part) {
-        return vt::head_transfer<kDTiles>(s.keys, s.values, s.stripes, head, part, 0,
-                                          static_cast<size_t>(s.stripes.blocks) * kDTiles * fp16::kBytes);
+        return vt::head_transfer<kDTiles>(s, head, part, 0, static_cast<size_t>(s.blocks) * kDTiles * fp16::kBytes);
     }
     static int segment(const A & a, int) { return a.*kHead; }
 };

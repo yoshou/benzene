@@ -450,10 +450,8 @@ struct CausalOf {
 };
 
 struct CausalFeed {
-    static schedule::StreamFeed<CausalKeyValues> of(
-        const schedule::Placed<CausalValues, Reads<KeyTiles>, Reads<ValueTiles>> & a) {
-        return {{a.read<KeyTiles>(), a.read<ValueTiles>(), vt::head_stripes<kKvHeads, kHeadTiles, 3, false>(a.blocks)},
-                kKvHeads};
+    static schedule::StreamFeed<CausalKeyValues> of(const CausalValues & a) {
+        return {vt::head_stripes<kKvHeads, kHeadTiles, 3, false>(a.blocks), kKvHeads};
     }
 };
 
@@ -537,7 +535,7 @@ using Fc2Gemm = GemmEntry<LlmFc2, Fc2Multiply, RowsUses, Accumulate, RowScales, 
 
 using LayerEntries = schedule::Sequence<
     schedule::With<QkvOf, NormMultiplyEntries<QkvLayout, QkvMultiply, QkvGemm, Rows, RowScales>>,
-    schedule::With<CausalOf, schedule::Start<CausalKeyValues, CausalFeed>,
+    schedule::With<CausalOf, schedule::Start<CausalKeyValues, CausalFeed, KeyTiles, ValueTiles>,
                    schedule::Repeat<KvHeads, schedule::Bound<CausalSchedule, CausalHead, QueryTiles, AttentionRows>>>,
     schedule::Bound<vt::ProjectionSchedule<kQueryWidth, kLlmHidden, true>, OutputOf, AttentionRows, RowScales, Rows>,
     schedule::Repeat<

@@ -156,6 +156,11 @@ using BoundValues = typename PlacedEdges<typename BoundArguments<P>::Type>::Valu
 template <class P>
 using BoundPorts = typename PlacedEdges<typename BoundArguments<P>::Type>::Type;
 
+template <class W>
+using SourceValues = typename PlacedEdges<typename W::Source>::Values;
+template <class W>
+using SourcePorts = typename PlacedEdges<typename W::Source>::Type;
+
 template <class Ports, class... Ts>
 constexpr bool kPortElements = false;
 template <class... Edges, class... Ts>
@@ -170,6 +175,22 @@ template <class N, class... Edges, class... Ts>
 struct BoundEdges<Placed<N, Edges...>, Ts...> {
     using Type = List<typename EdgeTo<Edges, Ts>::Type...>;
 };
+
+template <class Arguments, class... Ts, class C>
+[[gnu::always_inline]] inline Arguments ported(const C & context,
+                                               const typename PlacedEdges<Arguments>::Values & values) {
+    if constexpr (std::is_same_v<typename PlacedEdges<Arguments>::Values, Arguments>) {
+        return values;
+    } else {
+        Arguments result{values, {}};
+        if constexpr (!C::kPlanning) {
+            int index = 0;
+            ((result.addresses[index++] = context.template address<Ts>()), ...);
+        }
+        track_placement(context, result, List<Ts...>{});
+        return result;
+    }
+}
 
 template <class V>
 constexpr bool kPassing = false;
@@ -201,17 +222,7 @@ struct PortBinding {
     }
     template <class C, class... I>
     [[gnu::always_inline]] static Arguments arguments(const C & context, I... indices) {
-        if constexpr (std::is_same_v<BoundValues<P>, Arguments>) {
-            return supplied(context, indices...);
-        } else {
-            Arguments result{supplied(context, indices...), {}};
-            if constexpr (!C::kPlanning) {
-                int index = 0;
-                ((result.addresses[index++] = context.template address<Ts>()), ...);
-            }
-            track_placement(context, result, List<Ts...>{});
-            return result;
-        }
+        return ported<Arguments, Ts...>(context, supplied(context, indices...));
     }
 };
 

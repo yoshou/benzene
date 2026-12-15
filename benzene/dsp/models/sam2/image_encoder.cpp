@@ -706,14 +706,19 @@ using GlobalQkvUses =
     Global<Reads<GlobalRows>, Writes<GlobalHeadQueries>, Writes<GlobalHeadKeys>, Writes<GlobalHeadValues>>;
 using GlobalAttentionUses = Global<Reads<GlobalHeadQueries>, Updates<GlobalAttended>>;
 
-struct GlobalTiles {
-    const _Float16 * keys;
-    const _Float16 * values;
+struct GlobalTiles {};
+
+struct GlobalKeySource {
+    using Element = _Float16;
+};
+
+struct GlobalValueSource {
+    using Element = _Float16;
 };
 
 template <class B>
 struct GlobalKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
-    using Source = GlobalTiles;
+    using Source = schedule::Placed<GlobalTiles, Reads<GlobalKeySource>, Reads<GlobalValueSource>>;
     static constexpr int kSlots = 2;
     static constexpr size_t kHeadBytes = static_cast<size_t>(B::kKeyBlocks) * kHeadTiles * fp16::kBytes;
     static constexpr size_t kSlotBytes = 2 * kHeadBytes;
@@ -721,7 +726,8 @@ struct GlobalKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
     static schedule::Transfer transfer(const Source & s, int head, int part) {
         const uint32_t bytes = static_cast<uint32_t>(kHeadBytes);
         return {static_cast<size_t>(part) * bytes,
-                (part == 0 ? s.keys : s.values) + static_cast<size_t>(head) * B::kKeyBlocks * kHeadTiles * 1024,
+                (part == 0 ? s.read<GlobalKeySource>() : s.read<GlobalValueSource>()) +
+                    static_cast<size_t>(head) * B::kKeyBlocks * kHeadTiles * 1024,
                 bytes,
                 1,
                 bytes,
@@ -1473,9 +1479,7 @@ struct GlobalHeadsOf {
 };
 
 struct GlobalKeyValuesFeed {
-    static schedule::StreamFeed<GlobalKeyValues<Block7>> of(const Global<Reads<HeadKeys>, Reads<HeadValues>> & a) {
-        return {{a.read<HeadKeys>(), a.read<HeadValues>()}, Block7::kHeads};
-    }
+    static schedule::StreamFeed<GlobalKeyValues<Block7>> of(const GlobalValues &) { return {{}, Block7::kHeads}; }
 };
 
 struct GlobalHeads {
@@ -1508,9 +1512,10 @@ struct AttentionEntry<kIndex, Block7, false> {
     using Type = schedule::Sequence<
         schedule::Bound<GlobalQkvSchedule<Block7>, GlobalQkvOf<kIndex>, StageRows<stage_of(kIndex)>, HeadQueries,
                         HeadKeys, HeadValues>,
-        schedule::With<GlobalHeadsOf, schedule::Start<GlobalKeyValues<Block7>, GlobalKeyValuesFeed>,
-                       schedule::Repeat<GlobalHeads, schedule::Bound<GlobalAttentionSchedule<Block7>, GlobalHead,
-                                                                     HeadQueries, AttendedRows>>>,
+        schedule::With<
+            GlobalHeadsOf, schedule::Start<GlobalKeyValues<Block7>, GlobalKeyValuesFeed, HeadKeys, HeadValues>,
+            schedule::Repeat<GlobalHeads,
+                             schedule::Bound<GlobalAttentionSchedule<Block7>, GlobalHead, HeadQueries, AttendedRows>>>,
         schedule::Serial<FillGeluTable<EncoderValues>>>;
 };
 

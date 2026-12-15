@@ -295,25 +295,33 @@ using MatchAttentionUses =
     schedule::Placed<MatchAttentionValues, Reads<MatchQueryTiles>, Updates<MatchState>, Updates<MatchEmbedding>>;
 
 struct MatchTiles {
-    const _Float16 * keys;
-    const _Float16 * values;
     int key_blocks;
 };
 
+struct MatchKeySource {
+    using Element = _Float16;
+};
+
+struct MatchValueSource {
+    using Element = _Float16;
+};
+
 struct MatchKeyValues : schedule::Stream<runtime::DmaBypass::kDestination> {
-    using Source = MatchTiles;
+    using Source = schedule::Placed<MatchTiles, Reads<MatchKeySource>, Reads<MatchValueSource>>;
     static constexpr int kSlots = 2;
     static constexpr size_t kSlotBytes = static_cast<size_t>(2) * kPassBlocks * kMatchTiles * fp16::kBytes;
     static int transfers(const Source &, int) { return 2; }
     static schedule::Transfer transfer(const Source & s, int pass, int part) {
+        const _Float16 * keys = s.read<MatchKeySource>();
+        const _Float16 * values = s.read<MatchValueSource>();
         const int first = pass * kPassBlocks;
         const int blocks = s.key_blocks - first < kPassBlocks ? s.key_blocks - first : kPassBlocks;
         if (part == 0) {
             const auto bytes = static_cast<uint32_t>(static_cast<size_t>(blocks) * kMatchTiles * fp16::kBytes);
-            return {0, s.keys + static_cast<size_t>(first) * kMatchTiles * fp16::kHalfwords, bytes, 1, bytes, bytes};
+            return {0, keys + static_cast<size_t>(first) * kMatchTiles * fp16::kHalfwords, bytes, 1, bytes, bytes};
         }
         return {static_cast<size_t>(kPassBlocks) * kMatchTiles * fp16::kBytes,
-                s.values + static_cast<size_t>(first) * fp16::kHalfwords,
+                values + static_cast<size_t>(first) * fp16::kHalfwords,
                 static_cast<uint32_t>(static_cast<size_t>(blocks) * fp16::kBytes),
                 static_cast<uint32_t>(kMatchTiles),
                 static_cast<uint32_t>(static_cast<size_t>(kPassBlocks) * fp16::kBytes),
@@ -476,9 +484,8 @@ struct MatchAttention {
 };
 
 struct MatchKeyValueFeed {
-    static schedule::StreamFeed<MatchKeyValues> of(
-        const schedule::Placed<MatchAttentionValues, Reads<MatchKeyTiles>, Reads<MatchValueTiles>> & a) {
-        return {MatchTiles{a.read<MatchKeyTiles>(), a.read<MatchValueTiles>(), (a.key_count + 31) / 32}, a.passes};
+    static schedule::StreamFeed<MatchKeyValues> of(const MatchAttentionValues & a) {
+        return {MatchTiles{(a.key_count + 31) / 32}, a.passes};
     }
 };
 
@@ -495,7 +502,7 @@ struct MatchPass {
 };
 
 using MatchAttentionEntries =
-    schedule::With<MatchAttention, schedule::Start<MatchKeyValues, MatchKeyValueFeed>,
+    schedule::With<MatchAttention, schedule::Start<MatchKeyValues, MatchKeyValueFeed, MatchKeyTiles, MatchValueTiles>,
                    schedule::Repeat<MatchPasses, schedule::Bound<MatchSchedule, MatchPass, MatchQueryTiles, MatchState,
                                                                  MatchEmbedding>>>;
 

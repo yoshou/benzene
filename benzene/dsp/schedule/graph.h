@@ -157,15 +157,15 @@ class Graph : public GraphPlacement<A, L, Entry<S>, PlacedList, GivenList> {
             return streams->states[index_of<W>(StreamTensors{})];
         }
         template <class W>
-        void start(runtime::Session & below, const StreamFeed<W> & feed) const {
+        void start(runtime::Session & below, const typename W::Source & source, int segments) const {
             StreamState & s = stream<W>();
             if (s.fed()) {
                 Resources * resources = session_resources(below);
                 if (resources != nullptr) drain_on_driver(below, *resources->driver_ring);
             }
-            auto & source = std::get<index_of<W>(StreamTensors{})>(streams->sources);
-            source = feed.source;
-            s.start(&source, feed.segments);
+            auto & stored = std::get<index_of<W>(StreamTensors{})>(streams->sources);
+            stored = source;
+            s.start(&stored, segments);
         }
         template <class T>
         [[gnu::always_inline]] uint8_t * slot(const Reads<T> *) const {
