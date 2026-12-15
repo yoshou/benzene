@@ -253,4 +253,5 @@ struct ImageOf {
         return {column_positions, row_positions, PathGrid<1>::rows(a), PathGrid<1>::columns(a), a.height, a.width};
     }
 };
+
 }

@@ -86,4 +86,5 @@ template <int kWidth = kHidden, int kItemRows = 16, bool kFrameStrided = false, 
           bool kKeeps = false>
 using HalfRowsSchedule = schedule::WorkerPipeline<HalfRowsUses<kPlaced, kKeeps>,
                                                   HalfRows<kWidth, kItemRows, kFrameStrided, kPlaced, kKeeps>>;
+
 }

@@ -193,4 +193,5 @@ template <int kInputs>
 using EmbeddingEntries =
     schedule::Sequence<schedule::Bound<EmbeddingSchedule<kInputs>, PatchEmbedding, Tokens<kHidden>>,
                        schedule::Bound<InputTokenSchedule, schedule::Value<EmbeddingValues>, Tokens<kHidden>>>;
+
 }

@@ -57,4 +57,5 @@ struct Layout {
 template <int kStride, int kHeads>
 using Schedule =
     schedule::WorkerPipeline<Uses, Recurrence<Uses, Layout<kStride, kHeads>>, schedule::FixedUnits<kHeads>>;
+
 }

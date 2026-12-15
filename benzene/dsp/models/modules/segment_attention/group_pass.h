@@ -268,4 +268,5 @@ using GroupPassSchedule = schedule::Pipeline<
                         schedule::OnDriver<1>, schedule::Ring<3>>,
         schedule::Stage<WriteRows<GroupPassUses<S>, GroupPassLayout<kPassBlocks, W, S>>, schedule::OnWorkers<2>>>,
     GroupPassUnits>;
+
 }

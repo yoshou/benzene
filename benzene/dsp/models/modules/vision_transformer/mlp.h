@@ -353,4 +353,5 @@ using MlpEntries =
                                                         RowScales, HiddenTiles<kWidth>, HiddenScales>,
                                         schedule::Bound<Fc2Schedule<kWidth, 4 * kWidth>, MlpFc2<P>, HiddenTiles<kWidth>,
                                                         HiddenScales, X>>>;
+
 }

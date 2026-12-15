@@ -440,4 +440,5 @@ template <class Rows, class Positions, float kEpsilon>
 using RopeQkvEntry =
     schedule::Bound<QkvSchedule<3, kHidden, true, true>, RopeQkv<Rows, kEpsilon>, Tokens<kHidden>, Rows, Positions,
                     RowScales, QueryTiles<kHidden>, KeyTiles<kHidden>, ValueTiles<kHidden>>;
+
 }

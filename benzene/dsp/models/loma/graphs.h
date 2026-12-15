@@ -44,4 +44,5 @@ struct DescriptorValues : vision_transformer::Geometry {
 
 runtime::Status run_detector(const schedule::GraphUse & use, const DetectorValues & arguments);
 runtime::Status run_descriptor(const schedule::GraphUse & use, const DescriptorValues & arguments);
+
 }

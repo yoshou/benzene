@@ -281,4 +281,5 @@ template <class S, class Next, class Feature>
 using FeatureContext = schedule::Sequence<schedule::Serial<ContextTaps<S, Next>>,
                                           schedule::Bound<ContextSchedule<true>, ContextOf<S, Next, true>, ContextRows,
                                                           ScaleTaps, Feature, typename Next::Source>>;
+
 }

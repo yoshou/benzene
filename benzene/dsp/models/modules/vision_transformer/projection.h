@@ -163,4 +163,5 @@ using FrameProjectionEntry = schedule::Bound<ProjectionSchedule<kWidth, kWidth, 
 template <int kWidth>
 using GlobalProjectionEntry = schedule::Bound<ProjectionSchedule<kWidth, kWidth, true>, BlockProjection,
                                               AttentionRows<kWidth>, RowScales, Tokens<kWidth>>;
+
 }

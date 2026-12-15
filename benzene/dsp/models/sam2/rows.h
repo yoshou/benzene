@@ -92,4 +92,5 @@ using RowProjectionSchedule = schedule::Pipeline<
                                     schedule::OnDriver<0>, schedule::Ring<3>>,
                     schedule::Stage<Write, schedule::OnWorkers<1>>>,
     Units>;
+
 }

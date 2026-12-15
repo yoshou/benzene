@@ -761,4 +761,5 @@ using DetectorGraph = schedule::Graph<DetectorValues, DetectorLayout,
 runtime::Status run_detector(const schedule::GraphUse & use, const DetectorValues & arguments) {
     return DetectorGraph::run(use, arguments);
 }
+
 }

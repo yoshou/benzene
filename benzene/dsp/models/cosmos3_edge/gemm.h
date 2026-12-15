@@ -435,4 +435,5 @@ using HandoverMultiplyEntries = schedule::Sequence<
         StreamChunks<L, V>,
         schedule::Bound<HandoverSchedule<w8a8::ChunkTiles<L>>, HandoverChunk<L, V>, Halves, Maxima, RowScales>,
         schedule::Bound<w8a8::StreamSchedule<typename V::Gemm, L, Write>, GemmChunk<L, V>>>>;
+
 }
