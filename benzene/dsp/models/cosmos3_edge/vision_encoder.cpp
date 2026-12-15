@@ -133,6 +133,89 @@ void fill_group_table(const GroupPlan & group, const int32_t * offsets, GroupTab
     }
 }
 
+using TailFc1 = Gemm<kTokenWidth, kProjectorHidden, 8, 8, 8>;
+using TailFc2 = Gemm<kProjectorHidden, kOutputWidth, 2, 4, 5>;
+
+constexpr int kProjectorGroups = kProjectorHidden / (32 * TailFc1::kGroup);
+
+struct VisionEncoderValues {
+    const LayerWeights * layers;
+    int layer_count;
+    LayerWeights tail;
+    const float * x;
+    const int32_t * image_offsets;
+    float * y;
+    const VisionPlan * plan;
+    int batch_count;
+    int batch_rows;
+    int group_count;
+    int group_rows;
+};
+
+template <class... Edges>
+using Vision = schedule::Placed<VisionEncoderValues, Edges...>;
+
+struct VisionRows : schedule::Tensor<float> {
+    static constexpr size_t bytes(const VisionEncoderValues & a) {
+        return static_cast<size_t>(a.batch_rows) * kVisionHidden * sizeof(float);
+    }
+};
+
+struct VisionRowScales : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const VisionEncoderValues & a) {
+        return static_cast<size_t>(a.batch_rows + kGroupRows + 64) * sizeof(float);
+    }
+};
+
+struct VisionHiddenScales : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const VisionEncoderValues & a) {
+        return static_cast<size_t>(a.batch_rows) * sizeof(float);
+    }
+};
+
+struct VisionHiddenTiles : schedule::Tensor<uint8_t> {
+    static constexpr size_t bytes(const VisionEncoderValues & a) {
+        return static_cast<size_t>(a.batch_rows) * kVisionMlpHidden;
+    }
+};
+
+constexpr size_t vision_head_tile_bytes(int layout_rows) {
+    return static_cast<size_t>(kVisionHeads) * (layout_rows / 32) * kVisionHeadTiles * fp16::kBytes;
+}
+
+struct VisionQueryTiles : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const VisionEncoderValues & a) { return vision_head_tile_bytes(a.group_rows); }
+};
+
+struct VisionKeyTiles : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const VisionEncoderValues & a) { return vision_head_tile_bytes(a.group_rows); }
+};
+
+struct VisionValueTiles : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const VisionEncoderValues & a) { return vision_head_tile_bytes(a.group_rows); }
+};
+
+struct VisionAttentionRows : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const VisionEncoderValues & a) {
+        return static_cast<size_t>(a.batch_rows) * kVisionHidden * sizeof(_Float16);
+    }
+};
+
+struct GroupTables : schedule::Tensor<GroupTable, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const VisionEncoderValues & a) {
+        return static_cast<size_t>(a.group_count) * sizeof(GroupTable);
+    }
+    static const int * rows(const GroupTable * tables, int group) { return tables[group].patch_of_row; }
+};
+
+struct ProjectorHalves : schedule::Tensor<_Float16> {
+    static constexpr int kCount = kProjectorRows * kProjectorHidden;
+};
+
+struct ProjectorMaxima : schedule::Tensor<uint16_t> {
+    static constexpr int kCount = kProjectorRows * kProjectorGroups;
+};
+
 struct VisionQkvArguments {
     float * row_scales;
     int rows;
@@ -262,14 +345,15 @@ void WriteVisionQkv<A, L>::run(const A & a, schedule::Unit unit, schedule::Part<
     }
 }
 
-struct VisionAttentionArguments {
-    const _Float16 * queries;
-    _Float16 * outputs;
-    const GroupTable * table;
+struct VisionAttentionValues {
+    int group;
     int layout_rows;
     int first_patch;
     int head;
 };
+
+using VisionAttentionUses =
+    schedule::Placed<VisionAttentionValues, Reads<VisionQueryTiles>, Reads<GroupTables>, Updates<VisionAttentionRows>>;
 
 struct VisionAttentionLayout {
     static constexpr int kDTiles = kVisionHeadTiles;
@@ -277,11 +361,13 @@ struct VisionAttentionLayout {
     struct Scores : fp16::Buffer<kVisionKeyBlocks> {};
     struct Probabilities : fp16::Buffer<kVisionKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kVisionHeadTiles> {};
-    using KeyValues = HeadKeyValues<VisionAttentionArguments, &VisionAttentionArguments::head, kVisionHeadTiles>;
-    static attention::KeySpans spans(const VisionAttentionArguments & a, int unit, const uint8_t * slot) {
-        const int image = a.table->unit_images[unit];
-        const int first = a.table->image_first_rows[image] / 32;
-        const int keys = a.table->image_patches[image];
+    using KeyValues = HeadKeyValues<VisionAttentionValues, &VisionAttentionValues::head, kVisionHeadTiles>;
+    static const GroupTable & group_table(const VisionAttentionUses & a) { return a.read<GroupTables>()[a.group]; }
+    static attention::KeySpans spans(const VisionAttentionUses & a, int unit, const uint8_t * slot) {
+        const GroupTable & table = group_table(a);
+        const int image = table.unit_images[unit];
+        const int first = table.image_first_rows[image] / 32;
+        const int keys = table.image_patches[image];
         const size_t value_tiles = static_cast<size_t>(a.layout_rows / 32) * kVisionHeadTiles;
         attention::KeySpans k;
         k.count = 1;
@@ -294,14 +380,14 @@ struct VisionAttentionLayout {
                       false};
         return k;
     }
-    static float * statistics(const VisionAttentionArguments &, int) { return nullptr; }
-    static const _Float16 * queries(const VisionAttentionArguments & a) { return a.queries; }
-    static _Float16 * outputs(const VisionAttentionArguments & a) { return a.outputs; }
-    static const int * patch_of_row(const VisionAttentionArguments & a) { return a.table->patch_of_row; }
-    static const int16_t * unit_blocks(const VisionAttentionArguments & a) { return a.table->unit_blocks; }
-    static int layout_rows(const VisionAttentionArguments & a) { return a.layout_rows; }
-    static int first_patch(const VisionAttentionArguments & a) { return a.first_patch; }
-    static int head(const VisionAttentionArguments & a) { return a.head; }
+    static float * statistics(const VisionAttentionValues &, int) { return nullptr; }
+    static const _Float16 * queries(const VisionAttentionUses & a) { return a.read<VisionQueryTiles>(); }
+    static _Float16 * outputs(const VisionAttentionUses & a) { return a.write<VisionAttentionRows>(); }
+    static const int * patch_of_row(const VisionAttentionUses & a) { return group_table(a).patch_of_row; }
+    static const int16_t * unit_blocks(const VisionAttentionUses & a) { return group_table(a).unit_blocks; }
+    static int layout_rows(const VisionAttentionValues & a) { return a.layout_rows; }
+    static int first_patch(const VisionAttentionValues & a) { return a.first_patch; }
+    static int head(const VisionAttentionValues & a) { return a.head; }
 };
 
 using VisionKeyValues = VisionAttentionLayout::KeyValues;
@@ -360,21 +446,21 @@ struct WriteVisionRows {
 };
 
 struct VisionBlockUnits {
-    static int units(const VisionAttentionArguments & a) { return a.layout_rows / 32; }
+    static int units(const VisionAttentionValues & a) { return a.layout_rows / 32; }
 };
 
 using VisionAttentionSchedule = schedule::Pipeline<
-    VisionAttentionArguments,
+    VisionAttentionUses,
     schedule::Chain<
-        schedule::Stage<LoadVisionQueries<VisionAttentionArguments, VisionAttentionLayout>, schedule::OnWorkers<0>,
+        schedule::Stage<LoadVisionQueries<VisionAttentionUses, VisionAttentionLayout>, schedule::OnWorkers<0>,
                         schedule::Ring<3>>,
-        schedule::Stage<attention::SpanScores<VisionAttentionArguments, VisionAttentionLayout>, schedule::OnDriver<0>,
+        schedule::Stage<attention::SpanScores<VisionAttentionUses, VisionAttentionLayout>, schedule::OnDriver<0>,
                         schedule::Ring<6>>,
-        schedule::Stage<attention::SpanSoftmax<VisionAttentionArguments, VisionAttentionLayout>, schedule::OnWorkers<1>,
+        schedule::Stage<attention::SpanSoftmax<VisionAttentionUses, VisionAttentionLayout>, schedule::OnWorkers<1>,
                         schedule::Ring<6>>,
-        schedule::Stage<attention::SpanValues<VisionAttentionArguments, VisionAttentionLayout>, schedule::OnDriver<1>,
+        schedule::Stage<attention::SpanValues<VisionAttentionUses, VisionAttentionLayout>, schedule::OnDriver<1>,
                         schedule::Ring<3>>,
-        schedule::Stage<WriteVisionRows<VisionAttentionArguments, VisionAttentionLayout>, schedule::OnWorkers<2>>>,
+        schedule::Stage<WriteVisionRows<VisionAttentionUses, VisionAttentionLayout>, schedule::OnWorkers<2>>>,
     VisionBlockUnits>;
 
 struct TailNorm {
@@ -408,88 +494,6 @@ struct TailNorm {
         }
         int8::finish_quantize_quad<kK>(maxima, count, out, line, scales);
     }
-};
-
-using TailFc1 = Gemm<kTokenWidth, kProjectorHidden, 8, 8, 8>;
-using TailFc2 = Gemm<kProjectorHidden, kOutputWidth, 2, 4, 5>;
-
-constexpr int kProjectorGroups = kProjectorHidden / (32 * TailFc1::kGroup);
-
-struct VisionEncoderValues {
-    const LayerWeights * layers;
-    int layer_count;
-    LayerWeights tail;
-    const float * x;
-    const int32_t * image_offsets;
-    float * y;
-    const VisionPlan * plan;
-    int batch_count;
-    int batch_rows;
-    int group_count;
-    int group_rows;
-};
-
-template <class... Edges>
-using Vision = schedule::Placed<VisionEncoderValues, Edges...>;
-
-struct VisionRows : schedule::Tensor<float> {
-    static constexpr size_t bytes(const VisionEncoderValues & a) {
-        return static_cast<size_t>(a.batch_rows) * kVisionHidden * sizeof(float);
-    }
-};
-
-struct VisionRowScales : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const VisionEncoderValues & a) {
-        return static_cast<size_t>(a.batch_rows + kGroupRows + 64) * sizeof(float);
-    }
-};
-
-struct VisionHiddenScales : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const VisionEncoderValues & a) {
-        return static_cast<size_t>(a.batch_rows) * sizeof(float);
-    }
-};
-
-struct VisionHiddenTiles : schedule::Tensor<uint8_t> {
-    static constexpr size_t bytes(const VisionEncoderValues & a) {
-        return static_cast<size_t>(a.batch_rows) * kVisionMlpHidden;
-    }
-};
-
-constexpr size_t vision_head_tile_bytes(int layout_rows) {
-    return static_cast<size_t>(kVisionHeads) * (layout_rows / 32) * kVisionHeadTiles * fp16::kBytes;
-}
-
-struct VisionQueryTiles : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const VisionEncoderValues & a) { return vision_head_tile_bytes(a.group_rows); }
-};
-
-struct VisionKeyTiles : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const VisionEncoderValues & a) { return vision_head_tile_bytes(a.group_rows); }
-};
-
-struct VisionValueTiles : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const VisionEncoderValues & a) { return vision_head_tile_bytes(a.group_rows); }
-};
-
-struct VisionAttentionRows : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const VisionEncoderValues & a) {
-        return static_cast<size_t>(a.batch_rows) * kVisionHidden * sizeof(_Float16);
-    }
-};
-
-struct GroupTables : schedule::Tensor<GroupTable, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const VisionEncoderValues & a) {
-        return static_cast<size_t>(a.group_count) * sizeof(GroupTable);
-    }
-};
-
-struct ProjectorHalves : schedule::Tensor<_Float16> {
-    static constexpr int kCount = kProjectorRows * kProjectorHidden;
-};
-
-struct ProjectorMaxima : schedule::Tensor<uint16_t> {
-    static constexpr int kCount = kProjectorRows * kProjectorGroups;
 };
 
 struct VisionEncoderLayout {
@@ -587,12 +591,10 @@ struct GroupOf {
 using VisionQkvMultiply = NormMultiply<kVisionHidden, LayerNorm, VisionQkvArguments>;
 
 struct VisionQkvOf {
-    static VisionQkvMultiply of(
-        const Group<Reads<VisionRows>, Reads<GroupTables>, Writes<VisionRowScales>, Writes<VisionQueryTiles>,
-                    Writes<VisionKeyTiles>, Writes<VisionValueTiles>> & a) {
+    static VisionQkvMultiply of(const Group<Writes<VisionRowScales>, Writes<VisionQueryTiles>, Writes<VisionKeyTiles>,
+                                            Writes<VisionValueTiles>> & a) {
         const GroupValues & values = a;
-        float * row_scales = a.write<VisionRowScales>();
-        const VisionQkvArguments qkv{row_scales,
+        const VisionQkvArguments qkv{a.write<VisionRowScales>(),
                                      values.layout_rows,
                                      values.layer.part<uint8_t>(vision_part::kQkvWeights),
                                      values.layer.part<float>(vision_part::kQkvScales),
@@ -600,52 +602,45 @@ struct VisionQkvOf {
                                      a.write<VisionQueryTiles>(),
                                      a.write<VisionKeyTiles>(),
                                      a.write<VisionValueTiles>()};
-        return {{a.read<VisionRows>() + static_cast<size_t>(values.first_patch) * kVisionHidden,
-                 a.read<GroupTables>()[values.group].patch_of_row, values.layout_rows,
-                 LayerNorm{values.layer.part<float>(vision_part::kNorm1Gamma),
+        return {{LayerNorm{values.layer.part<float>(vision_part::kNorm1Gamma),
                            values.layer.part<float>(vision_part::kNorm1Beta), 1e-6f},
-                 0, 0, row_scales},
+                 values.layout_rows, static_cast<size_t>(values.first_patch) * kVisionHidden, 0, values.group},
                 qkv,
                 row_blocks_of(values.layout_rows)};
     }
 };
 
-struct VisionHeadsValues {
-    VisionAttentionArguments attention;
-    HeadTiles<kVisionHeadTiles> tiles;
-};
-
 struct VisionAttentionOf {
-    static VisionHeadsValues of(const Group<Reads<VisionQueryTiles>, Reads<VisionKeyTiles>, Reads<VisionValueTiles>,
-                                            Reads<GroupTables>, Updates<VisionAttentionRows>> & a) {
-        const GroupValues & values = a;
-        return {{a.read<VisionQueryTiles>(), a.write<VisionAttentionRows>(), a.read<GroupTables>() + values.group,
-                 values.layout_rows, values.first_patch, 0},
-                {a.read<VisionKeyTiles>(), a.read<VisionValueTiles>(),
-                 vt::head_stripes<kVisionHeads, kVisionHeadTiles, 3, false>(values.layout_rows / 32)}};
-    }
+    static VisionAttentionValues of(const GroupValues & a) { return {a.group, a.layout_rows, a.first_patch, 0}; }
 };
 
 struct VisionFeed {
-    static schedule::StreamFeed<VisionKeyValues> of(const VisionHeadsValues & a) { return {a.tiles, kVisionHeads}; }
+    static schedule::StreamFeed<VisionKeyValues> of(
+        const schedule::Placed<VisionAttentionValues, Reads<VisionKeyTiles>, Reads<VisionValueTiles>> & a) {
+        return {{a.read<VisionKeyTiles>(), a.read<VisionValueTiles>(),
+                 vt::head_stripes<kVisionHeads, kVisionHeadTiles, 3, false>(a.layout_rows / 32)},
+                kVisionHeads};
+    }
 };
 
 struct VisionHeads {
-    static constexpr int count(const VisionHeadsValues &) { return kVisionHeads; }
+    static constexpr int count(const VisionAttentionValues &) { return kVisionHeads; }
 };
 
 struct VisionHead {
-    static VisionAttentionArguments of(const VisionHeadsValues & a, int head) {
-        VisionAttentionArguments b = a.attention;
+    static VisionAttentionValues of(const VisionAttentionValues & a, int head) {
+        VisionAttentionValues b = a;
         b.head = head;
         return b;
     }
 };
 
 using GroupEntries = schedule::Sequence<
-    schedule::With<VisionQkvOf, NormMultiplyEntries<VisionQkvLayout, VisionQkvMultiply, WriteVisionQkv>>,
+    schedule::With<VisionQkvOf, NormMultiplyEntries<VisionQkvLayout, VisionQkvMultiply, WriteVisionQkv, VisionRows,
+                                                    VisionRowScales, GroupTables>>,
     schedule::With<VisionAttentionOf, schedule::Start<VisionKeyValues, VisionFeed>,
-                   schedule::Repeat<VisionHeads, schedule::Bound<VisionAttentionSchedule, VisionHead>>>>;
+                   schedule::Repeat<VisionHeads, schedule::Bound<VisionAttentionSchedule, VisionHead, VisionQueryTiles,
+                                                                 GroupTables, VisionAttentionRows>>>>;
 
 struct VisionOutputOf {
     static vt::ProjectionValues of(const VisionLayerValues & a) {
@@ -706,11 +701,10 @@ using TailFc1Multiply = NormMultiply<kTokenWidth, TailNorm, GemmArguments>;
 
 struct TailFc1Of {
     static TailFc1Multiply of(
-        const Tail<Reads<VisionRows>, Writes<VisionRowScales>, Writes<ProjectorHalves>, Writes<ProjectorMaxima>> & a) {
+        const Tail<Writes<VisionRowScales>, Writes<ProjectorHalves>, Writes<ProjectorMaxima>> & a) {
         const TailValues & values = a;
-        float * row_scales = a.write<VisionRowScales>();
         GemmArguments fc1{};
-        fc1.row_scales = row_scales;
+        fc1.row_scales = a.write<VisionRowScales>();
         fc1.rows = values.tokens;
         fc1.stream = values.tail.part<uint8_t>(tail_part::kFc1Weights);
         fc1.column_scales = values.tail.part<float>(tail_part::kFc1Scales);
@@ -718,12 +712,11 @@ struct TailFc1Of {
         fc1.handover = {a.write<ProjectorHalves>(), a.write<ProjectorMaxima>(), kProjectorHidden / 32, kProjectorGroups,
                         kProjectorRows};
         fc1.gelu_smoothing = values.tail.part<_Float16>(tail_part::kFc2InverseScale);
-        return {{a.read<VisionRows>() + static_cast<size_t>(values.first_patch) * kVisionHidden, nullptr, values.tokens,
-                 TailNorm{values.tail.part<float>(tail_part::kPostNormGamma),
+        return {{TailNorm{values.tail.part<float>(tail_part::kPostNormGamma),
                           values.tail.part<float>(tail_part::kPostNormBeta),
                           values.tail.part<float>(tail_part::kMergerNormGamma),
                           values.tail.part<float>(tail_part::kMergerNormBeta)},
-                 0, 0, row_scales},
+                 values.tokens, static_cast<size_t>(values.first_patch) * kVisionHidden},
                 fc1,
                 row_blocks_of(values.tokens)};
     }
@@ -732,32 +725,27 @@ struct TailFc1Of {
 using TailFc2Multiply = HandoverMultiply<GemmArguments>;
 
 struct TailFc2Of {
-    static TailFc2Multiply of(const Tail<Reads<ProjectorHalves>, Reads<ProjectorMaxima>, Writes<VisionRowScales>> & a) {
+    static TailFc2Multiply of(const Tail<Writes<VisionRowScales>> & a) {
         const TailValues & values = a;
-        float * row_scales = a.write<VisionRowScales>();
         GemmArguments fc2{};
-        fc2.row_scales = row_scales;
+        fc2.row_scales = a.write<VisionRowScales>();
         fc2.rows = values.tokens;
         fc2.stream = values.tail.part<uint8_t>(tail_part::kFc2Weights);
         fc2.column_scales = values.tail.part<float>(tail_part::kFc2Scales);
         fc2.bias = values.tail.part<float>(tail_part::kFc2Bias);
         fc2.out = values.output;
         fc2.stride = kOutputWidth;
-        return {{{a.read<ProjectorHalves>(), a.read<ProjectorMaxima>(), kProjectorHidden / 32, kProjectorGroups,
-                  kProjectorRows},
-                 0,
-                 0,
-                 values.tokens,
-                 row_scales},
+        return {{kProjectorHidden / 32, kProjectorGroups, kProjectorRows, values.tokens},
                 fc2,
                 row_blocks_of(values.tokens)};
     }
 };
 
-using TailEntries =
-    schedule::Sequence<schedule::Serial<FillGeluTable<TailValues, vector::GeluForm::kErf, ErfGeluTable>>,
-                       schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, Gelu>>,
-                       schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, Assign>>>;
+using TailEntries = schedule::Sequence<
+    schedule::Serial<FillGeluTable<TailValues, vector::GeluForm::kErf, ErfGeluTable>>,
+    schedule::With<TailFc1Of, NormMultiplyEntries<TailFc1, TailFc1Multiply, Gelu, VisionRows, VisionRowScales>>,
+    schedule::With<TailFc2Of, HandoverMultiplyEntries<TailFc2, TailFc2Multiply, Assign, ProjectorHalves,
+                                                      ProjectorMaxima, VisionRowScales>>>;
 
 using BatchEntries =
     schedule::Sequence<schedule::Serial<BatchInputs>,

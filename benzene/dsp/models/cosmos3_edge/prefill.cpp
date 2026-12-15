@@ -59,6 +59,86 @@ struct ReluSquared : WriteHidden<L, Activation::kReluSquared> {
     }
 };
 
+constexpr int kMlpChunkRows = 1536;
+
+using LlmFc1 = Gemm<kLlmHidden, kLlmMlpHidden, 32, 32, 24>;
+using LlmFc2 = Gemm<kLlmMlpHidden, kLlmHidden, 2, 4, 8>;
+static_assert(kMlpChunkRows == 64 * LlmFc1::kChunkBlocks && kMlpChunkRows % (64 * LlmFc2::kChunkBlocks) == 0);
+
+constexpr int kMlpGroups = kLlmMlpHidden / (32 * LlmFc1::kGroup);
+
+struct PrefillValues {
+    int tokens;
+    int layer_count;
+    const LayerWeights * layers;
+    KvCache * cache;
+    const float * x;
+    const float * rope;
+    float * y;
+    bool all_rows;
+};
+
+template <class... Edges>
+using Prefill = schedule::Placed<PrefillValues, Edges...>;
+
+constexpr int mlp_rows_of(int tokens) {
+    const int rows = row_blocks_of(tokens) * 64;
+    return rows < kMlpChunkRows ? rows : kMlpChunkRows;
+}
+
+template <int kHeads>
+constexpr size_t head_tile_bytes(int tokens) {
+    return static_cast<size_t>(kHeads) * key_blocks_of(tokens) * kHeadTiles * fp16::kBytes;
+}
+
+struct Rows : schedule::Tensor<float> {
+    static constexpr size_t bytes(const PrefillValues & a) {
+        return static_cast<size_t>(a.tokens) * kLlmHidden * sizeof(float);
+    }
+};
+
+struct RopeRows : schedule::Tensor<float> {
+    static constexpr size_t bytes(const PrefillValues & a) {
+        return static_cast<size_t>(a.tokens) * kRopeValuesPerToken * sizeof(float);
+    }
+};
+
+struct RowScales : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const PrefillValues & a) {
+        return static_cast<size_t>(row_blocks_of(a.tokens) * 64 + 64) * sizeof(float);
+    }
+};
+
+struct QueryTiles : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const PrefillValues & a) { return head_tile_bytes<kQueryHeads>(a.tokens); }
+};
+
+struct KeyTiles : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const PrefillValues & a) { return head_tile_bytes<kKvHeads>(a.tokens); }
+};
+
+struct ValueTiles : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const PrefillValues & a) { return head_tile_bytes<kKvHeads>(a.tokens); }
+};
+
+struct AttentionRows : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const PrefillValues & a) {
+        return static_cast<size_t>(a.tokens) * kQueryWidth * sizeof(_Float16);
+    }
+};
+
+struct MlpHalves : schedule::Tensor<_Float16> {
+    static constexpr size_t bytes(const PrefillValues & a) {
+        return static_cast<size_t>(mlp_rows_of(a.tokens)) * kLlmMlpHidden * sizeof(_Float16);
+    }
+};
+
+struct MlpMaxima : schedule::Tensor<uint16_t> {
+    static constexpr size_t bytes(const PrefillValues & a) {
+        return static_cast<size_t>(mlp_rows_of(a.tokens)) * kMlpGroups * sizeof(uint16_t);
+    }
+};
+
 struct QkvArguments {
     float * row_scales;
     int rows;
@@ -185,13 +265,13 @@ void WriteQkv<A, L>::run(const A & a, schedule::Unit unit, schedule::Part<kParts
     }
 }
 
-struct CausalArguments {
-    const _Float16 * queries;
+struct CausalValues {
     int blocks;
     int tokens;
     int kv_head;
-    _Float16 * outputs;
 };
+
+using CausalUses = schedule::Placed<CausalValues, Reads<QueryTiles>, Updates<AttentionRows>>;
 
 struct CausalLayout {
     static constexpr int kDTiles = kHeadTiles;
@@ -199,8 +279,8 @@ struct CausalLayout {
     struct Scores : fp16::Buffer<kMaximumKeyBlocks> {};
     struct Probabilities : fp16::Buffer<kMaximumKeyBlocks + 1> {};
     struct Outputs : fp16::Buffer<kHeadTiles> {};
-    using KeyValues = HeadKeyValues<CausalArguments, &CausalArguments::kv_head, kHeadTiles>;
-    static attention::KeySpans spans(const CausalArguments & a, int unit, const uint8_t * slot) {
+    using KeyValues = HeadKeyValues<CausalValues, &CausalValues::kv_head, kHeadTiles>;
+    static attention::KeySpans spans(const CausalValues & a, int unit, const uint8_t * slot) {
         const int block = unit % a.blocks;
         const size_t value_tiles = static_cast<size_t>(a.blocks) * kHeadTiles;
         attention::KeySpans k;
@@ -209,12 +289,12 @@ struct CausalLayout {
         k.spans[0] = {tiles_at(slot, 0), tiles_at(slot, value_tiles), a.blocks, block + 1, 32 * (block + 1), true};
         return k;
     }
-    static float * statistics(const CausalArguments &, int) { return nullptr; }
-    static const _Float16 * queries(const CausalArguments & a) { return a.queries; }
-    static int blocks(const CausalArguments & a) { return a.blocks; }
-    static int tokens(const CausalArguments & a) { return a.tokens; }
-    static int kv_head(const CausalArguments & a) { return a.kv_head; }
-    static _Float16 * outputs(const CausalArguments & a) { return a.outputs; }
+    static float * statistics(const CausalValues &, int) { return nullptr; }
+    static const _Float16 * queries(const CausalUses & a) { return a.read<QueryTiles>(); }
+    static int blocks(const CausalValues & a) { return a.blocks; }
+    static int tokens(const CausalValues & a) { return a.tokens; }
+    static int kv_head(const CausalValues & a) { return a.kv_head; }
+    static _Float16 * outputs(const CausalUses & a) { return a.write<AttentionRows>(); }
 };
 
 using CausalKeyValues = CausalLayout::KeyValues;
@@ -273,99 +353,18 @@ struct WriteCausalRows {
 };
 
 struct CausalUnits {
-    static int units(const CausalArguments & a) { return 2 * a.blocks; }
+    static int units(const CausalValues & a) { return 2 * a.blocks; }
 };
 
 using CausalSchedule = schedule::Pipeline<
-    CausalArguments,
+    CausalUses,
     schedule::Chain<
-        schedule::Stage<LoadCausalQueries<CausalArguments, CausalLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
-        schedule::Stage<attention::SpanScores<CausalArguments, CausalLayout>, schedule::OnDriver<0>, schedule::Ring<6>>,
-        schedule::Stage<attention::SpanSoftmax<CausalArguments, CausalLayout>, schedule::OnWorkers<1>,
-                        schedule::Ring<6>>,
-        schedule::Stage<attention::SpanValues<CausalArguments, CausalLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
-        schedule::Stage<WriteCausalRows<CausalArguments, CausalLayout>, schedule::OnWorkers<2>>>,
+        schedule::Stage<LoadCausalQueries<CausalUses, CausalLayout>, schedule::OnWorkers<0>, schedule::Ring<3>>,
+        schedule::Stage<attention::SpanScores<CausalUses, CausalLayout>, schedule::OnDriver<0>, schedule::Ring<6>>,
+        schedule::Stage<attention::SpanSoftmax<CausalUses, CausalLayout>, schedule::OnWorkers<1>, schedule::Ring<6>>,
+        schedule::Stage<attention::SpanValues<CausalUses, CausalLayout>, schedule::OnDriver<1>, schedule::Ring<3>>,
+        schedule::Stage<WriteCausalRows<CausalUses, CausalLayout>, schedule::OnWorkers<2>>>,
     CausalUnits>;
-
-constexpr int kMlpChunkRows = 1536;
-
-using LlmFc1 = Gemm<kLlmHidden, kLlmMlpHidden, 32, 32, 24>;
-using LlmFc2 = Gemm<kLlmMlpHidden, kLlmHidden, 2, 4, 8>;
-static_assert(kMlpChunkRows == 64 * LlmFc1::kChunkBlocks && kMlpChunkRows % (64 * LlmFc2::kChunkBlocks) == 0);
-
-constexpr int kMlpGroups = kLlmMlpHidden / (32 * LlmFc1::kGroup);
-
-struct PrefillValues {
-    int tokens;
-    int layer_count;
-    const LayerWeights * layers;
-    KvCache * cache;
-    const float * x;
-    const float * rope;
-    float * y;
-    bool all_rows;
-};
-
-template <class... Edges>
-using Prefill = schedule::Placed<PrefillValues, Edges...>;
-
-constexpr int mlp_rows_of(int tokens) {
-    const int rows = row_blocks_of(tokens) * 64;
-    return rows < kMlpChunkRows ? rows : kMlpChunkRows;
-}
-
-template <int kHeads>
-constexpr size_t head_tile_bytes(int tokens) {
-    return static_cast<size_t>(kHeads) * key_blocks_of(tokens) * kHeadTiles * fp16::kBytes;
-}
-
-struct Rows : schedule::Tensor<float> {
-    static constexpr size_t bytes(const PrefillValues & a) {
-        return static_cast<size_t>(a.tokens) * kLlmHidden * sizeof(float);
-    }
-};
-
-struct RopeRows : schedule::Tensor<float> {
-    static constexpr size_t bytes(const PrefillValues & a) {
-        return static_cast<size_t>(a.tokens) * kRopeValuesPerToken * sizeof(float);
-    }
-};
-
-struct RowScales : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const PrefillValues & a) {
-        return static_cast<size_t>(row_blocks_of(a.tokens) * 64 + 64) * sizeof(float);
-    }
-};
-
-struct QueryTiles : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const PrefillValues & a) { return head_tile_bytes<kQueryHeads>(a.tokens); }
-};
-
-struct KeyTiles : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const PrefillValues & a) { return head_tile_bytes<kKvHeads>(a.tokens); }
-};
-
-struct ValueTiles : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const PrefillValues & a) { return head_tile_bytes<kKvHeads>(a.tokens); }
-};
-
-struct AttentionRows : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const PrefillValues & a) {
-        return static_cast<size_t>(a.tokens) * kQueryWidth * sizeof(_Float16);
-    }
-};
-
-struct MlpHalves : schedule::Tensor<_Float16> {
-    static constexpr size_t bytes(const PrefillValues & a) {
-        return static_cast<size_t>(mlp_rows_of(a.tokens)) * kLlmMlpHidden * sizeof(_Float16);
-    }
-};
-
-struct MlpMaxima : schedule::Tensor<uint16_t> {
-    static constexpr size_t bytes(const PrefillValues & a) {
-        return static_cast<size_t>(mlp_rows_of(a.tokens)) * kMlpGroups * sizeof(uint16_t);
-    }
-};
 
 struct PrefillLayout {
     static constexpr PrefillValues planned() {
@@ -432,11 +431,10 @@ struct LayerOf {
 using QkvMultiply = NormMultiply<kLlmHidden, RmsNorm, QkvArguments>;
 
 struct QkvOf {
-    static QkvMultiply of(const Layer<Reads<Rows>, Reads<RopeRows>, Writes<RowScales>, Writes<QueryTiles>,
-                                      Writes<KeyTiles>, Writes<ValueTiles>> & a) {
+    static QkvMultiply of(
+        const Layer<Reads<RopeRows>, Writes<RowScales>, Writes<QueryTiles>, Writes<KeyTiles>, Writes<ValueTiles>> & a) {
         const LayerValues & values = a;
-        float * row_scales = a.write<RowScales>();
-        const QkvArguments qkv{row_scales,
+        const QkvArguments qkv{a.write<RowScales>(),
                                values.tokens,
                                values.layer.part<uint8_t>(layer_part::kQkvWeights),
                                values.layer.part<float>(layer_part::kQkvScales),
@@ -448,30 +446,22 @@ struct QkvOf {
                                values.cache_values,
                                values.cache_capacity,
                                key_blocks_of(values.tokens)};
-        return {{a.read<Rows>(), nullptr, values.tokens,
-                 RmsNorm{values.layer.part<float>(layer_part::kInputNormGamma), 1e-5f}, 0, 0, row_scales},
+        return {{RmsNorm{values.layer.part<float>(layer_part::kInputNormGamma), 1e-5f}, values.tokens},
                 qkv,
                 row_blocks_of(values.tokens)};
     }
 };
 
-struct CausalValues {
-    CausalArguments causal;
-    HeadTiles<kHeadTiles> tiles;
-};
-
 struct CausalOf {
-    static CausalValues of(
-        const Layer<Reads<QueryTiles>, Reads<KeyTiles>, Reads<ValueTiles>, Writes<AttentionRows>> & a) {
-        const LayerValues & values = a;
-        const int blocks = key_blocks_of(values.tokens);
-        return {{a.read<QueryTiles>(), blocks, values.tokens, 0, a.write<AttentionRows>()},
-                {a.read<KeyTiles>(), a.read<ValueTiles>(), vt::head_stripes<kKvHeads, kHeadTiles, 3, false>(blocks)}};
-    }
+    static CausalValues of(const Layer<Writes<AttentionRows>> & a) { return {key_blocks_of(a.tokens), a.tokens, 0}; }
 };
 
 struct CausalFeed {
-    static schedule::StreamFeed<CausalKeyValues> of(const CausalValues & a) { return {a.tiles, kKvHeads}; }
+    static schedule::StreamFeed<CausalKeyValues> of(
+        const schedule::Placed<CausalValues, Reads<KeyTiles>, Reads<ValueTiles>> & a) {
+        return {{a.read<KeyTiles>(), a.read<ValueTiles>(), vt::head_stripes<kKvHeads, kHeadTiles, 3, false>(a.blocks)},
+                kKvHeads};
+    }
 };
 
 struct KvHeads {
@@ -479,8 +469,8 @@ struct KvHeads {
 };
 
 struct CausalHead {
-    static CausalArguments of(const CausalValues & a, int kv_head) {
-        CausalArguments b = a.causal;
+    static CausalValues of(const CausalValues & a, int kv_head) {
+        CausalValues b = a;
         b.kv_head = kv_head;
         return b;
     }
@@ -511,21 +501,19 @@ constexpr MlpChunkRows mlp_chunk_rows(int tokens, int chunk) {
 using Fc1Multiply = NormMultiply<kLlmHidden, RmsNorm, GemmArguments>;
 
 struct Fc1Of {
-    static Fc1Multiply of(const Layer<Reads<Rows>, Writes<RowScales>, Writes<MlpHalves>, Writes<MlpMaxima>> & a,
-                          int chunk) {
+    static Fc1Multiply of(const Layer<Writes<RowScales>, Writes<MlpHalves>, Writes<MlpMaxima>> & a, int chunk) {
         const LayerValues & values = a;
         const MlpChunkRows rows = mlp_chunk_rows(values.tokens, chunk);
-        float * row_scales = a.write<RowScales>() + rows.first;
         GemmArguments fc1{};
-        fc1.row_scales = row_scales;
+        fc1.row_scales = a.write<RowScales>() + rows.first;
         fc1.rows = rows.rows;
         fc1.stream = values.layer.part<uint8_t>(layer_part::kFc1Weights);
         fc1.column_scales = values.layer.part<float>(layer_part::kFc1Scales);
         fc1.handover = {a.write<MlpHalves>(), a.write<MlpMaxima>(), kLlmMlpHidden / 32, kMlpGroups,
                         mlp_rows_of(values.tokens)};
         fc1.relu_smoothing = values.layer.part<float>(layer_part::kFc2InverseScale);
-        return {{a.read<Rows>() + static_cast<size_t>(rows.first) * kLlmHidden, nullptr, rows.rows,
-                 RmsNorm{values.layer.part<float>(layer_part::kPostAttentionNormGamma), 1e-5f}, 0, 0, row_scales},
+        return {{RmsNorm{values.layer.part<float>(layer_part::kPostAttentionNormGamma), 1e-5f}, rows.rows,
+                 static_cast<size_t>(rows.first) * kLlmHidden, rows.first},
                 fc1,
                 row_blocks_of(rows.rows)};
     }
@@ -534,35 +522,31 @@ struct Fc1Of {
 using Fc2Multiply = HandoverMultiply<GemmArguments>;
 
 struct Fc2Of {
-    static Fc2Multiply of(const Layer<Reads<MlpHalves>, Reads<MlpMaxima>, Writes<RowScales>, Updates<Rows>> & a,
-                          int chunk) {
+    static Fc2Multiply of(const Layer<Writes<RowScales>, Updates<Rows>> & a, int chunk) {
         const LayerValues & values = a;
         const MlpChunkRows rows = mlp_chunk_rows(values.tokens, chunk);
-        float * row_scales = a.write<RowScales>() + rows.first;
         GemmArguments fc2{};
-        fc2.row_scales = row_scales;
+        fc2.row_scales = a.write<RowScales>() + rows.first;
         fc2.rows = rows.rows;
         fc2.stream = values.layer.part<uint8_t>(layer_part::kFc2Weights);
         fc2.column_scales = values.layer.part<float>(layer_part::kFc2Scales);
         fc2.out = a.write<Rows>() + static_cast<size_t>(rows.first) * kLlmHidden;
         fc2.stride = kLlmHidden;
-        return {{{a.read<MlpHalves>(), a.read<MlpMaxima>(), kLlmMlpHidden / 32, kMlpGroups, mlp_rows_of(values.tokens)},
-                 0,
-                 0,
-                 rows.rows,
-                 row_scales},
+        return {{kLlmMlpHidden / 32, kMlpGroups, mlp_rows_of(values.tokens), rows.rows, rows.first},
                 fc2,
                 row_blocks_of(rows.rows)};
     }
 };
 
 using LayerEntries = schedule::Sequence<
-    schedule::With<QkvOf, NormMultiplyEntries<QkvLayout, QkvMultiply, WriteQkv>>,
+    schedule::With<QkvOf, NormMultiplyEntries<QkvLayout, QkvMultiply, WriteQkv, Rows, RowScales>>,
     schedule::With<CausalOf, schedule::Start<CausalKeyValues, CausalFeed>,
-                   schedule::Repeat<KvHeads, schedule::Bound<CausalSchedule, CausalHead>>>,
+                   schedule::Repeat<KvHeads, schedule::Bound<CausalSchedule, CausalHead, QueryTiles, AttentionRows>>>,
     schedule::Bound<vt::ProjectionSchedule<kQueryWidth, kLlmHidden, true>, OutputOf, AttentionRows, RowScales, Rows>,
-    schedule::Repeat<MlpChunks, schedule::With<Fc1Of, NormMultiplyEntries<LlmFc1, Fc1Multiply, ReluSquared>>,
-                     schedule::With<Fc2Of, HandoverMultiplyEntries<LlmFc2, Fc2Multiply, Accumulate>>>>;
+    schedule::Repeat<
+        MlpChunks, schedule::With<Fc1Of, NormMultiplyEntries<LlmFc1, Fc1Multiply, ReluSquared, Rows, RowScales>>,
+        schedule::With<Fc2Of,
+                       HandoverMultiplyEntries<LlmFc2, Fc2Multiply, Accumulate, MlpHalves, MlpMaxima, RowScales>>>>;
 
 using PrefillGraph = schedule::Graph<
     PrefillValues, PrefillLayout,

@@ -82,22 +82,83 @@ constexpr size_t kDecodePieceBytes =
     static_cast<size_t>(kDecodeBatch) * kHeadTiles * fp16::kHalfwords * sizeof(_Float16);
 constexpr int kPartialFloats = 160;
 
-struct DecodeAttentionArguments {
+struct DecodeWeights {
+    LayerWeights weights;
+    const uint8_t * blob_4bit;
+    const int32_t * offsets_4bit;
+};
+
+struct DecodeStepValues {
+    const DecodeWeights * layers;
+    int layer_count;
+    KvCache * cache;
+    int position;
+    int chunks;
+    int capacity_chunks;
+    const float * x;
+    const float * rope;
+    const float * head_gamma;
+    gemv::Format decode_format;
+    const uint8_t * head_stream;
+    const float * head_scales;
+    int columns;
+    float * logits;
+};
+
+template <class... Edges>
+using Decode = schedule::Placed<DecodeStepValues, Edges...>;
+
+struct DecodeRow : schedule::Tensor<float> {
+    static constexpr int kCount = kLlmHidden;
+};
+
+struct QkvRow : schedule::Tensor<float> {
+    static constexpr int kCount = kQkvColumns;
+};
+
+struct MlpRow : schedule::Tensor<float> {
+    static constexpr int kCount = kLlmMlpHidden;
+};
+
+struct HeadRows : schedule::Tensor<_Float16> {
+    static constexpr int kCount = kQueryWidth;
+};
+
+struct TokenRope : schedule::Tensor<float> {
+    static constexpr int kCount = kRopeValuesPerToken;
+};
+
+struct Partials : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DecodeStepValues & a) {
+        return static_cast<size_t>(kKvHeads) * (a.capacity_chunks > 0 ? a.capacity_chunks : 1) * 2 * kPartialFloats *
+               sizeof(float);
+    }
+};
+
+struct Logits : schedule::Tensor<float, schedule::Memory::kDdr> {
+    static constexpr size_t bytes(const DecodeStepValues & a) { return static_cast<size_t>(a.columns) * sizeof(float); }
+};
+
+struct GemvCodes : schedule::Tensor<gemv::Codes, schedule::Memory::kDdr> {
+    static constexpr int kCount = 1;
+};
+
+struct DecodeAttentionValues {
     const _Float16 * keys;
     const _Float16 * values;
     int capacity;
     int keys_count;
     int chunks;
-    const float * queries;
-    float * partials;
 };
+
+using DecodeAttentionUses = schedule::Placed<DecodeAttentionValues, Reads<QkvRow>, Writes<Partials>>;
 
 struct DecodeSlots : schedule::LaneSlots<kDecodePieceBytes, schedule::kLaneSlots> {};
 
 struct DecodeScores : schedule::Scratch<Vector<_Float16>, 2 * 16> {};
 
 struct DecodePieces {
-    const DecodeAttentionArguments * a;
+    const DecodeAttentionValues * a;
     int unit;
     int item = 0;
     int phase = 0;
@@ -127,12 +188,12 @@ struct DecodeItems {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kBlockVectors = kHeadTiles * 16;
 
-    static int units(const DecodeAttentionArguments & a) {
+    static int units(const DecodeAttentionValues & a) {
         const int items = kKvHeads * a.chunks;
         return items < schedule::kLanes ? items : schedule::kLanes;
     }
 
-    static void run(const DecodeAttentionArguments & a, schedule::Unit unit, schedule::Local<DecodeScores> scratch,
+    static void run(const DecodeAttentionUses & a, schedule::Unit unit, schedule::Local<DecodeScores> scratch,
                     schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<DecodeSlots> slots) {
         schedule::Lane lane(*lane_ring.data, slots, runtime::DmaBypass::kBoth);
         runtime::DmaRing & ring = lane.ring();
@@ -170,7 +231,7 @@ struct DecodeItems {
                 if (piece.batch == 0) {
                     for (int q = 0; q < 2; q++) {
                         const Vector<float> * query =
-                            vector::vectors(a.queries + (2 * kv_head + q) * kHeadDimensions);
+                            vector::vectors(a.read<QkvRow>() + (2 * kv_head + q) * kHeadDimensions);
                         vector::vectors(reinterpret_cast<_Float16 *>(pairs[q]))[0] = to_float16(query[0], query[1]);
                         vector::vectors(reinterpret_cast<_Float16 *>(pairs[q]))[1] = to_float16(query[2], query[3]);
                     }
@@ -186,7 +247,7 @@ struct DecodeItems {
                 if (piece.batch + 1 == piece.batches()) {
                     for (int q = 0; q < 2; q++) {
                         float * partial =
-                            a.partials + (static_cast<size_t>(piece.global_item()) * 2 + q) * kPartialFloats;
+                            a.write<Partials>() + (static_cast<size_t>(piece.global_item()) * 2 + q) * kPartialFloats;
                         vector::vectors(partial)[0] =
                             select(vector::Mask::first_bytes(4), vector::load(statistics[q][0]),
                                    rotate_right_bytes(vector::load(statistics[q][1]), 124));
@@ -264,7 +325,7 @@ struct DecodeItems {
     }
 };
 
-using DecodeAttentionSchedule = schedule::WorkerPipeline<DecodeAttentionArguments, DecodeItems>;
+using DecodeAttentionSchedule = schedule::WorkerPipeline<DecodeAttentionUses, DecodeItems>;
 
 void merge_chunks(const float * partials, int chunks, _Float16 * outputs) {
     for (int head = 0; head < kQueryHeads; head++) {
@@ -294,12 +355,6 @@ void merge_chunks(const float * partials, int chunks, _Float16 * outputs) {
         o[1] = to_float16(merged[2], merged[3]);
     }
 }
-
-struct DecodeWeights {
-    LayerWeights weights;
-    const uint8_t * blob_4bit;
-    const int32_t * offsets_4bit;
-};
 
 gemv::Format decode_4bit_format(Decode4BitFormat format) {
     return format == Decode4BitFormat::kGroup128 ? gemv::Format::kQ4Group128 : gemv::Format::kQ4;
@@ -343,61 +398,6 @@ gemv::Row normalized(const float * x, const float * gamma) {
 void prefetch_row_parameters(const float * parameters) {
     vector::prefetch_to_l2(parameters, 128, 128, kLlmHidden * 4 / 128);
 }
-
-struct DecodeStepValues {
-    const DecodeWeights * layers;
-    int layer_count;
-    KvCache * cache;
-    int position;
-    int chunks;
-    int capacity_chunks;
-    const float * x;
-    const float * rope;
-    const float * head_gamma;
-    gemv::Format decode_format;
-    const uint8_t * head_stream;
-    const float * head_scales;
-    int columns;
-    float * logits;
-};
-
-template <class... Edges>
-using Decode = schedule::Placed<DecodeStepValues, Edges...>;
-
-struct DecodeRow : schedule::Tensor<float> {
-    static constexpr int kCount = kLlmHidden;
-};
-
-struct QkvRow : schedule::Tensor<float> {
-    static constexpr int kCount = kQkvColumns;
-};
-
-struct MlpRow : schedule::Tensor<float> {
-    static constexpr int kCount = kLlmMlpHidden;
-};
-
-struct HeadRows : schedule::Tensor<_Float16> {
-    static constexpr int kCount = kQueryWidth;
-};
-
-struct TokenRope : schedule::Tensor<float> {
-    static constexpr int kCount = kRopeValuesPerToken;
-};
-
-struct Partials : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DecodeStepValues & a) {
-        return static_cast<size_t>(kKvHeads) * (a.capacity_chunks > 0 ? a.capacity_chunks : 1) * 2 * kPartialFloats *
-               sizeof(float);
-    }
-};
-
-struct Logits : schedule::Tensor<float, schedule::Memory::kDdr> {
-    static constexpr size_t bytes(const DecodeStepValues & a) { return static_cast<size_t>(a.columns) * sizeof(float); }
-};
-
-struct GemvCodes : schedule::Tensor<gemv::Codes, schedule::Memory::kDdr> {
-    static constexpr int kCount = 1;
-};
 
 struct DecodeStepLayout {
     static constexpr DecodeStepValues planned() {
@@ -506,10 +506,8 @@ struct RopeAppend {
 };
 
 struct DecodeAttentionOf {
-    static DecodeAttentionArguments of(const DecodeLayer<Reads<QkvRow>, Writes<Partials>> & a) {
-        const DecodeLayerValues & values = a;
-        return {values.cache_keys, values.cache_values, values.cache->capacity, values.position + 1,
-                values.chunks,     a.read<QkvRow>(),    a.write<Partials>()};
+    static DecodeAttentionValues of(const DecodeLayerValues & a) {
+        return {a.cache_keys, a.cache_values, a.cache->capacity, a.position + 1, a.chunks};
     }
 };
 
@@ -576,12 +574,11 @@ struct DecodeOutputs {
     }
 };
 
-using DecodeLayerEntries =
-    schedule::Sequence<schedule::Serial<PrefetchPart<layer_part::kOutputInverseScale>>, GemvEntries<QkvGemv>,
-                       schedule::Serial<RopeAppend>, schedule::Bound<DecodeAttentionSchedule, DecodeAttentionOf>,
-                       schedule::Serial<MergeChunks>,
-                       schedule::Serial<PrefetchPart<layer_part::kPostAttentionNormGamma>>, GemvEntries<OutputGemv>,
-                       GemvEntries<Fc1Gemv>, schedule::Serial<PrefetchNext>, GemvEntries<Fc2Gemv>>;
+using DecodeLayerEntries = schedule::Sequence<
+    schedule::Serial<PrefetchPart<layer_part::kOutputInverseScale>>, GemvEntries<QkvGemv>, schedule::Serial<RopeAppend>,
+    schedule::Bound<DecodeAttentionSchedule, DecodeAttentionOf, QkvRow, Partials>, schedule::Serial<MergeChunks>,
+    schedule::Serial<PrefetchPart<layer_part::kPostAttentionNormGamma>>, GemvEntries<OutputGemv>, GemvEntries<Fc1Gemv>,
+    schedule::Serial<PrefetchNext>, GemvEntries<Fc2Gemv>>;
 
 using DecodeStepGraph = schedule::Graph<
     DecodeStepValues, DecodeStepLayout,

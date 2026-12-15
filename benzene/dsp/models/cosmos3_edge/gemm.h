@@ -31,46 +31,73 @@ constexpr int row_blocks_of(int rows) {
 }
 
 template <int kK, class Norm>
-struct NormArguments {
-    const float * x;
-    const int * rows;
-    int count;
+struct NormValues {
     Norm norm;
-    int first_block;
-    int blocks;
-    float * row_scales;
+    int count;
+    size_t input_offset = 0;
+    int scales_offset = 0;
+    int map_index = 0;
+    int first_block = 0;
+    int blocks = 0;
 };
 
-template <int kK, class Norm, class Tiles>
+struct NormInput {
+    using Element = float;
+};
+
+struct NormRowScales {
+    using Element = float;
+};
+
+template <int kK, class Norm, class... Map>
+using NormUses = schedule::Placed<NormValues<kK, Norm>, schedule::Reads<NormInput>, schedule::Reads<Map>...,
+                                  schedule::Writes<NormRowScales>>;
+
+template <int kK, class Norm, class Tiles, class... Map>
 struct NormTiles {
+    static_assert(sizeof...(Map) <= 1);
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr size_t kQuadBytes = static_cast<size_t>(4) * kK * sizeof(float);
+    using Uses = NormUses<kK, Norm, Map...>;
 
     struct QuadSlots : schedule::LaneSlots<kQuadBytes, schedule::kLaneSlots> {};
     struct QuadScratch : schedule::Scratch<Vector<_Float16>, 4 * kK / 64> {};
 
-    static int units(const NormArguments<kK, Norm> & a) { return a.blocks; }
+    static int units(const NormValues<kK, Norm> & a) { return a.blocks; }
 
-    static int row_of(const NormArguments<kK, Norm> & a, int r) {
-        if (r >= a.count) return -1;
-        return a.rows != nullptr ? a.rows[r] : r;
+    static const int * row_map(const Uses & a) {
+        const int * rows = nullptr;
+        ((rows = Map::rows(a.template read<Map>(), a.map_index)), ...);
+        return rows;
     }
 
-    static void run(const NormArguments<kK, Norm> & a, schedule::Unit unit, schedule::HeldOut<Tiles> chunk_tiles,
+    static int row_of(const int * rows, int count, int r) {
+        if (r >= count) return -1;
+        if constexpr (sizeof...(Map) > 0) {
+            return rows[r];
+        } else {
+            return r;
+        }
+    }
+
+    static void run(const Uses & a, schedule::Unit unit, schedule::HeldOut<Tiles> chunk_tiles,
                     schedule::Local<QuadScratch> scratch, schedule::Local<schedule::LaneRing> lane_ring,
                     schedule::Local<QuadSlots> slots) {
         schedule::Lane lane(*lane_ring.data, slots, runtime::DmaBypass::kDestination);
         runtime::DmaRing & ring = lane.ring();
         Vector<uint8_t> * tiles = chunk_tiles.data + static_cast<size_t>(unit.index) * (kK / 32) * int8::kVectors;
+        const float * x = a.template read<NormInput>() + a.input_offset;
+        const int * rows = row_map(a);
+        float * row_scales = a.template write<NormRowScales>() + a.scales_offset;
         const int block = a.first_block + unit.index;
         int pushed[16];
         const auto push = [&](int quad) {
             pushed[quad] = 0;
             for (int r = 0; r < 4; r++) {
-                const int row = row_of(a, 64 * block + 4 * quad + r);
+                const int row = row_of(rows, a.count, 64 * block + 4 * quad + r);
                 if (row < 0) continue;
                 ring.push_contiguous(lane.slot(quad) + static_cast<size_t>(r) * kK * sizeof(float),
-                                     a.x + static_cast<size_t>(row) * kK, kK * sizeof(float));
+                                     x + static_cast<size_t>(row) * kK, kK * sizeof(float));
                 pushed[quad]++;
             }
         };
@@ -93,25 +120,17 @@ struct NormTiles {
             } else {
                 int8::quantize_quad<kK>(quad_rows, 0, tiles + quad, scales);
             }
-            for (int r = 0; r < 4; r++) a.row_scales[first + r] = scales[r];
+            for (int r = 0; r < 4; r++) row_scales[first + r] = scales[r];
         }
     }
 };
 
-template <int kK, class Norm, class Tiles>
-using NormSchedule = schedule::WorkerPipeline<NormArguments<kK, Norm>, NormTiles<kK, Norm, Tiles>>;
+template <int kK, class Norm, class Tiles, class... Map>
+using NormSchedule = schedule::WorkerPipeline<NormUses<kK, Norm, Map...>, NormTiles<kK, Norm, Tiles, Map...>>;
 
 struct Handover {
     _Float16 * values;
     uint16_t * maxima;
-    int blocks;
-    int groups;
-    int rows;
-};
-
-struct HandoverInput {
-    const _Float16 * values;
-    const uint16_t * maxima;
     int blocks;
     int groups;
     int rows;
@@ -124,18 +143,43 @@ constexpr size_t kHandoverPieceBytes = static_cast<size_t>(kHandoverPieceBlocks)
 
 struct HandoverSlots : schedule::LaneSlots<kHandoverPieceBytes, schedule::kLaneSlots> {};
 
-inline void handover_tiles(const HandoverInput & h, int rows, int row_block, int first, int end, uint8_t * tiles,
+struct HandoverValues {
+    int blocks;
+    int groups;
+    int maxima_rows;
+    int rows;
+    int scales_offset = 0;
+    int first_row_block = 0;
+    int row_blocks = 0;
+};
+
+struct HandoverHalves {
+    using Element = _Float16;
+};
+
+struct HandoverMaxima {
+    using Element = uint16_t;
+};
+
+struct HandoverRowScales {
+    using Element = float;
+};
+
+using HandoverUses = schedule::Placed<HandoverValues, schedule::Reads<HandoverHalves>, schedule::Reads<HandoverMaxima>,
+                                      schedule::Writes<HandoverRowScales>>;
+
+inline void handover_tiles(const HandoverUses & a, int row_block, int first, int end, uint8_t * tiles,
                            float * row_scales, runtime::DmaRing & lane_ring, uint8_t * slots) {
     Vector<int16_t> maximum = Vector<int16_t>::zero();
-    for (int g = 0; g < h.groups; g++) {
-        maximum = max(maximum, vector::load(reinterpret_cast<const int16_t *>(h.maxima) +
-                                            static_cast<size_t>(g) * h.rows + 64 * row_block));
+    for (int g = 0; g < a.groups; g++) {
+        maximum = max(maximum, vector::load(reinterpret_cast<const int16_t *>(a.read<HandoverMaxima>()) +
+                                            static_cast<size_t>(g) * a.maxima_rows + 64 * row_block));
     }
     alignas(128) uint16_t bits[64];
     vector::store(bits, vector::reinterpret<uint16_t>(maximum));
     uint32_t inverse[64];
     for (int r = 0; r < 64; r++) {
-        const bool valid = 64 * row_block + r < rows;
+        const bool valid = 64 * row_block + r < a.rows;
         const vector::Int8Scale scale = valid ? vector::kInt8Scales[bits[r]] : vector::Int8Scale{0.0f, 0, 0};
         inverse[r] = scale.inverse_bits;
         if (row_scales != nullptr) row_scales[64 * row_block + r] = scale.scale;
@@ -143,7 +187,7 @@ inline void handover_tiles(const HandoverInput & h, int rows, int row_block, int
 
     schedule::Lane lane(lane_ring, schedule::Local<HandoverSlots>{slots}, runtime::DmaBypass::kDestination);
     runtime::DmaRing & ring = lane.ring();
-    const _Float16 * values = h.values + (static_cast<size_t>(row_block) * h.blocks + first) * 32 * 64;
+    const _Float16 * values = a.read<HandoverHalves>() + (static_cast<size_t>(row_block) * a.blocks + first) * 32 * 64;
     const int pieces = (end - first + kHandoverPieceBlocks - 1) / kHandoverPieceBlocks;
     const auto blocks_of = [&](int piece) {
         const int left = end - first - piece * kHandoverPieceBlocks;
@@ -172,34 +216,24 @@ inline void handover_tiles(const HandoverInput & h, int rows, int row_block, int
     }
 }
 
-struct HandoverArguments {
-    HandoverInput input;
-    int first_row_block;
-    int row_blocks;
-    int rows;
-    float * row_scales;
-};
-
 template <class Tiles>
 struct HandoverTiles {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static int units(const HandoverArguments & a) { return a.row_blocks * kHandoverRanges; }
+    static int units(const HandoverValues & a) { return a.row_blocks * kHandoverRanges; }
 
-    static void run(const HandoverArguments & a, schedule::Unit unit, schedule::HeldOut<Tiles> chunk_tiles,
+    static void run(const HandoverUses & a, schedule::Unit unit, schedule::HeldOut<Tiles> chunk_tiles,
                     schedule::Local<schedule::LaneRing> lane_ring, schedule::Local<HandoverSlots> slots) {
-        const HandoverInput & h = a.input;
         const int block = unit.index / kHandoverRanges;
         const int range = unit.index % kHandoverRanges;
         handover_tiles(
-            h, a.rows, a.first_row_block + block, range * h.blocks / kHandoverRanges,
-            (range + 1) * h.blocks / kHandoverRanges,
-            reinterpret_cast<uint8_t *>(chunk_tiles.data) + static_cast<size_t>(block) * h.blocks * int8::kBytes,
-            range == 0 ? a.row_scales : nullptr, *lane_ring.data, slots.data);
+            a, a.first_row_block + block, range * a.blocks / kHandoverRanges, (range + 1) * a.blocks / kHandoverRanges,
+            reinterpret_cast<uint8_t *>(chunk_tiles.data) + static_cast<size_t>(block) * a.blocks * int8::kBytes,
+            range == 0 ? a.write<HandoverRowScales>() + a.scales_offset : nullptr, *lane_ring.data, slots.data);
     }
 };
 
 template <class Tiles>
-using HandoverSchedule = schedule::WorkerPipeline<HandoverArguments, HandoverTiles<Tiles>>;
+using HandoverSchedule = schedule::WorkerPipeline<HandoverUses, HandoverTiles<Tiles>>;
 
 enum class Activation : uint8_t { kReluSquared, kGelu };
 
@@ -333,7 +367,7 @@ template <int kK, class NormValue, class A>
 struct NormMultiply {
     using Norm = NormValue;
     using Gemm = A;
-    NormArguments<kK, NormValue> norm;
+    NormValues<kK, NormValue> norm;
     A gemm;
     int row_blocks;
 };
@@ -341,7 +375,7 @@ struct NormMultiply {
 template <class A>
 struct HandoverMultiply {
     using Gemm = A;
-    HandoverArguments handover;
+    HandoverValues handover;
     A gemm;
     int row_blocks;
 };
@@ -360,8 +394,8 @@ struct WeightsFeed {
 
 template <class L, class V>
 struct NormChunk {
-    static NormArguments<L::kK, typename V::Norm> of(const V & a, int chunk) {
-        NormArguments<L::kK, typename V::Norm> n = a.norm;
+    static NormValues<L::kK, typename V::Norm> of(const V & a, int chunk) {
+        NormValues<L::kK, typename V::Norm> n = a.norm;
         n.first_block = chunk * L::kChunkBlocks;
         n.blocks = a.row_blocks - n.first_block < L::kChunkBlocks ? a.row_blocks - n.first_block : L::kChunkBlocks;
         return n;
@@ -370,8 +404,8 @@ struct NormChunk {
 
 template <class L, class V>
 struct HandoverChunk {
-    static HandoverArguments of(const V & a, int chunk) {
-        HandoverArguments h = a.handover;
+    static HandoverValues of(const V & a, int chunk) {
+        HandoverValues h = a.handover;
         h.first_row_block = chunk * L::kChunkBlocks;
         h.row_blocks =
             a.row_blocks - h.first_row_block < L::kChunkBlocks ? a.row_blocks - h.first_row_block : L::kChunkBlocks;
@@ -386,17 +420,19 @@ struct GemmChunk {
     }
 };
 
-template <class L, class V, template <class, class> class Write>
+template <class L, class V, template <class, class> class Write, class Input, class RowScales, class... Map>
 using NormMultiplyEntries = schedule::Sequence<
     schedule::Start<w8a8::SliceStream<typename V::Gemm, L>, WeightsFeed<L, V>>,
     schedule::Repeat<StreamChunks<L, V>,
-                     schedule::Bound<NormSchedule<L::kK, typename V::Norm, w8a8::ChunkTiles<L>>, NormChunk<L, V>>,
+                     schedule::Bound<NormSchedule<L::kK, typename V::Norm, w8a8::ChunkTiles<L>, Map...>,
+                                     NormChunk<L, V>, Input, Map..., RowScales>,
                      schedule::Bound<w8a8::StreamSchedule<typename V::Gemm, L, Write>, GemmChunk<L, V>>>>;
 
-template <class L, class V, template <class, class> class Write>
+template <class L, class V, template <class, class> class Write, class Halves, class Maxima, class RowScales>
 using HandoverMultiplyEntries = schedule::Sequence<
     schedule::Start<w8a8::SliceStream<typename V::Gemm, L>, WeightsFeed<L, V>>,
-    schedule::Repeat<StreamChunks<L, V>, schedule::Bound<HandoverSchedule<w8a8::ChunkTiles<L>>, HandoverChunk<L, V>>,
-                     schedule::Bound<w8a8::StreamSchedule<typename V::Gemm, L, Write>, GemmChunk<L, V>>>>;
-
+    schedule::Repeat<
+        StreamChunks<L, V>,
+        schedule::Bound<HandoverSchedule<w8a8::ChunkTiles<L>>, HandoverChunk<L, V>, Halves, Maxima, RowScales>,
+        schedule::Bound<w8a8::StreamSchedule<typename V::Gemm, L, Write>, GemmChunk<L, V>>>>;
 }
