@@ -36,6 +36,7 @@ struct Tiers {
     uint64_t first;
     uint64_t rest;
     uint64_t last;
+    uint64_t preferred = 0;
 };
 
 constexpr bool member(uint64_t set, int tensor) {
@@ -93,8 +94,11 @@ constexpr Ranking<kTensors> ranking(const Lives<kTensors, kSteps> & lives, uint6
         int next = -1;
         for (uint64_t left = members & ~ranked; left != 0; left &= left - 1) {
             const int t = std::countr_zero(left);
+            const bool pref_t = member(tiers.preferred, t);
+            const bool pref_next = next >= 0 && member(tiers.preferred, next);
             const bool sooner = next < 0 || ranking.tiers[t] < ranking.tiers[next] ||
-                                (ranking.tiers[t] == ranking.tiers[next] && lives.bytes[t] > lives.bytes[next]);
+                                (ranking.tiers[t] == ranking.tiers[next] &&
+                                 (pref_t != pref_next ? pref_t : lives.bytes[t] > lives.bytes[next]));
             if (sooner) next = t;
         }
         if (next < 0) return ranking;
@@ -202,8 +206,10 @@ constexpr uint64_t traffic(const Lives<kTensors, kSteps> & lives, uint64_t membe
 
 template <int kTensors, int kSteps>
 constexpr uint64_t chosen(const Lives<kTensors, kSteps> & lives, const Overlaps<kTensors> & overlaps, uint64_t kept,
-                          uint64_t candidates, uint64_t last_members, size_t total, Order order) {
-    const Ranking<kTensors> ranked = ranking(lives, kept | candidates, Tiers{kept & ~last_members, 0, last_members});
+                          uint64_t candidates, uint64_t last_members, size_t total, Order order,
+                          uint64_t preferred = 0) {
+    const Ranking<kTensors> ranked =
+        ranking(lives, kept | candidates, Tiers{kept & ~last_members, 0, last_members, preferred});
     uint64_t set = kept;
     uint64_t tried = 0;
     while (true) {
@@ -224,10 +230,11 @@ constexpr uint64_t chosen(const Lives<kTensors, kSteps> & lives, const Overlaps<
 
 template <int kTensors, int kSteps>
 constexpr uint64_t chosen(const Lives<kTensors, kSteps> & lives, uint64_t kept, uint64_t candidates,
-                          uint64_t last_members, size_t total) {
+                          uint64_t last_members, size_t total, uint64_t preferred = 0) {
     const Overlaps<kTensors> together = overlaps(lives);
-    const uint64_t busiest = chosen(lives, together, kept, candidates, last_members, total, Order::kBusiest);
-    const uint64_t smallest = chosen(lives, together, kept, candidates, last_members, total, Order::kSmallest);
+    const uint64_t busiest = chosen(lives, together, kept, candidates, last_members, total, Order::kBusiest, preferred);
+    const uint64_t smallest =
+        chosen(lives, together, kept, candidates, last_members, total, Order::kSmallest, preferred);
     return traffic(lives, busiest) >= traffic(lives, smallest) ? busiest : smallest;
 }
 

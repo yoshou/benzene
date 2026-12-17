@@ -60,15 +60,20 @@ struct TileWindow {
     int row_mask;
     int tiles;
 
-    template <int kTileUnits>
+    template <int kTileUnits, int kBatch = 1>
     static constexpr TileWindow raster(int height, int stride, int radius, int depth) {
         static_assert(kTileUnits > 0 && (kTileUnits & (kTileUnits - 1)) == 0);
+        static_assert(kBatch > 0 && (kBatch & (kBatch - 1)) == 0);
         if (height <= 0 || stride <= 0) return {};
         const int halo = (radius + kTileUnits - 1) / kTileUnits;
-        int rows = kTileUnits;
+        int rows = kTileUnits * kBatch;
         while (rows / kTileUnits * stride < 2 * halo + depth) rows *= 2;
         const int live = height < rows ? height : rows;
-        return {halo, rows - 1, (live * stride + kTileUnits - 1) / kTileUnits};
+        int tiles = (live * stride + kTileUnits - 1) / kTileUnits;
+        if constexpr (kBatch > 1) {
+            tiles = (tiles + kBatch - 1) / kBatch * kBatch;
+        }
+        return {halo, rows - 1, tiles};
     }
 
     constexpr int first(int unit) const { return unit < halo ? 0 : unit - halo; }

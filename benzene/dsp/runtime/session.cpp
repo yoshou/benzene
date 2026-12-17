@@ -176,12 +176,21 @@ Status Session::unmap_model(int slot) {
     return {};
 }
 
-void Session::lock_hmx() const {
+void Session::lock_hmx_slow() const {
     HAP_compute_res_hmx_lock(shared_->compute_resource);
+    if (shared_->hmx_hold.load(std::memory_order_acquire) != 0) {
+        shared_->hmx_held.store(1, std::memory_order_release);
+    }
 }
 
-void Session::unlock_hmx() const {
+void Session::unlock_hmx_slow() const {
     HAP_compute_res_hmx_unlock(shared_->compute_resource);
+}
+
+void Session::release_held_hmx() const {
+    if (shared_->hmx_held.exchange(0, std::memory_order_acq_rel) != 0) {
+        HAP_compute_res_hmx_unlock(shared_->compute_resource);
+    }
 }
 
 }

@@ -18,6 +18,19 @@ Status run_parallel(Session & session, int thread_count, ThreadFunction worker, 
 Status run_parallel_with_driver(Session & session, int thread_count, ThreadFunction worker, DriverFunction driver,
                                 void * job);
 
+void wake_thread_pool(Session & session, int thread_count, bool with_driver);
+
+class HmxHold {
+  public:
+    explicit HmxHold(Session & session);
+    ~HmxHold();
+    HmxHold(const HmxHold &) = delete;
+    HmxHold & operator=(const HmxHold &) = delete;
+
+  private:
+    Session & session_;
+};
+
 Status parallel_for(Session & session, int thread_count, int item_count, ItemFunction function, void * context);
 
 Status copy_memory(Session & session, void * destination, const void * source, size_t bytes);

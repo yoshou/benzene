@@ -20,6 +20,7 @@
 #include "dsp/vector/lane_movement.h"
 #include "dsp/vector/math.h"
 #include "dsp/vector/reductions.h"
+#include "dsp/vector/prefetch.h"
 #include "dsp/vector/vector.h"
 #include "benzene/protocol.h"
 
@@ -88,6 +89,7 @@ struct NativeMap2b : schedule::Tensor<uint8_t> {
 };
 
 struct NativeMap3b : schedule::Tensor<uint8_t> {
+    static constexpr bool kAnchor = true;
     static constexpr size_t bytes(const GraphValues & a) {
         return cnn_int8::native_map_bytes(a.height / 8, a.width / 8, 128);
     }
@@ -208,21 +210,87 @@ cnn::Weights cnn_weights(const LayerWeights & model, int stream, int output) {
     return {model.part<uint8_t>(stream), model.part<uint8_t>(output)};
 }
 
+template <int kScale, int kWidthMultiple, int kWorkers, int kHeightFactor = 2>
+struct SuperpointRowWindow : primitives::cnn_int8::RowWindow<kScale, kWidthMultiple, 1, kHeightFactor> {
+    static constexpr int kDriverWorkers = kWorkers;
+};
+
+struct Stage3RowWindow : primitives::cnn_int8::RowWindow<1, 2, 1, 2> {
+    static constexpr int kDriverWorkers = 3;
+    static int driver_workers(const auto & a) { return a.width <= 160 ? 2 : 3; }
+};
+
+template <int kWorkers>
+struct SuperpointTileWindow : primitives::cnn_int8::TileWindow {
+    static constexpr int kDriverWorkers = kWorkers;
+};
+
+struct WideStem4Fits : schedule::InputCondition {
+    static constexpr bool usable(const GraphValues & a) { return a.width <= 640 && a.height % 8 == 0; }
+};
+
+struct WideStemFits : schedule::InputCondition {
+    static constexpr bool usable(const GraphValues & a) { return a.width <= 1024; }
+};
+
 using StemValues = cnn::RowValues<4>;
 using StemUses = schedule::Placed<StemValues, Reads<NativeImage>, Writes<NativeMap2b>>;
-using Gray = cnn::Rows<1, 8>;
-using Conv1a = cnn::Rows<64, 8>;
-using Pool1 = cnn::PooledRows<64, 16, 2>;
-using Conv2a = cnn::Rows<64, 16, 2>;
+using Wide4Gray = cnn::Rows<1, 16, 1, true, false, 4>;
+using Wide4Conv1a = cnn::Rows<64, 24, 1, true, false, 4>;
+using Wide4Pool1 = cnn::PooledRows<64, 16, 2, true, 4, true>;
+using Wide4Conv2a = cnn::Rows<64, 16, 2, true, false, 4, true>;
 using Pool2 = cnn::RowResult<NativeMap2b, 64, true>;
-using FirstConv = cnn::ConvolveGray<StemUses, 0, Gray, Conv1a>;
-using SecondConv = cnn::MultiplyRows<StemUses, 1, Conv1a, Pool1, 4>;
-using StemSchedule = cnn::RowGraph<
-    StemUses, 2, 8, cnn::Read<StemUses, NativeImage, Gray, schedule::Boost<100, FirstConv, 2>>,
-    schedule::Node<FirstConv, schedule::OnDriver<0>, schedule::Boost<100, SecondConv, 3>>,
-    schedule::Node<cnn::Shift<StemUses, Gray, Conv1a>, schedule::OnWorkers<2>, schedule::Boost<99, SecondConv, 2>>,
-    cnn::Convolution<StemUses, 1, Conv1a, Pool1>, cnn::Convolution<StemUses, 2, Pool1, Conv2a>,
-    cnn::Convolution<StemUses, 3, Conv2a, Pool2>>;
+using Wide4FirstTail = primitives::cnn_int8::Tail<Wide4Gray, Wide4Conv1a, 6, false>;
+using Wide4FirstConv = cnn::ConvolveGrayHybrid<StemUses, 0, Wide4Gray, Wide4Conv1a, 6>;
+using Wide4SecondConv = cnn::MultiplyNode<StemUses, 1, Wide4Conv1a, Wide4Pool1, 4>;
+using WideStem4Schedule = schedule::Dataflow<
+    StemUses,
+    schedule::Chain<cnn::Read<StemUses, NativeImage, Wide4Gray, schedule::Boost<100, Wide4FirstConv, 3>>,
+                    schedule::Node<Wide4FirstConv, schedule::OnDriver<0>, schedule::Boost<100, Wide4SecondConv, 4>>,
+                    schedule::Node<cnn::Shift<StemUses, Wide4Gray, Wide4Conv1a, void,
+                                              schedule::When<cnn::HasTail<Wide4Gray>, schedule::In<Wide4FirstTail>>>,
+                                   schedule::OnWorkers<2>, schedule::Boost<99, Wide4SecondConv, 4>>,
+                    cnn::Convolution<StemUses, 1, Wide4Conv1a, Wide4Pool1, 4>,
+                    cnn::Convolution<StemUses, 2, Wide4Pool1, Wide4Conv2a, 4>,
+                    cnn::Convolution<StemUses, 3, Wide4Conv2a, Pool2, 4>>,
+    SuperpointRowWindow<2, 8, 3, 4>>;
+
+using WideGray = cnn::Rows<1, 16, 1, true>;
+using WideConv1a = cnn::Rows<64, 16, 1, true>;
+using WidePool1 = cnn::PooledRows<64, 16, 2, true>;
+using WideConv2a = cnn::Rows<64, 16, 2, true>;
+using WideFirstTail = primitives::cnn_int8::Tail<WideGray, WideConv1a, 8, false>;
+using WideFirstConv = cnn::ConvolveGrayHybrid<StemUses, 0, WideGray, WideConv1a, 8>;
+using WideSecondConv = cnn::MultiplyNode<StemUses, 1, WideConv1a, WidePool1, 4>;
+using WideStemSchedule = schedule::Dataflow<
+    StemUses,
+    schedule::Chain<cnn::Read<StemUses, NativeImage, WideGray, schedule::Boost<100, WideFirstConv, 6>>,
+                    schedule::Node<WideFirstConv, schedule::OnDriver<0>, schedule::Boost<100, WideSecondConv, 6>>,
+                    schedule::Node<cnn::Shift<StemUses, WideGray, WideConv1a, void,
+                                              schedule::When<cnn::HasTail<WideGray>, schedule::In<WideFirstTail>>>,
+                                   schedule::OnWorkers<2>, schedule::Boost<99, WideSecondConv, 6>>,
+                    cnn::Convolution<StemUses, 1, WideConv1a, WidePool1>,
+                    cnn::Convolution<StemUses, 2, WidePool1, WideConv2a>,
+                    cnn::Convolution<StemUses, 3, WideConv2a, Pool2>>,
+    SuperpointRowWindow<2, 8, 3>>;
+
+using Gray = cnn::Rows<1, 8, 1, true>;
+using Conv1a = cnn::Rows<64, 8, 1, true>;
+using Pool1 = cnn::PooledRows<64, 8, 2, true>;
+using Conv2a = cnn::Rows<64, 8, 2, true>;
+using FirstTail = primitives::cnn_int8::Tail<Gray, Conv1a, 4, false>;
+using FirstConv = cnn::ConvolveGrayHybrid<StemUses, 0, Gray, Conv1a, 4>;
+using SecondConv = cnn::MultiplyNode<StemUses, 1, Conv1a, Pool1, 4>;
+using StemSchedule = schedule::Dataflow<
+    StemUses,
+    schedule::Chain<cnn::Read<StemUses, NativeImage, Gray, schedule::Boost<100, FirstConv, 2>>,
+                    schedule::Node<FirstConv, schedule::OnDriver<0>, schedule::Boost<100, SecondConv, 3>>,
+                    schedule::Node<cnn::Shift<StemUses, Gray, Conv1a, void,
+                                              schedule::When<cnn::HasTail<Gray>, schedule::In<FirstTail>>>,
+                                   schedule::OnWorkers<2>, schedule::Boost<99, SecondConv, 2>>,
+                    cnn::Convolution<StemUses, 1, Conv1a, Pool1>, cnn::Convolution<StemUses, 2, Pool1, Conv2a>,
+                    cnn::Convolution<StemUses, 3, Conv2a, Pool2>>,
+    SuperpointRowWindow<2, 8, 3>>;
 
 struct StemBackbone {
     static StemValues of(const GraphValues & a) {
@@ -240,12 +308,153 @@ using Stage3Uses = schedule::Placed<Stage3Values, Reads<NativeMap2b>, Writes<Nat
 using Stage3Input = cnn::Rows<64, 16, 1, true>;
 using Conv3a = cnn::Rows<128, 16, 1, true>;
 using Pool3 = cnn::RowResult<NativeMap3b, 128, true>;
-using Stage3Schedule =
-    cnn::RowGraph<Stage3Uses, 1, 2, cnn::Read<Stage3Uses, NativeMap2b, Stage3Input>,
-                  cnn::Convolution<Stage3Uses, 0, Stage3Input, Conv3a>, cnn::Convolution<Stage3Uses, 1, Conv3a, Pool3>>;
+using Stage3FirstConv = cnn::MultiplyNode<Stage3Uses, 0, Stage3Input, Conv3a, 4>;
+using Stage3Schedule = schedule::Dataflow<
+    Stage3Uses,
+    schedule::Chain<cnn::Read<Stage3Uses, NativeMap2b, Stage3Input, schedule::Boost<100, Stage3FirstConv, 3>>,
+                    cnn::Convolution<Stage3Uses, 0, Stage3Input, Conv3a>,
+                    cnn::Convolution<Stage3Uses, 1, Conv3a, Pool3>>,
+    Stage3RowWindow>;
 
 struct Stage3Backbone {
     static Stage3Values of(const GraphValues & a) {
+        return {a.height / 4,
+                a.width / 4,
+                {cnn_weights(a.model, tensor::kConv3a, tensor::kConv3aOutput),
+                 cnn_weights(a.model, tensor::kConv3b, tensor::kConv3bOutput)}};
+    }
+};
+
+struct FusedBackboneFits : schedule::InputCondition {
+    static constexpr bool usable(const GraphValues & a) {
+        return a.width <= 640 && a.width % 128 == 0 && a.height % 16 == 0;
+    }
+};
+
+using FusedValues = cnn::RowValues<6>;
+using FusedUses = schedule::Placed<FusedValues, Reads<NativeImage>, Writes<NativeMap3b>>;
+using FusedGray = cnn::Rows<1, 16, 1, false, false, 4>;
+using FusedConv1a = cnn::Rows<64, 16, 1, false, false, 4>;
+using FusedPool1 = cnn::PooledRows<64, 16, 2, false, 4>;
+using FusedConv2a = cnn::Rows<64, 16, 2, false, false, 4>;
+using FusedPool2 = cnn::PooledRows<64, 12, 4, true, 4>;
+using FusedConv3a = cnn::Rows<128, 16, 4, true, false, 4>;
+using FusedPool3 = cnn::RowResult<NativeMap3b, 128, true>;
+using FusedFirstConv = cnn::ConvolveGray<FusedUses, 0, FusedGray, FusedConv1a>;
+using FusedSecondConv = cnn::MultiplyNode<FusedUses, 1, FusedConv1a, FusedPool1, 4>;
+using FusedBackboneSchedule = schedule::Dataflow<
+    FusedUses,
+    schedule::Chain<cnn::Read<FusedUses, NativeImage, FusedGray, schedule::Boost<100, FusedFirstConv, 3>>,
+                    schedule::Node<FusedFirstConv, schedule::OnDriver<0>, schedule::Boost<100, FusedSecondConv, 3>>,
+                    schedule::Node<cnn::Shift<FusedUses, FusedGray, FusedConv1a>, schedule::OnWorkers<2>,
+                                   schedule::Boost<99, FusedSecondConv, 3>>,
+                    cnn::Convolution<FusedUses, 1, FusedConv1a, FusedPool1, 4>,
+                    cnn::Convolution<FusedUses, 2, FusedPool1, FusedConv2a, 3>,
+                    cnn::Convolution<FusedUses, 3, FusedConv2a, FusedPool2, 4>,
+                    cnn::Convolution<FusedUses, 4, FusedPool2, FusedConv3a, 2>,
+                    cnn::Convolution<FusedUses, 5, FusedConv3a, FusedPool3, 2>>,
+    SuperpointRowWindow<4, 8, 3, 4>>;
+
+struct Backbone {
+    static FusedValues of(const GraphValues & a) {
+        return {a.height,
+                a.width,
+                {cnn_weights(a.model, tensor::kConv1a, tensor::kConv1aOutput),
+                 cnn_weights(a.model, tensor::kConv1b, tensor::kConv1bOutput),
+                 cnn_weights(a.model, tensor::kConv2a, tensor::kConv2aOutput),
+                 cnn_weights(a.model, tensor::kConv2b, tensor::kConv2bOutput),
+                 cnn_weights(a.model, tensor::kConv3a, tensor::kConv3aOutput),
+                 cnn_weights(a.model, tensor::kConv3b, tensor::kConv3bOutput)}};
+    }
+};
+
+struct Stage3RasterFits : schedule::InputCondition {
+    static constexpr bool usable(const GraphValues & a) {
+        return a.height >= 64 && a.width >= 64 && a.width <= 512 && (a.width / 4) % 8 == 0 && (a.width / 4) % 32 != 0;
+    }
+};
+
+struct Stage3InputPort : schedule::PagedPort {
+    using Element = uint8_t;
+};
+struct Stage3OutputPort {
+    using Element = uint8_t;
+};
+
+using Stage3RasterValues = cnn::TileValues<2, 3, 2>;
+
+using Stage3RasterUses = schedule::Placed<Stage3RasterValues, Reads<Stage3InputPort>, Writes<Stage3OutputPort>>;
+using Stage3RasterInput = cnn::ReadMap<Stage3InputPort, 64>;
+struct Conv3aMap : cnn::Map<128> {};
+struct Conv3bMap : cnn::Map<128> {};
+
+struct PoolRasterAccess {
+    static uint32_t divide_row_quads(const Stage3RasterUses & a, uint32_t value) {
+        const uint32_t d = static_cast<uint32_t>(a.row_quads);
+        if (d <= 1) return value;
+        const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(value) * a.row_quads_recip) >> 32);
+        return value - q * d >= d ? q + 1 : q;
+    }
+    static bool valid(const Stage3RasterUses & a, int source, int count, int depth) {
+        constexpr int kBatch = Stage3RasterValues::kBatch;
+        return source == a.units() && count == a.height / 2 && a.height % 2 == 0 && a.row_quads % 2 == 0 &&
+               depth == a.window.tiles / kBatch && (2 * a.row_quads + 30) / 16 <= a.window.tiles;
+    }
+    static schedule::Interval input(const Stage3RasterUses & a, int y, int) {
+        constexpr int kBatch = Stage3RasterValues::kBatch;
+        const int first_tile = (2 * y * a.row_quads) / 16;
+        const int end_tile = ((2 * y + 2) * a.row_quads + 15) / 16;
+        return {first_tile / kBatch, (end_tile + kBatch - 1) / kBatch};
+    }
+    static schedule::Interval readers(const Stage3RasterUses & a, int unit, int count) {
+        constexpr int kBatch = Stage3RasterValues::kBatch;
+        const uint32_t first_quad = static_cast<uint32_t>(unit) * (16u * kBatch);
+        const int first = static_cast<int>(divide_row_quads(a, first_quad) / 2);
+        const int end = static_cast<int>(divide_row_quads(a, first_quad + 16u * kBatch - 1u) / 2) + 1;
+        return {first, end < count ? end : count};
+    }
+};
+
+template <class A, cnn::MapLayout<A> I, primitives::cnn_int8::OutputPort<A> Port>
+struct PoolRaster {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr int kBlocks = I::kBlocks;
+    static bool valid(const A & a) {
+        return a.template write<Port>() && a.height % 2 == 0 && a.width % 8 == 0 && I::fits(a.height / 2, a.width / 2);
+    }
+    static int units(const A & a) { return a.height / 2; }
+    static void run(const A & a, schedule::Unit u, schedule::In<I, PoolRasterAccess> input) {
+        const int y = u.index;
+        const int in_row0 = (2 * y) & a.window.row_mask;
+        const size_t in_plane = static_cast<size_t>(a.window.tiles) * cnn_int8::kTileVectors;
+        const int out_row_quads = a.row_quads / 2;
+        const size_t out_plane = static_cast<size_t>(cnn_int8::plane_quads_of(a.height / 2, a.width / 2));
+        const auto * src = vector::vectors(input.data);
+        auto * dst = vector::vectors(cnn_int8::align_tile_pointer(a.template write<Port>())) +
+                     static_cast<size_t>(y) * out_row_quads;
+        for (int cb = 0; cb < kBlocks; ++cb) {
+            const auto * row0 = src + static_cast<size_t>(cb) * in_plane + static_cast<size_t>(in_row0) * a.row_quads;
+            cnn_int8::pool_native_segment(row0, row0 + a.row_quads, dst + static_cast<size_t>(cb) * out_plane,
+                                          out_row_quads);
+        }
+    }
+};
+
+using Stage3RasterConv3a =
+    cnn::Multiply<Stage3RasterUses, 0, cnn::Packed<Stage3RasterUses, Stage3RasterInput>, Conv3aMap>;
+using Stage3RasterSchedule = schedule::Dataflow<
+    Stage3RasterUses,
+    schedule::Chain<cnn::Load<Stage3RasterUses, Stage3RasterInput>,
+                    schedule::Node<primitives::cnn_int8::Gather<Stage3RasterUses, Stage3RasterInput, 3>,
+                                   schedule::OnWorkers<0>, schedule::Boost<100, Stage3RasterConv3a, 2>>,
+                    schedule::Node<Stage3RasterConv3a, schedule::OnDriver<0>>,
+                    cnn::Tiles<Stage3RasterUses, 1, Conv3aMap,
+                               cnn::Multiply<Stage3RasterUses, 1, cnn::Packed<Stage3RasterUses, Conv3aMap>, Conv3bMap>>,
+                    schedule::Node<PoolRaster<Stage3RasterUses, Conv3bMap, Stage3OutputPort>, schedule::OnWorkers<2>>>,
+    SuperpointTileWindow<3>>;
+
+struct Stage3RasterBackbone {
+    static Stage3RasterValues of(const GraphValues & a) {
         return {a.height / 4,
                 a.width / 4,
                 {cnn_weights(a.model, tensor::kConv3a, tensor::kConv3aOutput),
@@ -263,7 +472,7 @@ struct Stage4LogitsPort {
     using Element = float;
 };
 
-using Stage4Values = cnn::TileValues<5, 3>;
+using Stage4Values = cnn::TileValues<5, 4>;
 using Stage4Uses =
     schedule::Placed<Stage4Values, Reads<Stage4InputPort>, Writes<Stage4DescriptorPort>, Writes<Stage4LogitsPort>>;
 using Stage4Input = cnn::ReadMap<Stage4InputPort, 128>;
@@ -275,13 +484,19 @@ using Logits = cnn::Scores<Stage4Uses, 96, 4>;
 using Heads = schedule::Fuse<cnn::Multiply<Stage4Uses, 2, cnn::Packed<Stage4Uses, Conv4b>, Detector>,
                              cnn::Multiply<Stage4Uses, 3, cnn::Packed<Stage4Uses, Conv4b>, Descriptor>,
                              cnn::Accumulate<Stage4Uses, 4, Detector, Logits>>;
-using Stage4HeadsSchedule = cnn::TileGraph<
-    Stage4Uses, cnn::Load<Stage4Uses, Stage4Input>,
-    cnn::Tiles<Stage4Uses, 0, Stage4Input, cnn::Multiply<Stage4Uses, 0, cnn::Packed<Stage4Uses, Stage4Input>, Conv4a>>,
-    cnn::Tiles<Stage4Uses, 1, Conv4a, cnn::Multiply<Stage4Uses, 1, cnn::Packed<Stage4Uses, Conv4a>, Conv4b>>,
-    cnn::Tiles<Stage4Uses, 2, Conv4b, Heads>,
-    schedule::Node<cnn::Store<Stage4Uses, Descriptor>, schedule::OnWorkers<6>>,
-    schedule::Node<cnn::WriteScores<Stage4Uses, Logits, Stage4LogitsPort>, schedule::OnWorkers<7>>>;
+using Stage4Conv4a = cnn::Multiply<Stage4Uses, 0, cnn::Packed<Stage4Uses, Stage4Input>, Conv4a>;
+using Stage4HeadsSchedule = schedule::Dataflow<
+    Stage4Uses,
+    schedule::Chain<
+        cnn::Load<Stage4Uses, Stage4Input>,
+        schedule::Node<primitives::cnn_int8::Gather<Stage4Uses, Stage4Input, 3>, schedule::OnWorkers<0>,
+                       schedule::Boost<100, Stage4Conv4a, 2>>,
+        schedule::Node<Stage4Conv4a, schedule::OnDriver<0>>,
+        cnn::Tiles<Stage4Uses, 1, Conv4a, cnn::Multiply<Stage4Uses, 1, cnn::Packed<Stage4Uses, Conv4a>, Conv4b>>,
+        cnn::Tiles<Stage4Uses, 2, Conv4b, Heads>,
+        schedule::Node<cnn::Store<Stage4Uses, Descriptor>, schedule::OnWorkers<6>>,
+        schedule::Node<cnn::WriteScores<Stage4Uses, Logits, Stage4LogitsPort>, schedule::OnWorkers<7>>>,
+    SuperpointTileWindow<3>>;
 
 struct Stage4AndHeads {
     static Stage4Values of(const GraphValues & a) {
@@ -910,10 +1125,23 @@ using PostprocessEntries = schedule::Sequence<
                     CellDescriptors, Descriptors>,
     schedule::Serial<DescriptorCopy>>;
 
+using StemEntry = schedule::Either<
+    WideStem4Fits, schedule::Bound<WideStem4Schedule, StemBackbone, NativeImage, NativeMap2b>,
+    schedule::Either<WideStemFits, schedule::Bound<WideStemSchedule, StemBackbone, NativeImage, NativeMap2b>,
+                     schedule::Bound<StemSchedule, StemBackbone, NativeImage, NativeMap2b>>>;
+
+using Stage3Entry =
+    schedule::Either<Stage3RasterFits,
+                     schedule::Bound<Stage3RasterSchedule, Stage3RasterBackbone, NativeMap2b, NativeMap3b>,
+                     schedule::Bound<Stage3Schedule, Stage3Backbone, NativeMap2b, NativeMap3b>>;
+
+using BackboneEntry =
+    schedule::Either<FusedBackboneFits, schedule::Bound<FusedBackboneSchedule, Backbone, NativeImage, NativeMap3b>,
+                     schedule::Sequence<StemEntry, Stage3Entry>>;
+
 using SuperpointGraph =
     schedule::Graph<GraphValues, GraphLayout,
-                    schedule::Sequence<schedule::Bound<StemSchedule, StemBackbone, NativeImage, NativeMap2b>,
-                                       schedule::Bound<Stage3Schedule, Stage3Backbone, NativeMap2b, NativeMap3b>,
+                    schedule::Sequence<BackboneEntry,
                                        schedule::Bound<Stage4HeadsSchedule, Stage4AndHeads, NativeMap3b,
                                                        NativeDescriptorMap, NativeLogits>,
                                        PostprocessEntries>>;
@@ -951,7 +1179,19 @@ runtime::Status run(runtime::Session & session, const Arguments & arguments) {
                                    arguments.scores,
                                    arguments.descriptors,
                                    arguments.count};
+    runtime::wake_thread_pool(session, 3, true);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kConv1aOutput), 2 * cnn_int8::kBiasBlockBytes);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kConv1bOutput), 2 * cnn_int8::kBiasBlockBytes);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kConv2aOutput), 2 * cnn_int8::kBiasBlockBytes);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kConv2bOutput), 2 * cnn_int8::kBiasBlockBytes);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kConv3aOutput), 4 * cnn_int8::kBiasBlockBytes);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kConv3bOutput), 4 * cnn_int8::kBiasBlockBytes);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kConv4aOutput), 4 * cnn_int8::kBiasBlockBytes);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kConv4bOutput), 4 * cnn_int8::kBiasBlockBytes);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kDetectorAndDescriptorAOutput), 16 * cnn_int8::kBiasBlockBytes);
+    vector::prefetch_bytes(model->part<uint8_t>(tensor::kDetectorBOutput), 3 * cnn_int8::kBiasBlockBytes);
     runtime::invalidate_host_input(arguments.image, pixel_count(graph_values));
+    const runtime::HmxHold hmx_hold(session);
     return SuperpointGraph::run(use, graph_values);
 }
 

@@ -55,10 +55,10 @@ using SaturatedBuffer = schedule::Buffer<Vector<uint8_t>, static_cast<size_t>(kB
         const Vector<uint8_t> pair = max(v, vector::rotate_right_bytes(v, 1));
         maxima[j] = max(pair, vector::rotate_right_bytes(pair, 2));
     }
-    const Vector<uint8_t> low = vector::pack_low_halves(vector::reinterpret<uint16_t>(maxima[1]),
-                                                        vector::reinterpret<uint16_t>(maxima[0]));
-    const Vector<uint8_t> high = vector::pack_low_halves(vector::reinterpret<uint16_t>(maxima[3]),
-                                                         vector::reinterpret<uint16_t>(maxima[2]));
+    const Vector<uint8_t> low =
+        vector::pack_low_halves(vector::reinterpret<uint16_t>(maxima[1]), vector::reinterpret<uint16_t>(maxima[0]));
+    const Vector<uint8_t> high =
+        vector::pack_low_halves(vector::reinterpret<uint16_t>(maxima[3]), vector::reinterpret<uint16_t>(maxima[2]));
     return vector::pack_low_halves(vector::reinterpret<uint16_t>(high), vector::reinterpret<uint16_t>(low));
 }
 
@@ -68,15 +68,39 @@ constexpr size_t column_block_bytes() {
 }
 
 inline void store_int32_as_uint8_slices(void * output, const uint8_t * output_blocks) {
-    uint8_t * const slices = static_cast<uint8_t *>(output);
-    tile::load_output_block(output_blocks);
-    tile::store_uint8_and_retain(slices);
-    tile::load_output_block(output_blocks + 256);
-    tile::store_uint8_and_retain(slices + kBytes);
-    tile::load_output_block(output_blocks + 512);
-    tile::store_uint8_and_retain(slices + 2 * kBytes);
-    tile::load_output_block(output_blocks + 768);
-    tile::store_uint8(slices + 3 * kBytes);
+    uint8_t * dst = static_cast<uint8_t *>(output);
+    const uint8_t * b = output_blocks;
+    const uint32_t zero = 0;
+    asm volatile(
+        "{\n"
+        " bias = mxmem2(%[b])\n"
+        " %[b] = add(%[b], #256)\n"
+        "}\n"
+        "{\n"
+        " mxmem(%[d], %[z]):after:retain.ub = acc\n"
+        " %[d] = add(%[d], #2048)\n"
+        "}\n"
+        "{\n"
+        " bias = mxmem2(%[b])\n"
+        " %[b] = add(%[b], #256)\n"
+        "}\n"
+        "{\n"
+        " mxmem(%[d], %[z]):after:retain.ub = acc\n"
+        " %[d] = add(%[d], #2048)\n"
+        "}\n"
+        "{\n"
+        " bias = mxmem2(%[b])\n"
+        " %[b] = add(%[b], #256)\n"
+        "}\n"
+        "{\n"
+        " mxmem(%[d], %[z]):after:retain.ub = acc\n"
+        " %[d] = add(%[d], #2048)\n"
+        "}\n"
+        "bias = mxmem2(%[b])\n"
+        "mxmem(%[d], %[z]):after.ub = acc\n"
+        : [b] "+&r"(b), [d] "+&r"(dst)
+        : [z] "r"(zero)
+        : "memory");
 }
 
 template <class Byte>

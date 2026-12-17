@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,8 +26,18 @@ class Session {
     uint8_t * vtcm() const { return vtcm_; }
     uint32_t vtcm_bytes() const { return vtcm_bytes_; }
 
-    void lock_hmx() const;
-    void unlock_hmx() const;
+    void lock_hmx() const {
+        if (shared_->hmx_held.load(std::memory_order_relaxed) == 0) lock_hmx_slow();
+    }
+    void unlock_hmx() const {
+        if (shared_->hmx_held.load(std::memory_order_relaxed) == 0) unlock_hmx_slow();
+    }
+    void begin_hmx_hold() const { shared_->hmx_hold.fetch_add(1, std::memory_order_acq_rel); }
+    bool end_hmx_hold() const {
+        return shared_->hmx_hold.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+               shared_->hmx_held.load(std::memory_order_acquire) != 0;
+    }
+    void release_held_hmx() const;
 
     Status map_model(int slot, int file_descriptor, uint32_t bytes);
     Status unmap_model(int slot);
@@ -51,10 +62,15 @@ class Session {
     struct States;
     struct Shared {
         uint32_t compute_resource = 0;
+        std::atomic<int> hmx_hold{0};
+        std::atomic<int> hmx_held{0};
         uint8_t * model_base[kModelSlots] = {};
         uint32_t model_bytes[kModelSlots] = {};
         States * states = nullptr;
     };
+
+    void lock_hmx_slow() const;
+    void unlock_hmx_slow() const;
 
     template <class T>
     static constexpr char kStateKey = 0;

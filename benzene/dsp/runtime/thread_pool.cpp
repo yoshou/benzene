@@ -19,7 +19,7 @@ constexpr int kStackBytes = 65536;
 constexpr int kStackAlignment = 128;
 constexpr int kPersistentWorkers = kHvxThreads - 1;
 
-constexpr int kIdleSpinIterations = 4000;
+constexpr int kIdleSpinIterations = 1500;
 
 HeapArray<uint8_t> allocate_stack() {
     return allocate_array<uint8_t>(kStackBytes, kStackAlignment);
@@ -40,15 +40,17 @@ Status create_thread(qurt_thread_t * thread, uint8_t * stack, const char * name,
 int wait_for_next_generation(std::atomic<int> & generation, std::atomic<int> & sleepers, int seen) {
     int spins = 0;
     while (true) {
-        const int current = generation.load();
+        const int current = generation.load(std::memory_order_acquire);
         if (current != seen) return current;
 
         spins++;
         if (spins > kIdleSpinIterations) {
-            sleepers.fetch_add(1);
-            qurt_futex_wait(&generation, seen);
-            sleepers.fetch_sub(1);
+            sleepers.fetch_add(1, std::memory_order_seq_cst);
+            if (generation.load(std::memory_order_seq_cst) == seen) qurt_futex_wait(&generation, seen);
+            sleepers.fetch_sub(1, std::memory_order_relaxed);
             spins = 0;
+        } else {
+            asm volatile("pause(#32)" ::: "memory");
         }
     }
 }
@@ -58,6 +60,8 @@ struct WorkerPool;
 struct PoolWorker {
     WorkerPool * pool;
     int thread_index;
+    alignas(128) std::atomic<int> generation;
+    std::atomic<int> sleepers;
 };
 
 struct WorkerPool {
@@ -66,25 +70,22 @@ struct WorkerPool {
     PoolWorker workers[kPersistentWorkers];
     ThreadFunction worker;
     void * job;
-    int thread_count;
     int quit;
     int started;
-    std::atomic<int> generation;
-    std::atomic<int> finished;
-    std::atomic<int> busy;
-    std::atomic<int> sleepers;
+    alignas(128) std::atomic<int> finished;
+    alignas(128) std::atomic<int> busy;
 };
 
 void pool_worker_main(void * argument) {
-    const auto * pool_worker = static_cast<const PoolWorker *>(argument);
+    auto * pool_worker = static_cast<PoolWorker *>(argument);
     WorkerPool & pool = *pool_worker->pool;
     const int thread_index = pool_worker->thread_index;
     int seen = 0;
     while (true) {
-        seen = wait_for_next_generation(pool.generation, pool.sleepers, seen);
+        seen = wait_for_next_generation(pool_worker->generation, pool_worker->sleepers, seen);
         if (pool.quit) break;
-        if (thread_index < pool.thread_count) pool.worker(pool.job, thread_index);
-        pool.finished.fetch_add(1);
+        pool.worker(pool.job, thread_index);
+        pool.finished.fetch_add(1, std::memory_order_release);
     }
     qurt_thread_exit(0);
 }
@@ -93,7 +94,8 @@ Status start_pool(WorkerPool & pool) {
     for (int index = pool.started; index < kPersistentWorkers; index++) {
         pool.stacks[index] = allocate_stack();
         if (!pool.stacks[index]) return std::unexpected(Error::kNoMemory);
-        pool.workers[index] = {&pool, index + 1};
+        pool.workers[index].pool = &pool;
+        pool.workers[index].thread_index = index + 1;
         const Status created = create_thread(&pool.threads[index], pool.stacks[index].get(), "benzene_worker",
                                              pool_worker_main, &pool.workers[index]);
         if (!created) return created;
@@ -105,8 +107,10 @@ Status start_pool(WorkerPool & pool) {
 void stop_pool(WorkerPool & pool) {
     if (pool.started == 0) return;
     pool.quit = 1;
-    pool.generation.fetch_add(1);
-    qurt_futex_wake(&pool.generation, kPersistentWorkers);
+    for (int index = 0; index < pool.started; index++) {
+        pool.workers[index].generation.fetch_add(1);
+        qurt_futex_wake(&pool.workers[index].generation, 1);
+    }
     for (int index = 0; index < pool.started; index++) {
         int status;
         qurt_thread_join(pool.threads[index], &status);
@@ -120,10 +124,10 @@ struct DriverThread {
     void * job;
     int quit;
     int started;
-    std::atomic<int> generation;
-    std::atomic<int> finished;
-    std::atomic<int> busy;
+    alignas(128) std::atomic<int> generation;
     std::atomic<int> sleepers;
+    alignas(128) std::atomic<int> finished;
+    alignas(128) std::atomic<int> busy;
 };
 
 void driver_thread_main(void * argument) {
@@ -133,7 +137,7 @@ void driver_thread_main(void * argument) {
         seen = wait_for_next_generation(driver_thread.generation, driver_thread.sleepers, seen);
         if (driver_thread.quit) break;
         driver_thread.driver(driver_thread.job);
-        driver_thread.finished.fetch_add(1);
+        driver_thread.finished.fetch_add(1, std::memory_order_release);
     }
     qurt_thread_exit(0);
 }
@@ -172,9 +176,13 @@ struct ThreadPool {
 
 void launch_driver(DriverThread * driver) {
     if (driver == nullptr) return;
-    driver->finished.store(0);
-    driver->generation.fetch_add(1);
-    if (driver->sleepers.load() != 0) qurt_futex_wake(&driver->generation, 1);
+    driver->finished.store(0, std::memory_order_relaxed);
+    driver->generation.fetch_add(1, std::memory_order_seq_cst);
+    if (driver->sleepers.load(std::memory_order_seq_cst) != 0) qurt_futex_wake(&driver->generation, 1);
+}
+
+void release_driver_hmx(void * argument) {
+    static_cast<Session *>(argument)->release_held_hmx();
 }
 
 struct SpawnedThread {
@@ -230,7 +238,8 @@ Status run_workers(ThreadPool * threads, int thread_count, ThreadFunction worker
     }
 
     int idle = 0;
-    if (threads == nullptr || thread_count > kHvxThreads || !threads->pool.busy.compare_exchange_strong(idle, 1)) {
+    if (threads == nullptr || thread_count > kHvxThreads ||
+        !threads->pool.busy.compare_exchange_strong(idle, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
         return run_on_spawned_threads(thread_count, worker, job, driver);
     }
 
@@ -240,17 +249,20 @@ Status run_workers(ThreadPool * threads, int thread_count, ThreadFunction worker
         return run_on_spawned_threads(thread_count, worker, job, driver);
     }
 
+    const int active_workers = thread_count - 1;
     pool.worker = worker;
     pool.job = job;
-    pool.thread_count = thread_count;
-    pool.finished.store(0);
+    pool.finished.store(0, std::memory_order_relaxed);
     launch_driver(driver);
-    pool.generation.fetch_add(1);
-    if (pool.sleepers.load() != 0) qurt_futex_wake(&pool.generation, kPersistentWorkers);
+    for (int index = 0; index < active_workers; index++) {
+        PoolWorker & target = pool.workers[index];
+        target.generation.fetch_add(1, std::memory_order_seq_cst);
+        if (target.sleepers.load(std::memory_order_seq_cst) != 0) qurt_futex_wake(&target.generation, 1);
+    }
 
     worker(job, 0);
-    while (pool.finished.load() < kPersistentWorkers) {}
-    pool.busy.store(0);
+    while (pool.finished.load(std::memory_order_acquire) < active_workers) asm volatile("pause(#32)" ::: "memory");
+    pool.busy.store(0, std::memory_order_release);
     return {};
 }
 
@@ -312,7 +324,8 @@ Status run_parallel_with_driver(Session & session, int thread_count, ThreadFunct
 
     DriverThread & driver_thread = threads->driver_thread;
     int idle = 0;
-    if (!driver_thread.busy.compare_exchange_strong(idle, 1)) return std::unexpected(Error::kBadParameter);
+    if (!driver_thread.busy.compare_exchange_strong(idle, 1, std::memory_order_acquire, std::memory_order_relaxed))
+        return std::unexpected(Error::kBadParameter);
     if (driver_thread.started == 0) {
         const Status started = start_driver_thread(driver_thread);
         if (!started) {
@@ -325,10 +338,43 @@ Status run_parallel_with_driver(Session & session, int thread_count, ThreadFunct
     driver_thread.job = job;
     const Status status = run_workers(threads, thread_count, worker, job, &driver_thread);
     if (status) {
-        while (driver_thread.finished.load() == 0) {}
+        while (driver_thread.finished.load(std::memory_order_acquire) == 0) asm volatile("pause(#32)" ::: "memory");
     }
-    driver_thread.busy.store(0);
+    driver_thread.busy.store(0, std::memory_order_release);
     return status;
+}
+
+HmxHold::HmxHold(Session & session) : session_(session) {
+    session_.begin_hmx_hold();
+}
+
+HmxHold::~HmxHold() {
+    if (!session_.end_hmx_hold()) return;
+    ThreadPool * threads = session_.state<ThreadPool>();
+    if (threads == nullptr || threads->driver_thread.started == 0) return;
+    DriverThread & driver_thread = threads->driver_thread;
+    int idle = 0;
+    if (!driver_thread.busy.compare_exchange_strong(idle, 1, std::memory_order_acq_rel)) return;
+    driver_thread.driver = release_driver_hmx;
+    driver_thread.job = &session_;
+    launch_driver(&driver_thread);
+    while (driver_thread.finished.load(std::memory_order_acquire) == 0) asm volatile("pause(#32)" ::: "memory");
+    driver_thread.busy.store(0, std::memory_order_release);
+}
+
+void wake_thread_pool(Session & session, int thread_count, bool with_driver) {
+    ThreadPool * threads = session.state<ThreadPool>();
+    if (threads == nullptr) return;
+    if (with_driver && threads->driver_thread.started != 0 && threads->driver_thread.sleepers.load() != 0) {
+        qurt_futex_wake(&threads->driver_thread.generation, 1);
+    }
+    const int active_workers =
+        thread_count > kHvxThreads ? kPersistentWorkers : (thread_count > 1 ? thread_count - 1 : 0);
+    WorkerPool & pool = threads->pool;
+    for (int index = 0; index < active_workers && index < pool.started; index++) {
+        PoolWorker & target = pool.workers[index];
+        if (target.sleepers.load() != 0) qurt_futex_wake(&target.generation, 1);
+    }
 }
 
 Status parallel_for(Session & session, int thread_count, int item_count, ItemFunction function, void * context) {

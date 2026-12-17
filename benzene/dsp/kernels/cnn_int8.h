@@ -13,6 +13,8 @@ namespace benzene::kernels::cnn_int8 {
 namespace ops = primitives::cnn_int8;
 using ops::Accumulate;
 using ops::ConvolveGray;
+using ops::ConvolveGrayHybrid;
+using ops::HasTail;
 using ops::HwcRows;
 using ops::InputPort;
 using ops::Map;
@@ -33,6 +35,7 @@ using ops::Scores;
 using ops::Shape;
 using ops::Shift;
 using ops::Store;
+using ops::Tail;
 using ops::Tile;
 using ops::TileArguments;
 using ops::TileValues;
@@ -80,8 +83,9 @@ using MultiplyRows = typename MultiplyOf<A, kWeight, I, typename OutputOf<A, I, 
 
 template <class A, int kWeight, class I, class O, int kDepth, class Tap, bool kHybrid = I::kHybrid>
 struct ConvolutionOf {
+    using Multiply = MultiplyRows<A, kWeight, I, O, kDepth>;
     using Finish = typename OutputOf<A, I, O, kDepth>::template Finish<Tap>;
-    using Type = schedule::Chain<schedule::Node<MultiplyRows<A, kWeight, I, O, kDepth>, schedule::OnDriver<kWeight>>,
+    using Type = schedule::Chain<schedule::Node<Multiply, schedule::OnDriver<kWeight>>,
                                  schedule::Node<Finish, schedule::OnWorkers<4 * kWeight + 2>>>;
 };
 
@@ -97,6 +101,9 @@ struct ConvolutionOf<A, kWeight, I, O, kDepth, Tap, true> {
                                  schedule::Node<Multiply, schedule::OnDriver<kWeight>>,
                                  schedule::Node<Finish, schedule::OnWorkers<4 * kWeight + 2>>>;
 };
+
+template <class A, int kWeight, RowsLayout<A> I, OutputLayout<A, I> O, int kDepth = 4>
+using MultiplyNode = typename ConvolutionOf<A, kWeight, I, O, kDepth, void>::Multiply;
 
 template <class A, int kWeight, RowsLayout<A> I, OutputLayout<A, I> O, int kDepth = 4, ops::TapPort<A> Tap = void>
     requires ops::Weighted<A, kWeight> && (kDepth > 0)

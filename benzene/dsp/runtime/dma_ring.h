@@ -107,7 +107,7 @@ class alignas(64) DmaRing {
         while (static_cast<int32_t>(popped_ - sequence) <= 0) pop();
     }
 
-    bool try_wait_through(uint32_t sequence) {
+    [[gnu::noinline]] bool try_wait_through(uint32_t sequence) {
         while (static_cast<int32_t>(popped_ - sequence) <= 0) {
             if (!static_cast<volatile DmaDescriptor *>(&descriptors_[popped_ & (kCapacity - 1)])->done) {
                 uint32_t state;

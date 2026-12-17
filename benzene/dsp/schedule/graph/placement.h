@@ -99,6 +99,13 @@ class GraphPlacement<A, L, Root, List<Ts...>, List<Gs...>> {
     }();
     template <class T>
     static constexpr bool kElastic = Elastic<T, A, L>;
+    template <class T>
+    static constexpr bool kAnchor = [] {
+        if constexpr (requires { T::kAnchor; })
+            return T::kAnchor;
+        else
+            return false;
+    }();
 
     using StreamTensors = typename Filter<IsStream, List<Ts...>>::Type;
     static constexpr int kStreams = size(StreamTensors{});
@@ -136,6 +143,7 @@ class GraphPlacement<A, L, Root, List<Ts...>, List<Gs...>> {
     static constexpr uint64_t kPinnedSet = ((kPinned<Ts> ? uint64_t{1} << kIndex<Ts> : 0) | ...);
     static constexpr uint64_t kInDdrSet = ((kInDdr<Ts> ? uint64_t{1} << kIndex<Ts> : 0) | ...);
     static constexpr uint64_t kElasticSet = ((kElastic<Ts> ? uint64_t{1} << kIndex<Ts> : 0) | ...);
+    static constexpr uint64_t kAnchorSet = ((kAnchor<Ts> ? uint64_t{1} << kIndex<Ts> : 0) | ...);
     static_assert((!kHeld<Gs> && ...), "a held region is placed by the graph");
     static_assert((kElasticSet & ~kHeldSet) == 0, "only a held region takes the room that is left");
 
@@ -164,8 +172,9 @@ class GraphPlacement<A, L, Root, List<Ts...>, List<Gs...>> {
 
     static constexpr arena::Overlaps<kTensors> kOverlaps = arena::overlaps(kLives);
     static constexpr uint64_t kOptionalSet = kAll & ~kPinnedSet & ~kInDdrSet;
-    static constexpr uint64_t kVtcmSet = arena::chosen(kLives, kPinnedSet, kOptionalSet, kElasticSet, kVtcmBytes);
-    static constexpr arena::Tiers kTiers{kPinnedSet & ~kElasticSet, kOptionalSet & ~kVtcmSet, kElasticSet};
+    static constexpr uint64_t kVtcmSet =
+        arena::chosen(kLives, kPinnedSet, kOptionalSet, kElasticSet, kVtcmBytes, kAnchorSet);
+    static constexpr arena::Tiers kTiers{kPinnedSet & ~kElasticSet, kOptionalSet & ~kVtcmSet, kElasticSet, kAnchorSet};
     static constexpr arena::Plan<kTensors> kVtcmPlan = arena::plan(kLives, kOverlaps, kAll & ~kInDdrSet, kTiers);
     static constexpr arena::Firm kFirm{arena::steps(kVtcmPlan), kOverlaps.with.data(), kPinnedSet, kElasticSet};
     static constexpr uint64_t kOutsideSet = (kOptionalSet | kInDdrSet) & ~kVtcmSet;

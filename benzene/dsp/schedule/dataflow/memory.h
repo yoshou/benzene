@@ -81,10 +81,22 @@ struct FlowMemory<A, List<Rs...>, List<Ss...>> {
     using DynamicRegions = typename Filter<Dynamic, Regions>::Type;
     using Strides = std::array<size_t, size(DynamicRegions{})>;
 
+    template <class R>
+        struct DynamicDepth : std::bool_constant < requires(const A & a) {
+        R::depth(a);
+    }>{};
+    using RuntimeDepthRegions = typename Filter<DynamicDepth, Regions>::Type;
+    struct DepthReciprocal {
+        uint32_t depth;
+        uint32_t reciprocal;
+    };
+    using Depths = std::array<DepthReciprocal, size(RuntimeDepthRegions{})>;
+
     struct Allocation {
         size_t bytes = kBase;
         std::array<size_t, sizeof...(Rs)> offset = Layout::kOffsets;
         Strides strides{};
+        Depths depths{};
 
         template <class R>
         size_t required(const A & a) {
@@ -101,6 +113,12 @@ struct FlowMemory<A, List<Rs...>, List<Ss...>> {
             if (!elements) return SIZE_MAX;
             if (elements > kVtcmBytes / kElement / n) return kVtcmBytes + 1;
             strides[index_of<R>(DynamicRegions{})] = elements;
+            if constexpr (DynamicDepth<R>::value) {
+                static_assert(!kFixed<R>);
+                const uint32_t d = static_cast<uint32_t>(n);
+                depths[index_of<R>(RuntimeDepthRegions{})] = {
+                    d, d > 1 ? static_cast<uint32_t>((uint64_t{1} << 32) / d) : 0u};
+            }
             return elements * n * kElement;
         }
 
@@ -122,6 +140,7 @@ struct FlowMemory<A, List<Rs...>, List<Ss...>> {
     std::array<uint8_t *, sizeof...(Rs)> base{};
     uint8_t * heap = nullptr;
     Strides strides{};
+    Depths depths{};
 
     template <class R>
     size_t stride() const {
@@ -131,8 +150,23 @@ struct FlowMemory<A, List<Rs...>, List<Ss...>> {
             return R::kCount;
     }
 
+    template <class R>
+    [[gnu::always_inline]] uint32_t slot(int unit) const {
+        const uint32_t u = static_cast<uint32_t>(unit);
+        if constexpr (DynamicDepth<R>::value) {
+            const DepthReciprocal entry = depths[index_of<R>(RuntimeDepthRegions{})];
+            if (entry.depth <= 1) return 0;
+            const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(u) * entry.reciprocal) >> 32);
+            const uint32_t r = u - q * entry.depth;
+            return r >= entry.depth ? r - entry.depth : r;
+        } else {
+            return u % static_cast<uint32_t>(kSlots<R>);
+        }
+    }
+
     void assign(const A & a, uint8_t * memory, const Allocation & layout) {
         strides = layout.strides;
+        depths = layout.depths;
         const auto start = reinterpret_cast<uint8_t *>(round_up(reinterpret_cast<uintptr_t>(memory), kRegionAlignment));
         (
             [&] {

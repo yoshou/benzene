@@ -61,7 +61,14 @@ struct Bias {
     using Element = uint8_t;
     static constexpr size_t kBytes = kBlocks * tile_int8::kBiasBlockBytes;
     static bool valid(const Weighted<kIndex> auto & a) { return a.weights[kIndex].output != nullptr; }
-    static void init(uint8_t * p, const Weighted<kIndex> auto & a) { memcpy(p, a.weights[kIndex].output, kBytes); }
+    static void init(uint8_t * p, const Weighted<kIndex> auto & a) {
+        static_assert(kBytes % vector::kVectorBytes == 0);
+        const uint8_t * src = a.weights[kIndex].output;
+        auto * dst = vector::vectors(p);
+        for (size_t i = 0; i < kBytes / vector::kVectorBytes; ++i) {
+            dst[i] = vector::load_unaligned<uint8_t>(src + i * vector::kVectorBytes);
+        }
+    }
 };
 
 template <int kIndex, int kTiles, int kBlocks, bool kWithOutput = false>
