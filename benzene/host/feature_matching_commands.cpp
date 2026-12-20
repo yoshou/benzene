@@ -15,18 +15,26 @@ namespace benzene::host {
 namespace {
 
 const char * const kSuperPointTensors[protocol::superpoint::tensor::kCount] = {
-    "sp.conv1a", "sp.conv1b", "sp.conv2a",   "sp.conv2b", "sp.conv3a", "sp.conv3b",
-    "sp.conv4a", "sp.conv4b", "sp.convPaDa", "sp.convPb", "sp.convDb",
-    "sp.conv1a.output", "sp.conv1b.output", "sp.conv2a.output", "sp.conv2b.output", "sp.conv3a.output",
-    "sp.conv3b.output", "sp.conv4a.output", "sp.conv4b.output", "sp.convPaDa.output", "sp.convPb.output",
+    "sp.conv1a",        "sp.conv1b",        "sp.conv2a",        "sp.conv2b",        "sp.conv3a",
+    "sp.conv3b",        "sp.conv4a",        "sp.conv4b",        "sp.convPaDa",      "sp.convPb",
+    "sp.convDb",        "sp.conv1a.output", "sp.conv1b.output", "sp.conv2a.output", "sp.conv2b.output",
+    "sp.conv3a.output", "sp.conv3b.output", "sp.conv4a.output", "sp.conv4b.output", "sp.convPaDa.output",
+    "sp.convPb.output",
 };
 const char * const kXFeatTensors[protocol::xfeat::tensor::kCount] = {
-    "xfeat.block1.0",   "xfeat.block1.1",      "xfeat.block1.2",   "xfeat.block1.3",   "xfeat.block2.0",
-    "xfeat.block2.1",   "xfeat.block3.0",      "xfeat.block3.1",   "xfeat.block3.2",   "xfeat.block4.0",
-    "xfeat.block4.1",   "xfeat.block4.2",      "xfeat.block5.0",   "xfeat.block5.1",   "xfeat.block5.2",
-    "xfeat.block5.3",   "xfeat.fusion.0",      "xfeat.fusion.1",   "xfeat.fusion.2",   "xfeat.heatmap.0",
-    "xfeat.heatmap.1",  "xfeat.heatmap.2",     "xfeat.keypoint.0", "xfeat.keypoint.1", "xfeat.keypoint.2",
-    "xfeat.keypoint.3", "xfeat.fusion_scales", "xfeat.block1.constants",
+    "xfeat.block1.0",          "xfeat.block1.1",          "xfeat.block1.2",         "xfeat.block1.3",
+    "xfeat.block2.0",          "xfeat.block2.1",          "xfeat.block3.0",         "xfeat.block3.1",
+    "xfeat.block3.2",          "xfeat.block4.0",          "xfeat.block4.1",         "xfeat.block4.2",
+    "xfeat.block5.0",          "xfeat.block5.1",          "xfeat.block5.2",         "xfeat.block5.3",
+    "xfeat.fusion.0",          "xfeat.fusion.1",          "xfeat.fusion.2",         "xfeat.heatmap.0",
+    "xfeat.heatmap.1",         "xfeat.heatmap.2",         "xfeat.keypoint.0",       "xfeat.keypoint.1",
+    "xfeat.keypoint.2",        "xfeat.keypoint.3",        "xfeat.block1.1.output",  "xfeat.block1.2.output",
+    "xfeat.block1.3.output",   "xfeat.block2.0.output",   "xfeat.block2.1.output",  "xfeat.block3.0.output",
+    "xfeat.block3.1.output",   "xfeat.block3.2.output",   "xfeat.block4.0.output",  "xfeat.block4.1.output",
+    "xfeat.block4.2.output",   "xfeat.block5.0.output",   "xfeat.block5.1.output",  "xfeat.block5.2.output",
+    "xfeat.block5.3.output",   "xfeat.fusion.0.output",   "xfeat.fusion.1.output",  "xfeat.fusion.2.output",
+    "xfeat.heatmap.0.output",  "xfeat.heatmap.1.output",  "xfeat.heatmap.2.output", "xfeat.keypoint.1.output",
+    "xfeat.keypoint.2.output", "xfeat.keypoint.3.output", "xfeat.block1.skip",      "xfeat.fusion_scales",
 };
 const char * const kAlikedTensors[protocol::aliked::tensor::kCount] = {
     "aliked.block1.conv1",

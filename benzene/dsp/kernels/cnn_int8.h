@@ -4,6 +4,7 @@
 #include "dsp/primitives/cnn_int8/pool.h"
 #include "dsp/primitives/cnn_int8/read_rows.h"
 #include "dsp/primitives/cnn_int8/shift.h"
+#include "dsp/primitives/cnn_int8/strip_ops.h"
 #include "dsp/primitives/cnn_int8/tile_ops.h"
 #include "dsp/primitives/cnn_int8/write_rows.h"
 #include "dsp/schedule/dataflow.h"
@@ -12,16 +13,23 @@ namespace benzene::kernels::cnn_int8 {
 
 namespace ops = primitives::cnn_int8;
 using ops::Accumulate;
+using ops::AccumulateStrip;
+using ops::Bias;
 using ops::ConvolveGray;
 using ops::ConvolveGrayHybrid;
 using ops::HasTail;
 using ops::HwcRows;
 using ops::InputPort;
+using ops::Kernel;
 using ops::Map;
 using ops::MapLayout;
 using ops::Multiply;
+using ops::Multiply3RowStrip;
+using ops::MultiplyStrip;
 using ops::OutputLayout;
 using ops::Packed;
+using ops::PackMapRowH3;
+using ops::PackRowH3;
 using ops::PooledRows;
 using ops::ReadMap;
 using ops::ReadMapLayout;
@@ -35,6 +43,14 @@ using ops::Scores;
 using ops::Shape;
 using ops::Shift;
 using ops::Store;
+using ops::StoreStripMap;
+using ops::Strip;
+using ops::StripArguments;
+using ops::StripPacked;
+using ops::StripPackedRows;
+using ops::StripScores;
+using ops::StripValues;
+using ops::StripWindow;
 using ops::Tail;
 using ops::Tile;
 using ops::TileArguments;
@@ -43,6 +59,8 @@ using ops::Weights;
 using ops::WriteHwc;
 using ops::WriteMap;
 using ops::WriteScores;
+using ops::WriteStripFp32;
+using ops::WriteStripHwc;
 
 template <class A, InputPort<A> Port, RowsLayout<A> I, class... Options>
 using Read = schedule::Node<ops::ReadRows<A, Port, I>, schedule::OnWorkers<0>, Options...>;
@@ -114,6 +132,9 @@ using RowGraph = schedule::Dataflow<A, schedule::Chain<Nodes...>, ops::RowWindow
 
 template <TileArguments A, class... Nodes>
 using TileGraph = schedule::Dataflow<A, schedule::Chain<Nodes...>, ops::TileWindow>;
+
+template <StripArguments A, int kScale = 1, int kWorkers = 3, class... Nodes>
+using StripGraph = schedule::Dataflow<A, schedule::Chain<Nodes...>, ops::StripWindow<kScale, kWorkers>>;
 
 template <class A, ReadMapLayout<A> I>
 using Load = schedule::Node<ops::Load<A, I>, schedule::OnWorkers<-1>>;

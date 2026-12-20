@@ -406,6 +406,57 @@ template <int kKTiles, int kColumnBlocks>
     }
 }
 
+template <int kKTiles>
+[[gnu::always_inline]] inline void accumulate_packed_single_pair_tiles(const uint8_t * activations0,
+                                                                       const uint8_t * activations1,
+                                                                       const uint8_t * weights) {
+    static_assert(kKTiles >= 1 && kKTiles <= 1023);
+    const uint32_t act_range = kTileBytes - 1;
+    const uint32_t weight_range = kWeightTileBytes - 1;
+    if constexpr (kKTiles == 1) {
+        asm volatile(
+            "{\n"
+            " activation.ub = mxmem(%[a0], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            "}\n"
+            "mxswapacc\n"
+            :
+            : [a0] "r"(activations0), [a1] "r"(activations1), [w] "r"(weights), [ar] "r"(act_range),
+              [wr] "r"(weight_range)
+            : "memory");
+        return;
+    }
+    const uint8_t * a0 = activations0;
+    const uint8_t * a1 = activations1;
+    const uint8_t * w = weights;
+    asm volatile(
+        "loop0(1f, #%[n])\n"
+        "1:\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0], %[ar]):deep\n"
+        " weight.b = mxmem(%[w], %[wr])\n"
+        " %[a0] = add(%[a0], #2048)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+        " weight.b = mxmem(%[w], %[wr])\n"
+        " %[a1] = add(%[a1], #2048)\n"
+        " %[w] = add(%[w], #1024)\n"
+        "}\n"
+        "{\n"
+        " mxswapacc\n"
+        "}:endloop0\n"
+        : [a0] "+&r"(a0), [a1] "+&r"(a1), [w] "+&r"(w)
+        : [ar] "r"(act_range), [wr] "r"(weight_range), [n] "i"(kKTiles)
+        : "lc0", "sa0", "memory");
+}
+
 template <int kKTiles, int kColumnBlocks>
 [[gnu::always_inline]] inline void multiply_packed_int32_tile_pair(const uint8_t * activations0,
                                                                    const uint8_t * activations1,
@@ -436,49 +487,7 @@ template <int kKTiles, int kColumnBlocks>
     if constexpr (kColumnBlocks % 2 != 0) {
         constexpr int kLast = kColumnBlocks - 1;
         const uint8_t * column = weights + static_cast<size_t>(kLast) * kColumnBytes;
-        const uint8_t * w = column;
-        const uint8_t * a0 = activations0;
-        const uint8_t * a1 = activations1;
-        const uint32_t act_range = kTileBytes - 1;
-        const uint32_t weight_range = kWeightTileBytes - 1;
-        if constexpr (kKTiles == 1) {
-            asm volatile(
-                "{\n"
-                " activation.ub = mxmem(%[a0], %[ar]):deep\n"
-                " weight.b = mxmem(%[w], %[wr])\n"
-                "}\n"
-                "mxswapacc\n"
-                "{\n"
-                " activation.ub = mxmem(%[a1], %[ar]):deep\n"
-                " weight.b = mxmem(%[w], %[wr])\n"
-                "}\n"
-                "mxswapacc\n"
-                :
-                : [a0] "r"(a0), [a1] "r"(a1), [w] "r"(w), [ar] "r"(act_range), [wr] "r"(weight_range)
-                : "memory");
-        } else {
-            asm volatile(
-                "loop0(1f, #%[n])\n"
-                "1:\n"
-                "{\n"
-                " activation.ub = mxmem(%[a0], %[ar]):deep\n"
-                " weight.b = mxmem(%[w], %[wr])\n"
-                " %[a0] = add(%[a0], #2048)\n"
-                "}\n"
-                "mxswapacc\n"
-                "{\n"
-                " activation.ub = mxmem(%[a1], %[ar]):deep\n"
-                " weight.b = mxmem(%[w], %[wr])\n"
-                " %[a1] = add(%[a1], #2048)\n"
-                " %[w] = add(%[w], #1024)\n"
-                "}\n"
-                "{\n"
-                " mxswapacc\n"
-                "}:endloop0\n"
-                : [a0] "+&r"(a0), [a1] "+&r"(a1), [w] "+&r"(w)
-                : [ar] "r"(act_range), [wr] "r"(weight_range), [n] "i"(kKTiles)
-                : "lc0", "sa0", "memory");
-        }
+        accumulate_packed_single_pair_tiles<kKTiles>(activations0, activations1, column);
         tile::int8::store_int32_as_uint8_slices(destination_sums0 + static_cast<size_t>(kLast) * 4 * kTileBytes,
                                                 column + kOutputOffset);
         tile::int8::store_int32_as_uint8_slices(destination_sums1 + static_cast<size_t>(kLast) * 4 * kTileBytes,
@@ -492,7 +501,7 @@ template <int kRowTiles, size_t kDstStep>
                                                                size_t bottom_step, const uint8_t * weights0,
                                                                const uint8_t * weights1, const uint8_t * bias0,
                                                                const uint8_t * bias1, uint8_t * destination0,
-                                                               int segments) {
+                                                               int segments, size_t block_stride = kTileBytes) {
     static_assert(kRowTiles >= 2 && kRowTiles <= 1023);
     if (segments <= 0) return;
     constexpr size_t kRowBytes = static_cast<size_t>(kRowTiles) * kTileBytes;
@@ -506,7 +515,7 @@ template <int kRowTiles, size_t kDstStep>
     const uint8_t * w1 = weights1;
     const uint8_t * a;
     uint8_t * d0 = destination0;
-    uint8_t * d1 = reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(destination0) + kTileBytes - kDstStep);
+    uint8_t * d1 = reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(destination0) + block_stride - kDstStep);
     asm volatile(
         "loop1(0f, %[segs])\n"
         "0:\n"
@@ -640,17 +649,17 @@ template <int kRowTiles, int kColumnBlocks, size_t kDstStep>
                                                           const uint8_t * bottom_row, size_t top_step,
                                                           size_t bottom_step, const uint8_t * weights,
                                                           const uint8_t * bias_blocks, uint8_t * destination,
-                                                          int segments) {
+                                                          int segments, size_t block_stride = kTileBytes) {
     static_assert(kColumnBlocks > 0);
     constexpr size_t kColumnBytes = packed_weight_column_bytes<3 * kRowTiles>();
 #pragma clang loop unroll(full)
     for (int cb = 0; cb + 1 < kColumnBlocks; cb += 2) {
-        convolve_3row_pair_segments<kRowTiles, kDstStep>(top_row, middle_row, bottom_row, top_step, bottom_step,
-                                                         weights + static_cast<size_t>(cb) * kColumnBytes,
-                                                         weights + static_cast<size_t>(cb + 1) * kColumnBytes,
-                                                         bias_blocks + static_cast<size_t>(cb) * kBiasBlockBytes,
-                                                         bias_blocks + static_cast<size_t>(cb + 1) * kBiasBlockBytes,
-                                                         destination + static_cast<size_t>(cb) * kTileBytes, segments);
+        convolve_3row_pair_segments<kRowTiles, kDstStep>(
+            top_row, middle_row, bottom_row, top_step, bottom_step, weights + static_cast<size_t>(cb) * kColumnBytes,
+            weights + static_cast<size_t>(cb + 1) * kColumnBytes,
+            bias_blocks + static_cast<size_t>(cb) * kBiasBlockBytes,
+            bias_blocks + static_cast<size_t>(cb + 1) * kBiasBlockBytes,
+            destination + static_cast<size_t>(cb) * block_stride, segments, block_stride);
     }
     if constexpr (kColumnBlocks % 2 != 0) {
         constexpr int kLast = kColumnBlocks - 1;
@@ -661,7 +670,7 @@ template <int kRowTiles, int kColumnBlocks, size_t kDstStep>
         const uint8_t * top = top_row;
         const uint8_t * mid = middle_row;
         const uint8_t * bot = bottom_row;
-        uint8_t * dst = destination + static_cast<size_t>(kLast) * kTileBytes;
+        uint8_t * dst = destination + static_cast<size_t>(kLast) * block_stride;
         for (int s = 0; s < segments; s++) {
             const uint8_t * rows[3] = {top, mid, bot};
             for (int r = 0; r < 3; r++) {
@@ -2142,6 +2151,664 @@ inline void extract_native_cell(const Vector<uint8_t> * __restrict native_map, i
         const Vector<uint8_t> pair01 = vector::interleave_chunks<32>(slices[1], slices[0]).low();
         const Vector<uint8_t> pair23 = vector::interleave_chunks<32>(slices[3], slices[2]).low();
         destination[group] = vector::interleave_chunks<64>(pair23, pair01).low();
+    }
+}
+
+template <int kBlocks>
+inline void encode_saturated_output_blocks(const Vector<float> (&m)[kBlocks], const Vector<float> (&b)[kBlocks],
+                                           uint8_t * __restrict dst) {
+    static_assert(kBlocks >= 1);
+    Vector<uint32_t> bits[kBlocks];
+    Vector<float> eff[kBlocks];
+    Vector<float> eff_safe[kBlocks];
+    Vector<float> inv[kBlocks];
+    const Vector<float> scale_to_f16 = Vector<float>::splat(512.0f);
+    const Vector<float> inv_512 = Vector<float>::splat(1.0f / 512.0f);
+    const Vector<float> zero_f = Vector<float>::zero();
+    const Vector<float> one_f = Vector<float>::splat(1.0f);
+#pragma clang loop unroll(full)
+    for (int p = 0; p < kBlocks / 2; p++) {
+        const Vector<_Float16> h = to_float16(m[2 * p] * scale_to_f16, m[2 * p + 1] * scale_to_f16);
+        const VectorPair<uint32_t> ubits = vector::widen(vector::reinterpret<uint16_t>(h));
+        const VectorPair<float> fvals = to_float32(h);
+        bits[2 * p] = ubits.low();
+        bits[2 * p + 1] = ubits.high();
+        eff[2 * p] = fvals.low() * inv_512;
+        eff[2 * p + 1] = fvals.high() * inv_512;
+    }
+    if constexpr (kBlocks % 2 != 0) {
+        const Vector<_Float16> h = to_float16(m[kBlocks - 1] * scale_to_f16, zero_f);
+        bits[kBlocks - 1] = vector::widen(vector::reinterpret<uint16_t>(h)).low();
+        eff[kBlocks - 1] = to_float32(h).low() * inv_512;
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < kBlocks; i++) {
+        eff_safe[i] = vector::select(eff[i] > zero_f, eff[i], one_f);
+    }
+    vector::reciprocal_batch<kBlocks>(eff_safe, inv);
+    const Vector<int32_t> zero_i32 = Vector<int32_t>::zero();
+    const Vector<int32_t> exp_limit = Vector<int32_t>::splat(20);
+    const Vector<int32_t> exp_bias = Vector<int32_t>::splat(146);
+    const Vector<float> neg_half = Vector<float>::splat(-0.5f);
+    const Vector<float> pos_half = Vector<float>::splat(0.5f);
+    auto * out = vector::vectors(dst);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < kBlocks; i++) {
+        const Vector<int32_t> zp = truncate_to_int32(min(max(b[i], 0.0f), 255.0f));
+        const Vector<float> raw_delta = (b[i] - to_float(zp)) * inv[i];
+        const Vector<float> delta = vector::select(eff[i] > zero_f, min(max(raw_delta, -2e9f), 2e9f), zero_f);
+        const Vector<float> half = vector::select(vector::sign_bit_set(delta), neg_half, pos_half);
+        Vector<int32_t> rounded = truncate_to_int32(delta + half);
+        const Vector<int32_t> exp = vector::reinterpret<int32_t>((bits[i] >> 10) & 31u);
+        const Mask small = (exp > zero_i32) & (exp_limit > exp);
+        const Vector<int32_t> step = truncate_to_int32(vector::reinterpret<float>((exp_bias - exp) << 23));
+        rounded = rounded + vector::select(small, step, zero_i32);
+        out[2 * i] = vector::reinterpret<uint8_t>((vector::reinterpret<uint32_t>(zp) << 23) | bits[i]);
+        out[2 * i + 1] = vector::reinterpret<uint8_t>(rounded);
+    }
+}
+
+[[gnu::always_inline]] inline void multiply_single_tile_stream(const uint8_t * activations, const uint8_t * weights,
+                                                               const uint8_t * bias, uint8_t * destination, int tiles) {
+    tile::load_output_block(bias);
+    const int pairs = tiles >> 1;
+    if (pairs > 0) {
+        const uint8_t * a = activations;
+        uint8_t * d = destination;
+        const uint32_t act_range = kTileBytes - 1;
+        const uint32_t weight_range = kWeightTileBytes - 1;
+        const uint32_t zero = 0;
+        asm volatile(
+            "loop0(1f, %[pairs])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a] = add(%[a], #2048)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a] = add(%[a], #2048)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " mxmem(%[d], %[z]):after:sat.ub = acc\n"
+            " %[d] = add(%[d], #2048)\n"
+            "}\n"
+            "{\n"
+            " mxmem(%[d], %[z]):after:sat.ub = acc\n"
+            " %[d] = add(%[d], #2048)\n"
+            "}:endloop0\n"
+            : [a] "+&r"(a), [d] "+&r"(d)
+            : [w] "r"(weights), [ar] "r"(act_range), [wr] "r"(weight_range), [z] "r"(zero), [pairs] "r"(pairs)
+            : "lc0", "sa0", "memory");
+    }
+    if (tiles & 1) {
+        const size_t last = static_cast<size_t>(2 * pairs) * kTileBytes;
+        tile::multiply_uint8_int8_packed(activations + last, kTileBytes - 1, weights, kWeightTileBytes - 1);
+        tile::store_uint8_saturated(destination + last);
+    }
+}
+
+template <int kRowTiles>
+[[gnu::always_inline]] inline void convolve_3row_single_column_body(const uint8_t * top_row, const uint8_t * mid_row,
+                                                                    const uint8_t * bot_row, size_t top_step,
+                                                                    size_t bot_step, const uint8_t * weights,
+                                                                    uint8_t * destination, int pairs) {
+    static_assert(kRowTiles >= 1 && kRowTiles <= 1023);
+    constexpr size_t kRowBytes = static_cast<size_t>(kRowTiles) * kTileBytes;
+    const uint32_t act_range = kTileBytes - 1;
+    const uint32_t weight_range = kWeightTileBytes - 1;
+    const uint32_t zero = 0;
+    const uint8_t * top = top_row;
+    const uint8_t * mid = mid_row;
+    const uint8_t * bot = bot_row;
+    uint8_t * dst = destination;
+    if constexpr (kRowTiles == 1) {
+        const uint8_t * w0 = weights;
+        const uint8_t * w1 = weights + kWeightTileBytes;
+        const uint8_t * w2 = weights + 2 * kWeightTileBytes;
+        asm volatile(
+            "loop0(1f, %[pairs])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[top], %[ar]):deep\n"
+            " weight.b = mxmem(%[w0], %[wr])\n"
+            " %[top] = add(%[top], %[tstep])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[top], %[ar]):deep\n"
+            " weight.b = mxmem(%[w0], %[wr])\n"
+            " %[top] = add(%[top], %[tstep])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[mid], %[ar]):deep\n"
+            " weight.b = mxmem(%[w1], %[wr])\n"
+            " %[mid] = add(%[mid], #2048)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[mid], %[ar]):deep\n"
+            " weight.b = mxmem(%[w1], %[wr])\n"
+            " %[mid] = add(%[mid], #2048)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[bot], %[ar]):deep\n"
+            " weight.b = mxmem(%[w2], %[wr])\n"
+            " %[bot] = add(%[bot], %[bstep])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[bot], %[ar]):deep\n"
+            " weight.b = mxmem(%[w2], %[wr])\n"
+            " %[bot] = add(%[bot], %[bstep])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " mxmem(%[dst], %[z]):after:sat.ub = acc\n"
+            " %[dst] = add(%[dst], #2048)\n"
+            "}\n"
+            "{\n"
+            " mxmem(%[dst], %[z]):after:sat.ub = acc\n"
+            " %[dst] = add(%[dst], #2048)\n"
+            "}:endloop0\n"
+            : [top] "+&r"(top), [mid] "+&r"(mid), [bot] "+&r"(bot), [dst] "+&r"(dst)
+            : [w0] "r"(w0), [w1] "r"(w1), [w2] "r"(w2), [tstep] "r"(top_step), [bstep] "r"(bot_step),
+              [ar] "r"(act_range), [wr] "r"(weight_range), [z] "r"(zero), [pairs] "r"(pairs)
+            : "lc0", "sa0", "memory");
+        return;
+    }
+    const uint8_t * w = weights;
+    const uint8_t * a0;
+    const uint8_t * a1;
+    asm volatile(
+        "loop1(0f, %[pairs])\n"
+        "0:\n"
+        "{\n"
+        " %[a0] = %[top]\n"
+        " %[a1] = add(%[top], %[tstep])\n"
+        "}\n"
+        "{\n"
+        " %[top] = add(%[a1], %[tstep])\n"
+        " loop0(1f, #%[rt])\n"
+        "}\n"
+        "1:\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0], %[ar]):deep\n"
+        " weight.b = mxmem(%[w], %[wr])\n"
+        " %[a0] = add(%[a0], #2048)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+        " weight.b = mxmem(%[w], %[wr])\n"
+        " %[a1] = add(%[a1], #2048)\n"
+        " %[w] = add(%[w], #1024)\n"
+        "}\n"
+        "{\n"
+        " mxswapacc\n"
+        "}:endloop0\n"
+        "{\n"
+        " %[a0] = %[mid]\n"
+        " %[a1] = add(%[mid], %[mstep])\n"
+        "}\n"
+        "{\n"
+        " %[mid] = add(%[a1], %[mstep])\n"
+        " loop0(2f, #%[rt])\n"
+        "}\n"
+        "2:\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0], %[ar]):deep\n"
+        " weight.b = mxmem(%[w], %[wr])\n"
+        " %[a0] = add(%[a0], #2048)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+        " weight.b = mxmem(%[w], %[wr])\n"
+        " %[a1] = add(%[a1], #2048)\n"
+        " %[w] = add(%[w], #1024)\n"
+        "}\n"
+        "{\n"
+        " mxswapacc\n"
+        "}:endloop0\n"
+        "{\n"
+        " %[a0] = %[bot]\n"
+        " %[a1] = add(%[bot], %[bstep])\n"
+        "}\n"
+        "{\n"
+        " %[bot] = add(%[a1], %[bstep])\n"
+        " loop0(3f, #%[rt])\n"
+        "}\n"
+        "3:\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0], %[ar]):deep\n"
+        " weight.b = mxmem(%[w], %[wr])\n"
+        " %[a0] = add(%[a0], #2048)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+        " weight.b = mxmem(%[w], %[wr])\n"
+        " %[a1] = add(%[a1], #2048)\n"
+        " %[w] = add(%[w], #1024)\n"
+        "}\n"
+        "{\n"
+        " mxswapacc\n"
+        "}:endloop0\n"
+        "{\n"
+        " mxmem(%[dst], %[z]):after:sat.ub = acc\n"
+        " %[w] = %[wb]\n"
+        " %[dst] = add(%[dst], #2048)\n"
+        "}\n"
+        "{\n"
+        " mxmem(%[dst], %[z]):after:sat.ub = acc\n"
+        " %[dst] = add(%[dst], #2048)\n"
+        "}:endloop1\n"
+        : [top] "+&r"(top), [mid] "+&r"(mid), [bot] "+&r"(bot), [w] "+&r"(w), [dst] "+&r"(dst), [a0] "=&r"(a0),
+          [a1] "=&r"(a1)
+        : [wb] "r"(weights), [tstep] "r"(top_step), [mstep] "r"(kRowBytes), [bstep] "r"(bot_step), [ar] "r"(act_range),
+          [wr] "r"(weight_range), [z] "r"(zero), [pairs] "r"(pairs), [rt] "i"(kRowTiles)
+        : "lc0", "sa0", "lc1", "sa1", "memory");
+}
+
+template <int kRowTiles>
+[[gnu::always_inline]] inline void convolve_3row_single_column_tail_pair(const uint8_t * top0, const uint8_t * mid0,
+                                                                         const uint8_t * bot0, const uint8_t * top1,
+                                                                         const uint8_t * mid1, const uint8_t * bot1,
+                                                                         const uint8_t * weights, uint8_t * dst0,
+                                                                         uint8_t * dst1) {
+    accumulate_packed_single_pair_tiles<kRowTiles>(top0, top1, weights);
+    accumulate_packed_single_pair_tiles<kRowTiles>(mid0, mid1,
+                                                   weights + static_cast<size_t>(kRowTiles) * kWeightTileBytes);
+    accumulate_packed_single_pair_tiles<kRowTiles>(bot0, bot1,
+                                                   weights + static_cast<size_t>(2 * kRowTiles) * kWeightTileBytes);
+    tile::store_uint8_saturated(dst0);
+    tile::store_uint8_saturated(dst1);
+}
+
+template <int kRowTiles>
+[[gnu::always_inline]] inline void convolve_3row_single_column_tail_single(const uint8_t * top, const uint8_t * mid,
+                                                                           const uint8_t * bot, const uint8_t * weights,
+                                                                           uint8_t * dst) {
+    constexpr int kPerLoad = tile::tiles_per_load(kRowTiles);
+    const uint8_t * rows[3] = {top, mid, bot};
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 3; r++) {
+        const uint8_t * rw = weights + static_cast<size_t>(r * kRowTiles) * kWeightTileBytes;
+        for (int first = 0; first < kRowTiles; first += kPerLoad) {
+            const int count = kRowTiles - first < kPerLoad ? kRowTiles - first : kPerLoad;
+            tile::multiply_uint8_int8_packed(rows[r] + static_cast<size_t>(first) * kTileBytes,
+                                             static_cast<uint32_t>(count) * kTileBytes - 1,
+                                             rw + static_cast<size_t>(first) * kWeightTileBytes,
+                                             static_cast<uint32_t>(count) * kWeightTileBytes - 1);
+        }
+    }
+    tile::store_uint8_saturated(dst);
+}
+
+[[gnu::noinline]] inline Vector<uint8_t> load_row_chunk_small(const uint8_t * row, int offset, int width,
+                                                              Vector<uint8_t> zero) {
+    if (offset >= width) return zero;
+    const int rem = width - offset;
+    alignas(128) uint8_t buf[128]{};
+    memcpy(buf, row + offset, static_cast<size_t>(rem < 128 ? rem : 128));
+    return vector::load<uint8_t>(buf);
+}
+
+[[gnu::always_inline]] inline Vector<uint8_t> load_row_chunk_ge128(const uint8_t * row, int offset, int width,
+                                                                   Vector<uint8_t> zero) {
+    if (offset >= width) return zero;
+    const int rem = width - offset;
+    if (rem >= 128) return vector::load_unaligned<uint8_t>(row + offset);
+    return vector::slide_down(zero, vector::load_unaligned<uint8_t>(row + width - 128), 128 - rem);
+}
+
+[[gnu::always_inline]] inline void finish_16ch_tile(VectorPair<uint8_t> w0, VectorPair<uint8_t> w1,
+                                                    VectorPair<uint8_t> w2, VectorPair<uint8_t> w3,
+                                                    Vector<uint8_t> * __restrict dst) {
+    const auto emit_half = [&] [[gnu::always_inline]] (Vector<uint8_t> a, Vector<uint8_t> b, Vector<uint8_t> c,
+                                                       Vector<uint8_t> d, Vector<uint8_t> * __restrict out) {
+        const VectorPair<uint8_t> lo01 = vector::interleave_chunks<16>(b, a);
+        const VectorPair<uint8_t> hi23 = vector::interleave_chunks<16>(d, c);
+        const VectorPair<uint8_t> q03 = vector::interleave_chunks<32>(hi23.low(), lo01.low());
+        const VectorPair<uint8_t> q47 = vector::interleave_chunks<32>(hi23.high(), lo01.high());
+        out[0] = q03.low();
+        out[1] = vector::rotate_right_bytes(q03.low(), 64);
+        out[2] = q03.high();
+        out[3] = vector::rotate_right_bytes(q03.high(), 64);
+        out[4] = q47.low();
+        out[5] = vector::rotate_right_bytes(q47.low(), 64);
+        out[6] = q47.high();
+        out[7] = vector::rotate_right_bytes(q47.high(), 64);
+    };
+    emit_half(w0.low(), w1.low(), w2.low(), w3.low(), dst);
+    emit_half(w0.high(), w1.high(), w2.high(), w3.high(), dst + 8);
+}
+
+template <bool kGe128>
+[[gnu::always_inline]] inline void load_s2_row_taps(const uint8_t * row, int x, int width, Vector<uint8_t> zero,
+                                                    VectorPair<uint8_t> & words, Vector<uint8_t> & t4) {
+    if (row == nullptr) {
+        words = vector::make_pair(zero, zero);
+        t4 = zero;
+        return;
+    }
+    const Vector<uint8_t> cur =
+        kGe128 ? load_row_chunk_ge128(row, x, width, zero) : load_row_chunk_small(row, x, width, zero);
+    Vector<uint8_t> lm2;
+    Vector<uint8_t> rp2;
+    if constexpr (kGe128) {
+        if (x == 0) {
+            lm2 = vector::slide_up(cur, zero, 2);
+        } else if (x + 126 <= width) {
+            lm2 = vector::load_unaligned<uint8_t>(row + x - 2);
+        } else {
+            lm2 = vector::slide_up(cur, vector::load_unaligned<uint8_t>(row + x - 128), 2);
+        }
+        if (x + 130 <= width) {
+            rp2 = vector::load_unaligned<uint8_t>(row + x + 2);
+        } else if (x + 128 < width) {
+            rp2 = vector::slide_down(load_row_chunk_ge128(row, x + 128, width, zero), cur, 2);
+        } else {
+            rp2 = vector::slide_down(zero, cur, 2);
+        }
+    } else {
+        lm2 = vector::slide_up(cur, zero, 2);
+        rp2 = vector::slide_down(zero, cur, 2);
+    }
+    const Vector<uint8_t> dm = vector::deinterleave_halves(lm2);
+    const Vector<uint8_t> dc = vector::deinterleave_halves(cur);
+    const VectorPair<uint8_t> t = vector::interleave_chunks<4>(dc, dm);
+    words = vector::interleave_chunks<4>(t.high(), t.low());
+    t4 = vector::deinterleave_halves(rp2);
+}
+
+template <bool kGe128>
+[[gnu::noinline]] inline void pack_single_channel_s2_4rows_impl(const uint8_t * image, int height, int width,
+                                                                int stride, int y0,
+                                                                Vector<uint8_t> * __restrict destination,
+                                                                size_t row_vectors) {
+    const Vector<uint8_t> zero = Vector<uint8_t>::zero();
+    const int chunks = (width + 127) / 128;
+    const uint8_t * rows[6];
+    for (int k = 0; k < 6; k++) {
+        const int sy = y0 + k - 1;
+        rows[k] = sy >= 0 && sy < height ? image + static_cast<size_t>(sy) * stride : nullptr;
+    }
+    for (int chunk = 0; chunk < chunks; chunk++) {
+        const int x = 128 * chunk;
+        VectorPair<uint8_t> w0;
+        VectorPair<uint8_t> w1;
+        Vector<uint8_t> t40;
+        Vector<uint8_t> t41;
+        load_s2_row_taps<kGe128>(rows[0], x, width, zero, w0, t40);
+        load_s2_row_taps<kGe128>(rows[1], x, width, zero, w1, t41);
+        for (int r = 0; r < 4; r++) {
+            VectorPair<uint8_t> w2;
+            Vector<uint8_t> t42;
+            load_s2_row_taps<kGe128>(rows[r + 2], x, width, zero, w2, t42);
+            const Vector<uint8_t> p401 = vector::interleave_chunks<4>(t41, t40).low();
+            const Vector<uint8_t> p42z = vector::interleave_chunks<4>(zero, t42).low();
+            const VectorPair<uint8_t> w3 = vector::interleave_chunks<8>(p42z, p401);
+            finish_16ch_tile(
+                w0, w1, w2, w3,
+                destination + static_cast<size_t>(r) * row_vectors + static_cast<size_t>(chunk) * kTileVectors);
+            w0 = w1;
+            t40 = t41;
+            w1 = w2;
+            t41 = t42;
+        }
+    }
+}
+
+inline void pack_single_channel_s2_4rows(const uint8_t * image, int height, int width, int stride, int y0,
+                                         Vector<uint8_t> * __restrict destination, size_t row_vectors) {
+    if (width >= 128)
+        pack_single_channel_s2_4rows_impl<true>(image, height, width, stride, y0, destination, row_vectors);
+    else
+        pack_single_channel_s2_4rows_impl<false>(image, height, width, stride, y0, destination, row_vectors);
+}
+
+[[gnu::noinline]] inline void patch_4ch_s2_rows_borders(Vector<uint8_t> * __restrict rows_base, size_t row_vecs,
+                                                        int rows, int out_quads) {
+    const Vector<uint8_t> zero = Vector<uint8_t>::zero();
+    const Mask b0 = byte0_mask();
+    const Mask b3{Q6_Q_vcmp_eq_VbVb(Q6_V_vsplat_R(0x00010203), zero.bits)};
+    const Mask left_zero = Mask::first_bytes(16) & b0;
+    const Mask left_center = vector::and_not(Mask::first_bytes(48), Mask::first_bytes(32)) & b0;
+    const Mask right_patch = vector::and_not(Mask::first_bytes(80), Mask::first_bytes(64)) & b3;
+    for (int ry = 0; ry < rows; ry++) {
+        Vector<uint8_t> * row = rows_base + static_cast<size_t>(ry) * row_vecs;
+        Vector<uint8_t> v0 = row[0];
+        v0 = vector::select(left_zero, zero, v0);
+        row[0] = vector::select(left_center, vector::rotate_right_bytes(v0, 112), v0);
+        const Vector<uint8_t> vl = row[out_quads - 1];
+        row[out_quads - 1] = vector::select(right_patch, vector::rotate_right_bytes(vl, 16), vl);
+    }
+}
+
+template <int kChannelBlocks, bool kNarrow = false>
+[[gnu::noinline]] inline void pack_native_h3_s1_row(const Vector<uint8_t> * __restrict src, size_t src_block_stride,
+                                                    int width, uint8_t pad_byte, Vector<uint8_t> * __restrict dst,
+                                                    size_t seg_stride_vectors) {
+    static_assert(!kNarrow || kChannelBlocks == 1);
+    const int segments = segments_of(width);
+    const int in_quads = row_quads_of(width);
+    const Vector<uint8_t> pad = Vector<uint8_t>::splat(pad_byte);
+    const Vector<uint8_t> zero = Vector<uint8_t>::zero();
+    const Vector<uint8_t> pattern0 = {Q6_V_vsplat_R(0x03020100)};
+    const Mask mask0 = {Q6_Q_vcmp_eq_VbVb(pattern0.bits, zero.bits)};
+    const int whole = width >> 6;
+    if constexpr (kNarrow) {
+        const Mask m32 = Mask::first_bytes(32);
+        const Mask m64 = Mask::first_bytes(64);
+        const auto pack_quad = [&] [[gnu::always_inline]] (Vector<uint8_t> prev, Vector<uint8_t> cur,
+                                                           Vector<uint8_t> nxt) {
+            const Vector<uint8_t> left =
+                vector::select(mask0, vector::rotate_right_bytes(prev, 3), vector::rotate_right_bytes(cur, 127));
+            const Vector<uint8_t> right{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(cur.bits, 8), nxt.bits, 24)};
+            const Vector<uint8_t> lc = vector::select(m32, left, vector::rotate_right_bytes(cur, 96));
+            return vector::select(m64, lc, vector::rotate_right_bytes(right, 64));
+        };
+        for (int seg = 0; seg < whole; seg++) {
+            const int q0 = 16 * seg;
+            Vector<uint8_t> * out = dst + static_cast<size_t>(seg) * seg_stride_vectors;
+            Vector<uint8_t> prev = q0 > 0 ? src[q0 - 1] : pad;
+            Vector<uint8_t> cur = src[q0];
+            const Vector<uint8_t> right_border = q0 + 16 < in_quads ? src[q0 + 16] : pad;
+            for (int q = 0; q < 15; q++) {
+                const Vector<uint8_t> nxt = src[q0 + q + 1];
+                out[q] = pack_quad(prev, cur, nxt);
+                prev = cur;
+                cur = nxt;
+            }
+            out[15] = pack_quad(prev, cur, right_border);
+        }
+        if (whole < segments) {
+            const int q0 = 16 * whole;
+            const int valid_q = in_quads - q0;
+            Vector<uint8_t> * out = dst + static_cast<size_t>(whole) * seg_stride_vectors;
+            Vector<uint8_t> prev = q0 > 0 ? src[q0 - 1] : pad;
+            Vector<uint8_t> cur = src[q0];
+            for (int q = 0; q < valid_q - 1; q++) {
+                const Vector<uint8_t> nxt = src[q0 + q + 1];
+                out[q] = pack_quad(prev, cur, nxt);
+                prev = cur;
+                cur = nxt;
+            }
+            out[valid_q - 1] = pack_quad(prev, cur, pad);
+            for (int q = valid_q; q < 16; q++) out[q] = pad;
+        }
+        return;
+    }
+    const int tail_bytes = width & 3;
+    const Vector<uint32_t> pad32 = vector::reinterpret<uint32_t>(pad);
+    for (int seg = 0; seg < whole; seg++) {
+        const int q0 = 16 * seg;
+        Vector<uint8_t> * base = dst + static_cast<size_t>(seg) * seg_stride_vectors;
+        for (int cb = 0; cb < kChannelBlocks; cb++) {
+            const Vector<uint8_t> * row = src + static_cast<size_t>(cb) * src_block_stride;
+            Vector<uint8_t> * out_left = base + static_cast<size_t>(cb) * kTileVectors;
+            Vector<uint8_t> * out_center = out_left + static_cast<size_t>(kChannelBlocks) * kTileVectors;
+            Vector<uint8_t> * out_right = out_center + static_cast<size_t>(kChannelBlocks) * kTileVectors;
+            const Vector<uint8_t> left_border = q0 > 0 ? row[q0 - 1] : pad;
+            Vector<uint8_t> right_border = q0 + 16 < in_quads ? row[q0 + 16] : pad;
+            if (tail_bytes != 0 && q0 + 16 == in_quads - 1) {
+                const Vector<uint32_t> tm = tail_word_mask(tail_bytes);
+                right_border = vector::reinterpret<uint8_t>((vector::reinterpret<uint32_t>(right_border) & tm) |
+                                                            (pad32 & (tm ^ Vector<uint32_t>::splat(0xFFFFFFFFu))));
+            }
+            shift_quads_all_taps_even(row + q0, left_border, right_border, pattern0, zero, out_left, out_center,
+                                      out_right, 16);
+        }
+    }
+    if (whole < segments) {
+        const int seg = whole;
+        const int q0 = 16 * seg;
+        const int valid_pixels = width - 64 * seg;
+        Vector<uint8_t> * base = dst + static_cast<size_t>(seg) * seg_stride_vectors;
+        if ((valid_pixels & 7) == 0 && valid_pixels >= 16) {
+            const int valid_quads = valid_pixels >> 2;
+            for (int cb = 0; cb < kChannelBlocks; cb++) {
+                const Vector<uint8_t> * row = src + static_cast<size_t>(cb) * src_block_stride;
+                Vector<uint8_t> * out_left = base + static_cast<size_t>(cb) * kTileVectors;
+                Vector<uint8_t> * out_center = out_left + static_cast<size_t>(kChannelBlocks) * kTileVectors;
+                Vector<uint8_t> * out_right = out_center + static_cast<size_t>(kChannelBlocks) * kTileVectors;
+                const Vector<uint8_t> left_border = q0 > 0 ? row[q0 - 1] : pad;
+                shift_quads_all_taps_even(row + q0, left_border, pad, pattern0, zero, out_left, out_center, out_right,
+                                          valid_quads);
+                for (int q = valid_quads; q < 16; q++) {
+                    out_left[q] = pad;
+                    out_center[q] = pad;
+                    out_right[q] = pad;
+                }
+            }
+        } else {
+            for (int cb = 0; cb < kChannelBlocks; cb++) {
+                const Vector<uint8_t> * row = src + static_cast<size_t>(cb) * src_block_stride;
+                Vector<uint8_t> * out_left = base + static_cast<size_t>(cb) * kTileVectors;
+                Vector<uint8_t> * out_center = out_left + static_cast<size_t>(kChannelBlocks) * kTileVectors;
+                Vector<uint8_t> * out_right = out_center + static_cast<size_t>(kChannelBlocks) * kTileVectors;
+                const Vector<uint8_t> left_border = q0 > 0 ? row[q0 - 1] : pad;
+                shift_partial_quads_all_taps<16>(row + q0, left_border, pad, valid_pixels, mask0, out_left, out_center,
+                                                 out_right);
+            }
+        }
+    }
+}
+
+template <int kChannelBlocks, bool kNarrow = false>
+[[gnu::noinline]] inline void pack_native_h3_s2_row(const Vector<uint8_t> * __restrict src, size_t src_block_stride,
+                                                    int in_width, uint8_t pad_byte, Vector<uint8_t> * __restrict dst,
+                                                    size_t seg_stride_vectors) {
+    static_assert(!kNarrow || kChannelBlocks == 1);
+    const int in_quads = row_quads_of(in_width);
+    const int in_pairs = in_quads >> 1;
+    const int out_width = in_width >> 1;
+    const int out_quads = row_quads_of(out_width);
+    const int segments = segments_of(out_width);
+    const Vector<uint8_t> pad = Vector<uint8_t>::splat(pad_byte);
+    const Mask mask0 = byte0_mask();
+    const Mask m32 = kNarrow ? Mask::first_bytes(32) : mask0;
+    const Mask m64 = kNarrow ? Mask::first_bytes(64) : mask0;
+    const auto emit_s2_quad = [&] [[gnu::always_inline]] (Vector<uint8_t> q0, Vector<uint8_t> q1,
+                                                          Vector<uint8_t> & prev_right, Vector<uint8_t> * out_left,
+                                                          int q) {
+        const Vector<uint8_t> ev_p{Q6_Vb_vpacke_VhVh(q1.bits, q0.bits)};
+        const Vector<uint8_t> od_p{Q6_Vb_vpacko_VhVh(q1.bits, q0.bits)};
+        const Vector<uint8_t> center =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(ev_p)));
+        const Vector<uint8_t> right =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(od_p)));
+        const Vector<uint8_t> left =
+            vector::select(mask0, vector::rotate_right_bytes(prev_right, 3), vector::rotate_right_bytes(right, 127));
+        prev_right = right;
+        if constexpr (kNarrow) {
+            const Vector<uint8_t> lc = vector::select(m32, left, vector::rotate_right_bytes(center, 96));
+            out_left[q] = vector::select(m64, lc, vector::rotate_right_bytes(right, 64));
+        } else {
+            out_left[q] = left;
+            out_left[static_cast<size_t>(kChannelBlocks) * kTileVectors + q] = center;
+            out_left[static_cast<size_t>(2 * kChannelBlocks) * kTileVectors + q] = right;
+        }
+    };
+    for (int cb = 0; cb < kChannelBlocks; cb++) {
+        const Vector<uint8_t> * row = src + static_cast<size_t>(cb) * src_block_stride;
+        Vector<uint8_t> prev_right = pad;
+        for (int seg = 0; seg < segments; seg++) {
+            const int oq0 = 16 * seg;
+            const int rem_out = out_quads - oq0;
+            const int valid_q = rem_out < 16 ? rem_out : 16;
+            const int rem_pairs = in_pairs - oq0;
+            const int fast_q = rem_pairs < valid_q ? (rem_pairs > 0 ? rem_pairs : 0) : valid_q;
+            Vector<uint8_t> * out_left =
+                dst + static_cast<size_t>(seg) * seg_stride_vectors + static_cast<size_t>(cb) * kTileVectors;
+            const Vector<uint8_t> * s = row + static_cast<size_t>(2 * oq0);
+            for (int q = 0; q < fast_q; q++) {
+                emit_s2_quad(s[2 * q], s[2 * q + 1], prev_right, out_left, q);
+            }
+            for (int q = fast_q; q < valid_q; q++) {
+                const int oq = oq0 + q;
+                const Vector<uint8_t> q0 = 2 * oq < in_quads ? row[2 * oq] : pad;
+                const Vector<uint8_t> q1 = 2 * oq + 1 < in_quads ? row[2 * oq + 1] : pad;
+                emit_s2_quad(q0, q1, prev_right, out_left, q);
+            }
+            for (int q = valid_q; q < 16; q++) {
+                out_left[q] = pad;
+                if constexpr (!kNarrow) {
+                    out_left[static_cast<size_t>(kChannelBlocks) * kTileVectors + q] = pad;
+                    out_left[static_cast<size_t>(2 * kChannelBlocks) * kTileVectors + q] = pad;
+                }
+            }
+        }
+    }
+}
+
+template <int kOutBlocks>
+[[gnu::noinline]] inline void write_fp32_strip(const Vector<uint8_t> * __restrict sums,
+                                               const Vector<float> * __restrict constants, float * __restrict output,
+                                               int rows, int width, int row_segments) {
+    constexpr int kOutChannels = 32 * kOutBlocks;
+    const int row_quads = row_quads_of(width);
+    Vector<float> scales[kOutBlocks];
+    Vector<float> biases[kOutBlocks];
+#pragma clang loop unroll(full)
+    for (int cb = 0; cb < kOutBlocks; cb++) {
+        scales[cb] = constants[2 * cb];
+        biases[cb] = constants[2 * cb + 1];
+    }
+    for (int ry = 0; ry < rows; ry++) {
+        float * row_out = output + static_cast<size_t>(ry) * width * kOutChannels;
+        for (int q = 0; q < row_quads; q++) {
+            const int x0 = 4 * q;
+            const int valid = width - x0 < 4 ? width - x0 : 4;
+            const Vector<uint8_t> * seg_sums =
+                sums + static_cast<size_t>(ry * row_segments + (q >> 4)) * (4 * kOutBlocks * kTileVectors);
+            float * px = row_out + static_cast<size_t>(x0) * kOutChannels;
+#pragma clang loop unroll(full)
+            for (int cb = 0; cb < kOutBlocks; cb++) {
+                Vector<float> v[4];
+                tile::int8::quad_sums(seg_sums + static_cast<size_t>(cb) * 4 * kTileVectors, q & 15, v);
+                const Vector<float> sc = scales[cb];
+                const Vector<float> bi = biases[cb];
+                if (valid == 4) {
+                    vector::store(px + 32 * cb, v[0] * sc + bi);
+                    vector::store(px + kOutChannels + 32 * cb, v[1] * sc + bi);
+                    vector::store(px + 2 * kOutChannels + 32 * cb, v[2] * sc + bi);
+                    vector::store(px + 3 * kOutChannels + 32 * cb, v[3] * sc + bi);
+                } else {
+                    if (valid > 0) vector::store(px + 32 * cb, v[0] * sc + bi);
+                    if (valid > 1) vector::store(px + kOutChannels + 32 * cb, v[1] * sc + bi);
+                    if (valid > 2) vector::store(px + 2 * kOutChannels + 32 * cb, v[2] * sc + bi);
+                }
+            }
+        }
     }
 }
 

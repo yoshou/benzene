@@ -402,6 +402,17 @@ inline void quantize_rows(const float * rows, int count, int stride, int row_blo
     for (int r = 0; r < 4; r++) rows[r] = to_float(sums[r]);
 }
 
+[[gnu::always_inline]] inline Vector<int32_t> quad_sum_channel0(const Vector<uint8_t> * __restrict slices, int quad) {
+    const Vector<uint8_t> s0 = slices[quad];
+    const Vector<uint8_t> s1 = (slices + kVectors)[quad];
+    const Vector<uint8_t> s2 = (slices + 2 * kVectors)[quad];
+    const Vector<uint8_t> s3 = vector::reinterpret<uint8_t>(
+        average(vector::reinterpret<int8_t>((slices + 3 * kVectors)[quad]), Vector<int8_t>::zero()));
+    const Vector<uint16_t> lo = vector::reinterpret<uint16_t>(vector::interleave(s1, s0).low());
+    const Vector<uint16_t> hi = vector::reinterpret<uint16_t>(vector::interleave(s3, s2).low());
+    return vector::reinterpret<int32_t>(vector::interleave(hi, lo).low());
+}
+
 [[gnu::always_inline]] inline Vector<uint8_t> codes_of_rows(const Vector<float> (&rows)[4]) {
     Vector<int32_t> codes[4];
 #pragma clang loop unroll(full)
