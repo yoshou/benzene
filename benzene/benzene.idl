@@ -211,6 +211,16 @@ interface benzene : remote_handle64 {
     // RTDETRTransformerv2; outputs raw pred_logits [batch][300][80] and pred_boxes [batch][300][4] (cx, cy, w, h).
     AEEResult rtdetrv2(in sequence<int32> references, in sequence<uint8> images, in uint32 batch,
                        rout sequence<float> pred_logits, rout sequence<float> pred_boxes);
+
+    // RTMDet-m (coco-person): runs 1..kMaxBatch RGB uint8 images ([batch][640][640][3]) through CSPNeXt-m +
+    // CSPNeXtPAFPN + RTMDetSepBNHead; outputs cls_logits [batch][8400] and reg_dists [batch][8400][4] (ltrb pixels).
+    AEEResult rtmdet(in sequence<int32> references, in sequence<uint8> images, in uint32 batch,
+                     rout sequence<float> cls_logits, rout sequence<float> reg_dists);
+
+    // RTMPose-l (coco-wholebody): runs 1..kMaxBatch RGB uint8 person crops ([batch][384][288][3]) through CSPNeXt-l +
+    // RTMCCHead; outputs SimCC logits simcc_x [batch][133][576] and simcc_y [batch][133][768].
+    AEEResult rtmpose(in sequence<int32> references, in sequence<uint8> images, in uint32 batch,
+                      rout sequence<float> simcc_x, rout sequence<float> simcc_y);
 };
 
 #endif

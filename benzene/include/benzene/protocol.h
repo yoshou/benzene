@@ -1148,4 +1148,102 @@ constexpr int kReferences =
 
 }
 
+namespace cspnext {
+
+namespace sat_conv_part {
+enum : int { kWeights = 0, kOutputBlocks, kAux, kPadCodes, kCount };
+}
+
+namespace dw5x5_part {
+enum : int { kWeights = 0, kParams, kPadCodes, kCount };
+}
+
+namespace add_part {
+enum : int { kParams = 0, kCount };
+}
+
+namespace ca_part {
+enum : int { kFcWeights = 0, kFcBias, kInQ, kOutQ, kCount };
+}
+
+}
+
+namespace rtmdet {
+
+constexpr int kImageSize = 640;
+constexpr int kImageChannels = 3;
+constexpr int kImageBytes = kImageSize * kImageSize * kImageChannels;
+constexpr int kMaxBatch = 8;
+
+constexpr int kLevels = 3;
+constexpr int kNumAnchors = 8400;  // 80*80 + 40*40 + 20*20
+constexpr int kClasses = 1;
+
+constexpr int kSatConvs = 92;     // 45 backbone + 35 PAFPN + 12 SepBNHead
+constexpr int kDwConvs = 20;      // 12 backbone + 8 PAFPN
+constexpr int kResAdds = 10;      // stages 1..3 CSPNeXtBlocks (2 + 4 + 4)
+constexpr int kChannelAttns = 4;  // stages 1..4 ChannelAttention
+
+namespace head_out_part {
+enum : int { kClsWeights = 0, kClsBias, kRegWeights, kRegBias, kInQ, kCount };
+}
+
+constexpr int kReferences =
+    kSatConvs * blob_references(cspnext::sat_conv_part::kCount) +
+    kDwConvs * blob_references(cspnext::dw5x5_part::kCount) +
+    kResAdds * blob_references(cspnext::add_part::kCount) +
+    kChannelAttns * blob_references(cspnext::ca_part::kCount) +
+    blob_references(head_out_part::kCount);
+
+}
+
+namespace rtmpose {
+
+constexpr int kInputH = 384;
+constexpr int kInputW = 288;
+constexpr int kImageChannels = 3;
+constexpr int kImageBytes = kInputH * kInputW * kImageChannels;
+constexpr int kMaxBatch = 16;
+
+constexpr int kFeatH = 12;
+constexpr int kFeatW = 9;
+constexpr int kFeatSpatial = kFeatH * kFeatW;  // 108
+constexpr int kKeypoints = 133;
+constexpr int kKeypointsPad = 160;
+constexpr int kHidden = 256;
+constexpr int kGauE = 512;
+constexpr int kGauS = 128;
+constexpr int kSimccX = 576;
+constexpr int kSimccY = 768;
+constexpr int kSimccXY = kSimccX + kSimccY;  // 1344
+
+constexpr int kSatConvs = 57;     // 3 stem + 10 s1 + 16 s2 + 16 s3 + 12 s4
+constexpr int kDwConvs = 18;      // 3 + 6 + 6 + 3
+constexpr int kResAdds = 15;      // 3 + 6 + 6 (stage 4 has add_identity=False)
+constexpr int kChannelAttns = 4;  // stages 1..4
+constexpr int kHeadLinears = 4;   // mlp.1, gau.uv, gau.o, fused cls_xy
+
+namespace final_conv_part {
+enum : int { kWeights = 0, kScalesBias, kPadCodes, kCount };
+}
+
+namespace w8a8_linear_part {
+enum : int { kStream = 0, kScalesBias, kInvSmooth, kCount };
+}
+
+namespace head_meta_part {
+enum : int { kScalars = 0, kCount };
+}
+
+constexpr int kReferences =
+    kSatConvs * blob_references(cspnext::sat_conv_part::kCount) +
+    kDwConvs * blob_references(cspnext::dw5x5_part::kCount) +
+    kResAdds * blob_references(cspnext::add_part::kCount) +
+    kChannelAttns * blob_references(cspnext::ca_part::kCount) +
+    blob_references(final_conv_part::kCount) +
+    kHeadLinears * blob_references(w8a8_linear_part::kCount) +
+    blob_references(head_meta_part::kCount);
+
+}
+
 }

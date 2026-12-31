@@ -27,6 +27,8 @@ add_executable(benzene
     host/model_file.cpp
     host/romav2_commands.cpp
     host/rtdetrv2_commands.cpp
+    host/rtmdet_commands.cpp
+    host/rtmpose_commands.cpp
     host/sam2_commands.cpp
     host/timing.cpp
     host/vggt_commands.cpp

@@ -8,6 +8,8 @@ int run_aliked_lightglue(int argc, char ** argv);
 int run_loma(int argc, char ** argv);
 int run_romav2(int argc, char ** argv);
 int run_rtdetrv2(int argc, char ** argv);
+int run_rtmdet(int argc, char ** argv);
+int run_rtmpose(int argc, char ** argv);
 int run_vggt(int argc, char ** argv);
 int run_anysplat(int argc, char ** argv);
 int run_horizonstream(int argc, char ** argv);
