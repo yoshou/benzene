@@ -47,31 +47,31 @@ constexpr size_t kBiasB = cnn::kBiasBlockBytes;
 constexpr size_t kAddParamB = 512;
 constexpr size_t kSignedAddParamB = 640;
 
-constexpr int kImgSize = rtd::kImageSize;  // 640
+constexpr int kImgSize = rtd::kImageSize;
 constexpr int kH1 = 320;
 constexpr int kH2 = 160;
 constexpr int kH3 = 80;
 constexpr int kH4 = 40;
 constexpr int kH5 = 20;
 
-constexpr int kRq1 = 80;  // 320 / 4 -> 5 tiles/row
-constexpr int kRq2 = 40;  // 160 / 4 -> 400 tiles/cb
-constexpr int kRq3 = 20;  // 80 / 4  -> 100 tiles/cb
-constexpr int kRq4 = 10;  // 40 / 4  -> 25 tiles/cb
-constexpr int kRq5 = 5;   // 20 / 4  -> 7 tiles/cb (100 valid quads, 112 padded)
+constexpr int kRq1 = 80;
+constexpr int kRq2 = 40;
+constexpr int kRq3 = 20;
+constexpr int kRq4 = 10;
+constexpr int kRq5 = 5;
 
 constexpr int kT2 = 400;
 constexpr int kT3 = 100;
 constexpr int kT4 = 25;
 constexpr int kT5 = 7;
 
-constexpr size_t kP3ImgBytes = 8 * kT3 * kTileB;   // 1,638,400 B
-constexpr size_t kC3ImgBytes = 32 * kT4 * kTileB;  // 1,638,400 B
-constexpr size_t kL4ImgBytes = 8 * kT4 * kTileB;   //   409,600 B
-constexpr size_t kL5ImgBytes = 8 * kT5 * kTileB;   //   114,688 B
-constexpr size_t kD4ImgBytes = 8 * kT4 * kTileB;   //   409,600 B
-constexpr size_t kMemCbStride = static_cast<size_t>(rtd::kMemTiles) * kTileB;  // 270,336 B
-constexpr size_t kMemImgBytes = static_cast<size_t>(rtd::kMemU8ImgBytes);      // 2,162,688 B
+constexpr size_t kP3ImgBytes = 8 * kT3 * kTileB;
+constexpr size_t kC3ImgBytes = 32 * kT4 * kTileB;
+constexpr size_t kL4ImgBytes = 8 * kT4 * kTileB;
+constexpr size_t kL5ImgBytes = 8 * kT5 * kTileB;
+constexpr size_t kD4ImgBytes = 8 * kT4 * kTileB;
+constexpr size_t kMemCbStride = static_cast<size_t>(rtd::kMemTiles) * kTileB;
+constexpr size_t kMemImgBytes = static_cast<size_t>(rtd::kMemU8ImgBytes);
 
 struct AlignedDeleter {
     void operator()(uint8_t * p) const { std::free(p); }
@@ -84,7 +84,6 @@ AlignedBuf alloc_aligned(size_t bytes) {
     return AlignedBuf(static_cast<uint8_t *>(p));
 }
 
-// Persistent DDR scratch allocated once per session and reused across calls (accessed strictly via DmaBypass::kBoth UDMA).
 struct Workspace {
     int capacity = 0;
     AlignedBuf p3_ddr;
@@ -107,7 +106,6 @@ struct Workspace {
             capacity = 0;
             return std::unexpected(runtime::Error::kNoMemory);
         }
-        // Flush any stale L2 lines on newly allocated heap pages before DmaBypass::kBoth UDMA traffic.
         runtime::flush_data_cache();
         capacity = cap;
         return {};
@@ -127,14 +125,12 @@ template <int kDiv>
     if constexpr (kDiv == 1) return x;
     if constexpr ((kDiv & (kDiv - 1)) == 0) return x >> __builtin_ctz(kDiv);
     constexpr uint64_t kShift = 32;
-    constexpr uint64_t kMul =
-        ((uint64_t{1} << kShift) % static_cast<uint64_t>(kDiv) == 0)
-            ? ((uint64_t{1} << kShift) / static_cast<uint64_t>(kDiv))
-            : ((uint64_t{1} << kShift) / static_cast<uint64_t>(kDiv) + 1);
+    constexpr uint64_t kMul = ((uint64_t{1} << kShift) % static_cast<uint64_t>(kDiv) == 0)
+                                  ? ((uint64_t{1} << kShift) / static_cast<uint64_t>(kDiv))
+                                  : ((uint64_t{1} << kShift) / static_cast<uint64_t>(kDiv) + 1);
     return static_cast<int>((static_cast<uint64_t>(static_cast<uint32_t>(x)) * kMul) >> kShift);
 }
 
-// --------------------------------------------------------------------------- HVX Native-Quad Helpers
 [[gnu::always_inline]] inline Vector<uint8_t> combine_u8_native(Vector<uint8_t> qa, Vector<uint8_t> qb,
                                                                 Vector<uint8_t> ma, Vector<uint8_t> mb,
                                                                 Vector<uint16_t> bneg, Vector<uint8_t> shift) {
@@ -156,7 +152,6 @@ template <int kDiv>
     return {Q6_Vub_vasr_WuhVub_rnd_sat(Q6_W_vcombine_VV(hi, lo), shift.bits)};
 }
 
-// 8-cycle HVX 256-entry LUT SiLU (exact group-32 uint8->uint8, 2x unrolled!)
 [[gnu::always_inline]] inline void apply_silu_lut_cb(const uint8_t * lut_base, Vector<uint8_t> * __restrict dst, int cb,
                                                      int v0, int v1) {
     const uint8_t * lut = lut_base + static_cast<size_t>(cb) * 256;
@@ -199,7 +194,6 @@ template <int kDiv>
     }
 }
 
-// Pack 4 quads (qg in 0..19) of 1 RGB image row `iy` (`640*3 = 1920 B`) into 4 vectors of 36 bytes.
 [[gnu::always_inline]] inline void pack_stem0_rgb_qg(const uint8_t * img, int iy, int qg, Vector<uint8_t> out4[4]) {
     const Vector<uint8_t> zero = Vector<uint8_t>::zero();
     if (iy < 0 || iy >= kImgSize) {
@@ -209,7 +203,7 @@ template <int kDiv>
         out4[3] = zero;
         return;
     }
-    constexpr size_t kRowB = static_cast<size_t>(kImgSize) * 3;  // 1920
+    constexpr size_t kRowB = static_cast<size_t>(kImgSize) * 3;
     const uint8_t * __restrict row = img + static_cast<size_t>(iy) * kRowB;
     const Mask m36 = Mask::first_bytes(36);
     Vector<uint8_t> v_all;
@@ -233,7 +227,6 @@ template <int kDiv>
     out4[3] = vector::select(m36, vector::rotate_right_bytes(z23_lo, 32), zero);
 }
 
-// Shift a contiguous horizontal run of quads on one row to produce left/center/right 3x3 taps (exact multiple-of-4 W).
 template <int kRq>
 [[gnu::always_inline]] inline void shift_row_run_exact(const Vector<uint8_t> * __restrict src_row, int xq0, int run_q,
                                                        Vector<uint8_t> pad, Vector<uint8_t> pattern0,
@@ -418,9 +411,8 @@ template <int kKin, int kInH, int kInRq, int kInTCam, int kOutH, int kOutRq, int
     }
 }
 
-// Exact 2x2 AvgPool (round((a+b+c+d)/4)) on native-quad uint8 rows (even kInRq).
-[[gnu::always_inline]] inline Vector<uint8_t> avgpool2x_quad(Vector<uint8_t> t0, Vector<uint8_t> t1,
-                                                             Vector<uint8_t> b0, Vector<uint8_t> b1) {
+[[gnu::always_inline]] inline Vector<uint8_t> avgpool2x_quad(Vector<uint8_t> t0, Vector<uint8_t> t1, Vector<uint8_t> b0,
+                                                             Vector<uint8_t> b1) {
     const Vector<uint8_t> te{Q6_Vb_vpacke_VhVh(t1.bits, t0.bits)};
     const Vector<uint8_t> to{Q6_Vb_vpacko_VhVh(t1.bits, t0.bits)};
     const Vector<uint8_t> be{Q6_Vb_vpacke_VhVh(b1.bits, b0.bits)};
@@ -429,19 +421,16 @@ template <int kKin, int kInH, int kInRq, int kInTCam, int kOutH, int kOutRq, int
     const VectorPair<uint16_t> wto = vector::widen(to);
     const VectorPair<uint16_t> wbe = vector::widen(be);
     const VectorPair<uint16_t> wbo = vector::widen(bo);
-    const Vector<int16_t> lo =
-        (vector::reinterpret<int16_t>(wte.low()) + vector::reinterpret<int16_t>(wto.low())) +
-        (vector::reinterpret<int16_t>(wbe.low()) + vector::reinterpret<int16_t>(wbo.low()));
-    const Vector<int16_t> hi =
-        (vector::reinterpret<int16_t>(wte.high()) + vector::reinterpret<int16_t>(wto.high())) +
-        (vector::reinterpret<int16_t>(wbe.high()) + vector::reinterpret<int16_t>(wbo.high()));
+    const Vector<int16_t> lo = (vector::reinterpret<int16_t>(wte.low()) + vector::reinterpret<int16_t>(wto.low())) +
+                               (vector::reinterpret<int16_t>(wbe.low()) + vector::reinterpret<int16_t>(wbo.low()));
+    const Vector<int16_t> hi = (vector::reinterpret<int16_t>(wte.high()) + vector::reinterpret<int16_t>(wto.high())) +
+                               (vector::reinterpret<int16_t>(wbe.high()) + vector::reinterpret<int16_t>(wbo.high()));
     const Vector<int16_t> lo_s{Q6_Vh_vasr_VhR((lo + Vector<int16_t>::splat(2)).bits, 2)};
     const Vector<int16_t> hi_s{Q6_Vh_vasr_VhR((hi + Vector<int16_t>::splat(2)).bits, 2)};
     const Vector<uint8_t> packed = vector::pack_to_uint8_saturating(hi_s, lo_s);
     return vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(packed)));
 }
 
-// --------------------------------------------------------------------------- Reusable Generic CNN Pipelines
 struct SatConvArgs {
     ConvRef conv{};
     int tiles = 0;
@@ -466,10 +455,9 @@ template <int kKin, int kKout>
 struct Conv1x1Stage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     static constexpr size_t kColBytes = cnn::packed_weight_column_bytes<kKin>();
-    struct Weights
-        : schedule::ProgressiveWeights<
-              cnn::round_up_tile(static_cast<size_t>(kKout) * kColBytes + static_cast<size_t>(kKout) * kBiasB),
-              runtime::DmaBypass::kBoth> {
+    struct Weights : schedule::ProgressiveWeights<cnn::round_up_tile(static_cast<size_t>(kKout) * kColBytes +
+                                                                     static_cast<size_t>(kKout) * kBiasB),
+                                                  runtime::DmaBypass::kBoth> {
         static int transfers(const Conv1x1Uses &) { return kKout / 2 + 1; }
         static schedule::Transfer transfer(const Conv1x1Uses & a, int idx) {
             if (idx == 0) {
@@ -492,16 +480,14 @@ struct Conv1x1Stage {
         const uint8_t * src = a.read<SrcPort>() + a.src_tile_off * kTileB;
         uint8_t * dst = a.write<DstPort>() + a.dst_tile_off * kTileB;
         w8a8::hmx_clear_both_int8();
-        w8a8::hmx_colpair_strided_tiles<kKin>(src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
-                                              w_base + static_cast<size_t>(cb + 1) * kColBytes,
-                                              b_base + static_cast<size_t>(cb) * kBiasB,
-                                              b_base + static_cast<size_t>(cb + 1) * kBiasB,
-                                              dst + static_cast<size_t>(cb) * a.dst_plane_bytes,
-                                              dst + static_cast<size_t>(cb + 1) * a.dst_plane_bytes, a.tiles);
+        w8a8::hmx_colpair_strided_tiles<kKin>(
+            src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
+            w_base + static_cast<size_t>(cb + 1) * kColBytes, b_base + static_cast<size_t>(cb) * kBiasB,
+            b_base + static_cast<size_t>(cb + 1) * kBiasB, dst + static_cast<size_t>(cb) * a.dst_plane_bytes,
+            dst + static_cast<size_t>(cb + 1) * a.dst_plane_bytes, a.tiles);
     }
 };
 
-// Streamed 1x1 sat.ub Conv2d (weights already resident in VTCM via schedule::Stream — 1 single HMX unit!).
 template <int kKin, int kKout, class WStream>
 struct StreamedConv1x1Stage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -514,12 +500,11 @@ struct StreamedConv1x1Stage {
         uint8_t * dst = a.write<DstPort>() + a.dst_tile_off * kTileB;
         w8a8::hmx_clear_both_int8();
         for (int cb = 0; cb < kKout; cb += 2) {
-            w8a8::hmx_colpair_strided_tiles<kKin>(src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
-                                                  w_base + static_cast<size_t>(cb + 1) * kColBytes,
-                                                  b_base + static_cast<size_t>(cb) * kBiasB,
-                                                  b_base + static_cast<size_t>(cb + 1) * kBiasB,
-                                                  dst + static_cast<size_t>(cb) * a.dst_plane_bytes,
-                                                  dst + static_cast<size_t>(cb + 1) * a.dst_plane_bytes, a.tiles);
+            w8a8::hmx_colpair_strided_tiles<kKin>(
+                src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
+                w_base + static_cast<size_t>(cb + 1) * kColBytes, b_base + static_cast<size_t>(cb) * kBiasB,
+                b_base + static_cast<size_t>(cb + 1) * kBiasB, dst + static_cast<size_t>(cb) * a.dst_plane_bytes,
+                dst + static_cast<size_t>(cb + 1) * a.dst_plane_bytes, a.tiles);
         }
     }
 };
@@ -539,10 +524,9 @@ template <int kKin, int kKout>
 struct Conv1x1SiluHmx {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     static constexpr size_t kColBytes = cnn::packed_weight_column_bytes<kKin>();
-    struct Weights
-        : schedule::ProgressiveWeights<
-              cnn::round_up_tile(static_cast<size_t>(kKout) * kColBytes + static_cast<size_t>(kKout) * kBiasB),
-              runtime::DmaBypass::kBoth> {
+    struct Weights : schedule::ProgressiveWeights<cnn::round_up_tile(static_cast<size_t>(kKout) * kColBytes +
+                                                                     static_cast<size_t>(kKout) * kBiasB),
+                                                  runtime::DmaBypass::kBoth> {
         static int transfers(const Conv1x1Uses &) { return kKout / 2 + 1; }
         static schedule::Transfer transfer(const Conv1x1Uses & a, int idx) {
             if (idx == 0) {
@@ -566,12 +550,11 @@ struct Conv1x1SiluHmx {
         const uint8_t * src = a.read<SrcPort>() + a.src_tile_off * kTileB;
         uint8_t * dst = a.write<DstPort>() + a.dst_tile_off * kTileB;
         w8a8::hmx_clear_both_int8();
-        w8a8::hmx_colpair_strided_tiles<kKin>(src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
-                                              w_base + static_cast<size_t>(cb + 1) * kColBytes,
-                                              b_base + static_cast<size_t>(cb) * kBiasB,
-                                              b_base + static_cast<size_t>(cb + 1) * kBiasB,
-                                              dst + static_cast<size_t>(cb) * a.dst_plane_bytes,
-                                              dst + static_cast<size_t>(cb + 1) * a.dst_plane_bytes, a.tiles);
+        w8a8::hmx_colpair_strided_tiles<kKin>(
+            src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
+            w_base + static_cast<size_t>(cb + 1) * kColBytes, b_base + static_cast<size_t>(cb) * kBiasB,
+            b_base + static_cast<size_t>(cb + 1) * kBiasB, dst + static_cast<size_t>(cb) * a.dst_plane_bytes,
+            dst + static_cast<size_t>(cb + 1) * a.dst_plane_bytes, a.tiles);
     }
 };
 
@@ -605,9 +588,9 @@ struct ColPairUnits {
 };
 
 template <int kKin, int kKout>
-using Conv1x1Pipe = schedule::Pipeline<
-    Conv1x1Uses, schedule::Chain<schedule::Stage<Conv1x1Stage<kKin, kKout>, schedule::OnDriver<0>>>,
-    ColPairUnits<kKout>>;
+using Conv1x1Pipe =
+    schedule::Pipeline<Conv1x1Uses, schedule::Chain<schedule::Stage<Conv1x1Stage<kKin, kKout>, schedule::OnDriver<0>>>,
+                       ColPairUnits<kKout>>;
 
 template <int kKin, int kKout>
 using Conv1x1SiluPipe = schedule::Pipeline<
@@ -616,7 +599,6 @@ using Conv1x1SiluPipe = schedule::Pipeline<
                     schedule::Stage<Conv1x1SiluHvx, schedule::OnWorkers<0>, schedule::Split<4>>>,
     ColPairUnits<kKout>>;
 
-// 1x1 sat.ub Conv2d + fused native-u8 Residual Add + ReLU in-place into DstPort (chunked by kTileChunk tiles!).
 template <int kTileChunk>
 struct AddChunkSlot : i8::Buffer<2 * kTileChunk> {};
 struct AddPtrSlot : schedule::Buffer<const uint8_t *, 32> {};
@@ -625,10 +607,9 @@ template <int kKin, int kKout, int kTileChunk>
 struct Conv1x1AddHmx {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     static constexpr size_t kColBytes = cnn::packed_weight_column_bytes<kKin>();
-    struct Weights
-        : schedule::ProgressiveWeights<
-              cnn::round_up_tile(static_cast<size_t>(kKout) * kColBytes + static_cast<size_t>(kKout) * kBiasB),
-              runtime::DmaBypass::kBoth> {
+    struct Weights : schedule::ProgressiveWeights<cnn::round_up_tile(static_cast<size_t>(kKout) * kColBytes +
+                                                                     static_cast<size_t>(kKout) * kBiasB),
+                                                  runtime::DmaBypass::kBoth> {
         static int transfers(const Conv1x1AddUses &) { return kKout / 2 + 1; }
         static schedule::Transfer transfer(const Conv1x1AddUses & a, int idx) {
             if (idx == 0) {
@@ -657,11 +638,10 @@ struct Conv1x1AddHmx {
         const uint8_t * src = a.read<SrcPort>() + (a.src_tile_off + static_cast<size_t>(t0)) * kTileB;
         auto * dst = reinterpret_cast<uint8_t *>(slot.data);
         w8a8::hmx_clear_both_int8();
-        w8a8::hmx_colpair_strided_tiles<kKin>(src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
-                                              w_base + static_cast<size_t>(cb + 1) * kColBytes,
-                                              b_base + static_cast<size_t>(cb) * kBiasB,
-                                              b_base + static_cast<size_t>(cb + 1) * kBiasB, dst,
-                                              dst + static_cast<size_t>(kTileChunk) * kTileB, nt);
+        w8a8::hmx_colpair_strided_tiles<kKin>(
+            src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
+            w_base + static_cast<size_t>(cb + 1) * kColBytes, b_base + static_cast<size_t>(cb) * kBiasB,
+            b_base + static_cast<size_t>(cb + 1) * kBiasB, dst, dst + static_cast<size_t>(kTileChunk) * kTileB, nt);
     }
 };
 
@@ -683,11 +663,10 @@ struct StreamedConv1x1AddHmx {
         const uint8_t * src = a.read<SrcPort>() + (a.src_tile_off + static_cast<size_t>(t0)) * kTileB;
         auto * dst = reinterpret_cast<uint8_t *>(slot.data);
         w8a8::hmx_clear_both_int8();
-        w8a8::hmx_colpair_strided_tiles<kKin>(src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
-                                              w_base + static_cast<size_t>(cb + 1) * kColBytes,
-                                              b_base + static_cast<size_t>(cb) * kBiasB,
-                                              b_base + static_cast<size_t>(cb + 1) * kBiasB, dst,
-                                              dst + static_cast<size_t>(kTileChunk) * kTileB, nt);
+        w8a8::hmx_colpair_strided_tiles<kKin>(
+            src, a.src_plane_bytes, w_base + static_cast<size_t>(cb) * kColBytes,
+            w_base + static_cast<size_t>(cb + 1) * kColBytes, b_base + static_cast<size_t>(cb) * kBiasB,
+            b_base + static_cast<size_t>(cb + 1) * kBiasB, dst, dst + static_cast<size_t>(kTileChunk) * kTileB, nt);
         ap_ptr.data[0] = w.data + a.add_off;
     }
 };
@@ -792,13 +771,11 @@ using Conv1x1AddPipe = schedule::Pipeline<
 template <int kKin, int kKout, int kTileChunk, class WStream>
 using StreamedConv1x1AddPipe = schedule::Pipeline<
     Conv1x1AddUses,
-    schedule::Chain<
-        schedule::Stage<StreamedConv1x1AddHmx<kKin, kKout, kTileChunk, WStream>, schedule::OnDriver<0>,
-                        schedule::Ring<2>>,
-        schedule::Stage<StreamedConv1x1AddHvx<kTileChunk>, schedule::OnWorkers<0>, schedule::Split<4>>>,
+    schedule::Chain<schedule::Stage<StreamedConv1x1AddHmx<kKin, kKout, kTileChunk, WStream>, schedule::OnDriver<0>,
+                                    schedule::Ring<2>>,
+                    schedule::Stage<StreamedConv1x1AddHvx<kTileChunk>, schedule::OnWorkers<0>, schedule::Split<4>>>,
     AddChunkUnits<kKout, kTileChunk>>;
 
-// 3x3 sat.ub Conv2d (parallel Split<kPackParts> HVX packing -> HMX -> optional 8-cycle vlut32 SiLU!)
 template <int kKin>
 struct Packed3x3Slot : i8::Buffer<9 * kKin> {};
 
@@ -834,9 +811,8 @@ struct Hmx3x3Stage {
     static constexpr int kKT = 9 * kKin;
     static constexpr size_t kColBytes = cnn::packed_weight_column_bytes<kKT>();
     static constexpr size_t kTotalW = static_cast<size_t>(kKout) * kColBytes;
-    struct Weights
-        : schedule::ProgressiveWeights<cnn::round_up_tile(kTotalW + static_cast<size_t>(kKout) * kBiasB),
-                                       runtime::DmaBypass::kBoth> {
+    struct Weights : schedule::ProgressiveWeights<cnn::round_up_tile(kTotalW + static_cast<size_t>(kKout) * kBiasB),
+                                                  runtime::DmaBypass::kBoth> {
         static int transfers(const Conv3x3Uses &) { return kKout / 2 + 1; }
         static schedule::Transfer transfer(const Conv3x3Uses & a, int idx) {
             if (idx == 0) {
@@ -892,13 +868,11 @@ struct StreamedHmx3x3Plain {
         uint8_t * dst = a.write<DstPort>() + (a.dst_tile_off + static_cast<size_t>(unit.index)) * kTileB;
         w8a8::hmx_clear_both_int8();
         for (int cb = 0; cb < kKout; cb += 2) {
-            w8a8::hmx_colpair_strided_tiles<kKT>(reinterpret_cast<const uint8_t *>(slot.data), kTileB,
-                                                 w_base + static_cast<size_t>(cb) * kColBytes,
-                                                 w_base + static_cast<size_t>(cb + 1) * kColBytes,
-                                                 b_base + static_cast<size_t>(cb) * kBiasB,
-                                                 b_base + static_cast<size_t>(cb + 1) * kBiasB,
-                                                 dst + static_cast<size_t>(cb) * a.dst_plane_bytes,
-                                                 dst + static_cast<size_t>(cb + 1) * a.dst_plane_bytes, 1);
+            w8a8::hmx_colpair_strided_tiles<kKT>(
+                reinterpret_cast<const uint8_t *>(slot.data), kTileB, w_base + static_cast<size_t>(cb) * kColBytes,
+                w_base + static_cast<size_t>(cb + 1) * kColBytes, b_base + static_cast<size_t>(cb) * kBiasB,
+                b_base + static_cast<size_t>(cb + 1) * kBiasB, dst + static_cast<size_t>(cb) * a.dst_plane_bytes,
+                dst + static_cast<size_t>(cb + 1) * a.dst_plane_bytes, 1);
         }
     }
 };
@@ -932,19 +906,17 @@ struct Hmx3x3PlainUpd : Hmx3x3Stage<kKin, kKout, false, kCbStart> {
         for (int pair = 0; pair < kKout / 2; pair++) {
             if (unit.index == 0) weights.wait(pair + 1);
             const int cb = 2 * pair;
-            w8a8::hmx_colpair_strided_tiles<Base::kKT>(reinterpret_cast<const uint8_t *>(slot.data), kTileB,
-                                                       w_base + static_cast<size_t>(cb) * Base::kColBytes,
-                                                       w_base + static_cast<size_t>(cb + 1) * Base::kColBytes,
-                                                       b_base + static_cast<size_t>(cb) * kBiasB,
-                                                       b_base + static_cast<size_t>(cb + 1) * kBiasB,
-                                                       dst + static_cast<size_t>(kCbStart + cb) * a.dst_plane_bytes,
-                                                       dst + static_cast<size_t>(kCbStart + cb + 1) * a.dst_plane_bytes,
-                                                       1);
+            w8a8::hmx_colpair_strided_tiles<Base::kKT>(
+                reinterpret_cast<const uint8_t *>(slot.data), kTileB,
+                w_base + static_cast<size_t>(cb) * Base::kColBytes,
+                w_base + static_cast<size_t>(cb + 1) * Base::kColBytes, b_base + static_cast<size_t>(cb) * kBiasB,
+                b_base + static_cast<size_t>(cb + 1) * kBiasB,
+                dst + static_cast<size_t>(kCbStart + cb) * a.dst_plane_bytes,
+                dst + static_cast<size_t>(kCbStart + cb + 1) * a.dst_plane_bytes, 1);
         }
     }
 };
 
-// Standalone 8-cycle vlut32 SiLU in-place sweep (zero per-tile barrier contention with 3x3 Pack3x3!)
 struct SiluInplaceArgs {
     const uint8_t * lut_base;
     int tiles;
@@ -968,9 +940,10 @@ struct SiluInplaceStage {
 struct OneSiluUnit {
     static int units(const SiluInplaceArgs &) { return 1; }
 };
-using SiluInplacePipe = schedule::Pipeline<
-    SiluInplaceUses, schedule::Chain<schedule::Stage<SiluInplaceStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    OneSiluUnit>;
+using SiluInplacePipe =
+    schedule::Pipeline<SiluInplaceUses,
+                       schedule::Chain<schedule::Stage<SiluInplaceStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       OneSiluUnit>;
 
 struct TileUnits {
     static int units(const SatConvArgs & a) { return a.tiles; }
@@ -984,40 +957,39 @@ constexpr int kPack3x3Ring = (kKin <= 4) ? 4 : 2;
 
 template <int kKin, int kKout, int kInH, int kInRq, int kInTCam, int kOutH, int kOutRq, int kOutTCam, int kStride,
           bool kHasPad, int kCbStart = 0>
-using Conv3x3Pipe = schedule::Pipeline<
-    Conv3x3Uses,
-    schedule::Chain<
-        schedule::Stage<Pack3x3StageT<Conv3x3Uses, kKin, kInH, kInRq, kInTCam, kOutH, kOutRq, kOutTCam, kStride, kHasPad>,
-                        schedule::OnWorkers<0>, schedule::Split<kPack3x3Parts<kKin>>,
-                        schedule::Ring<kPack3x3Ring<kKin>>>,
-        schedule::Stage<Hmx3x3Plain<kKin, kKout, kCbStart>, schedule::OnDriver<0>>>,
-    TileUnits>;
+using Conv3x3Pipe =
+    schedule::Pipeline<Conv3x3Uses,
+                       schedule::Chain<schedule::Stage<Pack3x3StageT<Conv3x3Uses, kKin, kInH, kInRq, kInTCam, kOutH,
+                                                                     kOutRq, kOutTCam, kStride, kHasPad>,
+                                                       schedule::OnWorkers<0>, schedule::Split<kPack3x3Parts<kKin>>,
+                                                       schedule::Ring<kPack3x3Ring<kKin>>>,
+                                       schedule::Stage<Hmx3x3Plain<kKin, kKout, kCbStart>, schedule::OnDriver<0>>>,
+                       TileUnits>;
 
 template <int kKin, int kKout, int kInH, int kInRq, int kInTCam, int kOutH, int kOutRq, int kOutTCam, int kStride,
           bool kHasPad, class WStream>
 using StreamedConv3x3Pipe = schedule::Pipeline<
     Conv3x3Uses,
     schedule::Chain<
-        schedule::Stage<Pack3x3StageT<Conv3x3Uses, kKin, kInH, kInRq, kInTCam, kOutH, kOutRq, kOutTCam, kStride, kHasPad>,
-                        schedule::OnWorkers<0>, schedule::Split<kPack3x3Parts<kKin>>,
-                        schedule::Ring<kPack3x3Ring<kKin>>>,
+        schedule::Stage<
+            Pack3x3StageT<Conv3x3Uses, kKin, kInH, kInRq, kInTCam, kOutH, kOutRq, kOutTCam, kStride, kHasPad>,
+            schedule::OnWorkers<0>, schedule::Split<kPack3x3Parts<kKin>>, schedule::Ring<kPack3x3Ring<kKin>>>,
         schedule::Stage<StreamedHmx3x3Plain<kKin, kKout, WStream>, schedule::OnDriver<0>>>,
     TileUnits>;
 
 template <int kKin, int kKout, int kInH, int kInRq, int kInTCam, int kOutH, int kOutRq, int kOutTCam, int kStride,
           bool kHasPad, int kCbStart>
-using Conv3x3UpdPipe = schedule::Pipeline<
-    Conv1x1AddUses,
-    schedule::Chain<
-        schedule::Stage<
-            Pack3x3StageT<Conv1x1AddUses, kKin, kInH, kInRq, kInTCam, kOutH, kOutRq, kOutTCam, kStride, kHasPad>,
-            schedule::OnWorkers<0>, schedule::Split<kPack3x3Parts<kKin>>, schedule::Ring<kPack3x3Ring<kKin>>>,
-        schedule::Stage<Hmx3x3PlainUpd<kKin, kKout, kCbStart>, schedule::OnDriver<0>>>,
-    TileUnits>;
+using Conv3x3UpdPipe =
+    schedule::Pipeline<Conv1x1AddUses,
+                       schedule::Chain<schedule::Stage<Pack3x3StageT<Conv1x1AddUses, kKin, kInH, kInRq, kInTCam, kOutH,
+                                                                     kOutRq, kOutTCam, kStride, kHasPad>,
+                                                       schedule::OnWorkers<0>, schedule::Split<kPack3x3Parts<kKin>>,
+                                                       schedule::Ring<kPack3x3Ring<kKin>>>,
+                                       schedule::Stage<Hmx3x3PlainUpd<kKin, kKout, kCbStart>, schedule::OnDriver<0>>>,
+                       TileUnits>;
 
-// 7-cycle integer Signed uint8 Add (CSPRepLayer x1 + x2 -> out, using conv2 kAux + 2048 B: 8 x 640 B).
 struct SignedAddArgs {
-    const uint8_t * add_aux;  // 8 x 640 B: [ma[128], mb[128], bpos[128], bneg[128], shift[128]]
+    const uint8_t * add_aux;
     int tiles;
     size_t plane_bytes;
 };
@@ -1046,9 +1018,12 @@ struct SignedAddStage {
         const Vector<uint16_t> bn = vector::load_unaligned(reinterpret_cast<const uint16_t *>(ap + 384));
         const Vector<uint8_t> sh = vector::load_unaligned(ap + 512);
 
-        const Vector<uint8_t> * __restrict s1 = vector::vectors(a.read<AddIn1Port>()) + static_cast<size_t>(cb) * plane_vecs;
-        const Vector<uint8_t> * __restrict s2 = vector::vectors(a.read<AddIn2Port>()) + static_cast<size_t>(cb) * plane_vecs;
-        Vector<uint8_t> * __restrict dst = vector::vectors(a.write<AddOutPort>()) + static_cast<size_t>(cb) * plane_vecs;
+        const Vector<uint8_t> * __restrict s1 =
+            vector::vectors(a.read<AddIn1Port>()) + static_cast<size_t>(cb) * plane_vecs;
+        const Vector<uint8_t> * __restrict s2 =
+            vector::vectors(a.read<AddIn2Port>()) + static_cast<size_t>(cb) * plane_vecs;
+        Vector<uint8_t> * __restrict dst =
+            vector::vectors(a.write<AddOutPort>()) + static_cast<size_t>(cb) * plane_vecs;
         int v = v0;
         for (; v + 3 < v1; v += 4) {
             dst[v + 0] = combine_u8_native_signed(s1[v + 0], s2[v + 0], ma, mb, bp, bn, sh);
@@ -1063,11 +1038,11 @@ struct SignedAddStage {
 struct EightCbUnits {
     static int units(const SignedAddArgs &) { return 8; }
 };
-using SignedAddPipe = schedule::Pipeline<
-    SignedAddUses, schedule::Chain<schedule::Stage<SignedAddStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    EightCbUnits>;
+using SignedAddPipe =
+    schedule::Pipeline<SignedAddUses,
+                       schedule::Chain<schedule::Stage<SignedAddStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       EightCbUnits>;
 
-// AvgPool2x2 Pipeline (native-quad, exact round((a+b+c+d)/4), arbitrary kBlocks and kBatch).
 struct AvgPoolArgs {
     int blocks;
     int batch;
@@ -1095,10 +1070,11 @@ struct AvgPoolStage {
         const int rows_per_part = (a.out_h + kWorkers - 1) / kWorkers;
         const int ry0 = part.index * rows_per_part;
         const int ry1 = (ry0 + rows_per_part < a.out_h) ? (ry0 + rows_per_part) : a.out_h;
-        const Vector<uint8_t> * s_cam =
-            vector::vectors(a.template read<SrcPort>()) + static_cast<size_t>(cb) * a.in_plane_vecs +
-            static_cast<size_t>(cam) * a.in_cam_vecs;
-        Vector<uint8_t> * d_cam = vector::vectors(a.template write<DstPort>()) + static_cast<size_t>(cb) * a.out_plane_vecs +
+        const Vector<uint8_t> * s_cam = vector::vectors(a.template read<SrcPort>()) +
+                                        static_cast<size_t>(cb) * a.in_plane_vecs +
+                                        static_cast<size_t>(cam) * a.in_cam_vecs;
+        Vector<uint8_t> * d_cam = vector::vectors(a.template write<DstPort>()) +
+                                  static_cast<size_t>(cb) * a.out_plane_vecs +
                                   static_cast<size_t>(cam) * a.out_cam_vecs;
         for (int ry = ry0; ry < ry1; ry++) {
             const Vector<uint8_t> * rt = s_cam + static_cast<size_t>(a.in_y0 + 2 * ry) * a.in_rq;
@@ -1115,14 +1091,14 @@ struct AvgPoolUnits {
     static int units(const AvgPoolArgs & a) { return a.blocks * a.batch; }
 };
 using AvgPoolPipe = schedule::Pipeline<
-    AvgPoolUses, schedule::Chain<schedule::Stage<AvgPoolStage<AvgPoolUses>, schedule::OnWorkers<0>, schedule::Split<4>>>,
+    AvgPoolUses,
+    schedule::Chain<schedule::Stage<AvgPoolStage<AvgPoolUses>, schedule::OnWorkers<0>, schedule::Split<4>>>,
     AvgPoolUnits>;
 using AvgPoolUpdPipe = schedule::Pipeline<
     AvgPoolUpdUses,
     schedule::Chain<schedule::Stage<AvgPoolStage<AvgPoolUpdUses>, schedule::OnWorkers<0>, schedule::Split<4>>>,
     AvgPoolUnits>;
 
-// Nearest 2x Upsample Pipeline (native-quad, writes into DstPort[0..7] for zero-copy CCFF concat).
 struct UpsampleArgs {
     int batch;
     int in_h;
@@ -1141,9 +1117,8 @@ struct UpsampleStage {
         const int cb = unit.index / a.batch;
         const int cam = unit.index - cb * a.batch;
         const int out_rq = 2 * a.in_rq;
-        const Vector<uint8_t> * s_cam =
-            vector::vectors(a.read<SrcPort>()) + static_cast<size_t>(cb) * a.in_plane_vecs +
-            static_cast<size_t>(cam) * a.in_cam_vecs;
+        const Vector<uint8_t> * s_cam = vector::vectors(a.read<SrcPort>()) + static_cast<size_t>(cb) * a.in_plane_vecs +
+                                        static_cast<size_t>(cam) * a.in_cam_vecs;
         Vector<uint8_t> * d_cam = vector::vectors(a.write<DstPort>()) + static_cast<size_t>(cb) * a.out_plane_vecs +
                                   static_cast<size_t>(cam) * a.out_cam_vecs;
         for (int iy = 0; iy < a.in_h; iy++) {
@@ -1168,10 +1143,10 @@ struct UpsampleStage {
 struct UpsampleUnits {
     static int units(const UpsampleArgs & a) { return 8 * a.batch; }
 };
-using UpsamplePipe = schedule::Pipeline<
-    UpsampleUses, schedule::Chain<schedule::Stage<UpsampleStage, schedule::OnWorkers<0>>>, UpsampleUnits>;
+using UpsamplePipe =
+    schedule::Pipeline<UpsampleUses, schedule::Chain<schedule::Stage<UpsampleStage, schedule::OnWorkers<0>>>,
+                       UpsampleUnits>;
 
-// Hardware UDMA DDR <-> VTCM transfers (DmaBypass::kBoth via schedule::Local<schedule::LaneRing>, zero L2 pollution!).
 struct CopyArgs {
     const uint8_t * src_ddr;
     uint8_t * dst_ddr;
@@ -1204,26 +1179,28 @@ struct StoreToDdrStage {
 struct OneUnit {
     static int units(const CopyArgs &) { return 1; }
 };
-using LoadFromDdrPipe = schedule::Pipeline<
-    LoadFromDdrUses, schedule::Chain<schedule::Stage<LoadFromDdrStage<LoadFromDdrUses>, schedule::OnWorkers<0>>>,
-    OneUnit>;
-using LoadFromDdrUpdPipe = schedule::Pipeline<
-    LoadFromDdrUpdUses, schedule::Chain<schedule::Stage<LoadFromDdrStage<LoadFromDdrUpdUses>, schedule::OnWorkers<0>>>,
-    OneUnit>;
-using StoreToDdrPipe = schedule::Pipeline<
-    StoreToDdrUses, schedule::Chain<schedule::Stage<StoreToDdrStage, schedule::OnWorkers<0>>>, OneUnit>;
+using LoadFromDdrPipe =
+    schedule::Pipeline<LoadFromDdrUses,
+                       schedule::Chain<schedule::Stage<LoadFromDdrStage<LoadFromDdrUses>, schedule::OnWorkers<0>>>,
+                       OneUnit>;
+using LoadFromDdrUpdPipe =
+    schedule::Pipeline<LoadFromDdrUpdUses,
+                       schedule::Chain<schedule::Stage<LoadFromDdrStage<LoadFromDdrUpdUses>, schedule::OnWorkers<0>>>,
+                       OneUnit>;
+using StoreToDdrPipe =
+    schedule::Pipeline<StoreToDdrUses, schedule::Chain<schedule::Stage<StoreToDdrStage, schedule::OnWorkers<0>>>,
+                       OneUnit>;
 
-// 2D Hardware UDMA for interleaved batch planes & strided memory_u8 level slices!
 struct BatchPlaneCopyArgs {
     const uint8_t * ddr_base;
     uint8_t * ddr_out;
     int blocks;
     int batch;
-    size_t cam_tiles_bytes;    // row_bytes per cb per image (e.g. 25 * 2048)
-    size_t ddr_cb_stride;      // stride between cb in DDR (= cam_tiles_bytes, or kMemCbStride for memory_u8)
-    size_t ddr_tile_off_bytes; // byte offset inside each DDR cb (0, 100*2048, or 125*2048)
-    size_t img_stride_bytes;   // stride between images in DDR
-    size_t vtcm_cb_off_bytes;  // byte offset inside VTCM tensor (e.g. 8 * 25*kB * 2048)
+    size_t cam_tiles_bytes;
+    size_t ddr_cb_stride;
+    size_t ddr_tile_off_bytes;
+    size_t img_stride_bytes;
+    size_t vtcm_cb_off_bytes;
 };
 using LoadBatchPlanesUses = schedule::Placed<BatchPlaneCopyArgs, Writes<DstPort>>;
 using LoadBatchPlanesUpdUses = schedule::Placed<BatchPlaneCopyArgs, Updates<DstPort>>;
@@ -1273,13 +1250,11 @@ using LoadBatchPlanesUpdPipe = schedule::Pipeline<
     LoadBatchPlanesUpdUses,
     schedule::Chain<schedule::Stage<LoadBatchPlanesStage<LoadBatchPlanesUpdUses>, schedule::OnWorkers<0>>>,
     OneBatchCopyUnit>;
-using StoreBatchPlanesPipe = schedule::Pipeline<
-    StoreBatchPlanesUses, schedule::Chain<schedule::Stage<StoreBatchPlanesStage, schedule::OnWorkers<0>>>,
-    OneBatchCopyUnit>;
+using StoreBatchPlanesPipe =
+    schedule::Pipeline<StoreBatchPlanesUses,
+                       schedule::Chain<schedule::Stage<StoreBatchPlanesStage, schedule::OnWorkers<0>>>,
+                       OneBatchCopyUnit>;
 
-// ===========================================================================
-// GRAPH 1: Phase1Graph (Per-Image Stem + MaxPool + Fused L1/L2.0 + L2.1..3 + P3_in + L3.0)
-// ===========================================================================
 struct Phase1Values {
     const uint8_t * image;
     uint8_t * p3_ddr;
@@ -1287,7 +1262,6 @@ struct Phase1Values {
     ConvRef convs[rtd::kSatConvs];
 };
 
-// Precomputed VTCM stream layouts for Stem (convs 0..2) and L1+L2.0 prefix (convs 3..14) — zero multi-strip reloads!
 struct ConvStreamEntry {
     int conv_idx;
     size_t w_bytes;
@@ -1406,57 +1380,56 @@ struct P1L1Feed {
     static schedule::StreamFeed<P1L1WeightsStream> of(const Phase1Values & a) { return {&a, 1}; }
 };
 
-// Phase1 VTCM Tensors (Graph automatically reuses lifetimes!)
 struct P1Pool : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 2 * kT2 * kTileB; }  // 1.56 MiB
+    static constexpr size_t bytes() { return 2 * kT2 * kTileB; }
 };
 struct P1StemA : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 48 * 5 * kTileB; }  // 480 KiB
+    static constexpr size_t bytes() { return 48 * 5 * kTileB; }
 };
 struct P1StemB : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 48 * 5 * kTileB; }  // 480 KiB
+    static constexpr size_t bytes() { return 48 * 5 * kTileB; }
 };
 struct P1StemC : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 2 * 48 * 5 * kTileB; }  // 960 KiB
+    static constexpr size_t bytes() { return 2 * 48 * 5 * kTileB; }
 };
 struct P1Sub1 : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 8 * kT3 * kTileB; }  // 1.56 MiB
+    static constexpr size_t bytes() { return 8 * kT3 * kTileB; }
 };
 struct P1Mid2B : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 4 * kT3 * kTileB; }  // 781 KiB
+    static constexpr size_t bytes() { return 4 * kT3 * kTileB; }
 };
 struct P1C1Strip : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 8 * 100 * kTileB; }  // 1.56 MiB
+    static constexpr size_t bytes() { return 8 * 100 * kTileB; }
 };
 struct P1MidStrip : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 4 * 100 * kTileB; }  // 781 KiB
+    static constexpr size_t bytes() { return 4 * 100 * kTileB; }
 };
 struct P1MidStripB : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 2 * 100 * kTileB; }  // 390 KiB
+    static constexpr size_t bytes() { return 2 * 100 * kTileB; }
 };
 struct P1C2Buf : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 16 * kT3 * kTileB; }  // 3.125 MiB
+    static constexpr size_t bytes() { return 16 * kT3 * kTileB; }
 };
 struct P1Mid4A : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 4 * kT3 * kTileB; }  // 781 KiB
+    static constexpr size_t bytes() { return 4 * kT3 * kTileB; }
 };
 struct P1Mid4B : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 4 * kT3 * kTileB; }  // 781 KiB
+    static constexpr size_t bytes() { return 4 * kT3 * kTileB; }
 };
 struct P1P3Tmp : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 8 * kT3 * kTileB; }  // 1.56 MiB
+    static constexpr size_t bytes() { return 8 * kT3 * kTileB; }
 };
 struct P1Sub2 : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 16 * kT4 * kTileB; }  // 781 KiB
+    static constexpr size_t bytes() { return 16 * kT4 * kTileB; }
 };
 struct P1Mid8_80 : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 8 * kT3 * kTileB; }  // 1.56 MiB
+    static constexpr size_t bytes() { return 8 * kT3 * kTileB; }
 };
 struct P1Mid8_40 : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 8 * kT4 * kTileB; }  // 390 KiB
+    static constexpr size_t bytes() { return 8 * kT4 * kTileB; }
 };
 struct P1C3Buf : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return 32 * kT4 * kTileB; }  // 1.56 MiB
+    static constexpr size_t bytes() { return 32 * kT4 * kTileB; }
 };
 
 struct Phase1Layout {
@@ -1467,7 +1440,6 @@ struct Phase1Layout {
     }
 };
 
-// --- Stem Strip Pipelines (8 strips, Split<4> RGB pack + 5-tile/unit row Stem1/Stem2 + Streamed weights!) ---
 struct StemStripArgs {
     const uint8_t * image;
     int s;
@@ -1476,7 +1448,7 @@ struct StemStripArgs {
     int y3_lo, h3;
 };
 
-struct Stem0Slot : i8::Buffer<5> {};  // 1 row = 5 tiles = 10 KiB
+struct Stem0Slot : i8::Buffer<5> {};
 using Stem0Uses = schedule::Placed<StemStripArgs, Writes<DstPort>>;
 
 struct Stem0Pack {
@@ -1535,8 +1507,7 @@ using Stem0Pipe = schedule::Pipeline<
                     schedule::Stage<Stem0Hmx, schedule::OnDriver<0>>>,
     Stem0Units>;
 
-// Stem1 & Stem2: 1 full row (5 tiles = 80 quads) per unit! 3 HVX workers shift dy=0,1,2 in parallel!
-struct StemRowSlot : i8::Buffer<9 * 5> {};  // 9 taps x 5 tiles = 90 KiB
+struct StemRowSlot : i8::Buffer<9 * 5> {};
 using StemMidUses = schedule::Placed<StemStripArgs, Reads<SrcPort>, Writes<DstPort>>;
 
 template <int kStageIdx>
@@ -1554,7 +1525,7 @@ struct StemMidPackRow {
         const int global_iy = y_out_lo + ry + dy - 1;
         const Vector<uint8_t> * src = vector::vectors(a.read<SrcPort>());
         Vector<uint8_t> * dst = slot.data;
-        constexpr size_t kTapVecs = 5 * kVecsPerTile;  // 80 vecs per tap
+        constexpr size_t kTapVecs = 5 * kVecsPerTile;
         Vector<uint8_t> * ol = dst + static_cast<size_t>(3 * dy + 0) * kTapVecs;
         Vector<uint8_t> * oc = dst + static_cast<size_t>(3 * dy + 1) * kTapVecs;
         Vector<uint8_t> * or_ = dst + static_cast<size_t>(3 * dy + 2) * kTapVecs;
@@ -1596,8 +1567,8 @@ struct Stem2Hmx {
         const uint8_t * bb = w.data + kStemLayout.off[2].bias_off;
         uint8_t * dst = a.write<DstPort>() + static_cast<size_t>(unit.index) * 5 * kTileB;
         w8a8::hmx_clear_both_int8();
-        w8a8::hmx_colpair_strided_tiles<9>(reinterpret_cast<const uint8_t *>(slot.data), 5 * kTileB, wb, wb + kColB,
-                                           bb, bb + kBiasB, dst, dst + kStripPlaneB, 5);
+        w8a8::hmx_colpair_strided_tiles<9>(reinterpret_cast<const uint8_t *>(slot.data), 5 * kTileB, wb, wb + kColB, bb,
+                                           bb + kBiasB, dst, dst + kStripPlaneB, 5);
     }
 };
 
@@ -1618,7 +1589,6 @@ using Stem2Pipe = schedule::Pipeline<
                     schedule::Stage<Stem2Hmx, schedule::OnDriver<0>>>,
     Stem2Units>;
 
-// MaxPool2d(3, stride=2, pad=1) from StemC (320x320, 2cb) -> Pool (160x160, 2cb)
 using StemPoolUses = schedule::Placed<StemStripArgs, Reads<SrcPort>, Updates<DstPort>>;
 
 struct StemPoolStage {
@@ -1674,11 +1644,11 @@ struct StemPoolStage {
 struct TwoCbUnits {
     static int units(const StemStripArgs &) { return 2; }
 };
-using StemPoolPipe = schedule::Pipeline<
-    StemPoolUses, schedule::Chain<schedule::Stage<StemPoolStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    TwoCbUnits>;
+using StemPoolPipe =
+    schedule::Pipeline<StemPoolUses,
+                       schedule::Chain<schedule::Stage<StemPoolStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       TwoCbUnits>;
 
-// --- L2.0.branch2b Strip 3x3 s2 (Split<4> packing + Streamed weights + Ring<4>!) ---
 struct L20StripArgs {
     int s;
     int p_lo;
@@ -1692,7 +1662,7 @@ struct L20StripPack {
     template <int kParts>
     static void run(const L20StripUses & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::Out<Packed3x3Slot<4>> slot) {
-        const int cb = part.index;  // kParts == 4 -> 1 cb per worker!
+        const int cb = part.index;
         const Vector<uint8_t> * src_all = vector::vectors(a.read<SrcPort>());
         Vector<uint8_t> * dst = slot.data;
         const Vector<uint8_t> zero = Vector<uint8_t>::zero();
@@ -1771,13 +1741,11 @@ struct L20StripHmx {
         uint8_t * dst = a.write<DstPort>() + static_cast<size_t>(20 * a.s + unit.index) * kTileB;
         w8a8::hmx_clear_both_int8();
         for (int cb = 0; cb < 4; cb += 2) {
-            w8a8::hmx_colpair_strided_tiles<36>(reinterpret_cast<const uint8_t *>(slot.data), kTileB,
-                                                w_base + static_cast<size_t>(cb) * kColB,
-                                                w_base + static_cast<size_t>(cb + 1) * kColB,
-                                                b_base + static_cast<size_t>(cb) * kBiasB,
-                                                b_base + static_cast<size_t>(cb + 1) * kBiasB,
-                                                dst + static_cast<size_t>(cb) * kDstPlaneB,
-                                                dst + static_cast<size_t>(cb + 1) * kDstPlaneB, 1);
+            w8a8::hmx_colpair_strided_tiles<36>(
+                reinterpret_cast<const uint8_t *>(slot.data), kTileB, w_base + static_cast<size_t>(cb) * kColB,
+                w_base + static_cast<size_t>(cb + 1) * kColB, b_base + static_cast<size_t>(cb) * kBiasB,
+                b_base + static_cast<size_t>(cb + 1) * kBiasB, dst + static_cast<size_t>(cb) * kDstPlaneB,
+                dst + static_cast<size_t>(cb + 1) * kDstPlaneB, 1);
         }
     }
 };
@@ -1790,7 +1758,6 @@ using L20StripPipe = schedule::Pipeline<
                     schedule::Stage<L20StripHmx, schedule::OnDriver<0>>>,
     TwentyTiles>;
 
-// --- Phase1 Scope & Binding Helpers ---
 struct StemStripCount {
     static constexpr int count(const Phase1Values &) { return 8; }
 };
@@ -1851,8 +1818,17 @@ struct L1ConvOf {
 
 struct L1AvgPoolOf {
     static AvgPoolArgs of(const L1StripValues & v) {
-        return {8, 1, v.y1_0 - v.p_lo, v.y2_0, 16, kRq2, kRq3, 100 * kVecsPerTile, 100 * kVecsPerTile,
-                static_cast<size_t>(kT3) * kVecsPerTile, static_cast<size_t>(kT3) * kVecsPerTile};
+        return {8,
+                1,
+                v.y1_0 - v.p_lo,
+                v.y2_0,
+                16,
+                kRq2,
+                kRq3,
+                100 * kVecsPerTile,
+                100 * kVecsPerTile,
+                static_cast<size_t>(kT3) * kVecsPerTile,
+                static_cast<size_t>(kT3) * kVecsPerTile};
     }
 };
 struct L20StripOf {
@@ -1862,8 +1838,16 @@ struct L20StripOf {
 template <int kConvIdx, int kSrcTiles, int kDstTiles>
 struct P1ConvOf {
     static SatConvArgs of(const Phase1Values & a) {
-        return {a.convs[kConvIdx], kDstTiles, static_cast<size_t>(kSrcTiles) * kTileB,
-                static_cast<size_t>(kDstTiles) * kTileB, 0, 0, 0, 0, 0, 0};
+        return {a.convs[kConvIdx],
+                kDstTiles,
+                static_cast<size_t>(kSrcTiles) * kTileB,
+                static_cast<size_t>(kDstTiles) * kTileB,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0};
     }
 };
 
@@ -1875,71 +1859,63 @@ struct P1C3StoreOf {
 };
 struct P1AvgL3Of {
     static AvgPoolArgs of(const Phase1Values &) {
-        return {16, 1, 0, 0, kH4, kRq3, kRq4, static_cast<size_t>(kT3) * kVecsPerTile,
-                static_cast<size_t>(kT3) * kVecsPerTile, static_cast<size_t>(kT4) * kVecsPerTile,
+        return {16,
+                1,
+                0,
+                0,
+                kH4,
+                kRq3,
+                kRq4,
+                static_cast<size_t>(kT3) * kVecsPerTile,
+                static_cast<size_t>(kT3) * kVecsPerTile,
+                static_cast<size_t>(kT4) * kVecsPerTile,
                 static_cast<size_t>(kT4) * kVecsPerTile};
     }
 };
 
 template <int kBase>
-using L2ResBlockSeq = schedule::Sequence<
-    schedule::Bound<Conv1x1Pipe<16, 4>, P1ConvOf<kBase + 0, kT3, kT3>, P1C2Buf, P1Mid4A>,
-    schedule::Bound<Conv3x3Pipe<4, 4, kH3, kRq3, kT3, kH3, kRq3, kT3, 1, false>, P1ConvOf<kBase + 1, kT3, kT3>,
-                    P1Mid4A, P1Mid4B>,
-    schedule::Bound<Conv1x1AddPipe<4, 16, 25>, P1ConvOf<kBase + 2, kT3, kT3>, P1Mid4B, P1C2Buf>>;
+using L2ResBlockSeq =
+    schedule::Sequence<schedule::Bound<Conv1x1Pipe<16, 4>, P1ConvOf<kBase + 0, kT3, kT3>, P1C2Buf, P1Mid4A>,
+                       schedule::Bound<Conv3x3Pipe<4, 4, kH3, kRq3, kT3, kH3, kRq3, kT3, 1, false>,
+                                       P1ConvOf<kBase + 1, kT3, kT3>, P1Mid4A, P1Mid4B>,
+                       schedule::Bound<Conv1x1AddPipe<4, 16, 25>, P1ConvOf<kBase + 2, kT3, kT3>, P1Mid4B, P1C2Buf>>;
 
 using Phase1Sequence = schedule::Sequence<
-    // Preload Stem (34 KiB) + L1/L2.0 (404 KiB) weights ONCE into VTCM via schedule::Stream!
-    schedule::Start<P1StemWeightsStream, P1StemFeed>,
-    schedule::Start<P1L1WeightsStream, P1L1Feed>,
-    // 1. 3-Conv Stem + MaxPool -> P1Pool (8 strips, zero weight reloads, zero DDR spill!)
+    schedule::Start<P1StemWeightsStream, P1StemFeed>, schedule::Start<P1L1WeightsStream, P1L1Feed>,
     schedule::Serial<DeclareTensors<Phase1Values, P1Pool>>,
-    schedule::Repeat<
-        StemStripCount,
-        schedule::With<StemStripScope,
-                       schedule::Bound<Stem0Pipe, schedule::Value<StemStripArgs>, P1StemA>,
-                       schedule::Bound<Stem1Pipe, schedule::Value<StemStripArgs>, P1StemA, P1StemB>,
-                       schedule::Bound<Stem2Pipe, schedule::Value<StemStripArgs>, P1StemB, P1StemC>,
-                       schedule::Bound<StemPoolPipe, schedule::Value<StemStripArgs>, P1StemC, P1Pool>>>,
-    // 2. Fused L1 (3 blocks) + L2.0 prefix in 5 strips -> P1Sub1 & P1Mid2B (weights already VTCM-resident!)
+    schedule::Repeat<StemStripCount,
+                     schedule::With<StemStripScope, schedule::Bound<Stem0Pipe, schedule::Value<StemStripArgs>, P1StemA>,
+                                    schedule::Bound<Stem1Pipe, schedule::Value<StemStripArgs>, P1StemA, P1StemB>,
+                                    schedule::Bound<Stem2Pipe, schedule::Value<StemStripArgs>, P1StemB, P1StemC>,
+                                    schedule::Bound<StemPoolPipe, schedule::Value<StemStripArgs>, P1StemC, P1Pool>>>,
     schedule::Serial<DeclareTensors<Phase1Values, P1Sub1, P1Mid2B>>,
     schedule::Repeat<
         L1StripCount,
         schedule::With<
             L1StripScope,
-            // L1.0
             schedule::Bound<StreamedConv1x1Pipe<2, 8, P1L1WeightsStream>, L1ConvOf<6, true>, P1Pool, P1C1Strip>,
             schedule::Bound<StreamedConv1x1Pipe<2, 2, P1L1WeightsStream>, L1ConvOf<3, true>, P1Pool, P1MidStrip>,
             schedule::Bound<StreamedConv3x3Pipe<2, 2, 40, kRq2, 100, 40, kRq2, 100, 1, false, P1L1WeightsStream>,
                             L1ConvOf<4, false, true>, P1MidStrip, P1MidStripB>,
             schedule::Bound<StreamedConv1x1AddPipe<2, 8, 25, P1L1WeightsStream>, L1ConvOf<5, false>, P1MidStripB,
                             P1C1Strip>,
-            // L1.1
             schedule::Bound<StreamedConv1x1Pipe<8, 2, P1L1WeightsStream>, L1ConvOf<7, false>, P1C1Strip, P1MidStrip>,
             schedule::Bound<StreamedConv3x3Pipe<2, 2, 40, kRq2, 100, 40, kRq2, 100, 1, false, P1L1WeightsStream>,
                             L1ConvOf<8, false, true>, P1MidStrip, P1MidStripB>,
             schedule::Bound<StreamedConv1x1AddPipe<2, 8, 25, P1L1WeightsStream>, L1ConvOf<9, false>, P1MidStripB,
                             P1C1Strip>,
-            // L1.2
             schedule::Bound<StreamedConv1x1Pipe<8, 2, P1L1WeightsStream>, L1ConvOf<10, false>, P1C1Strip, P1MidStrip>,
             schedule::Bound<StreamedConv3x3Pipe<2, 2, 40, kRq2, 100, 40, kRq2, 100, 1, false, P1L1WeightsStream>,
                             L1ConvOf<11, false, true>, P1MidStrip, P1MidStripB>,
             schedule::Bound<StreamedConv1x1AddPipe<2, 8, 25, P1L1WeightsStream>, L1ConvOf<12, false>, P1MidStripB,
                             P1C1Strip>,
-            // L2.0 prefix: AvgPool2 -> P1Sub1, branch2a -> P1MidStrip, branch2b s2 -> P1Mid2B
             schedule::Bound<AvgPoolUpdPipe, L1AvgPoolOf, P1C1Strip, P1Sub1>,
             schedule::Bound<StreamedConv1x1Pipe<8, 4, P1L1WeightsStream>, L1ConvOf<13, false>, P1C1Strip, P1MidStrip>,
             schedule::Bound<L20StripPipe, L20StripOf, P1MidStrip, P1Mid2B>>>,
-    // 3. L2.0 finish -> P1C2Buf, then L2.1..L2.3 -> S3
     schedule::Bound<Conv1x1Pipe<8, 16>, P1ConvOf<16, kT3, kT3>, P1Sub1, P1C2Buf>,
-    schedule::Bound<Conv1x1AddPipe<4, 16, 25>, P1ConvOf<15, kT3, kT3>, P1Mid2B, P1C2Buf>,
-    L2ResBlockSeq<17>,
-    L2ResBlockSeq<20>,
-    L2ResBlockSeq<23>,
-    // 4. encoder.input_proj.0 -> p3_ddr (UDMA)
-    schedule::Bound<Conv1x1Pipe<16, 8>, P1ConvOf<55, kT3, kT3>, P1C2Buf, P1P3Tmp>,
+    schedule::Bound<Conv1x1AddPipe<4, 16, 25>, P1ConvOf<15, kT3, kT3>, P1Mid2B, P1C2Buf>, L2ResBlockSeq<17>,
+    L2ResBlockSeq<20>, L2ResBlockSeq<23>, schedule::Bound<Conv1x1Pipe<16, 8>, P1ConvOf<55, kT3, kT3>, P1C2Buf, P1P3Tmp>,
     schedule::Bound<StoreToDdrPipe, P1P3StoreOf, P1P3Tmp>,
-    // 5. L3.0 -> c3_ddr (UDMA)
     schedule::Bound<Conv1x1Pipe<16, 8>, P1ConvOf<26, kT3, kT3>, P1C2Buf, P1Mid8_80>,
     schedule::Bound<Conv3x3Pipe<8, 8, kH3, kRq3, kT3, kH4, kRq4, kT4, 2, false>, P1ConvOf<27, kT3, kT4>, P1Mid8_80,
                     P1Mid8_40>,
@@ -1950,19 +1926,16 @@ using Phase1Sequence = schedule::Sequence<
 
 using Phase1Graph = schedule::Graph<Phase1Values, Phase1Layout, Phase1Sequence>;
 
-// ===========================================================================
-// GRAPH 2: Phase2AifiFpn40Graph<kB> (L3.1..5 + P4_in + L4.0..2 + P5_in + AIFI + Lat0 + FPN0 + Lat1)
-// ===========================================================================
 struct Phase2Values {
     const uint8_t * c3_ddr;
     uint8_t * l4_ddr;
     uint8_t * l5_ddr;
     ConvRef convs[rtd::kSatConvs];
-    w8a8::LinearRef aifi_lin[rtd::kAifiLinears];  // 0: qk (512), 1: v, 2: out, 3: fc1, 4: fc2
-    const float * aifi_norm1;                     // [256 gamma, 256 beta]
-    const float * aifi_norm2;                     // [256 gamma, 256 beta]
-    const _Float16 * aifi_pos;                    // [400, 256] FP16
-    const float * p5_out_q;                       // [256 inv_s, 256 zp]
+    w8a8::LinearRef aifi_lin[rtd::kAifiLinears];
+    const float * aifi_norm1;
+    const float * aifi_norm2;
+    const _Float16 * aifi_pos;
+    const float * p5_out_q;
 };
 
 struct AifiConvertArgs {
@@ -2033,8 +2006,8 @@ struct AifiPackStage {
                 const VectorPair<float> f3 = vector::to_float32(s3[h]);
                 dst[static_cast<size_t>(2 * h + 0) * a.plane_vecs + ib_off + q] =
                     w8a8::quant_4_f32_to_quad(f0.low(), f1.low(), f2.low(), f3.low(), inv[2 * h], zm[2 * h]);
-                dst[static_cast<size_t>(2 * h + 1) * a.plane_vecs + ib_off + q] =
-                    w8a8::quant_4_f32_to_quad(f0.high(), f1.high(), f2.high(), f3.high(), inv[2 * h + 1], zm[2 * h + 1]);
+                dst[static_cast<size_t>(2 * h + 1) * a.plane_vecs + ib_off + q] = w8a8::quant_4_f32_to_quad(
+                    f0.high(), f1.high(), f2.high(), f3.high(), inv[2 * h + 1], zm[2 * h + 1]);
             }
         }
     }
@@ -2042,18 +2015,20 @@ struct AifiPackStage {
 struct OneAifiUnit {
     static int units(const AifiConvertArgs &) { return 1; }
 };
-using AifiUnpackPipe = schedule::Pipeline<
-    AifiUnpackUses, schedule::Chain<schedule::Stage<AifiUnpackStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    OneAifiUnit>;
-using AifiPackPipe = schedule::Pipeline<
-    AifiPackUses, schedule::Chain<schedule::Stage<AifiPackStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    OneAifiUnit>;
+using AifiUnpackPipe =
+    schedule::Pipeline<AifiUnpackUses,
+                       schedule::Chain<schedule::Stage<AifiUnpackStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       OneAifiUnit>;
+using AifiPackPipe =
+    schedule::Pipeline<AifiPackUses,
+                       schedule::Chain<schedule::Stage<AifiPackStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       OneAifiUnit>;
 
 template <int kB>
 struct Phase2Template {
     static constexpr int kT4B = kB * kT4;
     static constexpr int kT5B = kB * kT5;
-    static constexpr int kAifiBlocks = 13;  // ceil(400 / 32)
+    static constexpr int kAifiBlocks = 13;
 
     struct C3Buf : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
         static constexpr size_t bytes() { return 32 * kT4B * kTileB; }
@@ -2177,22 +2152,43 @@ struct Phase2Template {
     template <int kConvIdx, int kSrcT, int kDstT, size_t kDstTileOff = 0>
     struct ConvOf {
         static SatConvArgs of(const Phase2Values & a) {
-            return {a.convs[kConvIdx], kDstT, static_cast<size_t>(kSrcT) * kTileB,
-                    static_cast<size_t>(kDstT) * kTileB, 0, kDstTileOff, 0, 0, 0, 0};
+            return {a.convs[kConvIdx],
+                    kDstT,
+                    static_cast<size_t>(kSrcT) * kTileB,
+                    static_cast<size_t>(kDstT) * kTileB,
+                    0,
+                    kDstTileOff,
+                    0,
+                    0,
+                    0,
+                    0};
         }
     };
 
     struct AvgL4Of {
         static AvgPoolArgs of(const Phase2Values &) {
-            return {32, kB, 0, 0, kH5, kRq4, kRq5, static_cast<size_t>(kT4B) * kVecsPerTile,
-                    static_cast<size_t>(kT4) * kVecsPerTile, static_cast<size_t>(kT5B) * kVecsPerTile,
+            return {32,
+                    kB,
+                    0,
+                    0,
+                    kH5,
+                    kRq4,
+                    kRq5,
+                    static_cast<size_t>(kT4B) * kVecsPerTile,
+                    static_cast<size_t>(kT4) * kVecsPerTile,
+                    static_cast<size_t>(kT5B) * kVecsPerTile,
                     static_cast<size_t>(kT5) * kVecsPerTile};
         }
     };
     struct UpL5Of {
         static UpsampleArgs of(const Phase2Values &) {
-            return {kB, kH5, kRq5, static_cast<size_t>(kT5B) * kVecsPerTile, static_cast<size_t>(kT5) * kVecsPerTile,
-                    static_cast<size_t>(kT4B) * kVecsPerTile, static_cast<size_t>(kT4) * kVecsPerTile};
+            return {kB,
+                    kH5,
+                    kRq5,
+                    static_cast<size_t>(kT5B) * kVecsPerTile,
+                    static_cast<size_t>(kT5) * kVecsPerTile,
+                    static_cast<size_t>(kT4B) * kVecsPerTile,
+                    static_cast<size_t>(kT4) * kVecsPerTile};
         }
     };
     struct Fpn0AddOf {
@@ -2256,8 +2252,8 @@ struct Phase2Template {
             return {nullptr, nullptr, nullptr, nullptr, rtd::kAifiTokens, kAifiBlocks};
         }
         static w8a8::SelfAttnArgs of(const schedule::Placed<AifiItem, Reads<AifiK>, Reads<AifiV>> & a) {
-            return {nullptr, a.template read<AifiK>(), a.template read<AifiV>(), nullptr, rtd::kAifiTokens,
-                    kAifiBlocks};
+            return {nullptr, a.template read<AifiK>(), a.template read<AifiV>(),
+                    nullptr, rtd::kAifiTokens,         kAifiBlocks};
         }
     };
     struct AifiAttnOf {
@@ -2265,8 +2261,8 @@ struct Phase2Template {
             return {nullptr, nullptr, nullptr, nullptr, rtd::kAifiTokens, kAifiBlocks};
         }
         static w8a8::SelfAttnArgs of(const schedule::Placed<AifiItem, Reads<AifiQ>, Writes<AifiAttnOut>> & a) {
-            return {a.template read<AifiQ>(), nullptr, nullptr, a.template write<AifiAttnOut>(), rtd::kAifiTokens,
-                    kAifiBlocks};
+            return {a.template read<AifiQ>(),        nullptr,          nullptr,
+                    a.template write<AifiAttnOut>(), rtd::kAifiTokens, kAifiBlocks};
         }
     };
     struct AifiOutOf {
@@ -2305,11 +2301,11 @@ struct Phase2Template {
     };
 
     template <int kBase>
-    using L3BlockSeq = schedule::Sequence<
-        schedule::Bound<Conv1x1Pipe<32, 8>, ConvOf<kBase + 0, kT4B, kT4B>, C3Buf, Mid8A>,
-        schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, false>, ConvOf<kBase + 1, kT4B, kT4B>,
-                        Mid8A, Mid8B>,
-        schedule::Bound<Conv1x1AddPipe<8, 32, 25>, ConvOf<kBase + 2, kT4B, kT4B>, Mid8B, C3Buf>>;
+    using L3BlockSeq =
+        schedule::Sequence<schedule::Bound<Conv1x1Pipe<32, 8>, ConvOf<kBase + 0, kT4B, kT4B>, C3Buf, Mid8A>,
+                           schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, false>,
+                                           ConvOf<kBase + 1, kT4B, kT4B>, Mid8A, Mid8B>,
+                           schedule::Bound<Conv1x1AddPipe<8, 32, 25>, ConvOf<kBase + 2, kT4B, kT4B>, Mid8B, C3Buf>>;
 
     template <int kBase>
     using L4BlockSeq = schedule::Sequence<
@@ -2319,26 +2315,17 @@ struct Phase2Template {
         schedule::Bound<Conv1x1AddPipe<16, 64, 14>, ConvOf<kBase + 2, kT5B, kT5B>, Mid16_20B, C4Buf>>;
 
     using Sequence = schedule::Sequence<
-        schedule::Bound<LoadBatchPlanesPipe, LoadC3Of, C3Buf>,
-        L3BlockSeq<30>,
-        L3BlockSeq<33>,
-        L3BlockSeq<36>,
-        L3BlockSeq<39>,
-        L3BlockSeq<42>,
-        schedule::Bound<Conv1x1Pipe<32, 8>, ConvOf<56, kT4B, kT4B>, C3Buf, P4Tmp>,
-        schedule::Bound<StoreBatchPlanesPipe, StoreP4TmpOf, P4Tmp>,
-        schedule::Bound<AvgPoolPipe, AvgL4Of, C3Buf, Sub3>,
+        schedule::Bound<LoadBatchPlanesPipe, LoadC3Of, C3Buf>, L3BlockSeq<30>, L3BlockSeq<33>, L3BlockSeq<36>,
+        L3BlockSeq<39>, L3BlockSeq<42>, schedule::Bound<Conv1x1Pipe<32, 8>, ConvOf<56, kT4B, kT4B>, C3Buf, P4Tmp>,
+        schedule::Bound<StoreBatchPlanesPipe, StoreP4TmpOf, P4Tmp>, schedule::Bound<AvgPoolPipe, AvgL4Of, C3Buf, Sub3>,
         schedule::Bound<Conv1x1Pipe<32, 16>, ConvOf<45, kT4B, kT4B>, C3Buf, Mid16_40>,
         schedule::Bound<Conv3x3Pipe<16, 8, kH4, kRq4, kT4, kH5, kRq5, kT5, 2, false, 0>, ConvOf<46, kT4B, kT5B>,
                         Mid16_40, Mid16_20A>,
         schedule::Bound<Conv3x3UpdPipe<16, 8, kH4, kRq4, kT4, kH5, kRq5, kT5, 2, false, 8>, ConvOf<46, kT4B, kT5B>,
                         Mid16_40, Mid16_20A>,
         schedule::Bound<Conv1x1Pipe<32, 64>, ConvOf<48, kT5B, kT5B>, Sub3, C4Buf>,
-        schedule::Bound<Conv1x1AddPipe<16, 64, 14>, ConvOf<47, kT5B, kT5B>, Mid16_20A, C4Buf>,
-        L4BlockSeq<49>,
-        L4BlockSeq<52>,
-        schedule::Bound<Conv1x1Pipe<64, 8>, ConvOf<57, kT5B, kT5B>, C4Buf, P5In>,
-        // AIFI Transformer (1-pass FP16 pos add + fused QK!)
+        schedule::Bound<Conv1x1AddPipe<16, 64, 14>, ConvOf<47, kT5B, kT5B>, Mid16_20A, C4Buf>, L4BlockSeq<49>,
+        L4BlockSeq<52>, schedule::Bound<Conv1x1Pipe<64, 8>, ConvOf<57, kT5B, kT5B>, C4Buf, P5In>,
         schedule::Serial<DeclareTensors<Phase2Values, P5Enc>>,
         schedule::Repeat<
             AifiLoopCount,
@@ -2350,14 +2337,15 @@ struct Phase2Template {
                 schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16>, AifiVOf>,
                 schedule::Bound<w8a8::PackKvPipe<kAifiBlocks>, AifiPackKvOf, AifiKTiles, AifiVTiles>,
                 schedule::Bound<w8a8::SelfAttnCorePipe<kAifiBlocks>, AifiAttnOf, AifiKTiles, AifiVTiles>,
-                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>, AifiOutOf>,
-                schedule::Bound<w8a8::W8A8LinearPipe<256, 1024, w8a8::InMode::kFp16, w8a8::OutMode::kFp16Gelu>, AifiFc1Of>,
-                schedule::Bound<w8a8::W8A8LinearPipe<1024, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>, AifiFc2Of>,
+                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>,
+                                AifiOutOf>,
+                schedule::Bound<w8a8::W8A8LinearPipe<256, 1024, w8a8::InMode::kFp16, w8a8::OutMode::kFp16Gelu>,
+                                AifiFc1Of>,
+                schedule::Bound<w8a8::W8A8LinearPipe<1024, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>,
+                                AifiFc2Of>,
                 schedule::Bound<AifiPackPipe, AifiPackOf, AifiY2, P5Enc>>>,
-        // CCFF (8-cycle vlut32 SiLU + 7-cycle integer SignedAdd!)
         schedule::Bound<Conv1x1SiluPipe<8, 8>, ConvOf<58, kT5B, kT5B>, P5Enc, L5Buf>,
-        schedule::Bound<StoreBatchPlanesPipe, StoreL5Of, L5Buf>,
-        schedule::Bound<UpsamplePipe, UpL5Of, L5Buf, Cat40>,
+        schedule::Bound<StoreBatchPlanesPipe, StoreL5Of, L5Buf>, schedule::Bound<UpsamplePipe, UpL5Of, L5Buf, Cat40>,
         schedule::Bound<LoadBatchPlanesUpdPipe, LoadP4ToCat40Of, Cat40>,
         schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<64, kT4B, kT4B>, Cat40, X2_40>,
         schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<60, kT4B, kT4B>, Cat40, X1_40A>,
@@ -2377,14 +2365,11 @@ struct Phase2Template {
     using Graph = schedule::Graph<Phase2Values, Layout, Sequence>;
 };
 
-// ===========================================================================
-// GRAPH 3: Phase3Fpn80Graph (Per-Image 80x80: Up(L4)+P3 -> fpn_blocks.1 -> sat.ub input_proj.0 & downsample_convs.0)
-// ===========================================================================
 struct Phase3Values {
     const uint8_t * l4_ddr;
     const uint8_t * p3_ddr;
     uint8_t * d4_ddr;
-    uint8_t * memory_u8;  // this image's [8 cb][132 tiles][2048 B] in DDR
+    uint8_t * memory_u8;
     ConvRef convs[rtd::kSatConvs];
 };
 
@@ -2426,8 +2411,13 @@ struct P3LoadL4Of {
 };
 struct P3UpL4Of {
     static UpsampleArgs of(const Phase3Values &) {
-        return {1, kH4, kRq4, static_cast<size_t>(kT4) * kVecsPerTile, static_cast<size_t>(kT4) * kVecsPerTile,
-                static_cast<size_t>(kT3) * kVecsPerTile, static_cast<size_t>(kT3) * kVecsPerTile};
+        return {1,
+                kH4,
+                kRq4,
+                static_cast<size_t>(kT4) * kVecsPerTile,
+                static_cast<size_t>(kT4) * kVecsPerTile,
+                static_cast<size_t>(kT3) * kVecsPerTile,
+                static_cast<size_t>(kT3) * kVecsPerTile};
     }
 };
 struct P3LoadP3Of {
@@ -2436,8 +2426,16 @@ struct P3LoadP3Of {
 template <int kConvIdx, int kSrcT, int kDstT>
 struct P3ConvOf {
     static SatConvArgs of(const Phase3Values & a) {
-        return {a.convs[kConvIdx], kDstT, static_cast<size_t>(kSrcT) * kTileB,
-                static_cast<size_t>(kDstT) * kTileB, 0, 0, 0, 0, 0, 0};
+        return {a.convs[kConvIdx],
+                kDstT,
+                static_cast<size_t>(kSrcT) * kTileB,
+                static_cast<size_t>(kDstT) * kTileB,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0};
     }
 };
 struct P3Fpn1AddOf {
@@ -2461,8 +2459,7 @@ struct P3StoreD4Of {
 };
 
 using Phase3Sequence = schedule::Sequence<
-    schedule::Bound<LoadFromDdrPipe, P3LoadL4Of, P3L4>,
-    schedule::Bound<UpsamplePipe, P3UpL4Of, P3L4, P3Cat80>,
+    schedule::Bound<LoadFromDdrPipe, P3LoadL4Of, P3L4>, schedule::Bound<UpsamplePipe, P3UpL4Of, P3L4, P3Cat80>,
     schedule::Bound<LoadFromDdrUpdPipe, P3LoadP3Of, P3Cat80>,
     schedule::Bound<Conv1x1SiluPipe<16, 8>, P3ConvOf<69, kT3, kT3>, P3Cat80, P3X2>,
     schedule::Bound<Conv1x1SiluPipe<16, 8>, P3ConvOf<65, kT3, kT3>, P3Cat80, P3X1A>,
@@ -2473,23 +2470,18 @@ using Phase3Sequence = schedule::Sequence<
     schedule::Bound<Conv3x3Pipe<8, 8, kH3, kRq3, kT3, kH3, kRq3, kT3, 1, true>, P3ConvOf<68, kT3, kT3>, P3X1A, P3X1B>,
     schedule::Bound<SiluInplacePipe, P3SiluOf<68, kT3>, P3X1B>,
     schedule::Bound<SignedAddPipe, P3Fpn1AddOf, P3X1B, P3X2, P3O3>,
-    // Unified sat.ub decoder.input_proj.0 (conv 82) -> 2D UDMA into memory_u8 tiles [0..99]!
     schedule::Bound<Conv1x1Pipe<8, 8>, P3ConvOf<82, kT3, kT3>, P3O3, P3Mem0>,
     schedule::Bound<StoreBatchPlanesPipe, P3StoreMem0Of, P3Mem0>,
     schedule::Bound<Conv3x3Pipe<8, 8, kH3, kRq3, kT3, kH4, kRq4, kT4, 2, true>, P3ConvOf<70, kT3, kT4>, P3O3, P3D4>,
-    schedule::Bound<SiluInplacePipe, P3SiluOf<70, kT4>, P3D4>,
-    schedule::Bound<StoreToDdrPipe, P3StoreD4Of, P3D4>>;
+    schedule::Bound<SiluInplacePipe, P3SiluOf<70, kT4>, P3D4>, schedule::Bound<StoreToDdrPipe, P3StoreD4Of, P3D4>>;
 
 using Phase3Graph = schedule::Graph<Phase3Values, Phase3Layout, Phase3Sequence>;
 
-// ===========================================================================
-// GRAPH 4: Phase4PanGraph<kB> (PAN 40x40 + 20x20 -> sat.ub input_proj.1 & input_proj.2)
-// ===========================================================================
 struct Phase4Values {
     const uint8_t * d4_ddr;
     const uint8_t * l4_ddr;
     const uint8_t * l5_ddr;
-    uint8_t * memory_u8;  // first image of chunk [kB][8 cb][132 tiles][2048 B] in DDR
+    uint8_t * memory_u8;
     ConvRef convs[rtd::kSatConvs];
 };
 
@@ -2561,8 +2553,16 @@ struct Phase4Template {
     template <int kConvIdx, int kSrcT, int kDstT>
     struct ConvOf {
         static SatConvArgs of(const Phase4Values & a) {
-            return {a.convs[kConvIdx], kDstT, static_cast<size_t>(kSrcT) * kTileB,
-                    static_cast<size_t>(kDstT) * kTileB, 0, 0, 0, 0, 0, 0};
+            return {a.convs[kConvIdx],
+                    kDstT,
+                    static_cast<size_t>(kSrcT) * kTileB,
+                    static_cast<size_t>(kDstT) * kTileB,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0};
         }
     };
     struct Pan0AddOf {
@@ -2583,52 +2583,65 @@ struct Phase4Template {
     };
     struct StoreMem1Of {
         static BatchPlaneCopyArgs of(const Phase4Values & a) {
-            return {nullptr, a.memory_u8, 8, kB, kT4 * kTileB, kMemCbStride, static_cast<size_t>(kT3) * kTileB,
-                    kMemImgBytes, 0};
+            return {nullptr,
+                    a.memory_u8,
+                    8,
+                    kB,
+                    kT4 * kTileB,
+                    kMemCbStride,
+                    static_cast<size_t>(kT3) * kTileB,
+                    kMemImgBytes,
+                    0};
         }
     };
     struct StoreMem2Of {
         static BatchPlaneCopyArgs of(const Phase4Values & a) {
-            return {nullptr, a.memory_u8, 8, kB, kT5 * kTileB, kMemCbStride,
-                    static_cast<size_t>(kT3 + kT4) * kTileB, kMemImgBytes, 0};
+            return {nullptr,
+                    a.memory_u8,
+                    8,
+                    kB,
+                    kT5 * kTileB,
+                    kMemCbStride,
+                    static_cast<size_t>(kT3 + kT4) * kTileB,
+                    kMemImgBytes,
+                    0};
         }
     };
 
-    using Sequence = schedule::Sequence<
-        schedule::Bound<LoadBatchPlanesPipe, LoadD4Of, Cat40>,
-        schedule::Bound<LoadBatchPlanesUpdPipe, LoadL4Of, Cat40>,
-        schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<76, kT4B, kT4B>, Cat40, X2_40>,
-        schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<72, kT4B, kT4B>, Cat40, X1_40A>,
-        schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, true>, ConvOf<73, kT4B, kT4B>, X1_40A,
-                        X1_40B>,
-        schedule::Bound<SiluInplacePipe, SiluOf<73, kT4B>, X1_40B>,
-        schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, true>, ConvOf<74, kT4B, kT4B>, X1_40B,
-                        X1_40A>,
-        schedule::Bound<SiluInplacePipe, SiluOf<74, kT4B>, X1_40A>,
-        schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, true>, ConvOf<75, kT4B, kT4B>, X1_40A,
-                        X1_40B>,
-        schedule::Bound<SiluInplacePipe, SiluOf<75, kT4B>, X1_40B>,
-        schedule::Bound<SignedAddPipe, Pan0AddOf, X1_40B, X2_40, O4Buf>,
-        schedule::Bound<Conv1x1Pipe<8, 8>, ConvOf<83, kT4B, kT4B>, O4Buf, Mem1Buf>,
-        schedule::Bound<StoreBatchPlanesPipe, StoreMem1Of, Mem1Buf>,
-        schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH5, kRq5, kT5, 2, true>, ConvOf<71, kT4B, kT5B>, O4Buf,
-                        Cat20>,
-        schedule::Bound<SiluInplacePipe, SiluOf<71, kT5B>, Cat20>,
-        schedule::Bound<LoadBatchPlanesUpdPipe, LoadL5Of, Cat20>,
-        schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<81, kT5B, kT5B>, Cat20, X2_20>,
-        schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<77, kT5B, kT5B>, Cat20, X1_20A>,
-        schedule::Bound<Conv3x3Pipe<8, 8, kH5, kRq5, kT5, kH5, kRq5, kT5, 1, true>, ConvOf<78, kT5B, kT5B>, X1_20A,
-                        X1_20B>,
-        schedule::Bound<SiluInplacePipe, SiluOf<78, kT5B>, X1_20B>,
-        schedule::Bound<Conv3x3Pipe<8, 8, kH5, kRq5, kT5, kH5, kRq5, kT5, 1, true>, ConvOf<79, kT5B, kT5B>, X1_20B,
-                        X1_20A>,
-        schedule::Bound<SiluInplacePipe, SiluOf<79, kT5B>, X1_20A>,
-        schedule::Bound<Conv3x3Pipe<8, 8, kH5, kRq5, kT5, kH5, kRq5, kT5, 1, true>, ConvOf<80, kT5B, kT5B>, X1_20A,
-                        X1_20B>,
-        schedule::Bound<SiluInplacePipe, SiluOf<80, kT5B>, X1_20B>,
-        schedule::Bound<SignedAddPipe, Pan1AddOf, X1_20B, X2_20, O5Buf>,
-        schedule::Bound<Conv1x1Pipe<8, 8>, ConvOf<84, kT5B, kT5B>, O5Buf, Mem2Buf>,
-        schedule::Bound<StoreBatchPlanesPipe, StoreMem2Of, Mem2Buf>>;
+    using Sequence = schedule::Sequence<schedule::Bound<LoadBatchPlanesPipe, LoadD4Of, Cat40>,
+                                        schedule::Bound<LoadBatchPlanesUpdPipe, LoadL4Of, Cat40>,
+                                        schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<76, kT4B, kT4B>, Cat40, X2_40>,
+                                        schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<72, kT4B, kT4B>, Cat40, X1_40A>,
+                                        schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, true>,
+                                                        ConvOf<73, kT4B, kT4B>, X1_40A, X1_40B>,
+                                        schedule::Bound<SiluInplacePipe, SiluOf<73, kT4B>, X1_40B>,
+                                        schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, true>,
+                                                        ConvOf<74, kT4B, kT4B>, X1_40B, X1_40A>,
+                                        schedule::Bound<SiluInplacePipe, SiluOf<74, kT4B>, X1_40A>,
+                                        schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, true>,
+                                                        ConvOf<75, kT4B, kT4B>, X1_40A, X1_40B>,
+                                        schedule::Bound<SiluInplacePipe, SiluOf<75, kT4B>, X1_40B>,
+                                        schedule::Bound<SignedAddPipe, Pan0AddOf, X1_40B, X2_40, O4Buf>,
+                                        schedule::Bound<Conv1x1Pipe<8, 8>, ConvOf<83, kT4B, kT4B>, O4Buf, Mem1Buf>,
+                                        schedule::Bound<StoreBatchPlanesPipe, StoreMem1Of, Mem1Buf>,
+                                        schedule::Bound<Conv3x3Pipe<8, 8, kH4, kRq4, kT4, kH5, kRq5, kT5, 2, true>,
+                                                        ConvOf<71, kT4B, kT5B>, O4Buf, Cat20>,
+                                        schedule::Bound<SiluInplacePipe, SiluOf<71, kT5B>, Cat20>,
+                                        schedule::Bound<LoadBatchPlanesUpdPipe, LoadL5Of, Cat20>,
+                                        schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<81, kT5B, kT5B>, Cat20, X2_20>,
+                                        schedule::Bound<Conv1x1SiluPipe<16, 8>, ConvOf<77, kT5B, kT5B>, Cat20, X1_20A>,
+                                        schedule::Bound<Conv3x3Pipe<8, 8, kH5, kRq5, kT5, kH5, kRq5, kT5, 1, true>,
+                                                        ConvOf<78, kT5B, kT5B>, X1_20A, X1_20B>,
+                                        schedule::Bound<SiluInplacePipe, SiluOf<78, kT5B>, X1_20B>,
+                                        schedule::Bound<Conv3x3Pipe<8, 8, kH5, kRq5, kT5, kH5, kRq5, kT5, 1, true>,
+                                                        ConvOf<79, kT5B, kT5B>, X1_20B, X1_20A>,
+                                        schedule::Bound<SiluInplacePipe, SiluOf<79, kT5B>, X1_20A>,
+                                        schedule::Bound<Conv3x3Pipe<8, 8, kH5, kRq5, kT5, kH5, kRq5, kT5, 1, true>,
+                                                        ConvOf<80, kT5B, kT5B>, X1_20A, X1_20B>,
+                                        schedule::Bound<SiluInplacePipe, SiluOf<80, kT5B>, X1_20B>,
+                                        schedule::Bound<SignedAddPipe, Pan1AddOf, X1_20B, X2_20, O5Buf>,
+                                        schedule::Bound<Conv1x1Pipe<8, 8>, ConvOf<84, kT5B, kT5B>, O5Buf, Mem2Buf>,
+                                        schedule::Bound<StoreBatchPlanesPipe, StoreMem2Of, Mem2Buf>>;
 
     using Graph = schedule::Graph<Phase4Values, Layout, Sequence>;
 };
@@ -2672,7 +2685,7 @@ runtime::Status load_model(runtime::Session & session, const int32_t * reference
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run_backbone_encoder(runtime::Session & session, const schedule::GraphUse & use,
                                      const LoadedModel & model, const uint8_t * images, int batch,
@@ -2689,7 +2702,6 @@ runtime::Status run_backbone_encoder(runtime::Session & session, const schedule:
                     model.sat_convs[i].part<uint8_t>(conv_part::kPadCodes)};
     }
 
-    // 1. Phase 1 per image (Stem + L1/L2 + P3_in + L3.0)
     Phase1Values p1{};
     std::memcpy(p1.convs, convs, sizeof(convs));
     for (int b = 0; b < batch; b++) {
@@ -2699,10 +2711,9 @@ runtime::Status run_backbone_encoder(runtime::Session & session, const schedule:
         if (const runtime::Status st = Phase1Graph::run(use, p1); !st) return st;
     }
 
-    // 2. Phase 2 in chunks of kB = 2 (or 1): L3.1..5 + L4 + AIFI + FPN0 -> L4 & L5
     Phase2Values p2{};
     std::memcpy(p2.convs, convs, sizeof(convs));
-    p2.aifi_lin[0] = w8a8::linear_ref(model.linears[0], 512);  // fused Q+K
+    p2.aifi_lin[0] = w8a8::linear_ref(model.linears[0], 512);
     p2.aifi_lin[1] = w8a8::linear_ref(model.linears[1], 256);
     p2.aifi_lin[2] = w8a8::linear_ref(model.linears[2], 256);
     p2.aifi_lin[3] = w8a8::linear_ref(model.linears[3], 1024);
@@ -2717,13 +2728,12 @@ runtime::Status run_backbone_encoder(runtime::Session & session, const schedule:
         p2.c3_ddr = ws->c3_ddr.get() + static_cast<size_t>(b) * kC3ImgBytes;
         p2.l4_ddr = ws->l4_ddr.get() + static_cast<size_t>(b) * kL4ImgBytes;
         p2.l5_ddr = ws->l5_ddr.get() + static_cast<size_t>(b) * kL5ImgBytes;
-        const runtime::Status st = (kb == 2) ? Phase2Template<2>::Graph::run(use, p2)
-                                             : Phase2Template<1>::Graph::run(use, p2);
+        const runtime::Status st =
+            (kb == 2) ? Phase2Template<2>::Graph::run(use, p2) : Phase2Template<1>::Graph::run(use, p2);
         if (!st) return st;
         b += kb;
     }
 
-    // 3. Phase 3 per image (80x80 FPN1 + sat.ub input_proj.0 + downsample_convs.0)
     Phase3Values p3{};
     std::memcpy(p3.convs, convs, sizeof(convs));
     for (int b = 0; b < batch; b++) {
@@ -2734,7 +2744,6 @@ runtime::Status run_backbone_encoder(runtime::Session & session, const schedule:
         if (const runtime::Status st = Phase3Graph::run(use, p3); !st) return st;
     }
 
-    // 4. Phase 4 in chunks of kB = 2 (or 1): PAN0 + sat.ub input_proj.1 + downsample_convs.1 + PAN1 + sat.ub input_proj.2
     Phase4Values p4{};
     std::memcpy(p4.convs, convs, sizeof(convs));
     for (int b = 0; b < batch;) {
@@ -2743,8 +2752,8 @@ runtime::Status run_backbone_encoder(runtime::Session & session, const schedule:
         p4.l4_ddr = ws->l4_ddr.get() + static_cast<size_t>(b) * kL4ImgBytes;
         p4.l5_ddr = ws->l5_ddr.get() + static_cast<size_t>(b) * kL5ImgBytes;
         p4.memory_u8 = memory_u8 + static_cast<size_t>(b) * kMemImgBytes;
-        const runtime::Status st = (kb == 2) ? Phase4Template<2>::Graph::run(use, p4)
-                                             : Phase4Template<1>::Graph::run(use, p4);
+        const runtime::Status st =
+            (kb == 2) ? Phase4Template<2>::Graph::run(use, p4) : Phase4Template<1>::Graph::run(use, p4);
         if (!st) return st;
         b += kb;
     }
@@ -2782,4 +2791,4 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
     return {};
 }
 
-}  // namespace benzene::models::rtdetrv2
+}

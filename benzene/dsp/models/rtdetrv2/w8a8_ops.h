@@ -36,7 +36,7 @@ constexpr int kVecsPerTile = i8::kVectors;
 constexpr size_t kTileB = tile::kTileBytes;
 constexpr size_t kWBytes = i8::kWeightBytes;
 constexpr size_t kBiasB = cnn::kBiasBlockBytes;
-constexpr int kValHeadPad = 4;  // 4 zero guard tokens (128B aligned) before & after each head plane
+constexpr int kValHeadPad = 4;
 constexpr size_t kValHeadStride = static_cast<size_t>(rtd::kMemoryTokens + 2 * kValHeadPad) * rtd::kHeadDim;
 
 struct LinearRef {
@@ -73,7 +73,6 @@ inline I32LinearRef i32_linear_ref(const LayerWeights & lw, int n) {
     return {lw.part<uint8_t>(i32_lin_part::kStream), sb, sb + n};
 }
 
-// --------------------------------------------------------------------------- Shared HMX INT8 sat.ub Microkernels
 [[gnu::always_inline]] inline schedule::Transfer contiguous_transfer(size_t offset, const void * source,
                                                                      uint32_t bytes) {
     return {offset, source, bytes, 1, bytes, bytes};
@@ -181,7 +180,6 @@ template <int kKTiles>
         : "lc0", "sa0", "lc1", "sa1", "memory");
 }
 
-// --------------------------------------------------------------------------- HVX Vector Utilities
 [[gnu::always_inline]] inline Vector<uint8_t> quant_4_prescaled_to_quad(Vector<float> q0, Vector<float> q1,
                                                                         Vector<float> q2, Vector<float> q3) {
     const Vector<float> rows[4] = {q0, q1, q2, q3};
@@ -249,7 +247,6 @@ template <int kVecs>
     }
 }
 
-// --------------------------------------------------------------------------- General W8A8 Linear Pipeline
 enum class InMode {
     kFp16,
     kFp16AddFp32,
@@ -288,7 +285,6 @@ struct LinearArgs {
 
 template <int kK>
 struct ActTilesBuf : i8::Buffer<kK / 32> {};
-// Pad each slot to 2048 B so following HMX Buffers (SumsBuf) stay strictly 2048 B aligned in VtcmLayout<128>!
 struct RowScalesBuf : schedule::Buffer<float, 512> {};
 template <int kN>
 struct SumsBuf : i8::SumBuffer<kN / 32> {};
@@ -305,7 +301,6 @@ struct QuantizeLinearInput {
         constexpr int kHalfVecs = kK / 64;
         const int base_quad = unit.index * 16 + part.index * 4;
 
-        // Fast 1-pass native FP16 quantization (uses kInt8Scales + store_int8_line_pair: 0 re-reads, 0 to_float32!)
         if constexpr (kIn == InMode::kFp16 || kIn == InMode::kFp16Masked || kIn == InMode::kFp16AddFp16) {
             Vector<_Float16> is_hf[kHalfVecs];
 #pragma clang loop unroll(full)
@@ -321,9 +316,9 @@ struct QuantizeLinearInput {
                 const int quad_idx = part.index * 4 + q;
                 const int r0 = (base_quad + q) * 4;
                 if (q + 1 < 4 && r0 + 4 < a.rows) {
-                    vector::prefetch_to_l2(
-                        static_cast<const _Float16 *>(a.src_a) + static_cast<size_t>(r0 + 4) * kK,
-                        static_cast<uint32_t>(kK * sizeof(_Float16)), static_cast<uint32_t>(kK * sizeof(_Float16)), 4);
+                    vector::prefetch_to_l2(static_cast<const _Float16 *>(a.src_a) + static_cast<size_t>(r0 + 4) * kK,
+                                           static_cast<uint32_t>(kK * sizeof(_Float16)),
+                                           static_cast<uint32_t>(kK * sizeof(_Float16)), 4);
                 }
                 Vector<int16_t> maxima[4];
                 bool valid[4];
@@ -355,8 +350,7 @@ struct QuantizeLinearInput {
                 Vector<_Float16> inv_hf[4];
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; r++) {
-                    const vector::Int8Scale s =
-                        valid[r] ? vector::kInt8Scales[bits[r]] : vector::Int8Scale{0.0f, 0, 0};
+                    const vector::Int8Scale s = valid[r] ? vector::kInt8Scales[bits[r]] : vector::Int8Scale{0.0f, 0, 0};
                     scales.data[quad_idx * 4 + r] = s.scale;
                     inv_hf[r] = Vector<_Float16>::splat_bits(s.inverse_bits);
                 }
@@ -497,8 +491,7 @@ struct WriteLinearOutput {
 #pragma clang loop unroll(full)
                     for (int r = 0; r < 4; r++) {
                         if (r0 + r >= a.rows) continue;
-                        const Vector<_Float16> * res =
-                            vector::vectors(a.residual + static_cast<size_t>(r0 + r) * kN);
+                        const Vector<_Float16> * res = vector::vectors(a.residual + static_cast<size_t>(r0 + r) * kN);
 #pragma clang loop unroll(full)
                         for (int h = 0; h < 4; h++) {
                             const VectorPair<float> fr = vector::to_float32(res[h]);
@@ -660,11 +653,14 @@ struct WriteLinearOutput {
                 auto * dst = static_cast<float *>(a.dst);
                 Vector<float> v0[4], v1[4], v2[4];
                 i8::quad_values(sums.data + 0 * i8::kSumVectors, quad_idx, rsc,
-                                vector::load_unaligned(a.lin.col_scales + 0), vector::load_unaligned(a.lin.bias + 0), v0);
+                                vector::load_unaligned(a.lin.col_scales + 0), vector::load_unaligned(a.lin.bias + 0),
+                                v0);
                 i8::quad_values(sums.data + 1 * i8::kSumVectors, quad_idx, rsc,
-                                vector::load_unaligned(a.lin.col_scales + 32), vector::load_unaligned(a.lin.bias + 32), v1);
+                                vector::load_unaligned(a.lin.col_scales + 32), vector::load_unaligned(a.lin.bias + 32),
+                                v1);
                 i8::quad_values(sums.data + 2 * i8::kSumVectors, quad_idx, rsc,
-                                vector::load_unaligned(a.lin.col_scales + 64), vector::load_unaligned(a.lin.bias + 64), v2);
+                                vector::load_unaligned(a.lin.col_scales + 64), vector::load_unaligned(a.lin.bias + 64),
+                                v2);
                 const vector::Mask m16 = vector::Mask::first_bytes(64);
                 const Vector<float> neg_inf = Vector<float>::splat(-1e30f);
                 Vector<float> best[4];
@@ -676,7 +672,8 @@ struct WriteLinearOutput {
                 for (int r = 0; r < 4; r++) {
                     const int row = r0 + r;
                     if (row >= a.rows) break;
-                    dst[row] = (a.valid_mask != nullptr && a.valid_mask[row] == 0) ? -1e9f : vector::extract_lane(best[r], 0);
+                    dst[row] =
+                        (a.valid_mask != nullptr && a.valid_mask[row] == 0) ? -1e9f : vector::extract_lane(best[r], 0);
                 }
             }
         }
@@ -690,14 +687,12 @@ struct LinearUnits {
 template <int kK, int kN, InMode kIn, OutMode kOut>
 using W8A8LinearPipe = schedule::Pipeline<
     LinearArgs,
-    schedule::Chain<schedule::Stage<QuantizeLinearInput<kK, kIn>, schedule::OnWorkers<0>, schedule::Split<4>,
-                                    schedule::Ring<2>>,
-                    schedule::Stage<MultiplyLinear<kK, kN>, schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<WriteLinearOutput<kN, kOut>, schedule::OnWorkers<1>, schedule::Split<4>>>,
+    schedule::Chain<
+        schedule::Stage<QuantizeLinearInput<kK, kIn>, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<2>>,
+        schedule::Stage<MultiplyLinear<kK, kN>, schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<WriteLinearOutput<kN, kOut>, schedule::OnWorkers<1>, schedule::Split<4>>>,
     LinearUnits>;
 
-// --------------------------------------------------------------------------- Static INT8 -> INT32 Slice Linear Pipeline
-// Reads native-tile uint8 directly from VTCM (zero input quant!), produces exact FP32->LN->FP16 (zero output quant!).
 enum class StaticI32Out {
     kFp16Ln,
     kFp16AddLn,
@@ -705,12 +700,12 @@ enum class StaticI32Out {
 
 struct StaticI32Args {
     I32LinearRef lin{};
-    const uint8_t * src_u8 = nullptr;  // [kK/32][tiles][2048 B] in VTCM
+    const uint8_t * src_u8 = nullptr;
     size_t src_plane_bytes = 0;
     int rows = 0;
     int tiles = 0;
     _Float16 * dst = nullptr;
-    const _Float16 * residual = nullptr;  // may alias dst for in-place Add+LN
+    const _Float16 * residual = nullptr;
     const float * ln_gamma = nullptr;
     const float * ln_beta = nullptr;
 };
@@ -815,14 +810,13 @@ using StaticI32LinearPipe = schedule::Pipeline<
                     schedule::Stage<StaticI32Write<kN, kOut>, schedule::OnWorkers<0>, schedule::Split<4>>>,
     StaticI32Units>;
 
-// --------------------------------------------------------------------------- FP16 Self-Attention (8 heads x head_dim 32)
 struct SelfAttnArgs {
     const _Float16 * q;
     const _Float16 * k;
     const _Float16 * v;
     _Float16 * out;
     int tokens;
-    int blocks;  // ceil(tokens / 32)
+    int blocks;
 };
 
 template <int kMaxBlocks>
@@ -835,12 +829,12 @@ struct AttnVTiles : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
 };
 
 template <int kMaxBlocks>
-using PackKvUses = schedule::Placed<SelfAttnArgs, schedule::Writes<AttnKTiles<kMaxBlocks>>,
-                                    schedule::Writes<AttnVTiles<kMaxBlocks>>>;
+using PackKvUses =
+    schedule::Placed<SelfAttnArgs, schedule::Writes<AttnKTiles<kMaxBlocks>>, schedule::Writes<AttnVTiles<kMaxBlocks>>>;
 
 template <int kMaxBlocks>
-using SelfAttnUses = schedule::Placed<SelfAttnArgs, schedule::Reads<AttnKTiles<kMaxBlocks>>,
-                                      schedule::Reads<AttnVTiles<kMaxBlocks>>>;
+using SelfAttnUses =
+    schedule::Placed<SelfAttnArgs, schedule::Reads<AttnKTiles<kMaxBlocks>>, schedule::Reads<AttnVTiles<kMaxBlocks>>>;
 
 template <int kMaxBlocks>
 struct PackKvStage {
@@ -874,10 +868,9 @@ struct PackKvStage {
         fp16::Words v_words[32];
         for (int r = 0; r < 32; r++) {
             const int row = t0 + r;
-            v_words[r] =
-                (row < a.tokens)
-                    ? vector::reinterpret<uint32_t>(vector::vectors(a.v + static_cast<size_t>(row) * rtd::kHidden)[pair])
-                    : fp16::Words::zero();
+            v_words[r] = (row < a.tokens) ? vector::reinterpret<uint32_t>(
+                                                vector::vectors(a.v + static_cast<size_t>(row) * rtd::kHidden)[pair])
+                                          : fp16::Words::zero();
         }
         Vector<_Float16> * v0 = v_all + (static_cast<size_t>(h0) * kMaxBlocks + block) * kVecsPerTile;
         Vector<_Float16> * v1 = v_all + (static_cast<size_t>(h1) * kMaxBlocks + block) * kVecsPerTile;
@@ -890,9 +883,9 @@ struct PairBlockUnits {
 };
 
 template <int kMaxBlocks>
-using PackKvPipe =
-    schedule::Pipeline<PackKvUses<kMaxBlocks>, schedule::Chain<schedule::Stage<PackKvStage<kMaxBlocks>, schedule::OnWorkers<0>>>,
-                       PairBlockUnits>;
+using PackKvPipe = schedule::Pipeline<PackKvUses<kMaxBlocks>,
+                                      schedule::Chain<schedule::Stage<PackKvStage<kMaxBlocks>, schedule::OnWorkers<0>>>,
+                                      PairBlockUnits>;
 
 struct AttnQSlot : fp16::Buffer<4> {};
 template <int kMaxBlocks>
@@ -912,10 +905,9 @@ struct AttnPackQ {
         fp16::Words q_words[32];
         for (int r = 0; r < 32; r++) {
             const int row = t0 + r;
-            q_words[r] =
-                (row < a.tokens)
-                    ? vector::reinterpret<uint32_t>(vector::vectors(a.q + static_cast<size_t>(row) * rtd::kHidden)[pair])
-                    : fp16::Words::zero();
+            q_words[r] = (row < a.tokens) ? vector::reinterpret<uint32_t>(
+                                                vector::vectors(a.q + static_cast<size_t>(row) * rtd::kHidden)[pair])
+                                          : fp16::Words::zero();
         }
         fp16::transpose_rows(q_words, q_slot.data + 0 * kVecsPerTile, q_slot.data + 2 * kVecsPerTile);
         tile::attention::write_score_block(q_slot.data + 1 * kVecsPerTile, rtd::kHeadDim);
@@ -930,7 +922,8 @@ struct AttnScores {
     static void run(const SelfAttnUses<kMaxBlocks> & a, schedule::Unit unit, schedule::In<AttnQSlot> q_slot,
                     schedule::Out<AttnScoreSlot<kMaxBlocks>> scores) {
         const int pair = unit.index / a.blocks;
-        const auto * k_all = vector::vectors(reinterpret_cast<const _Float16 *>(a.template read<AttnKTiles<kMaxBlocks>>()));
+        const auto * k_all =
+            vector::vectors(reinterpret_cast<const _Float16 *>(a.template read<AttnKTiles<kMaxBlocks>>()));
         tile::clear_fp16_accumulator();
         for (int sub = 0; sub < 2; sub++) {
             const int head = 2 * pair + sub;
@@ -961,7 +954,8 @@ struct AttnValues {
     static void run(const SelfAttnUses<kMaxBlocks> & a, schedule::Unit unit,
                     schedule::In<AttnProbSlot<kMaxBlocks>> probs, schedule::Out<AttnOutSlot> out_slot) {
         const int pair = unit.index / a.blocks;
-        const auto * v_all = vector::vectors(reinterpret_cast<const _Float16 *>(a.template read<AttnVTiles<kMaxBlocks>>()));
+        const auto * v_all =
+            vector::vectors(reinterpret_cast<const _Float16 *>(a.template read<AttnVTiles<kMaxBlocks>>()));
         tile::clear_fp16_accumulator();
         for (int sub = 0; sub < 2; sub++) {
             const int head = 2 * pair + sub;
@@ -1001,4 +995,4 @@ using SelfAttnCorePipe = schedule::Pipeline<
                     schedule::Stage<AttnUnpackOut<kMaxBlocks>, schedule::OnWorkers<2>>>,
     PairBlockUnits>;
 
-}  // namespace benzene::models::rtdetrv2::w8a8
+}

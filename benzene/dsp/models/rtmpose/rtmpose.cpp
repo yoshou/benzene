@@ -35,22 +35,22 @@ constexpr int kH3 = 48, kW3 = 36;
 constexpr int kH4 = 24, kW4 = 18;
 constexpr int kH5 = 12, kW5 = 9;
 
-constexpr int kT2 = tiles_for_hw(kH2, kW2);  // 108
-constexpr int kT3 = tiles_for_hw(kH3, kW3);  // 27
-constexpr int kT4 = tiles_for_hw(kH4, kW4);  // 8
-constexpr int kT5 = tiles_for_hw(kH5, kW5);  // 3
+constexpr int kT2 = tiles_for_hw(kH2, kW2);
+constexpr int kT3 = tiles_for_hw(kH3, kW3);
+constexpr int kT4 = tiles_for_hw(kH4, kW4);
+constexpr int kT5 = tiles_for_hw(kH5, kW5);
 
-constexpr size_t kS1InImgB = 4 * kT2 * kTileB;    // 884,736 B (96x72 x 128)
-constexpr size_t kS2InImgB = 8 * kT3 * kTileB;    // 442,368 B (48x36 x 256)
-constexpr size_t kS3InImgB = 16 * kT4 * kTileB;   // 262,144 B (24x18 x 512)
+constexpr size_t kS1InImgB = 4 * kT2 * kTileB;
+constexpr size_t kS2InImgB = 8 * kT3 * kTileB;
+constexpr size_t kS3InImgB = 16 * kT4 * kTileB;
 
 constexpr int kFinalRowK = 7 * 1024;
-constexpr int kFinalNBlocks = rtp::kKeypointsPad / 32;  // 5
+constexpr int kFinalNBlocks = rtp::kKeypointsPad / 32;
 constexpr size_t kFinalDyStreamB = static_cast<size_t>(kFinalNBlocks) * i8::column_block_bytes<kFinalRowK>();
 
-constexpr int kGauBlocks = (rtp::kKeypoints + 31) / 32;  // 5 (160 padded tokens)
-constexpr int kGauDTiles = rtp::kGauS / 32;              // 4
-constexpr int kGauETiles = rtp::kGauE / 32;              // 16
+constexpr int kGauBlocks = (rtp::kKeypoints + 31) / 32;
+constexpr int kGauDTiles = rtp::kGauS / 32;
+constexpr int kGauETiles = rtp::kGauE / 32;
 
 struct FinalConvRef {
     const uint8_t * weights;
@@ -159,9 +159,6 @@ struct Workspace {
     }
 };
 
-// ===========================================================================
-// GRAPH 1: Phase1 (Batched Repeat of 4-Row Split<4> Streamed Stem + Stage 1.0 -> s1_in DDR)
-// ===========================================================================
 struct P1Values {
     int batch = 1;
     const uint8_t * images = nullptr;
@@ -200,13 +197,11 @@ struct P1ImgOf {
     }
 };
 
-// 3 strips of 64 rows at 192x144 (Rq=36 -> 4 rows = 9 tiles exact!).
-// Max halo heights: h0 <= 69 (18*9=162 tiles), h1 <= 67 (17*9=153 tiles), h2 <= 65 (17*9=153 tiles x 2 cb).
-struct P1RgbStrip : FixedTensor<cnn::round_up_tile(140 * kW0 * 3 + 128)> {};  // 122 KiB (UDMA RGB strip + 128B guard)
-struct P1Stem0Buf : FixedTensor<162 * kTileB> {};                             // 324 KiB
-struct P1Stem1Buf : FixedTensor<153 * kTileB> {};                             // 306 KiB
-struct P1Stem2Buf : FixedTensor<2 * 153 * kTileB> {};                         // 612 KiB
-struct P1S1In : FixedTensor<4 * kT2 * kTileB> {};                             // 864 KiB
+struct P1RgbStrip : FixedTensor<cnn::round_up_tile(140 * kW0 * 3 + 128)> {};
+struct P1Stem0Buf : FixedTensor<162 * kTileB> {};
+struct P1Stem1Buf : FixedTensor<153 * kTileB> {};
+struct P1Stem2Buf : FixedTensor<2 * 153 * kTileB> {};
+struct P1S1In : FixedTensor<4 * kT2 * kTileB> {};
 
 struct P1StripScope {
     const P1ImgScope * img;
@@ -245,16 +240,9 @@ constexpr SiluMode kFastSilu = SiluMode::kG16U7;
 
 struct P1Stem0Of {
     static RowStem0Args of(const P1StripScope & v) {
-        return {v.y_rgb_lo,
-                v.y0_lo,
-                v.h0,
-                162 * kTileB,
-                kP1StemLayout.off[0].w_off,
-                kP1StemLayout.off[0].bias_off,
-                124,
-                116,
-                104,
-                v.img->convs[0].aux};
+        return {
+            v.y_rgb_lo, v.y0_lo, v.h0, 162 * kTileB,       kP1StemLayout.off[0].w_off, kP1StemLayout.off[0].bias_off,
+            124,        116,     104,  v.img->convs[0].aux};
     }
 };
 
@@ -332,8 +320,7 @@ using P1ImgSeq = schedule::Sequence<
     schedule::Repeat<
         P1StripCount,
         schedule::With<
-            P1StripOf,
-            schedule::Bound<DmaRgbStripPipe, P1RgbDmaOf, P1RgbStrip>,
+            P1StripOf, schedule::Bound<DmaRgbStripPipe, P1RgbDmaOf, P1RgbStrip>,
             schedule::Bound<RowStem0Pipe<kH0, kW0, 1, 4, 9, P1StemStream>, P1Stem0Of, P1RgbStrip, P1Stem0Buf>,
             schedule::Bound<SiluInplacePipe<1, 0, kFastSilu>, P1Stem0SiluOf, P1Stem0Buf>,
             schedule::Bound<RowStemMidPipe<kW1, 1, 4, 9, P1StemStream>, P1Stem1Of, P1Stem0Buf, P1Stem1Buf>,
@@ -344,16 +331,12 @@ using P1ImgSeq = schedule::Sequence<
                             P1Stage10Of, P1Stem2Buf, P1S1In>>>,
     schedule::Bound<DmaStorePlanesPipe, P1StoreS1InOf, P1S1In>>;
 
-using P1Seq = schedule::Sequence<
-    schedule::Start<P1StemStream, P1StemFeed>,
-    schedule::Repeat<P1BatchCount, schedule::With<P1ImgOf, P1ImgSeq>>>;
+using P1Seq = schedule::Sequence<schedule::Start<P1StemStream, P1StemFeed>,
+                                 schedule::Repeat<P1BatchCount, schedule::With<P1ImgOf, P1ImgSeq>>>;
 
 struct P1Layout : StaticLayout<P1Values> {};
 using Phase1Graph = schedule::Graph<P1Values, P1Layout, P1Seq>;
 
-// ===========================================================================
-// Shared Runtime-Batch Values for Stage 1, Stage 2, Stage 3+4 Graphs
-// ===========================================================================
 struct BatchValues {
     int batch = 1;
     uint8_t * s1_in_ddr = nullptr;
@@ -373,14 +356,11 @@ struct BatchValues {
 template <uint8_t * BatchValues::* Ptr, int kCb, int kT, bool kToVtcm>
 struct BatchDmaOf {
     static DmaPlanesArgs of(const BatchValues & v) {
-        return {v.*Ptr, v.batch, kCb, static_cast<size_t>(kT) * kTileB, static_cast<size_t>(v.batch * kT) * kTileB, 0,
-                kToVtcm};
+        return {v.*Ptr, v.batch, kCb, static_cast<size_t>(kT) * kTileB, static_cast<size_t>(v.batch * kT) * kTileB,
+                0,      kToVtcm};
     }
 };
 
-// ===========================================================================
-// GRAPH 2: Stage1Graph (kMaxB=4, 96x72 Stage 1 + Stage 2.0 -> s2_in_ddr; only 480 KiB weights!)
-// ===========================================================================
 struct Stage1Def {
     static constexpr int kMaxB = 4;
     using V = BatchValues;
@@ -397,8 +377,8 @@ struct Stage1Def {
 
     using Seq = schedule::Sequence<
         schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::s1_in_ddr, 4, kT2, true>, S1In>,
-        typename CspLayerBuilder<V, kH2, kW2, 4, 2, 4, 3, true, true, kMaxB, 4, 0, 0, 0,
-                                 S1In, S1Short, S1Main, S1TmpA, S1TmpB, S1Cat, S1CaTmp, S1Out, kFastSilu>::Seq,
+        typename CspLayerBuilder<V, kH2, kW2, 4, 2, 4, 3, true, true, kMaxB, 4, 0, 0, 0, S1In, S1Short, S1Main, S1TmpA,
+                                 S1TmpB, S1Cat, S1CaTmp, S1Out, kFastSilu>::Seq,
         Conv3x3SiluSeq<V, 13, kH2, kW2, 2, 4, 8, S1Out, S2In, kConv3x3TU<4>, kFastSilu>,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::s2_in_ddr, 8, kT3, false>, S2In>>;
 
@@ -406,9 +386,6 @@ struct Stage1Def {
     using Graph = schedule::Graph<V, Layout, Seq>;
 };
 
-// ===========================================================================
-// GRAPH 3: Stage2Graph (kMaxB=6 -> B=1..6 IN ONE PASS! 48x36 Stage 2 + Stage 3.0 -> s3_in_ddr)
-// ===========================================================================
 struct Stage2Def {
     static constexpr int kMaxB = 6;
     using V = BatchValues;
@@ -425,8 +402,8 @@ struct Stage2Def {
 
     using Seq = schedule::Sequence<
         schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::s2_in_ddr, 8, kT3, true>, S2In>,
-        typename CspLayerBuilder<V, kH3, kW3, 8, 4, 8, 6, true, true, kMaxB, 14, 3, 3, 1,
-                                 S2In, S2Short, S2Main, S2TmpA, S2TmpB, S2Cat, S2CaTmp, S2Out, kFastSilu>::Seq,
+        typename CspLayerBuilder<V, kH3, kW3, 8, 4, 8, 6, true, true, kMaxB, 14, 3, 3, 1, S2In, S2Short, S2Main, S2TmpA,
+                                 S2TmpB, S2Cat, S2CaTmp, S2Out, kFastSilu>::Seq,
         Conv3x3SiluSeq<V, 29, kH3, kW3, 2, 8, 16, S2Out, S3In, kConv3x3TU<8>, kFastSilu>,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::s3_in_ddr, 16, kT4, false>, S3In>>;
 
@@ -434,16 +411,12 @@ struct Stage2Def {
     using Graph = schedule::Graph<V, Layout, Seq>;
 };
 
-// ===========================================================================
-// 100% VTCM-Resident RTMCCHead Pipelines (fused directly after Stage 4 in Stage34HeadDef!)
-// ===========================================================================
 struct DstBPort : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {};
 struct DstCPort : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {};
 struct DstDPort : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {};
 struct GauKTilesPort : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {};
 struct GauVTilesPort : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {};
 
-// 5a. Unpack VTCM S4Out [32 cb][B][3 tiles] -> VTCM S4Flat [B][12][9][1024] uint8 (ZERO DDR!)
 struct UnpackS4Args {
     int batch = 1;
 };
@@ -459,8 +432,8 @@ struct UnpackS4Stage {
 
     template <int kParts>
     static void run(const UnpackS4Uses & a, schedule::Part<kParts> part) {
-        constexpr int kRq = quads_per_row(kW5);  // 3
-        constexpr int kQuadsPerImg = kH5 * kRq;  // 36
+        constexpr int kRq = quads_per_row(kW5);
+        constexpr int kQuadsPerImg = kH5 * kRq;
         constexpr size_t kImgB = static_cast<size_t>(kT5) * kTileB;
         const size_t cb_bytes = static_cast<size_t>(a.batch) * kImgB;
         const int total_q = a.batch * kQuadsPerImg;
@@ -487,7 +460,8 @@ struct UnpackS4Stage {
                 for (int p = 0; p < n_valid; p++) std::memcpy(px4[p] + cb * 32, tmp + p * 32, 32);
             }
             uint8_t * dst_base =
-                flat_vtcm + (static_cast<size_t>(bi) * rtp::kFeatSpatial + static_cast<size_t>(y * kW5 + xq * 4)) * 1024;
+                flat_vtcm +
+                (static_cast<size_t>(bi) * rtp::kFeatSpatial + static_cast<size_t>(y * kW5 + xq * 4)) * 1024;
             for (int p = 0; p < n_valid; p++) {
                 const Vector<uint8_t> * sv = vector::vectors(px4[p]);
                 Vector<uint8_t> * dv = vector::vectors(dst_base + static_cast<size_t>(p) * 1024);
@@ -499,11 +473,9 @@ struct UnpackS4Stage {
 };
 
 using UnpackS4Pipe = schedule::Pipeline<
-    UnpackS4Uses,
-    schedule::Chain<schedule::Stage<UnpackS4Stage, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    UnpackS4Uses, schedule::Chain<schedule::Stage<UnpackS4Stage, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneUnpackUnit>;
 
-// 5b. final_layer 7x7 Conv (1024 -> 133->160): VTCM S4Flat -> VTCM FinalAcc (ZERO DDR!)
 struct Final7Args {
     FinalConvRef fc{};
     int batch = 1;
@@ -647,7 +619,6 @@ using Final7Pipe = schedule::Pipeline<
                     schedule::Stage<AccumFinal7Stage, schedule::OnWorkers<1>, schedule::Split<4>>>,
     Final7Units>;
 
-// 5c. Dequant VTCM FinalAcc -> transpose + ScaleNorm(108) -> VTCM MlpIn [B*133][128] fp16 (ZERO DDR!)
 struct FinalNormArgs {
     FinalConvRef fc{};
     HeadMetaRef meta{};
@@ -660,7 +631,7 @@ struct OneFinalNormUnit {
     static int units(const FinalNormArgs &) { return 1; }
 };
 
-struct FinalNormScratch : schedule::Staging<Vector<uint32_t>, 128 + 64 + 2> {};  // 24.25 KiB/thread VTCM
+struct FinalNormScratch : schedule::Staging<Vector<uint32_t>, 128 + 64 + 2> {};
 
 struct FinalNormStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -669,18 +640,18 @@ struct FinalNormStage {
     static void run(const FinalNormUses & a, schedule::Part<kParts> part, schedule::Local<FinalNormScratch> scratch) {
         const auto * acc = reinterpret_cast<const int32_t *>(a.read<SrcPort>());
         auto * mlp_in = reinterpret_cast<_Float16 *>(a.write<DstPort>());
-        constexpr int kBlocks = rtp::kKeypointsPad / 32;  // 5
+        constexpr int kBlocks = rtp::kKeypointsPad / 32;
         const int total_blocks = a.batch * kBlocks;
         const int b0 = total_blocks * part.index / kParts;
         const int b1 = total_blocks * (part.index + 1) / kParts;
         if (b0 >= b1) return;
 
         const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(rtp::kFeatSpatial));
-        auto * tmp_f32 = reinterpret_cast<Vector<float> *>(scratch.data);       // [128]
-        Vector<uint32_t> * t_a = scratch.data + 128;                            // [32]
-        Vector<uint32_t> * t_b = scratch.data + 160;                            // [32]
-        auto * sum_buf = reinterpret_cast<float *>(scratch.data + 192);         // [32]
-        auto * mul_buf = reinterpret_cast<float *>(scratch.data + 193);         // [32]
+        auto * tmp_f32 = reinterpret_cast<Vector<float> *>(scratch.data);
+        Vector<uint32_t> * t_a = scratch.data + 128;
+        Vector<uint32_t> * t_b = scratch.data + 160;
+        auto * sum_buf = reinterpret_cast<float *>(scratch.data + 192);
+        auto * mul_buf = reinterpret_cast<float *>(scratch.data + 193);
         const Vector<float> vzero = Vector<float>::zero();
 
         for (int gb = b0; gb < b1; gb++) {
@@ -694,7 +665,8 @@ struct FinalNormStage {
             const Vector<float> vbi = vector::load_unaligned(a.fc.bias + k_start);
             Vector<float> vsum_sq = vzero;
             for (int s = 0; s < rtp::kFeatSpatial; s++) {
-                const Vector<float> v = vector::to_float(vector::load(acc_b + static_cast<size_t>(s) * rtp::kKeypointsPad)) * vsc + vbi;
+                const Vector<float> v =
+                    vector::to_float(vector::load(acc_b + static_cast<size_t>(s) * rtp::kKeypointsPad)) * vsc + vbi;
                 vsum_sq = vsum_sq + v * v;
                 tmp_f32[s] = v;
             }
@@ -708,7 +680,6 @@ struct FinalNormStage {
             const Vector<float> vmul = vector::load(mul_buf);
             for (int s = 0; s < rtp::kFeatSpatial; s++) tmp_f32[s] = tmp_f32[s] * vmul;
 
-            // 4x 32x32 in-register word transposes -> contiguous FP16 tokens [B*133][128] (ZERO scalar strided loads!)
             vector::transpose_words_32x32_in_registers(tmp_f32 + 0, 128, t_a, t_a + 16);
             vector::transpose_words_32x32_in_registers(tmp_f32 + 32, 128, t_b, t_b + 16);
             for (int c = 0; c < n_valid; c++) {
@@ -728,11 +699,9 @@ struct FinalNormStage {
 };
 
 using FinalNormPipe = schedule::Pipeline<
-    FinalNormUses,
-    schedule::Chain<schedule::Stage<FinalNormStage, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    FinalNormUses, schedule::Chain<schedule::Stage<FinalNormStage, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneFinalNormUnit>;
 
-// 5d. VTCM-resident W8A8 Linear Pipeline for RTMCCHead (batched exp2_batch<4> SiLU in GauUv!)
 enum class HeadLinOut {
     kMlpScaleNorm,
     kGauUvSiluSplit,
@@ -749,8 +718,8 @@ struct HeadLinArgs {
 };
 
 using Mlp1Uses = schedule::Placed<HeadLinArgs, Reads<SrcPort>, Writes<DstPort>, Writes<DstBPort>>;
-using GauUvUses =
-    schedule::Placed<HeadLinArgs, Reads<SrcPort>, Writes<DstPort>, Writes<DstBPort>, Writes<DstCPort>, Writes<DstDPort>>;
+using GauUvUses = schedule::Placed<HeadLinArgs, Reads<SrcPort>, Writes<DstPort>, Writes<DstBPort>, Writes<DstCPort>,
+                                   Writes<DstDPort>>;
 using GauOUses = schedule::Placed<HeadLinArgs, Reads<SrcPort>, Reads<SrcBPort>, Writes<DstPort>>;
 using ClsXyUses = schedule::Placed<HeadLinArgs, Reads<SrcPort>>;
 
@@ -877,8 +846,8 @@ struct WriteHeadLinOut {
     static constexpr int kBlocks = kN / 32;
 
     template <int kParts>
-    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::In<HeadSumBuf<kN>> sums, schedule::In<HeadScaleBuf> scales) {
+    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part, schedule::In<HeadSumBuf<kN>> sums,
+                    schedule::In<HeadScaleBuf> scales) {
         const int base_quad = unit.index * 16 + part.index * 4;
         for (int q = 0; q < 4; q++) {
             const int quad_idx = part.index * 4 + q;
@@ -1044,12 +1013,12 @@ struct HeadLinUnits {
 template <class Uses, int kK, int kN, HeadLinOut kOut>
 using HeadLinPipe = schedule::Pipeline<
     Uses,
-    schedule::Chain<schedule::Stage<QuantHeadLinIn<Uses, kK>, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<2>>,
-                    schedule::Stage<MulHeadLin<Uses, kK, kN>, schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<WriteHeadLinOut<Uses, kN, kOut>, schedule::OnWorkers<1>, schedule::Split<4>>>,
+    schedule::Chain<
+        schedule::Stage<QuantHeadLinIn<Uses, kK>, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<2>>,
+        schedule::Stage<MulHeadLin<Uses, kK, kN>, schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<WriteHeadLinOut<Uses, kN, kOut>, schedule::OnWorkers<1>, schedule::Split<4>>>,
     HeadLinUnits>;
 
-// 5e. 100% VTCM-resident HMX FP16 GAU Attention: y = u * (ReLU^2(Q @ K^T / sqrt(128)) @ V)
 struct GauAttnArgs {
     int batch = 1;
 };
@@ -1094,12 +1063,12 @@ struct PackGauKvStage {
                 for (int line = 0; line < 16; line++) {
                     const int re = t0 + 2 * line;
                     const int ro = t0 + 2 * line + 1;
-                    const Vector<_Float16> ev =
-                        (re < rtp::kKeypoints) ? vector::vectors(k_b + static_cast<size_t>(re) * rtp::kGauS)[pair]
-                                               : zero;
-                    const Vector<_Float16> od =
-                        (ro < rtp::kKeypoints) ? vector::vectors(k_b + static_cast<size_t>(ro) * rtp::kGauS)[pair]
-                                               : zero;
+                    const Vector<_Float16> ev = (re < rtp::kKeypoints)
+                                                    ? vector::vectors(k_b + static_cast<size_t>(re) * rtp::kGauS)[pair]
+                                                    : zero;
+                    const Vector<_Float16> od = (ro < rtp::kKeypoints)
+                                                    ? vector::vectors(k_b + static_cast<size_t>(ro) * rtp::kGauS)[pair]
+                                                    : zero;
                     const VectorPair<_Float16> p = fp16::lines_of_rows(ev, od);
                     k0[line] = p.low();
                     k1[line] = p.high();
@@ -1111,15 +1080,12 @@ struct PackGauKvStage {
             for (int ep = 0; ep < 8; ep++) {
                 for (int r = 0; r < 32; r++) {
                     const int row = t0 + r;
-                    vw[r] = (row < rtp::kKeypoints)
-                                ? vector::reinterpret<uint32_t>(
-                                      vector::vectors(v_b + static_cast<size_t>(row) * rtp::kGauE)[ep])
-                                : fp16::Words::zero();
+                    vw[r] = (row < rtp::kKeypoints) ? vector::reinterpret<uint32_t>(vector::vectors(
+                                                          v_b + static_cast<size_t>(row) * rtp::kGauE)[ep])
+                                                    : fp16::Words::zero();
                 }
-                Vector<_Float16> * v0 =
-                    v_b_dst + (static_cast<size_t>(2 * ep + 0) * kGauBlocks + block) * kVecsPerTile;
-                Vector<_Float16> * v1 =
-                    v_b_dst + (static_cast<size_t>(2 * ep + 1) * kGauBlocks + block) * kVecsPerTile;
+                Vector<_Float16> * v0 = v_b_dst + (static_cast<size_t>(2 * ep + 0) * kGauBlocks + block) * kVecsPerTile;
+                Vector<_Float16> * v1 = v_b_dst + (static_cast<size_t>(2 * ep + 1) * kGauBlocks + block) * kVecsPerTile;
                 fp16::transpose_rows(vw, v0, v1);
             }
         }
@@ -1127,8 +1093,7 @@ struct PackGauKvStage {
 };
 
 using PackGauKvPipe = schedule::Pipeline<
-    PackGauKvUses,
-    schedule::Chain<schedule::Stage<PackGauKvStage, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    PackGauKvUses, schedule::Chain<schedule::Stage<PackGauKvStage, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneGauPackUnit>;
 
 struct GauQSlot : fp16::Buffer<kGauDTiles + 1> {};
@@ -1149,16 +1114,15 @@ struct GauPackQStage {
         for (int pair = 0; pair < 2; pair++) {
             for (int r = 0; r < 32; r++) {
                 const int row = t0 + r;
-                qw[r] = (row < rtp::kKeypoints)
-                            ? vector::reinterpret<uint32_t>(
-                                  vector::vectors(q_b + static_cast<size_t>(row) * rtp::kGauS)[pair])
-                            : fp16::Words::zero();
+                qw[r] = (row < rtp::kKeypoints) ? vector::reinterpret<uint32_t>(vector::vectors(
+                                                      q_b + static_cast<size_t>(row) * rtp::kGauS)[pair])
+                                                : fp16::Words::zero();
             }
             fp16::transpose_rows(qw, q_slot.data + static_cast<size_t>(2 * pair + 0) * kVecsPerTile,
                                  q_slot.data + static_cast<size_t>(2 * pair + 1) * kVecsPerTile);
         }
         fp16::write_output_block(q_slot.data + static_cast<size_t>(kGauDTiles) * kVecsPerTile,
-                                 Vector<float>::splat(0.08838834764831845f));  // 1 / sqrt(128)
+                                 Vector<float>::splat(0.08838834764831845f));
     }
 };
 
@@ -1180,7 +1144,7 @@ struct GauReluSqStage {
 
     static void run(schedule::In<GauScoreSlot> scores, schedule::Out<GauProbSlot> probs) {
         const Vector<_Float16> zero = Vector<_Float16>::zero();
-        constexpr int kTailValid = rtp::kKeypoints - 32 * (kGauBlocks - 1);  // 5
+        constexpr int kTailValid = rtp::kKeypoints - 32 * (kGauBlocks - 1);
         const Vector<uint32_t> lo_mask = Vector<uint32_t>::splat(0x0000FFFFu);
 
         for (int kb = 0; kb < kGauBlocks - 1; kb++) {
@@ -1256,18 +1220,15 @@ struct GauCoreUnits {
     static int units(const GauAttnArgs & a) { return a.batch * kGauBlocks; }
 };
 
-using GauCorePipe = schedule::Pipeline<
-    GauCoreUses,
-    schedule::Chain<schedule::Stage<GauPackQStage, schedule::OnWorkers<0>, schedule::Ring<2>>,
-                    schedule::Stage<GauScoresStage, schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<GauReluSqStage, schedule::OnWorkers<1>, schedule::Ring<2>>,
-                    schedule::Stage<GauValuesStage, schedule::OnDriver<1>, schedule::Ring<2>>,
-                    schedule::Stage<GauUnpackMulUStage, schedule::OnWorkers<2>>>,
-    GauCoreUnits>;
+using GauCorePipe =
+    schedule::Pipeline<GauCoreUses,
+                       schedule::Chain<schedule::Stage<GauPackQStage, schedule::OnWorkers<0>, schedule::Ring<2>>,
+                                       schedule::Stage<GauScoresStage, schedule::OnDriver<0>, schedule::Ring<2>>,
+                                       schedule::Stage<GauReluSqStage, schedule::OnWorkers<1>, schedule::Ring<2>>,
+                                       schedule::Stage<GauValuesStage, schedule::OnDriver<1>, schedule::Ring<2>>,
+                                       schedule::Stage<GauUnpackMulUStage, schedule::OnWorkers<2>>>,
+                       GauCoreUnits>;
 
-// ===========================================================================
-// GRAPH 4: Stage34HeadGraph (kMaxB=8 -> B=1..8 IN ONE PASS! Stage 3 + Stage 4 + 100% VTCM RTMCCHead!)
-// ===========================================================================
 struct HeadDyCount {
     static constexpr int count(const BatchValues &) { return 7; }
 };
@@ -1338,7 +1299,6 @@ struct Stage34HeadDef {
     struct S4CaTmp : FixedTensor<kMaxB * 1024 * sizeof(float)> {};
     struct S4Out : FixedTensor<32 * kMaxB * kT5 * kTileB> {};
 
-    // 100% VTCM-resident Head tensors (ZERO DDR spill between Stage 4 and SimCC output!)
     struct S4Flat : FixedTensor<kMaxB * rtp::kFeatSpatial * 1024> {};
     struct FinalAcc : FixedTensor<kMaxB * rtp::kFeatSpatial * rtp::kKeypointsPad * sizeof(int32_t)> {};
     struct MlpIn : FixedTensor<kMaxTokens * 128 * sizeof(_Float16)> {};
@@ -1353,24 +1313,21 @@ struct Stage34HeadDef {
     struct GauY : FixedTensor<kMaxTokens * rtp::kGauE * sizeof(_Float16)> {};
     struct XOut : FixedTensor<kMaxTokens * rtp::kHidden * sizeof(_Float16)> {};
 
-    using Stage40Seq = schedule::Sequence<
-        schedule::Serial<DeclareTensors<V, S4In>>,
-        schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 16, 16, 0, kConv3x3TU<16>, kFastSilu>,
-                        Conv3x3Of<V, 45, kH4, kW4, 2>, S3Out, S4In>,
-        schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 16, 16, 16, kConv3x3TU<16>, kFastSilu>,
-                        Conv3x3Of<V, 45, kH4, kW4, 2>, S3Out, S4In>>;
+    using Stage40Seq =
+        schedule::Sequence<schedule::Serial<DeclareTensors<V, S4In>>,
+                           schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 16, 16, 0, kConv3x3TU<16>, kFastSilu>,
+                                           Conv3x3Of<V, 45, kH4, kW4, 2>, S3Out, S4In>,
+                           schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 16, 16, 16, kConv3x3TU<16>, kFastSilu>,
+                                           Conv3x3Of<V, 45, kH4, kW4, 2>, S3Out, S4In>>;
 
     using Seq = schedule::Sequence<
         schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::s3_in_ddr, 16, kT4, true>, S3In>,
-        typename CspLayerBuilder<V, kH4, kW4, 16, 8, 16, 6, true, true, kMaxB, 30, 9, 9, 2,
-                                 S3In, S3Short, S3Main, S3TmpA, S3TmpB, S3Cat, S3CaTmp, S3Out, kFastSilu>::Seq,
-        Stage40Seq,
-        typename SppBottleneckBuilder<V, kH5, kW5, 32, 46, S4In, SppMid, SppCat, S4SppOut, kFastSilu>::Seq,
-        typename CspLayerBuilder<V, kH5, kW5, 32, 16, 32, 3, false, true, kMaxB, 48, 15, 0, 3,
-                                 S4SppOut, S4Short, S4Main, S4TmpA, S4TmpB, S4Cat, S4CaTmp, S4Out, kFastSilu>::Seq,
-        // Fused 100% VTCM RTMCCHead (ZERO DDR!)
-        schedule::Bound<UnpackS4Pipe, UnpackS4Of, S4Out, S4Flat>,
-        schedule::Serial<DeclareTensors<V, FinalAcc>>,
+        typename CspLayerBuilder<V, kH4, kW4, 16, 8, 16, 6, true, true, kMaxB, 30, 9, 9, 2, S3In, S3Short, S3Main,
+                                 S3TmpA, S3TmpB, S3Cat, S3CaTmp, S3Out, kFastSilu>::Seq,
+        Stage40Seq, typename SppBottleneckBuilder<V, kH5, kW5, 32, 46, S4In, SppMid, SppCat, S4SppOut, kFastSilu>::Seq,
+        typename CspLayerBuilder<V, kH5, kW5, 32, 16, 32, 3, false, true, kMaxB, 48, 15, 0, 3, S4SppOut, S4Short,
+                                 S4Main, S4TmpA, S4TmpB, S4Cat, S4CaTmp, S4Out, kFastSilu>::Seq,
+        schedule::Bound<UnpackS4Pipe, UnpackS4Of, S4Out, S4Flat>, schedule::Serial<DeclareTensors<V, FinalAcc>>,
         schedule::Repeat<HeadDyCount, schedule::Bound<Final7Pipe, Final7Of, S4Flat, FinalAcc>>,
         schedule::Bound<FinalNormPipe, FinalNormOf, FinalAcc, MlpIn>,
         schedule::Bound<HeadLinPipe<Mlp1Uses, 128, rtp::kHidden, HeadLinOut::kMlpScaleNorm>, Mlp1Of, MlpIn, XMlp, HLn>,
@@ -1419,7 +1376,7 @@ runtime::Status run_batched(const schedule::GraphUse & use, const LoadedModel & 
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run(runtime::Session & session, const Arguments & a) {
     LoadedModel m{};
@@ -1434,7 +1391,6 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
 
     const runtime::HmxHold hmx_hold(session);
 
-    // Phase 1: UDMA RGB + streamed 4-row Stem + Stage 1.0 across ALL crops (weights loaded ONCE!)
     {
         P1Values v{};
         v.batch = a.batch;
@@ -1444,10 +1400,9 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
         if (auto s = Phase1Graph::run(use, v); !s) return s;
     }
 
-    // Batched Backbone + 100% VTCM Fused Stage34+RTMCCHead (1 pass for B=1..6 / B=1..8!)
     if (auto s = run_batched<Stage1Def>(use, m, *ws, a.batch, a.simcc_x, a.simcc_y); !s) return s;
     if (auto s = run_batched<Stage2Def>(use, m, *ws, a.batch, a.simcc_x, a.simcc_y); !s) return s;
     return run_batched<Stage34HeadDef>(use, m, *ws, a.batch, a.simcc_x, a.simcc_y);
 }
 
-}  // namespace benzene::models::rtmpose
+}

@@ -37,18 +37,18 @@ using vector::Vector;
 using vector::VectorPair;
 
 constexpr int kWorkers = runtime::kHvxThreads;
-constexpr int kQ = rtd::kQueries;           // 300
-constexpr int kM = rtd::kMemoryTokens;      // 8400
-constexpr int kMemTiles = rtd::kMemTiles;   // 132
-constexpr int kD = rtd::kHidden;            // 256
-constexpr int kHeads = rtd::kHeads;         // 8
-constexpr int kPts = rtd::kTotalPoints;     // 12
-constexpr int kDecBlocks = 10;              // ceil(300 / 32)
+constexpr int kQ = rtd::kQueries;
+constexpr int kM = rtd::kMemoryTokens;
+constexpr int kMemTiles = rtd::kMemTiles;
+constexpr int kD = rtd::kHidden;
+constexpr int kHeads = rtd::kHeads;
+constexpr int kPts = rtd::kTotalPoints;
+constexpr int kDecBlocks = 10;
 constexpr size_t kTileB = tile::kTileBytes;
 constexpr int kVecsPerTile = i8::kVectors;
 constexpr size_t kBiasB = cnn::kBiasBlockBytes;
-constexpr size_t kMemU8ImgBytes = static_cast<size_t>(rtd::kMemU8ImgBytes);  // 2,162,688 B
-constexpr size_t kMemCbStride = static_cast<size_t>(kMemTiles) * kTileB;      // 270,336 B
+constexpr size_t kMemU8ImgBytes = static_cast<size_t>(rtd::kMemU8ImgBytes);
+constexpr size_t kMemCbStride = static_cast<size_t>(kMemTiles) * kTileB;
 
 struct AlignedDeleter {
     void operator()(uint8_t * p) const { std::free(p); }
@@ -63,8 +63,8 @@ AlignedBuf alloc_aligned(size_t bytes) {
 
 struct DecWorkspace {
     int capacity = 0;
-    AlignedBuf init_target;  // [cap][300][256] FP16
-    AlignedBuf init_ref;     // [cap][300][4]   FP32
+    AlignedBuf init_target;
+    AlignedBuf init_ref;
 
     runtime::Status ensure(int batch) {
         if (batch <= capacity) return {};
@@ -80,7 +80,6 @@ struct DecWorkspace {
     }
 };
 
-// Hardware UDMA load of unified memory_u8 from DDR into VTCM (DmaBypass::kBoth).
 struct LoadMemArgs {
     const uint8_t * src_ddr;
     size_t num_bytes;
@@ -99,31 +98,29 @@ struct LoadMemStage {
 struct OneLoadMemUnit {
     static int units(const LoadMemArgs &) { return 1; }
 };
-using LoadMemU8Pipe = schedule::Pipeline<
-    LoadMemUses, schedule::Chain<schedule::Stage<LoadMemStage, schedule::OnWorkers<0>>>, OneLoadMemUnit>;
+using LoadMemU8Pipe =
+    schedule::Pipeline<LoadMemUses, schedule::Chain<schedule::Stage<LoadMemStage, schedule::OnWorkers<0>>>,
+                       OneLoadMemUnit>;
 
-// ===========================================================================
-// GRAPH 1: EncSelectGraph (Per-Image UDMA MemU8 + StaticI32 enc_output + enc_score + Hist-Top300 + enc_bbox)
-// ===========================================================================
 struct EncSelectValues {
-    const uint8_t * memory_u8;  // [8 cb][132 tiles][2048 B] in DDR
-    _Float16 * init_target_out; // [300][256] in DDR
-    float * init_ref_out;       // [300][4]   in DDR
+    const uint8_t * memory_u8;
+    _Float16 * init_target_out;
+    float * init_ref_out;
     w8a8::I32LinearRef enc_out_lin;
     w8a8::LinearRef enc_score_lin;
     w8a8::LinearRef enc_bbox0_lin;
     w8a8::LinearRef enc_bbox1_lin;
-    const float * enc_norm;     // [256 gamma, 256 beta]
-    const float * enc_bbox2;    // [4][256] W + [4] b
-    const float * anchors;      // [8400][4]
-    const uint8_t * valid_mask; // [8400]
+    const float * enc_norm;
+    const float * enc_bbox2;
+    const float * anchors;
+    const uint8_t * valid_mask;
 };
 
 struct EsMemU8 : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return kMemU8ImgBytes; }  // 2.0625 MiB
+    static constexpr size_t bytes() { return kMemU8ImgBytes; }
 };
 struct EsOutMem : schedule::Tensor<_Float16, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return static_cast<size_t>(kM) * kD * sizeof(_Float16); }  // 4.10 MiB
+    static constexpr size_t bytes() { return static_cast<size_t>(kM) * kD * sizeof(_Float16); }
 };
 struct EsScores : schedule::Tensor<float, schedule::Memory::kDdr> {
     static constexpr size_t bytes() { return static_cast<size_t>(kM) * sizeof(float); }
@@ -181,7 +178,6 @@ struct EsScoreOf {
     }
 };
 
-// Exact 64-bucket L1D histogram Top-300 selection (256 B histogram in L1D, collects only ~350 candidates!).
 struct TopK300Select {
     static void run(const schedule::Placed<EncSelectValues, Reads<EsScores>, Writes<EsTopIdx>> & a) {
         const float * __restrict scores = a.read<EsScores>();
@@ -215,8 +211,10 @@ struct TopK300Select {
                 const float s = scores[i];
                 if (s <= -1e8f) continue;
                 int b = static_cast<int>((s - min_s) * scale);
-                if (b < 0) b = 0;
-                else if (b >= kBins) b = kBins - 1;
+                if (b < 0)
+                    b = 0;
+                else if (b >= kBins)
+                    b = kBins - 1;
                 cnt[b]++;
             }
             int cum = 0;
@@ -229,10 +227,9 @@ struct TopK300Select {
             }
         }
 
-        // Exact lower threshold for cut_bin (slightly below bin floor to avoid FP rounding misses).
-        const float thr =
-            (span > 1e-6f && cut_bin > 0) ? (min_s + (static_cast<float>(cut_bin) - 1e-3f) * (span / (kBins - 1)))
-                                          : -1e20f;
+        const float thr = (span > 1e-6f && cut_bin > 0)
+                              ? (min_s + (static_cast<float>(cut_bin) - 1e-3f) * (span / (kBins - 1)))
+                              : -1e20f;
         Entry cand[kM];
         int n = 0;
         for (int i = 0; i < kM; i++) {
@@ -287,16 +284,17 @@ struct TopKCopyStage {
 struct OneTopKUnit {
     static int units(const TopKCopyArgs &) { return 1; }
 };
-using TopKCopyPipe = schedule::Pipeline<
-    TopKCopyArgs, schedule::Chain<schedule::Stage<TopKCopyStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    OneTopKUnit>;
+using TopKCopyPipe =
+    schedule::Pipeline<TopKCopyArgs,
+                       schedule::Chain<schedule::Stage<TopKCopyStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       OneTopKUnit>;
 
 struct EsTopKCopyOf {
     static TopKCopyArgs plan(const EncSelectValues &) { return {}; }
     static TopKCopyArgs of(const schedule::Placed<EncSelectValues, Reads<EsOutMem>, Reads<EsTopIdx>, Writes<EsContent>,
                                                   Writes<EsAnchors>> & a) {
-        return {a.read<EsOutMem>(), a.read<EsTopIdx>(), a.anchors, a.write<EsContent>(), a.init_target_out,
-                a.write<EsAnchors>()};
+        return {a.read<EsOutMem>(),   a.read<EsTopIdx>(), a.anchors,
+                a.write<EsContent>(), a.init_target_out,  a.write<EsAnchors>()};
     }
 };
 
@@ -314,7 +312,6 @@ struct EsBbox1Of {
     }
 };
 
-// Vectorized FP32 Bbox2 (256->4) in direct logit space + batched HVX vector::sigmoid (8 queries = 32 coords at once!).
 struct BboxHead2Args {
     const _Float16 * feat;
     const float * w_b;
@@ -405,9 +402,10 @@ struct BboxHead2Stage {
 struct OneBboxUnit {
     static int units(const BboxHead2Args &) { return 1; }
 };
-using BboxHead2Pipe = schedule::Pipeline<
-    BboxHead2Args, schedule::Chain<schedule::Stage<BboxHead2Stage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    OneBboxUnit>;
+using BboxHead2Pipe =
+    schedule::Pipeline<BboxHead2Args,
+                       schedule::Chain<schedule::Stage<BboxHead2Stage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       OneBboxUnit>;
 
 struct EsBbox2Of {
     static BboxHead2Args plan(const EncSelectValues &) { return {.rows = kQ}; }
@@ -420,48 +418,43 @@ using EncSelectSequence = schedule::Sequence<
     schedule::Bound<LoadMemU8Pipe, EsLoadMemOf, EsMemU8>,
     schedule::Bound<w8a8::StaticI32LinearPipe<256, 256, w8a8::StaticI32Out::kFp16Ln>, EsEncOutOf>,
     schedule::Bound<w8a8::W8A8LinearPipe<256, 96, w8a8::InMode::kFp16, w8a8::OutMode::kMaxScore80>, EsScoreOf>,
-    schedule::Serial<TopK300Select>,
-    schedule::Bound<TopKCopyPipe, EsTopKCopyOf>,
+    schedule::Serial<TopK300Select>, schedule::Bound<TopKCopyPipe, EsTopKCopyOf>,
     schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16Relu>, EsBbox0Of>,
     schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16Relu>, EsBbox1Of>,
     schedule::Bound<BboxHead2Pipe, EsBbox2Of>>;
 
 using EncSelectGraph = schedule::Graph<EncSelectValues, EncSelectLayout, EncSelectSequence>;
 
-// ===========================================================================
-// GRAPH 2: DecLayersGraph<kB> (All 6 Decoder Layers + dec_score_head.5, VTCM-resident MemU8!)
-// ===========================================================================
 struct DecLayerParams {
-    w8a8::LinearRef self_qk;         // fused 256->512
-    w8a8::LinearRef self_v;          // 256->256
-    w8a8::LinearRef self_out;        // 256->256
-    w8a8::SatLinearRef cross_val;    // static sat.ub 256->256 (reads VTCM MemU8!)
-    w8a8::LinearRef cross_off_attw;  // fused 256->288 (192 offsets + 96 attn_w)
-    w8a8::LinearRef cross_out;       // 256->256
-    w8a8::SatLinearRef ffn_fc1;      // static sat.ub 256->1024 ReLU fused (aux = [inv_s, zp])
-    w8a8::I32LinearRef ffn_fc2;      // static INT8->INT32 1024->256 + Add + LN in-place!
-    w8a8::LinearRef bbox0;           // 256->256
-    w8a8::LinearRef bbox1;           // 256->256
+    w8a8::LinearRef self_qk;
+    w8a8::LinearRef self_v;
+    w8a8::LinearRef self_out;
+    w8a8::SatLinearRef cross_val;
+    w8a8::LinearRef cross_off_attw;
+    w8a8::LinearRef cross_out;
+    w8a8::SatLinearRef ffn_fc1;
+    w8a8::I32LinearRef ffn_fc2;
+    w8a8::LinearRef bbox0;
+    w8a8::LinearRef bbox1;
     const float * norm1;
     const float * norm2;
     const float * norm3;
-    const float * val_dq;            // [256 s, 256 -zp*s]
-    const float * bbox2;             // [4][256] W + [4] b
+    const float * val_dq;
+    const float * bbox2;
 };
 
 struct DecLayersValues {
-    const uint8_t * memory_u8;  // [kB][8 cb][132 tiles][2048 B] DDR
+    const uint8_t * memory_u8;
     const _Float16 * init_target;
     const float * init_ref;
     float * pred_logits;
     float * pred_boxes;
-    const float * qpos0_wt_b;   // W^T[4][512] + b[512]
+    const float * qpos0_wt_b;
     w8a8::LinearRef qpos1_lin;
     w8a8::LinearRef dec_score5_lin;
     DecLayerParams layers[rtd::kDecoderLayers];
 };
 
-// Query Position Embedding Layer 0: FP32 [rows, 4] -> ReLU(x @ W^T + b) -> FP16 [rows, 512]
 struct QPos0Args {
     const float * ref;
     const float * wt_b;
@@ -489,16 +482,16 @@ struct QPos0Stage {
             for (int h = 0; h < 8; h++) {
                 const int v0 = 2 * h;
                 const int v1 = 2 * h + 1;
-                const Vector<float> y0 =
-                    vector::load_unaligned(bias + 32 * v0) + vector::load_unaligned(wt + 0 * 512 + 32 * v0) * r0 +
-                    vector::load_unaligned(wt + 1 * 512 + 32 * v0) * r1 +
-                    vector::load_unaligned(wt + 2 * 512 + 32 * v0) * r2 +
-                    vector::load_unaligned(wt + 3 * 512 + 32 * v0) * r3;
-                const Vector<float> y1 =
-                    vector::load_unaligned(bias + 32 * v1) + vector::load_unaligned(wt + 0 * 512 + 32 * v1) * r0 +
-                    vector::load_unaligned(wt + 1 * 512 + 32 * v1) * r1 +
-                    vector::load_unaligned(wt + 2 * 512 + 32 * v1) * r2 +
-                    vector::load_unaligned(wt + 3 * 512 + 32 * v1) * r3;
+                const Vector<float> y0 = vector::load_unaligned(bias + 32 * v0) +
+                                         vector::load_unaligned(wt + 0 * 512 + 32 * v0) * r0 +
+                                         vector::load_unaligned(wt + 1 * 512 + 32 * v0) * r1 +
+                                         vector::load_unaligned(wt + 2 * 512 + 32 * v0) * r2 +
+                                         vector::load_unaligned(wt + 3 * 512 + 32 * v0) * r3;
+                const Vector<float> y1 = vector::load_unaligned(bias + 32 * v1) +
+                                         vector::load_unaligned(wt + 0 * 512 + 32 * v1) * r0 +
+                                         vector::load_unaligned(wt + 1 * 512 + 32 * v1) * r1 +
+                                         vector::load_unaligned(wt + 2 * 512 + 32 * v1) * r2 +
+                                         vector::load_unaligned(wt + 3 * 512 + 32 * v1) * r3;
                 dst[h] = vector::to_float16(max(y0, zero), max(y1, zero));
             }
         }
@@ -510,17 +503,16 @@ struct OneQPos0Unit {
 using QPos0Pipe = schedule::Pipeline<
     QPos0Args, schedule::Chain<schedule::Stage<QPos0Stage, schedule::OnWorkers<0>, schedule::Split<4>>>, OneQPos0Unit>;
 
-// Static sat.ub value_proj (256->256) reading VTCM MemU8 -> unpacking contiguously into Head-Major ValU8!
-constexpr int kValChunkTiles = 22;  // 132 / 22 = 6 exact chunks per colpair -> 24 units
+constexpr int kValChunkTiles = 22;
 constexpr int kValChunks = kMemTiles / kValChunkTiles;
 static_assert(kMemTiles % kValChunkTiles == 0);
 
 struct CrossValSatArgs {
     w8a8::SatLinearRef lin{};
-    const uint8_t * mem_u8 = nullptr;  // [8 cb][132 tiles][2048 B] in VTCM
-    uint8_t * val_u8 = nullptr;        // [8 heads][8408 tokens][32 B] in VTCM
+    const uint8_t * mem_u8 = nullptr;
+    uint8_t * val_u8 = nullptr;
 };
-struct ValChunkSlot : i8::Buffer<2 * kValChunkTiles> {};  // 88 KiB
+struct ValChunkSlot : i8::Buffer<2 * kValChunkTiles> {};
 
 struct CrossValHmx {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
@@ -563,9 +555,9 @@ struct CrossValUnpack {
     template <int kParts>
     static void run(const CrossValSatArgs & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<ValChunkSlot> slot) {
-        constexpr int kChunkQuads = kValChunkTiles * kVecsPerTile;  // 352
-        constexpr int kValidQuads = kM / 4;                         // 2100
-        constexpr int kPartQuads = kChunkQuads / kWorkers;          // 88
+        constexpr int kChunkQuads = kValChunkTiles * kVecsPerTile;
+        constexpr int kValidQuads = kM / 4;
+        constexpr int kPartQuads = kChunkQuads / kWorkers;
         static_assert(kChunkQuads % kWorkers == 0);
 
         const int pair = unit.index / kValChunks;
@@ -596,21 +588,19 @@ struct CrossValUnpack {
 struct CrossValUnits {
     static int units(const CrossValSatArgs &) { return 4 * kValChunks; }
 };
-using CrossValSatPipe = schedule::Pipeline<
-    CrossValSatArgs,
-    schedule::Chain<schedule::Stage<CrossValHmx, schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<CrossValUnpack, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    CrossValUnits>;
+using CrossValSatPipe =
+    schedule::Pipeline<CrossValSatArgs,
+                       schedule::Chain<schedule::Stage<CrossValHmx, schedule::OnDriver<0>, schedule::Ring<2>>,
+                                       schedule::Stage<CrossValUnpack, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       CrossValUnits>;
 
-// Multi-Scale Deformable Attention: 100% Register-Resident Head-by-Head HVX + 1-cycle vextract + Branchless 2x!
-// Zero scratchpad memory, zero uncached VTCM scalar loads, zero HVX<->Scalar L1D/L2 snoop flushes!
 struct MsDeformArgs {
-    const uint8_t * val_u8;  // [8 heads][8408 tokens][32B] in VTCM
-    const float * val_dq;    // [256 s, 256 -zp*s]
-    const float * ref;       // [300][4] in cached DDR (L1D hot!)
-    const float * offsets;   // [300][192] (+128B pad) in VTCM
-    const float * attn_w;    // [300][96]  (+128B pad) in VTCM
-    _Float16 * out;          // [300][256] in VTCM
+    const uint8_t * val_u8;
+    const float * val_dq;
+    const float * ref;
+    const float * offsets;
+    const float * attn_w;
+    _Float16 * out;
 };
 
 struct MsDeformHeadTables {
@@ -684,7 +674,6 @@ struct MsDeformStage {
 
             Vector<float> head_out[kHeads];
             for (int hg = 0; hg < 2; hg++) {
-                // 1. Batched 4-head pure-HVX Softmax (zero memory spills!)
                 Vector<float> ev[4], sv[4], inv_s[4];
 #pragma clang loop unroll(full)
                 for (int s = 0; s < 4; s++) {
@@ -697,7 +686,6 @@ struct MsDeformStage {
                 vector::sum_to_all_lanes_batch<4>(sv);
                 vector::reciprocal_batch<4>(sv, inv_s);
 
-                // 2. Per-head register-resident Coords + Q15 + 1-cycle vextract Branchless Sampling!
                 for (int s = 0; s < 4; s++) {
                     const int h = 4 * hg + s;
                     const Vector<float> prob = ev[s] * inv_s[s];
@@ -765,17 +753,21 @@ struct MsDeformStage {
                         const HVX_Vector r01 = vector::load_unaligned(h_base + o01).bits;
                         const HVX_Vector r10 = vector::load_unaligned(h_base + o10).bits;
                         const HVX_Vector r11 = vector::load_unaligned(h_base + o11).bits;
-                        const HVX_Vector vc00 = Q6_V_vmux_QVV(m64.bits, Q6_V_vsplat_R(Q6_R_vextract_VR(vc00_v.bits, b0)),
-                                                              Q6_V_vsplat_R(Q6_R_vextract_VR(vc01_v.bits, b0)));
+                        const HVX_Vector vc00 =
+                            Q6_V_vmux_QVV(m64.bits, Q6_V_vsplat_R(Q6_R_vextract_VR(vc00_v.bits, b0)),
+                                          Q6_V_vsplat_R(Q6_R_vextract_VR(vc01_v.bits, b0)));
                         acc = Q6_Wuw_vmpyacc_WuwVuhVuh(acc, Q6_V_lo_W(Q6_Wuh_vunpack_Vub(r00)), vc00);
-                        const HVX_Vector vc01 = Q6_V_vmux_QVV(m64.bits, Q6_V_vsplat_R(Q6_R_vextract_VR(vc10_v.bits, b0)),
-                                                              Q6_V_vsplat_R(Q6_R_vextract_VR(vc11_v.bits, b0)));
+                        const HVX_Vector vc01 =
+                            Q6_V_vmux_QVV(m64.bits, Q6_V_vsplat_R(Q6_R_vextract_VR(vc10_v.bits, b0)),
+                                          Q6_V_vsplat_R(Q6_R_vextract_VR(vc11_v.bits, b0)));
                         acc = Q6_Wuw_vmpyacc_WuwVuhVuh(acc, Q6_V_lo_W(Q6_Wuh_vunpack_Vub(r01)), vc01);
-                        const HVX_Vector vc10 = Q6_V_vmux_QVV(m64.bits, Q6_V_vsplat_R(Q6_R_vextract_VR(vc00_v.bits, b1)),
-                                                              Q6_V_vsplat_R(Q6_R_vextract_VR(vc01_v.bits, b1)));
+                        const HVX_Vector vc10 =
+                            Q6_V_vmux_QVV(m64.bits, Q6_V_vsplat_R(Q6_R_vextract_VR(vc00_v.bits, b1)),
+                                          Q6_V_vsplat_R(Q6_R_vextract_VR(vc01_v.bits, b1)));
                         acc = Q6_Wuw_vmpyacc_WuwVuhVuh(acc, Q6_V_lo_W(Q6_Wuh_vunpack_Vub(r10)), vc10);
-                        const HVX_Vector vc11 = Q6_V_vmux_QVV(m64.bits, Q6_V_vsplat_R(Q6_R_vextract_VR(vc10_v.bits, b1)),
-                                                              Q6_V_vsplat_R(Q6_R_vextract_VR(vc11_v.bits, b1)));
+                        const HVX_Vector vc11 =
+                            Q6_V_vmux_QVV(m64.bits, Q6_V_vsplat_R(Q6_R_vextract_VR(vc10_v.bits, b1)),
+                                          Q6_V_vsplat_R(Q6_R_vextract_VR(vc11_v.bits, b1)));
                         acc = Q6_Wuw_vmpyacc_WuwVuhVuh(acc, Q6_V_lo_W(Q6_Wuh_vunpack_Vub(r11)), vc11);
                     }
                     const Vector<int32_t> lo{Q6_V_lo_W(acc)};
@@ -798,15 +790,15 @@ struct MsDeformStage {
 struct OneMsDeformUnit {
     static int units(const MsDeformArgs &) { return 1; }
 };
-using MsDeformPipe = schedule::Pipeline<
-    MsDeformArgs, schedule::Chain<schedule::Stage<MsDeformStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    OneMsDeformUnit>;
+using MsDeformPipe =
+    schedule::Pipeline<MsDeformArgs,
+                       schedule::Chain<schedule::Stage<MsDeformStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       OneMsDeformUnit>;
 
-// Chained Static sat.ub FFN1 (Quantize TargetBuf -> HMX sat.ub ReLU 256->1024 -> FfnHU8)
 struct FfnQuantArgs {
     const _Float16 * src;
-    const float * q_params;  // [256 inv_s, 256 zp]
-    uint8_t * dst_u8;        // [8 cb][tiles][2048 B]
+    const float * q_params;
+    uint8_t * dst_u8;
     int rows;
     int tiles;
 };
@@ -858,9 +850,10 @@ struct FfnQuantStage {
 struct OneFfnQuantUnit {
     static int units(const FfnQuantArgs &) { return 1; }
 };
-using FfnQuantPipe = schedule::Pipeline<
-    FfnQuantArgs, schedule::Chain<schedule::Stage<FfnQuantStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    OneFfnQuantUnit>;
+using FfnQuantPipe =
+    schedule::Pipeline<FfnQuantArgs,
+                       schedule::Chain<schedule::Stage<FfnQuantStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       OneFfnQuantUnit>;
 
 struct Ffn1SatArgs {
     w8a8::SatLinearRef lin{};
@@ -902,10 +895,9 @@ struct Ffn1SatHmx {
 struct Ffn1SatUnits {
     static int units(const Ffn1SatArgs &) { return 16; }
 };
-using Ffn1SatPipe = schedule::Pipeline<
-    Ffn1SatArgs, schedule::Chain<schedule::Stage<Ffn1SatHmx, schedule::OnDriver<0>>>, Ffn1SatUnits>;
+using Ffn1SatPipe =
+    schedule::Pipeline<Ffn1SatArgs, schedule::Chain<schedule::Stage<Ffn1SatHmx, schedule::OnDriver<0>>>, Ffn1SatUnits>;
 
-// Parallel init load of Target & RefUnact (plus vectorized HVX sigmoid -> RefBuf) into VTCM
 struct DecInitCopyArgs {
     const _Float16 * src_target;
     const float * src_ref_unact;
@@ -914,8 +906,7 @@ struct DecInitCopyArgs {
 struct TargetPort : schedule::Tensor<_Float16, schedule::Memory::kVtcm> {};
 struct RefUnactPort : schedule::Tensor<float, schedule::Memory::kDdr> {};
 struct RefPort : schedule::Tensor<float, schedule::Memory::kDdr> {};
-using DecInitCopyUses =
-    schedule::Placed<DecInitCopyArgs, Writes<TargetPort>, Writes<RefUnactPort>, Writes<RefPort>>;
+using DecInitCopyUses = schedule::Placed<DecInitCopyArgs, Writes<TargetPort>, Writes<RefUnactPort>, Writes<RefPort>>;
 
 struct DecInitCopyStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -958,16 +949,16 @@ struct DecInitCopyStage {
 struct OneInitUnit {
     static int units(const DecInitCopyArgs &) { return 1; }
 };
-using DecInitCopyPipe = schedule::Pipeline<
-    DecInitCopyUses, schedule::Chain<schedule::Stage<DecInitCopyStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    OneInitUnit>;
+using DecInitCopyPipe =
+    schedule::Pipeline<DecInitCopyUses,
+                       schedule::Chain<schedule::Stage<DecInitCopyStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
+                       OneInitUnit>;
 
 template <int kB>
 struct DecLayersTemplate {
     static constexpr int kRows = kB * kQ;
-    static constexpr int kFfnTiles = (kRows + 63) / 64;  // 5 for kB=1, 10 for kB=2
+    static constexpr int kFfnTiles = (kRows + 63) / 64;
 
-    // Permanently resident in VTCM across ALL 6 decoder layers (zero DDR reads of memory!)
     struct MemU8 : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
         static constexpr size_t bytes() { return static_cast<size_t>(kB) * kMemU8ImgBytes; }
     };
@@ -1041,7 +1032,9 @@ struct DecLayersTemplate {
     };
 
     struct LoadMemOf {
-        static LoadMemArgs of(const DecLayersValues & a) { return {a.memory_u8, static_cast<size_t>(kB) * kMemU8ImgBytes}; }
+        static LoadMemArgs of(const DecLayersValues & a) {
+            return {a.memory_u8, static_cast<size_t>(kB) * kMemU8ImgBytes};
+        }
     };
     struct InitCopyOf {
         static DecInitCopyArgs of(const DecLayersValues & a) { return {a.init_target, a.init_ref, kRows}; }
@@ -1109,14 +1102,18 @@ struct DecLayersTemplate {
         }
     };
     struct SelfPackKvOf {
-        static w8a8::SelfAttnArgs plan(const BatchItem &) { return {nullptr, nullptr, nullptr, nullptr, kQ, kDecBlocks}; }
+        static w8a8::SelfAttnArgs plan(const BatchItem &) {
+            return {nullptr, nullptr, nullptr, nullptr, kQ, kDecBlocks};
+        }
         static w8a8::SelfAttnArgs of(const schedule::Placed<BatchItem, Reads<KBuf>, Reads<VBuf>> & a) {
             const size_t off = static_cast<size_t>(a.ib) * kQ * kD;
             return {nullptr, a.template read<KBuf>() + off, a.template read<VBuf>() + off, nullptr, kQ, kDecBlocks};
         }
     };
     struct SelfAttnOf {
-        static w8a8::SelfAttnArgs plan(const BatchItem &) { return {nullptr, nullptr, nullptr, nullptr, kQ, kDecBlocks}; }
+        static w8a8::SelfAttnArgs plan(const BatchItem &) {
+            return {nullptr, nullptr, nullptr, nullptr, kQ, kDecBlocks};
+        }
         static w8a8::SelfAttnArgs of(const schedule::Placed<BatchItem, Reads<QBuf>, Updates<AttnOut>> & a) {
             const size_t off = static_cast<size_t>(a.ib) * kQ * kD;
             return {a.template read<QBuf>() + off, nullptr, nullptr, a.template write<AttnOut>() + off, kQ, kDecBlocks};
@@ -1137,8 +1134,8 @@ struct DecLayersTemplate {
     };
     struct CrossOffAttwOf {
         static w8a8::LinearArgs plan(const LayerItem &) { return {.rows = kRows}; }
-        static w8a8::LinearArgs of(
-            const schedule::Placed<LayerItem, Reads<TargetTmp>, Reads<QPos>, Writes<OffsetsBuf>, Writes<AttnWBuf>> & a) {
+        static w8a8::LinearArgs
+        of(const schedule::Placed<LayerItem, Reads<TargetTmp>, Reads<QPos>, Writes<OffsetsBuf>, Writes<AttnWBuf>> & a) {
             return {.lin = a.v->layers[a.l].cross_off_attw,
                     .rows = kRows,
                     .src_a = a.template read<TargetTmp>(),
@@ -1151,8 +1148,7 @@ struct DecLayersTemplate {
     struct CrossValOf {
         static CrossValSatArgs plan(const BatchItem &) { return {}; }
         static CrossValSatArgs of(const schedule::Placed<BatchItem, Reads<MemU8>, Writes<ValU8>> & a) {
-            return {a.v->layers[a.l].cross_val,
-                    a.template read<MemU8>() + static_cast<size_t>(a.ib) * kMemU8ImgBytes,
+            return {a.v->layers[a.l].cross_val, a.template read<MemU8>() + static_cast<size_t>(a.ib) * kMemU8ImgBytes,
                     a.template write<ValU8>()};
         }
     };
@@ -1258,11 +1254,8 @@ struct DecLayersTemplate {
         schedule::Repeat<
             LayerCount,
             schedule::With<
-                LayerScope,
-                // 1. Query Position Embedding
-                schedule::Bound<QPos0Pipe, QPos0Of>,
+                LayerScope, schedule::Bound<QPos0Pipe, QPos0Of>,
                 schedule::Bound<w8a8::W8A8LinearPipe<512, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16>, QPos1Of>,
-                // 2. Self-Attention (fused Q+K, V, FP16 SelfAttn, out_proj + norm1)
                 schedule::Bound<w8a8::W8A8LinearPipe<256, 512, w8a8::InMode::kFp16AddFp16, w8a8::OutMode::kFp16Split2>,
                                 SelfQkOf>,
                 schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16>, SelfVOf>,
@@ -1272,30 +1265,28 @@ struct DecLayersTemplate {
                     schedule::With<BatchScope,
                                    schedule::Bound<w8a8::PackKvPipe<kDecBlocks>, SelfPackKvOf, AttnK, AttnV>,
                                    schedule::Bound<w8a8::SelfAttnCorePipe<kDecBlocks>, SelfAttnOf, AttnK, AttnV>>>,
-                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>, SelfOutOf>,
-                // 3. Cross-Attention (fused Off+Attw, VTCM sat.ub value_proj, branchless VTCM MsDeform, out_proj+norm2)
+                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>,
+                                SelfOutOf>,
                 schedule::Bound<w8a8::W8A8LinearPipe<256, 288, w8a8::InMode::kFp16AddFp16, w8a8::OutMode::kFp32Split2>,
                                 CrossOffAttwOf>,
                 schedule::Serial<DeclareTensors<LayerItem, CrossOut>>,
-                schedule::Repeat<BatchCount,
-                                 schedule::With<BatchScope, schedule::Bound<CrossValSatPipe, CrossValOf>,
-                                                schedule::Bound<MsDeformPipe, CrossSampleOf>>>,
-                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>, CrossOutOf>,
-                // 4. Chained Static sat.ub FFN1 (ReLU fused) -> StaticI32 FFN2 + Add + LN in-place into TargetBuf!
-                schedule::Bound<FfnQuantPipe, FfnQuantOf>,
-                schedule::Bound<Ffn1SatPipe, Ffn1SatOf>,
+                schedule::Repeat<BatchCount, schedule::With<BatchScope, schedule::Bound<CrossValSatPipe, CrossValOf>,
+                                                            schedule::Bound<MsDeformPipe, CrossSampleOf>>>,
+                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>,
+                                CrossOutOf>,
+                schedule::Bound<FfnQuantPipe, FfnQuantOf>, schedule::Bound<Ffn1SatPipe, Ffn1SatOf>,
                 schedule::Bound<w8a8::StaticI32LinearPipe<1024, 256, w8a8::StaticI32Out::kFp16AddLn>, Ffn2I32Of>,
-                // 5. Iterative Bbox Refinement (vectorized sigmoid!)
-                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16Relu>, DecBbox0Of>,
-                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16Relu>, DecBbox1Of>,
+                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16Relu>,
+                                DecBbox0Of>,
+                schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16Relu>,
+                                DecBbox1Of>,
                 schedule::Bound<BboxHead2Pipe, DecBbox2Of>>>,
-        // 6. Final Classification Head (dec_score_head.5 -> pred_logits [kB][300][80])
         schedule::Bound<w8a8::W8A8LinearPipe<256, 96, w8a8::InMode::kFp16, w8a8::OutMode::kFp32Trunc>, DecScore5Of>>;
 
     using Graph = schedule::Graph<DecLayersValues, Layout, Sequence>;
 };
 
-}  // namespace
+}
 
 runtime::Status run_decoder(runtime::Session & session, const schedule::GraphUse & use, const LoadedModel & model,
                             const uint8_t * memory_u8, int batch, float * pred_logits, float * pred_boxes) {
@@ -1306,7 +1297,6 @@ runtime::Status run_decoder(runtime::Session & session, const schedule::GraphUse
     auto * init_target = reinterpret_cast<_Float16 *>(dws->init_target.get());
     auto * init_ref = reinterpret_cast<float *>(dws->init_ref.get());
 
-    // 1. Per-image Query Selection (UDMA MemU8 + StaticI32 enc_output + enc_score + Hist Top-300 + enc_bbox)
     EncSelectValues es{};
     es.enc_out_lin = w8a8::i32_linear_ref(model.i32_linears[0], 256);
     es.enc_score_lin = w8a8::linear_ref(model.linears[5], 96);
@@ -1324,7 +1314,6 @@ runtime::Status run_decoder(runtime::Session & session, const schedule::GraphUse
         if (const runtime::Status st = EncSelectGraph::run(use, es); !st) return st;
     }
 
-    // 2. 6-Layer Decoder in chunks of kB = 2 (or 1): MemU8 permanently VTCM-resident across all 6 layers!
     DecLayersValues dl{};
     dl.qpos0_wt_b = model.dec_common.part<float>(dc_part::kQPos0);
     dl.qpos1_lin = w8a8::linear_ref(model.linears[8], 256);
@@ -1356,8 +1345,8 @@ runtime::Status run_decoder(runtime::Session & session, const schedule::GraphUse
         dl.init_ref = init_ref + static_cast<size_t>(b) * kQ * 4;
         dl.pred_logits = pred_logits + static_cast<size_t>(b) * kQ * rtd::kClasses;
         dl.pred_boxes = pred_boxes + static_cast<size_t>(b) * kQ * 4;
-        const runtime::Status st = (kb == 2) ? DecLayersTemplate<2>::Graph::run(use, dl)
-                                             : DecLayersTemplate<1>::Graph::run(use, dl);
+        const runtime::Status st =
+            (kb == 2) ? DecLayersTemplate<2>::Graph::run(use, dl) : DecLayersTemplate<1>::Graph::run(use, dl);
         if (!st) return st;
         b += kb;
     }
@@ -1365,4 +1354,4 @@ runtime::Status run_decoder(runtime::Session & session, const schedule::GraphUse
     return {};
 }
 
-}  // namespace benzene::models::rtdetrv2
+}

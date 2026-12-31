@@ -82,7 +82,7 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
     return true;
 }
 
-}  // namespace
+}
 
 int run_rtmpose(int argc, char ** argv) {
     if (argc < 5) {
@@ -162,9 +162,9 @@ int run_rtmpose(int argc, char ** argv) {
             float * y_ptr = all_y + static_cast<size_t>(start) * kSimYPerImg;
 
             const double t0 = now_microseconds();
-            const AEEResult rc = benzene_rtmpose(
-                session(), weights.refs, rtp::kReferences, img_ptr, cur_b * rtp::kImageBytes,
-                static_cast<uint32_t>(cur_b), x_ptr, cur_b * kSimXPerImg, y_ptr, cur_b * kSimYPerImg);
+            const AEEResult rc =
+                benzene_rtmpose(session(), weights.refs, rtp::kReferences, img_ptr, cur_b * rtp::kImageBytes,
+                                static_cast<uint32_t>(cur_b), x_ptr, cur_b * kSimXPerImg, y_ptr, cur_b * kSimYPerImg);
             const double dt = (now_microseconds() - t0) * 1e-3;
             if (!rpc_succeeded(rc, "rtmpose")) return 1;
 
@@ -187,10 +187,11 @@ int run_rtmpose(int argc, char ** argv) {
         double sum_call = 0.0;
         for (double v : per_call_ms) sum_call += v;
         const double mean_img = sum_call / static_cast<double>(total_images);
-        printf("rtmpose: %d crops (batch=%d, repeat=%d) | median %.2f ms/crop (%.1f FPS) | mean %.2f ms/crop (%.1f FPS)\n",
-               total_images, batch_size, repeat, med_img, 1000.0 / med_img, mean_img, 1000.0 / mean_img);
+        printf(
+            "rtmpose: %d crops (batch=%d, repeat=%d) | median %.2f ms/crop (%.1f FPS) | mean %.2f ms/crop (%.1f FPS)\n",
+            total_images, batch_size, repeat, med_img, 1000.0 / med_img, mean_img, 1000.0 / mean_img);
     }
     return 0;
 }
 
-}  // namespace benzene::host
+}

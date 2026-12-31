@@ -28,28 +28,28 @@ constexpr int kH3 = 80, kW3 = 80;
 constexpr int kH4 = 40, kW4 = 40;
 constexpr int kH5 = 20, kW5 = 20;
 
-constexpr int kT2 = tiles_for_hw(kH2, kW2);  // 400
-constexpr int kT3 = tiles_for_hw(kH3, kW3);  // 100
-constexpr int kT4 = tiles_for_hw(kH4, kW4);  // 25
-constexpr int kT5 = tiles_for_hw(kH5, kW5);  // 7
+constexpr int kT2 = tiles_for_hw(kH2, kW2);
+constexpr int kT3 = tiles_for_hw(kH3, kW3);
+constexpr int kT4 = tiles_for_hw(kH4, kW4);
+constexpr int kT5 = tiles_for_hw(kH5, kW5);
 
-constexpr size_t kS2InImgB = 6 * kT3 * kTileB;    // 1,228,800 B (80x80 x 192)
-constexpr size_t kC3ImgB = 6 * kT3 * kTileB;      // 1,228,800 B
-constexpr size_t kS3InImgB = 12 * kT4 * kTileB;   //   614,400 B (40x40 x 384)
-constexpr size_t kC4ImgB = 12 * kT4 * kTileB;     //   614,400 B
-constexpr size_t kC5ImgB = 24 * kT5 * kTileB;     //   344,064 B (20x20 x 768)
-constexpr size_t kRed0ImgB = 12 * kT5 * kTileB;   //   172,032 B
-constexpr size_t kRed1ImgB = 6 * kT4 * kTileB;    //   307,200 B
-constexpr size_t kBu0DownImgB = 6 * kT4 * kTileB; //   307,200 B
-constexpr size_t kP3ImgB = 6 * kT3 * kTileB;      // 1,228,800 B
-constexpr size_t kP4ImgB = 12 * kT4 * kTileB;     //   614,400 B
+constexpr size_t kS2InImgB = 6 * kT3 * kTileB;
+constexpr size_t kC3ImgB = 6 * kT3 * kTileB;
+constexpr size_t kS3InImgB = 12 * kT4 * kTileB;
+constexpr size_t kC4ImgB = 12 * kT4 * kTileB;
+constexpr size_t kC5ImgB = 24 * kT5 * kTileB;
+constexpr size_t kRed0ImgB = 12 * kT5 * kTileB;
+constexpr size_t kRed1ImgB = 6 * kT4 * kTileB;
+constexpr size_t kBu0DownImgB = 6 * kT4 * kTileB;
+constexpr size_t kP3ImgB = 6 * kT3 * kTileB;
+constexpr size_t kP4ImgB = 12 * kT4 * kTileB;
 
 struct HeadOutRef {
-    const float * cls_w;   // [3][192]
-    const float * cls_b;   // [3]
-    const float * reg_w;   // [3][4][192]
-    const float * reg_b;   // [3][4]
-    const float * in_q;    // unused at runtime
+    const float * cls_w;
+    const float * cls_b;
+    const float * reg_w;
+    const float * reg_b;
+    const float * in_q;
 };
 
 struct LoadedModel {
@@ -129,9 +129,6 @@ struct Workspace {
     }
 };
 
-// ===========================================================================
-// Ultra-Fast HVX FP16-Dot + Vectorized exp2 Detection Head Output Stages
-// ===========================================================================
 struct HeadOutArgs {
     HeadOutRef ho{};
     int level = 0;
@@ -151,7 +148,6 @@ struct OneHeadOutUnit {
     static int units(const HeadOutArgs &) { return 1; }
 };
 
-// Fold lanes 0..15 -> lane 0 AND lanes 16..31 -> lane 16 in 4 shifts + 4 adds across kN vectors simultaneously!
 template <int kN>
 [[gnu::always_inline]] inline void sum_halves_batch_f32(Vector<float> v[kN]) {
     for (int shift : {32, 16, 8, 4}) {
@@ -161,7 +157,7 @@ template <int kN>
 }
 
 struct HeadClsScratch : schedule::Staging<float, 32> {};
-struct HeadRegScratch : schedule::Staging<uint8_t, 4096> {};  // wv[4][6] FP16 (3072B) + raw[4][32] + exp[4][32] in VTCM
+struct HeadRegScratch : schedule::Staging<uint8_t, 4096> {};
 
 struct HeadClsOutStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -195,8 +191,7 @@ struct HeadClsOutStage {
                 Vector<float> acc[2] = {Vector<float>::zero(), Vector<float>::zero()};
 #pragma clang loop unroll(full)
                 for (int cb = 0; cb < 6; cb++) {
-                    const Vector<uint8_t> raw =
-                        vector::vectors(cls_base + static_cast<size_t>(cb) * a.cb_bytes)[qidx];
+                    const Vector<uint8_t> raw = vector::vectors(cls_base + static_cast<size_t>(cb) * a.cb_bytes)[qidx];
                     const VectorPair<uint16_t> h = vector::widen(i8::unpack_saturated_quad(raw));
                     const Vector<_Float16> px01 = vector::to_float16(vector::reinterpret<int16_t>(h.low()));
                     const Vector<_Float16> px23 = vector::to_float16(vector::reinterpret<int16_t>(h.high()));
@@ -225,7 +220,6 @@ struct HeadClsOutStage {
                                  Vector<float>::zero()};
         Vector<float> acc1[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
                                  Vector<float>::zero()};
-        // Unpack each cb ONCE and dot-accumulate into all 4 reg outputs (12 live HVX regs -> 0 spills!).
 #pragma clang loop unroll(disable)
         for (int cb = 0; cb < 6; cb++) {
             const Vector<uint8_t> raw = vector::vectors(reg_base + static_cast<size_t>(cb) * cb_bytes)[qidx];
@@ -275,11 +269,10 @@ struct HeadRegOutStage {
         const Vector<float> vlog2e = Vector<float>::splat(vector::math_constants::kLog2E);
         const Vector<float> vstride = Vector<float>::splat(a.stride);
 
-        auto * wv_vtcm = reinterpret_cast<Vector<_Float16> *>(scratch.data);       // [4][6] = 3072 B
-        auto * raw_buf = reinterpret_cast<float *>(scratch.data + 3072);           // [4][32] = 512 B
-        auto * exp_buf = reinterpret_cast<float *>(scratch.data + 3584);           // [4][32] = 512 B
+        auto * wv_vtcm = reinterpret_cast<Vector<_Float16> *>(scratch.data);
+        auto * raw_buf = reinterpret_cast<float *>(scratch.data + 3072);
+        auto * exp_buf = reinterpret_cast<float *>(scratch.data + 3584);
 
-        // Pre-convert all 24 reg weight vectors ONCE into VTCM (zero per-quad DDR reloads, zero spills!).
         for (int k = 0; k < 4; k++) {
             for (int cb = 0; cb < 6; cb++) {
                 const Vector<float> wf = vector::load_unaligned(rw + k * 192 + cb * 32);
@@ -332,9 +325,6 @@ using HeadRegOutPipe = schedule::Pipeline<
     schedule::Chain<schedule::Stage<HeadRegOutStage, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneHeadOutUnit>;
 
-// ===========================================================================
-// GRAPH 1: Phase1 (Batched Repeat of Row-Level Streamed Stem + Stage 1 + Stage 2.0 -> s2_in DDR)
-// ===========================================================================
 struct P1Values {
     int batch = 1;
     const uint8_t * images = nullptr;
@@ -345,7 +335,6 @@ struct P1Values {
     CaRef cas[rtm::kChannelAttns]{};
 };
 
-// Resident VTCM stream for Stem0 + Stem1 + Stem2 + Stage1.0 weights (~128 KiB total -> DMA'd ONCE for whole batch!).
 inline constexpr auto kP1StemLayout = make_stream_layout<4>({{
     {0, 1 * cnn::packed_weight_column_bytes<1>(), 1 * kBiasB},
     {1, 1 * cnn::packed_weight_column_bytes<9>(), 1 * kBiasB},
@@ -364,7 +353,7 @@ struct P1BatchCount {
 };
 
 struct P1ImgScope {
-    int batch = 1;  // always 1 per image inside Stage 1
+    int batch = 1;
     const uint8_t * image = nullptr;
     uint8_t * s2_in_ddr = nullptr;
     const ConvRef * convs = nullptr;
@@ -385,21 +374,19 @@ struct P1ImgOf {
     }
 };
 
-// 4-row units at 320x320 (4 rows * 80 quads = 20 tiles exact!):
-// Max strip halo heights: h0<=69 -> 18*20=360 tiles, h1<=67 -> 17*20=340 tiles, h2<=65 -> 17*20=340 tiles.
-struct P1RgbStrip : FixedTensor<cnn::round_up_tile(140 * kW0 * 3 + 128)> {};  // 270 KiB (UDMA RGB strip + 128B guard)
-struct P1Stem0Buf : FixedTensor<360 * kTileB> {};                             // 720 KiB (1 cb)
-struct P1Stem1Buf : FixedTensor<340 * kTileB> {};                             // 680 KiB (1 cb)
-struct P1Stem2Buf : FixedTensor<2 * 340 * kTileB> {};                         // 1.36 MiB (2 cb)
-struct P1S1Buf : FixedTensor<3 * kT2 * kTileB> {};                            // 2.40 MiB (3 cb)
-struct P1S1Main : FixedTensor<2 * kT2 * kTileB> {};                           // 1.60 MiB
-struct P1S1Short : FixedTensor<2 * kT2 * kTileB> {};                          // 1.60 MiB
-struct P1S1TmpA : FixedTensor<2 * kT2 * kTileB> {};                           // 1.60 MiB
-struct P1S1TmpB : FixedTensor<2 * kT2 * kTileB> {};                           // 1.60 MiB
-struct P1S1Cat : FixedTensor<4 * kT2 * kTileB> {};                            // 3.20 MiB
-struct P1S1CaTmp : FixedTensor<128 * sizeof(float)> {};                       // 512 B
-struct P1S1Out : FixedTensor<3 * kT2 * kTileB> {};                            // 2.40 MiB
-struct P1S2In : FixedTensor<6 * kT3 * kTileB> {};                             // 1.20 MiB
+struct P1RgbStrip : FixedTensor<cnn::round_up_tile(140 * kW0 * 3 + 128)> {};
+struct P1Stem0Buf : FixedTensor<360 * kTileB> {};
+struct P1Stem1Buf : FixedTensor<340 * kTileB> {};
+struct P1Stem2Buf : FixedTensor<2 * 340 * kTileB> {};
+struct P1S1Buf : FixedTensor<3 * kT2 * kTileB> {};
+struct P1S1Main : FixedTensor<2 * kT2 * kTileB> {};
+struct P1S1Short : FixedTensor<2 * kT2 * kTileB> {};
+struct P1S1TmpA : FixedTensor<2 * kT2 * kTileB> {};
+struct P1S1TmpB : FixedTensor<2 * kT2 * kTileB> {};
+struct P1S1Cat : FixedTensor<4 * kT2 * kTileB> {};
+struct P1S1CaTmp : FixedTensor<128 * sizeof(float)> {};
+struct P1S1Out : FixedTensor<3 * kT2 * kTileB> {};
+struct P1S2In : FixedTensor<6 * kT3 * kTileB> {};
 
 struct P1StripScope {
     const P1ImgScope * img;
@@ -438,16 +425,9 @@ constexpr SiluMode kFastSilu = SiluMode::kG16U7;
 
 struct P1Stem0Of {
     static RowStem0Args of(const P1StripScope & v) {
-        return {v.y_rgb_lo,
-                v.y0_lo,
-                v.h0,
-                360 * kTileB,
-                kP1StemLayout.off[0].w_off,
-                kP1StemLayout.off[0].bias_off,
-                124,
-                116,
-                104,
-                v.img->convs[0].aux};
+        return {
+            v.y_rgb_lo, v.y0_lo, v.h0, 360 * kTileB,       kP1StemLayout.off[0].w_off, kP1StemLayout.off[0].bias_off,
+            124,        116,     104,  v.img->convs[0].aux};
     }
 };
 
@@ -525,8 +505,7 @@ using P1ImgSeq = schedule::Sequence<
     schedule::Repeat<
         P1StripCount,
         schedule::With<
-            P1StripOf,
-            schedule::Bound<DmaRgbStripPipe, P1RgbDmaOf, P1RgbStrip>,
+            P1StripOf, schedule::Bound<DmaRgbStripPipe, P1RgbDmaOf, P1RgbStrip>,
             schedule::Bound<RowStem0Pipe<kH0, kW0, 1, 4, 20, P1StemStream>, P1Stem0Of, P1RgbStrip, P1Stem0Buf>,
             schedule::Bound<SiluInplacePipe<1, 0, kFastSilu>, P1Stem0SiluOf, P1Stem0Buf>,
             schedule::Bound<RowStemMidPipe<kW1, 1, 4, 20, P1StemStream>, P1Stem1Of, P1Stem0Buf, P1Stem1Buf>,
@@ -535,24 +514,17 @@ using P1ImgSeq = schedule::Sequence<
             schedule::Bound<SiluInplacePipe<2, 0, kFastSilu>, P1Stem2SiluOf, P1Stem2Buf>,
             schedule::Bound<StreamedConv3x3SiluUpdPipe<kW1, 2, 2, 3, P1StemStream, 0, kConv3x3TU<2>, kFastSilu>,
                             P1Stage10Of, P1Stem2Buf, P1S1Buf>>>,
-    // Stage 1 CSPLayer (160x160, 3 cb -> mid 2 cb -> 2 blocks -> CA 4 cb -> out 3 cb)
-    typename CspLayerBuilder<P1ImgScope, kH2, kW2, 3, 2, 3, 2, true, true, 1, 4, 0, 0, 0,
-                             P1S1Buf, P1S1Short, P1S1Main, P1S1TmpA, P1S1TmpB, P1S1Cat, P1S1CaTmp, P1S1Out,
-                             kFastSilu>::Seq,
-    // Stage 2.0 (s2: 160x160 3 cb -> 80x80 6 cb) + Overlapped vlut32 SiLU -> UDMA store to s2_in_ddr
+    typename CspLayerBuilder<P1ImgScope, kH2, kW2, 3, 2, 3, 2, true, true, 1, 4, 0, 0, 0, P1S1Buf, P1S1Short, P1S1Main,
+                             P1S1TmpA, P1S1TmpB, P1S1Cat, P1S1CaTmp, P1S1Out, kFastSilu>::Seq,
     Conv3x3SiluSeq<P1ImgScope, 11, kH2, kW2, 2, 3, 6, P1S1Out, P1S2In, kConv3x3TU<3>, kFastSilu>,
     schedule::Bound<DmaStorePlanesPipe, P1StoreS2InOf, P1S2In>>;
 
-using P1Seq = schedule::Sequence<
-    schedule::Start<P1StemStream, P1StemFeed>,
-    schedule::Repeat<P1BatchCount, schedule::With<P1ImgOf, P1ImgSeq>>>;
+using P1Seq = schedule::Sequence<schedule::Start<P1StemStream, P1StemFeed>,
+                                 schedule::Repeat<P1BatchCount, schedule::With<P1ImgOf, P1ImgSeq>>>;
 
 struct P1Layout : StaticLayout<P1Values> {};
 using Phase1Graph = schedule::Graph<P1Values, P1Layout, P1Seq>;
 
-// ===========================================================================
-// Shared Runtime-Batch Values for Stage 2, Stage 3+4, PAFPN, and Head Graphs
-// ===========================================================================
 struct BatchValues {
     int batch = 1;
     uint8_t * s2_in_ddr = nullptr;
@@ -578,19 +550,13 @@ template <uint8_t * BatchValues::* Ptr, int kCb, int kT, bool kToVtcm, int kVtcm
 struct BatchDmaOf {
     static DmaPlanesArgs of(const BatchValues & v) {
         const size_t vtcm_cb = static_cast<size_t>(v.batch * kT) * kTileB;
-        return {v.*Ptr,
-                v.batch,
-                kCb,
-                static_cast<size_t>(kT) * kTileB,
-                vtcm_cb,
-                static_cast<size_t>(kVtcmCbOffPlanes) * vtcm_cb,
+        return {v.*Ptr,  v.batch,
+                kCb,     static_cast<size_t>(kT) * kTileB,
+                vtcm_cb, static_cast<size_t>(kVtcmCbOffPlanes) * vtcm_cb,
                 kToVtcm};
     }
 };
 
-// ===========================================================================
-// GRAPH 2: Stage2Graph (kMaxB=3, 80x80 CSPLayer -> c3_ddr + Stage 3.0 -> s3_in_ddr)
-// ===========================================================================
 struct Stage2Def {
     static constexpr int kMaxB = 3;
     using V = BatchValues;
@@ -607,8 +573,8 @@ struct Stage2Def {
 
     using Seq = schedule::Sequence<
         schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::s2_in_ddr, 6, kT3, true>, S2In>,
-        typename CspLayerBuilder<V, kH3, kW3, 6, 3, 6, 4, true, true, kMaxB, 12, 2, 2, 1,
-                                 S2In, S2Short, S2Main, S2TmpA, S2TmpB, S2Cat, S2CaTmp, C3Buf, kFastSilu>::Seq,
+        typename CspLayerBuilder<V, kH3, kW3, 6, 3, 6, 4, true, true, kMaxB, 12, 2, 2, 1, S2In, S2Short, S2Main, S2TmpA,
+                                 S2TmpB, S2Cat, S2CaTmp, C3Buf, kFastSilu>::Seq,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::c3_ddr, 6, kT3, false>, C3Buf>,
         Conv3x3SiluSeq<V, 23, kH3, kW3, 2, 6, 12, C3Buf, S3In, 1, kFastSilu>,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::s3_in_ddr, 12, kT4, false>, S3In>>;
@@ -617,9 +583,6 @@ struct Stage2Def {
     using Graph = schedule::Graph<V, Layout, Seq>;
 };
 
-// ===========================================================================
-// GRAPH 3: Stage34Graph (kMaxB=5 -> B=1..5 IN ONE SINGLE PASS! ~15 MiB weights!)
-// ===========================================================================
 struct Stage34Def {
     static constexpr int kMaxB = 5;
     using V = BatchValues;
@@ -645,31 +608,27 @@ struct Stage34Def {
     struct S4CaTmp : FixedTensor<kMaxB * 768 * sizeof(float)> {};
     struct C5Buf : FixedTensor<24 * kMaxB * kT5 * kTileB> {};
 
-    using Stage40Seq = schedule::Sequence<
-        schedule::Serial<DeclareTensors<V, S4In>>,
-        schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 12, 12, 0, kConv3x3TU<12>, SiluMode::kPc>,
-                        Conv3x3Of<V, 35, kH4, kW4, 2>, C4Buf, S4In>,
-        schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 12, 12, 12, kConv3x3TU<12>, SiluMode::kPc>,
-                        Conv3x3Of<V, 35, kH4, kW4, 2>, C4Buf, S4In>>;
+    using Stage40Seq =
+        schedule::Sequence<schedule::Serial<DeclareTensors<V, S4In>>,
+                           schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 12, 12, 0, kConv3x3TU<12>, SiluMode::kPc>,
+                                           Conv3x3Of<V, 35, kH4, kW4, 2>, C4Buf, S4In>,
+                           schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 12, 12, 12, kConv3x3TU<12>, SiluMode::kPc>,
+                                           Conv3x3Of<V, 35, kH4, kW4, 2>, C4Buf, S4In>>;
 
     using Seq = schedule::Sequence<
         schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::s3_in_ddr, 12, kT4, true>, S3In>,
-        typename CspLayerBuilder<V, kH4, kW4, 12, 6, 12, 4, true, true, kMaxB, 24, 6, 6, 2,
-                                 S3In, S3Short, S3Main, S3TmpA, S3TmpB, S3Cat, S3CaTmp, C4Buf, kFastSilu>::Seq,
-        schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::c4_ddr, 12, kT4, false>, C4Buf>,
-        Stage40Seq,
+        typename CspLayerBuilder<V, kH4, kW4, 12, 6, 12, 4, true, true, kMaxB, 24, 6, 6, 2, S3In, S3Short, S3Main,
+                                 S3TmpA, S3TmpB, S3Cat, S3CaTmp, C4Buf, kFastSilu>::Seq,
+        schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::c4_ddr, 12, kT4, false>, C4Buf>, Stage40Seq,
         typename SppBottleneckBuilder<V, kH5, kW5, 24, 36, S4In, SppMid, SppCat, S4SppOut, SiluMode::kPc>::Seq,
-        typename CspLayerBuilder<V, kH5, kW5, 24, 12, 24, 2, false, true, kMaxB, 38, 10, 0, 3,
-                                 S4SppOut, S4Short, S4Main, S4TmpA, S4TmpB, S4Cat, S4CaTmp, C5Buf, SiluMode::kPc>::Seq,
+        typename CspLayerBuilder<V, kH5, kW5, 24, 12, 24, 2, false, true, kMaxB, 38, 10, 0, 3, S4SppOut, S4Short,
+                                 S4Main, S4TmpA, S4TmpB, S4Cat, S4CaTmp, C5Buf, SiluMode::kPc>::Seq,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::c5_ddr, 24, kT5, false>, C5Buf>>;
 
     struct Layout : StaticLayout<V> {};
     using Graph = schedule::Graph<V, Layout, Seq>;
 };
 
-// ===========================================================================
-// GRAPH 4: PafpnTd0Graph (kMaxB=4: Red0 + Td0 40x40 + Red1 -> red0_ddr, red1_ddr)
-// ===========================================================================
 struct PafpnTd0Def {
     static constexpr int kMaxB = 4;
     using V = BatchValues;
@@ -692,9 +651,8 @@ struct PafpnTd0Def {
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::red0_ddr, 12, kT5, false>, Red0Buf>,
         schedule::Bound<Upsample2xPipe<kH5, kW5, 12>, Upsample2xOf<V, kH5, kW5, 0>, Red0Buf, Td0Cat>,
         schedule::Bound<DmaLoadPlanesUpdPipe, BatchDmaOf<&V::c4_ddr, 12, kT4, true, 12>, Td0Cat>,
-        typename CspLayerBuilder<V, kH4, kW4, 24, 6, 12, 2, false, false, kMaxB, 46, 12, 0, 0,
-                                 Td0Cat, Td0Short, Td0Main, Td0TmpA, Td0TmpB, Td0CspCat, DummyCa, Td0Out,
-                                 kFastSilu>::Seq,
+        typename CspLayerBuilder<V, kH4, kW4, 24, 6, 12, 2, false, false, kMaxB, 46, 12, 0, 0, Td0Cat, Td0Short,
+                                 Td0Main, Td0TmpA, Td0TmpB, Td0CspCat, DummyCa, Td0Out, kFastSilu>::Seq,
         schedule::Bound<Conv1x1SiluPipe<12, 6, kFastSilu>, Conv1x1Of<V, 53, kT4>, Td0Out, Red1Buf>,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::red1_ddr, 6, kT4, false>, Red1Buf>>;
 
@@ -702,9 +660,6 @@ struct PafpnTd0Def {
     using Graph = schedule::Graph<V, Layout, Seq>;
 };
 
-// ===========================================================================
-// GRAPH 5: PafpnTd1Graph (kMaxB=2: Td1 80x80 -> p3_ddr + bu0_down -> bu0_down_ddr)
-// ===========================================================================
 struct PafpnTd1Def {
     static constexpr int kMaxB = 2;
     using V = BatchValues;
@@ -724,9 +679,8 @@ struct PafpnTd1Def {
         schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::red1_ddr, 6, kT4, true>, Red1In>,
         schedule::Bound<Upsample2xPipe<kH4, kW4, 6>, Upsample2xOf<V, kH4, kW4, 0>, Red1In, Td1Cat>,
         schedule::Bound<DmaLoadPlanesUpdPipe, BatchDmaOf<&V::c3_ddr, 6, kT3, true, 6>, Td1Cat>,
-        typename CspLayerBuilder<V, kH3, kW3, 12, 3, 6, 2, false, false, kMaxB, 54, 14, 0, 0,
-                                 Td1Cat, Td1Short, Td1Main, Td1TmpA, Td1TmpB, Td1CspCat, DummyCa, P3Feat,
-                                 kFastSilu>::Seq,
+        typename CspLayerBuilder<V, kH3, kW3, 12, 3, 6, 2, false, false, kMaxB, 54, 14, 0, 0, Td1Cat, Td1Short, Td1Main,
+                                 Td1TmpA, Td1TmpB, Td1CspCat, DummyCa, P3Feat, kFastSilu>::Seq,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::p3_ddr, 6, kT3, false>, P3Feat>,
         Conv3x3SiluSeq<V, 61, kH3, kW3, 2, 6, 6, P3Feat, Bu0Down, kConv3x3TU<6>, kFastSilu>,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::bu0_down_ddr, 6, kT4, false>, Bu0Down>>;
@@ -735,9 +689,6 @@ struct PafpnTd1Def {
     using Graph = schedule::Graph<V, Layout, Seq>;
 };
 
-// ===========================================================================
-// GRAPH 6: PafpnBuGraph (kMaxB=5 -> B=1..5 IN ONE SINGLE PASS! Bu0 40x40 + Bu1 20x20)
-// ===========================================================================
 struct PafpnBuDef {
     static constexpr int kMaxB = 5;
     using V = BatchValues;
@@ -759,37 +710,30 @@ struct PafpnBuDef {
     struct P5Feat : FixedTensor<24 * kMaxB * kT5 * kTileB> {};
     struct DummyCa : FixedTensor<128> {};
 
-    using Bu0PrepSeq = schedule::Sequence<
-        schedule::Serial<DeclareTensors<V, Bu0Cat>>,
-        schedule::Bound<DmaLoadPlanesUpdPipe, BatchDmaOf<&V::bu0_down_ddr, 6, kT4, true, 0>, Bu0Cat>,
-        schedule::Bound<DmaLoadPlanesUpdPipe, BatchDmaOf<&V::red1_ddr, 6, kT4, true, 6>, Bu0Cat>>;
+    using Bu0PrepSeq =
+        schedule::Sequence<schedule::Serial<DeclareTensors<V, Bu0Cat>>,
+                           schedule::Bound<DmaLoadPlanesUpdPipe, BatchDmaOf<&V::bu0_down_ddr, 6, kT4, true, 0>, Bu0Cat>,
+                           schedule::Bound<DmaLoadPlanesUpdPipe, BatchDmaOf<&V::red1_ddr, 6, kT4, true, 6>, Bu0Cat>>;
 
-    using Bu1PrepSeq = schedule::Sequence<
-        schedule::Serial<DeclareTensors<V, Bu1Cat>>,
-        schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 12, 12, 0, kConv3x3TU<12>, kFastSilu>, Conv3x3Of<V, 69, kH4, kW4, 2>,
-                        P4Feat, Bu1Cat>,
-        schedule::Bound<DmaLoadPlanesUpdPipe, BatchDmaOf<&V::red0_ddr, 12, kT5, true, 12>, Bu1Cat>>;
+    using Bu1PrepSeq =
+        schedule::Sequence<schedule::Serial<DeclareTensors<V, Bu1Cat>>,
+                           schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 12, 12, 0, kConv3x3TU<12>, kFastSilu>,
+                                           Conv3x3Of<V, 69, kH4, kW4, 2>, P4Feat, Bu1Cat>,
+                           schedule::Bound<DmaLoadPlanesUpdPipe, BatchDmaOf<&V::red0_ddr, 12, kT5, true, 12>, Bu1Cat>>;
 
     using Seq = schedule::Sequence<
         Bu0PrepSeq,
-        typename CspLayerBuilder<V, kH4, kW4, 12, 6, 12, 2, false, false, kMaxB, 62, 16, 0, 0,
-                                 Bu0Cat, Bu0Short, Bu0Main, Bu0TmpA, Bu0TmpB, Bu0CspCat, DummyCa, P4Feat,
-                                 kFastSilu>::Seq,
-        schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::p4_ddr, 12, kT4, false>, P4Feat>,
-        Bu1PrepSeq,
-        typename CspLayerBuilder<V, kH5, kW5, 24, 12, 24, 2, false, false, kMaxB, 70, 18, 0, 0,
-                                 Bu1Cat, Bu1Short, Bu1Main, Bu1TmpA, Bu1TmpB, Bu1CspCat, DummyCa, P5Feat,
-                                 kFastSilu>::Seq,
+        typename CspLayerBuilder<V, kH4, kW4, 12, 6, 12, 2, false, false, kMaxB, 62, 16, 0, 0, Bu0Cat, Bu0Short,
+                                 Bu0Main, Bu0TmpA, Bu0TmpB, Bu0CspCat, DummyCa, P4Feat, kFastSilu>::Seq,
+        schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::p4_ddr, 12, kT4, false>, P4Feat>, Bu1PrepSeq,
+        typename CspLayerBuilder<V, kH5, kW5, 24, 12, 24, 2, false, false, kMaxB, 70, 18, 0, 0, Bu1Cat, Bu1Short,
+                                 Bu1Main, Bu1TmpA, Bu1TmpB, Bu1CspCat, DummyCa, P5Feat, kFastSilu>::Seq,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::c5_ddr, 24, kT5, false>, P5Feat>>;
 
     struct Layout : StaticLayout<V> {};
     using Graph = schedule::Graph<V, Layout, Seq>;
 };
 
-// ===========================================================================
-// GRAPH 7: HeadL21Graph (kMaxB=5 -> B=1..5 IN ONE PASS: Level 2 20x20 + Level 1 40x40)
-// GRAPH 8: HeadL0Graph  (kMaxB=2: Level 0 80x80)
-// ===========================================================================
 template <int kLvl, int kH, int kW, int kAnchorOff, int kStrideInt, bool kIsCls>
 struct BatchHeadOutOf {
     static constexpr int kT = tiles_for_hw(kH, kW);
@@ -821,24 +765,24 @@ struct HeadL21Def {
     struct H4A : FixedTensor<6 * kMaxB * kT4 * kTileB> {};
     struct H4B : FixedTensor<6 * kMaxB * kT4 * kTileB> {};
 
-    using Seq = schedule::Sequence<
-        schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::c5_ddr, 24, kT5, true>, H5In>,
-        Conv3x3SiluSeq<V, 79, kH5, kW5, 1, 24, 6, H5In, H5Out, kConv3x3TU<24>, SiluMode::kPc>,
-        Conv3x3SiluSeq<V, 84, kH5, kW5, 1, 6, 6, H5Out, H5A, kConv3x3TU<6>, SiluMode::kPc>,
-        Conv3x3SiluSeq<V, 85, kH5, kW5, 1, 6, 6, H5A, H5B, kConv3x3TU<6>, SiluMode::kPc>,
-        schedule::Bound<HeadClsOutPipe, BatchHeadOutOf<2, kH5, kW5, 8000, 32, true>, H5B>,
-        Conv3x3SiluSeq<V, 90, kH5, kW5, 1, 6, 6, H5Out, H5A, kConv3x3TU<6>, SiluMode::kPc>,
-        Conv3x3SiluSeq<V, 91, kH5, kW5, 1, 6, 6, H5A, H5B, kConv3x3TU<6>, SiluMode::kPc>,
-        schedule::Bound<HeadRegOutPipe, BatchHeadOutOf<2, kH5, kW5, 8000, 32, false>, H5B>,
+    using Seq =
+        schedule::Sequence<schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::c5_ddr, 24, kT5, true>, H5In>,
+                           Conv3x3SiluSeq<V, 79, kH5, kW5, 1, 24, 6, H5In, H5Out, kConv3x3TU<24>, SiluMode::kPc>,
+                           Conv3x3SiluSeq<V, 84, kH5, kW5, 1, 6, 6, H5Out, H5A, kConv3x3TU<6>, SiluMode::kPc>,
+                           Conv3x3SiluSeq<V, 85, kH5, kW5, 1, 6, 6, H5A, H5B, kConv3x3TU<6>, SiluMode::kPc>,
+                           schedule::Bound<HeadClsOutPipe, BatchHeadOutOf<2, kH5, kW5, 8000, 32, true>, H5B>,
+                           Conv3x3SiluSeq<V, 90, kH5, kW5, 1, 6, 6, H5Out, H5A, kConv3x3TU<6>, SiluMode::kPc>,
+                           Conv3x3SiluSeq<V, 91, kH5, kW5, 1, 6, 6, H5A, H5B, kConv3x3TU<6>, SiluMode::kPc>,
+                           schedule::Bound<HeadRegOutPipe, BatchHeadOutOf<2, kH5, kW5, 8000, 32, false>, H5B>,
 
-        schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::p4_ddr, 12, kT4, true>, H4In>,
-        Conv3x3SiluSeq<V, 78, kH4, kW4, 1, 12, 6, H4In, H4Out, kConv3x3TU<12>, SiluMode::kPc>,
-        Conv3x3SiluSeq<V, 82, kH4, kW4, 1, 6, 6, H4Out, H4A, kConv3x3TU<6>, SiluMode::kPc>,
-        Conv3x3SiluSeq<V, 83, kH4, kW4, 1, 6, 6, H4A, H4B, kConv3x3TU<6>, SiluMode::kPc>,
-        schedule::Bound<HeadClsOutPipe, BatchHeadOutOf<1, kH4, kW4, 6400, 16, true>, H4B>,
-        Conv3x3SiluSeq<V, 88, kH4, kW4, 1, 6, 6, H4Out, H4A, kConv3x3TU<6>, SiluMode::kPc>,
-        Conv3x3SiluSeq<V, 89, kH4, kW4, 1, 6, 6, H4A, H4B, kConv3x3TU<6>, SiluMode::kPc>,
-        schedule::Bound<HeadRegOutPipe, BatchHeadOutOf<1, kH4, kW4, 6400, 16, false>, H4B>>;
+                           schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::p4_ddr, 12, kT4, true>, H4In>,
+                           Conv3x3SiluSeq<V, 78, kH4, kW4, 1, 12, 6, H4In, H4Out, kConv3x3TU<12>, SiluMode::kPc>,
+                           Conv3x3SiluSeq<V, 82, kH4, kW4, 1, 6, 6, H4Out, H4A, kConv3x3TU<6>, SiluMode::kPc>,
+                           Conv3x3SiluSeq<V, 83, kH4, kW4, 1, 6, 6, H4A, H4B, kConv3x3TU<6>, SiluMode::kPc>,
+                           schedule::Bound<HeadClsOutPipe, BatchHeadOutOf<1, kH4, kW4, 6400, 16, true>, H4B>,
+                           Conv3x3SiluSeq<V, 88, kH4, kW4, 1, 6, 6, H4Out, H4A, kConv3x3TU<6>, SiluMode::kPc>,
+                           Conv3x3SiluSeq<V, 89, kH4, kW4, 1, 6, 6, H4A, H4B, kConv3x3TU<6>, SiluMode::kPc>,
+                           schedule::Bound<HeadRegOutPipe, BatchHeadOutOf<1, kH4, kW4, 6400, 16, false>, H4B>>;
 
     struct Layout : StaticLayout<V> {};
     using Graph = schedule::Graph<V, Layout, Seq>;
@@ -853,15 +797,14 @@ struct HeadL0Def {
     struct H3A : FixedTensor<6 * kMaxB * kT3 * kTileB> {};
     struct H3B : FixedTensor<6 * kMaxB * kT3 * kTileB> {};
 
-    using Seq = schedule::Sequence<
-        schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::p3_ddr, 6, kT3, true>, H3In>,
-        Conv3x3SiluSeq<V, 77, kH3, kW3, 1, 6, 6, H3In, H3Out, kConv3x3TU<6>, SiluMode::kPc>,
-        Conv3x3SiluSeq<V, 80, kH3, kW3, 1, 6, 6, H3Out, H3A, kConv3x3TU<6>, SiluMode::kPc>,
-        Conv3x3SiluSeq<V, 81, kH3, kW3, 1, 6, 6, H3A, H3B, kConv3x3TU<6>, SiluMode::kPc>,
-        schedule::Bound<HeadClsOutPipe, BatchHeadOutOf<0, kH3, kW3, 0, 8, true>, H3B>,
-        Conv3x3SiluSeq<V, 86, kH3, kW3, 1, 6, 6, H3Out, H3A, kConv3x3TU<6>, SiluMode::kPc>,
-        Conv3x3SiluSeq<V, 87, kH3, kW3, 1, 6, 6, H3A, H3B, kConv3x3TU<6>, SiluMode::kPc>,
-        schedule::Bound<HeadRegOutPipe, BatchHeadOutOf<0, kH3, kW3, 0, 8, false>, H3B>>;
+    using Seq = schedule::Sequence<schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::p3_ddr, 6, kT3, true>, H3In>,
+                                   Conv3x3SiluSeq<V, 77, kH3, kW3, 1, 6, 6, H3In, H3Out, kConv3x3TU<6>, SiluMode::kPc>,
+                                   Conv3x3SiluSeq<V, 80, kH3, kW3, 1, 6, 6, H3Out, H3A, kConv3x3TU<6>, SiluMode::kPc>,
+                                   Conv3x3SiluSeq<V, 81, kH3, kW3, 1, 6, 6, H3A, H3B, kConv3x3TU<6>, SiluMode::kPc>,
+                                   schedule::Bound<HeadClsOutPipe, BatchHeadOutOf<0, kH3, kW3, 0, 8, true>, H3B>,
+                                   Conv3x3SiluSeq<V, 86, kH3, kW3, 1, 6, 6, H3Out, H3A, kConv3x3TU<6>, SiluMode::kPc>,
+                                   Conv3x3SiluSeq<V, 87, kH3, kW3, 1, 6, 6, H3A, H3B, kConv3x3TU<6>, SiluMode::kPc>,
+                                   schedule::Bound<HeadRegOutPipe, BatchHeadOutOf<0, kH3, kW3, 0, 8, false>, H3B>>;
 
     struct Layout : StaticLayout<V> {};
     using Graph = schedule::Graph<V, Layout, Seq>;
@@ -905,7 +848,7 @@ runtime::Status run_batched(const schedule::GraphUse & use, const LoadedModel & 
     return {};
 }
 
-}  // namespace
+}
 
 runtime::Status run(runtime::Session & session, const Arguments & a) {
     LoadedModel m{};
@@ -920,7 +863,6 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
 
     const runtime::HmxHold hmx_hold(session);
 
-    // Phase 1: streamed Stem + Stage 1 + Stage 2.0 across ALL images (weights loaded once!)
     {
         P1Values v{};
         v.batch = a.batch;
@@ -933,7 +875,6 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
         if (auto s = Phase1Graph::run(use, v); !s) return s;
     }
 
-    // Batched Backbone Stages 2, 3+4 -> PAFPN -> BBox Head (single pass for B=1..5 on heavy stages!)
     if (auto s = run_batched<Stage2Def>(use, m, *ws, a.batch, a.cls_logits, a.reg_dists); !s) return s;
     if (auto s = run_batched<Stage34Def>(use, m, *ws, a.batch, a.cls_logits, a.reg_dists); !s) return s;
     if (auto s = run_batched<PafpnTd0Def>(use, m, *ws, a.batch, a.cls_logits, a.reg_dists); !s) return s;
@@ -943,4 +884,4 @@ runtime::Status run(runtime::Session & session, const Arguments & a) {
     return run_batched<HeadL0Def>(use, m, *ws, a.batch, a.cls_logits, a.reg_dists);
 }
 
-}  // namespace benzene::models::rtmdet
+}

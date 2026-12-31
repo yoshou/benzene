@@ -11,10 +11,10 @@ struct Arguments {
     const int32_t * references;
     const uint8_t * images;
     int batch;
-    float * cls_logits;  // [batch][8400]
-    float * reg_dists;   // [batch][8400][4]
+    float * cls_logits;
+    float * reg_dists;
 };
 
 runtime::Status run(runtime::Session & session, const Arguments & a);
 
-}  // namespace benzene::models::rtmdet
+}

@@ -75,7 +75,7 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
     return true;
 }
 
-}  // namespace
+}
 
 int run_rtmdet(int argc, char ** argv) {
     if (argc < 5) {
@@ -155,9 +155,9 @@ int run_rtmdet(int argc, char ** argv) {
             float * reg_ptr = all_reg + static_cast<size_t>(start) * kRegPerImg;
 
             const double t0 = now_microseconds();
-            const AEEResult rc = benzene_rtmdet(
-                session(), weights.refs, rtm::kReferences, img_ptr, cur_b * rtm::kImageBytes,
-                static_cast<uint32_t>(cur_b), cls_ptr, cur_b * kClsPerImg, reg_ptr, cur_b * kRegPerImg);
+            const AEEResult rc =
+                benzene_rtmdet(session(), weights.refs, rtm::kReferences, img_ptr, cur_b * rtm::kImageBytes,
+                               static_cast<uint32_t>(cur_b), cls_ptr, cur_b * kClsPerImg, reg_ptr, cur_b * kRegPerImg);
             const double dt = (now_microseconds() - t0) * 1e-3;
             if (!rpc_succeeded(rc, "rtmdet")) return 1;
 
@@ -186,4 +186,4 @@ int run_rtmdet(int argc, char ** argv) {
     return 0;
 }
 
-}  // namespace benzene::host
+}

@@ -82,7 +82,7 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
     return true;
 }
 
-}  // namespace
+}
 
 int run_rtdetrv2(int argc, char ** argv) {
     if (argc < 5) {
@@ -143,9 +143,9 @@ int run_rtdetrv2(int argc, char ** argv) {
             float * box_ptr = all_boxes.data() + static_cast<size_t>(start) * kBoxesPerImg;
 
             const double t0 = now_microseconds();
-            const AEEResult rc = benzene_rtdetrv2(
-                session(), weights.refs, rtd::kReferences, img_ptr, cur_b * rtd::kImageBytes,
-                static_cast<uint32_t>(cur_b), log_ptr, cur_b * kLogitsPerImg, box_ptr, cur_b * kBoxesPerImg);
+            const AEEResult rc = benzene_rtdetrv2(session(), weights.refs, rtd::kReferences, img_ptr,
+                                                  cur_b * rtd::kImageBytes, static_cast<uint32_t>(cur_b), log_ptr,
+                                                  cur_b * kLogitsPerImg, box_ptr, cur_b * kBoxesPerImg);
             const double dt = (now_microseconds() - t0) * 1e-3;
             if (!rpc_succeeded(rc, "rtdetrv2")) return 1;
 
@@ -156,7 +156,6 @@ int run_rtdetrv2(int argc, char ** argv) {
         }
     }
 
-    // Write concatenated [logits, boxes]
     std::vector<uint8_t> out_bytes((all_logits.size() + all_boxes.size()) * sizeof(float));
     memcpy(out_bytes.data(), all_logits.data(), all_logits.size() * sizeof(float));
     memcpy(out_bytes.data() + all_logits.size() * sizeof(float), all_boxes.data(), all_boxes.size() * sizeof(float));
@@ -169,10 +168,11 @@ int run_rtdetrv2(int argc, char ** argv) {
         double sum_call = 0.0;
         for (double v : per_call_ms) sum_call += v;
         const double mean_img = sum_call / static_cast<double>(total_images);
-        printf("rtdetrv2: %d imgs (batch=%d, repeat=%d) | median %.2f ms/img (%.1f FPS) | mean %.2f ms/img (%.1f FPS)\n",
-               total_images, batch_size, repeat, med_img, 1000.0 / med_img, mean_img, 1000.0 / mean_img);
+        printf(
+            "rtdetrv2: %d imgs (batch=%d, repeat=%d) | median %.2f ms/img (%.1f FPS) | mean %.2f ms/img (%.1f FPS)\n",
+            total_images, batch_size, repeat, med_img, 1000.0 / med_img, mean_img, 1000.0 / mean_img);
     }
     return 0;
 }
 
-}  // namespace benzene::host
+}

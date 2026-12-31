@@ -41,21 +41,25 @@ constexpr size_t kTileB = tile::kTileBytes;
 constexpr int kVecsPerTile = i8::kVectors;
 constexpr size_t kWBytes = i8::kWeightBytes;
 constexpr size_t kBiasB = cnn::kBiasBlockBytes;
-constexpr size_t kSiluPcParamB = 10 * vector::kVectorBytes;   // 10 FP16 vecs = 1280 B / cb
-constexpr size_t kSiluLutParamB = 2 * vector::kVectorBytes;   // 2 LUT vecs = 256 B / cb (g32_u8 or g16_u7)
-constexpr size_t kDwWeightsCbB = 10 * vector::kVectorBytes;   // 10 int8 vrmpy vecs = 1280 B / cb
-constexpr size_t kDwParamsPcCbB = 5 * vector::kVectorBytes;   // 4 FP32 + 1 FP16 vec = 640 B / cb
-constexpr size_t kDwParamsLutCbB = 4 * vector::kVectorBytes;  // 2 FP32 + 2 LUT vecs = 512 B / cb
-constexpr size_t kSignedAddParamB = 640;                      // 5 HVX vectors / cb
+constexpr size_t kSiluPcParamB = 10 * vector::kVectorBytes;
+constexpr size_t kSiluLutParamB = 2 * vector::kVectorBytes;
+constexpr size_t kDwWeightsCbB = 10 * vector::kVectorBytes;
+constexpr size_t kDwParamsPcCbB = 5 * vector::kVectorBytes;
+constexpr size_t kDwParamsLutCbB = 4 * vector::kVectorBytes;
+constexpr size_t kSignedAddParamB = 640;
 
 enum class SiluMode : uint8_t {
-    kPc = 0,     // Per-channel FP16 + 128-entry vlut32 sigmoid (1280 B/cb)
-    kG32U8 = 1,  // Sorted group-32 256-entry u8->u8 vlut32 (256 B/cb, 8 ops/vec!)
-    kG16U7 = 2,  // Sorted group-16 128-entry u7->u8 vlut32 (256 B/cb, 8 ops + vmux!)
+    kPc = 0,
+    kG32U8 = 1,
+    kG16U7 = 2,
 };
 
-constexpr int quads_per_row(int w) { return (w + 3) / 4; }
-constexpr int tiles_for_hw(int h, int w) { return (h * quads_per_row(w) + 15) / 16; }
+constexpr int quads_per_row(int w) {
+    return (w + 3) / 4;
+}
+constexpr int tiles_for_hw(int h, int w) {
+    return (h * quads_per_row(w) + 15) / 16;
+}
 
 template <int kDiv>
 [[gnu::always_inline]] inline int fast_div(int x) {
@@ -69,17 +73,13 @@ template <int kDiv>
     return static_cast<int>((static_cast<uint64_t>(static_cast<uint32_t>(x)) * kMul) >> kShift);
 }
 
-// Universal 128-entry sigmoid LUT for x in [-8.0, +8.0], scaled to [0, 255] with endpoints pinned (0, 255).
-// Uses only 4 vlut32 instructions and 1 HVX table register with zero accuracy loss (verified on 500-img/500-crop).
 alignas(128) inline constexpr uint8_t kSigmoidLut128[128] = {
-      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,
-      1,   1,   1,   1,   1,   1,   1,   2,   2,   2,   2,   3,   3,   3,   4,   4,
-      5,   5,   6,   7,   8,   9,  10,  11,  13,  14,  16,  18,  20,  23,  25,  28,
-     32,  35,  39,  44,  48,  54,  59,  65,  71,  78,  85,  92, 100, 108, 115, 123,
-    132, 140, 147, 155, 163, 170, 177, 184, 190, 196, 201, 207, 211, 216, 220, 223,
-    227, 230, 232, 235, 237, 239, 241, 242, 244, 245, 246, 247, 248, 249, 250, 250,
-    251, 251, 252, 252, 252, 253, 253, 253, 253, 254, 254, 254, 254, 254, 254, 254,
-    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   1,   1,   1,   1,   1,   1,
+    1,   2,   2,   2,   2,   3,   3,   3,   4,   4,   5,   5,   6,   7,   8,   9,   10,  11,  13,  14,  16,  18,
+    20,  23,  25,  28,  32,  35,  39,  44,  48,  54,  59,  65,  71,  78,  85,  92,  100, 108, 115, 123, 132, 140,
+    147, 155, 163, 170, 177, 184, 190, 196, 201, 207, 211, 216, 220, 223, 227, 230, 232, 235, 237, 239, 241, 242,
+    244, 245, 246, 247, 248, 249, 250, 250, 251, 251, 252, 252, 252, 253, 253, 253, 253, 254, 254, 254, 254, 254,
+    254, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
 };
 
 struct ConvRef {
@@ -100,22 +100,19 @@ struct AddRef {
 };
 
 struct CaRef {
-    const _Float16 * fc_weights;  // [C][C]
-    const float * fc_bias;        // [C]
-    const float * in_q;           // [2][C]: s_in, z_in
-    const float * out_q;          // [2][C]: inv_s_out, z_out
+    const _Float16 * fc_weights;
+    const float * fc_bias;
+    const float * in_q;
+    const float * out_q;
 };
 
 inline ConvRef conv_ref(const LayerWeights & lw) {
-    return {lw.part<uint8_t>(proto::sat_conv_part::kWeights),
-            lw.part<uint8_t>(proto::sat_conv_part::kOutputBlocks),
-            lw.part<uint8_t>(proto::sat_conv_part::kAux),
-            lw.part<uint8_t>(proto::sat_conv_part::kPadCodes)};
+    return {lw.part<uint8_t>(proto::sat_conv_part::kWeights), lw.part<uint8_t>(proto::sat_conv_part::kOutputBlocks),
+            lw.part<uint8_t>(proto::sat_conv_part::kAux), lw.part<uint8_t>(proto::sat_conv_part::kPadCodes)};
 }
 
 inline DwRef dw_ref(const LayerWeights & lw) {
-    return {lw.part<uint8_t>(proto::dw5x5_part::kWeights),
-            lw.part<uint8_t>(proto::dw5x5_part::kParams),
+    return {lw.part<uint8_t>(proto::dw5x5_part::kWeights), lw.part<uint8_t>(proto::dw5x5_part::kParams),
             lw.part<uint8_t>(proto::dw5x5_part::kPadCodes)};
 }
 
@@ -124,10 +121,8 @@ inline AddRef add_ref(const LayerWeights & lw) {
 }
 
 inline CaRef ca_ref(const LayerWeights & lw) {
-    return {lw.part<_Float16>(proto::ca_part::kFcWeights),
-            lw.part<float>(proto::ca_part::kFcBias),
-            lw.part<float>(proto::ca_part::kInQ),
-            lw.part<float>(proto::ca_part::kOutQ)};
+    return {lw.part<_Float16>(proto::ca_part::kFcWeights), lw.part<float>(proto::ca_part::kFcBias),
+            lw.part<float>(proto::ca_part::kInQ), lw.part<float>(proto::ca_part::kOutQ)};
 }
 
 [[gnu::always_inline]] inline schedule::Transfer contiguous_transfer(size_t offset, const void * source,
@@ -135,7 +130,6 @@ inline CaRef ca_ref(const LayerWeights & lw) {
     return {offset, source, bytes, 1, bytes, bytes};
 }
 
-// Generic VTCM ports for schedule::Bound bindings.
 struct SrcPort : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {};
 struct SrcBPort : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {};
 struct DstPort : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {};
@@ -146,7 +140,6 @@ struct DeclareTensors {
     static void run(const schedule::Placed<A, Writes<Ts>...> &) {}
 };
 
-// Precomputed resident VTCM weight stream layout (reusable for Stem/Stage prefixes).
 struct ConvStreamEntry {
     int conv_idx;
     size_t w_bytes;
@@ -166,7 +159,9 @@ struct StreamLayoutInfo {
     int transfers;
 };
 
-consteval size_t round_up_128(size_t b) { return (b + 127) & ~size_t{127}; }
+consteval size_t round_up_128(size_t b) {
+    return (b + 127) & ~size_t{127};
+}
 
 template <int kN>
 consteval StreamLayoutInfo<kN> make_stream_layout(const std::array<ConvStreamEntry, kN> & entries) {
@@ -208,8 +203,6 @@ struct ResidentConvStream : schedule::Stream<runtime::DmaBypass::kBoth> {
     static int segment(const auto &, int) { return 0; }
 };
 
-// --------------------------------------------------------------------------- HVX Native-Tile Microkernels
-
 [[gnu::always_inline]] inline HVX_Vector vlut32_u7(HVX_Vector idx, HVX_Vector t0, HVX_Vector v127) {
     const HVX_Vector cidx = Q6_Vub_vmin_VubVub(idx, v127);
     HVX_Vector r = Q6_Vb_vlut32_VbVbI(cidx, t0, 0);
@@ -219,13 +212,12 @@ struct ResidentConvStream : schedule::Stream<runtime::DmaBypass::kBoth> {
     return r;
 }
 
-// Clean 1x loop so Hexagon's modulo scheduler software-pipelines 4-op vlut32 in parallel with FP16 ALU (0 spills!).
-[[gnu::noinline]] inline void apply_silu_pc_lut_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst,
-                                                   int cb, int v0, int v1) {
+[[gnu::noinline]] inline void apply_silu_pc_lut_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
+                                                   int v0, int v1) {
     const HVX_Vector t0 = Q6_Vb_vshuff_Vb(vector::load(kSigmoidLut128).bits);
     const HVX_Vector v127 = Q6_V_vsplat_R(0x7F7F7F7F);
-    const Vector<_Float16> * p = vector::vectors(reinterpret_cast<const _Float16 *>(
-        param_base + static_cast<size_t>(cb) * kSiluPcParamB));
+    const Vector<_Float16> * p =
+        vector::vectors(reinterpret_cast<const _Float16 *>(param_base + static_cast<size_t>(cb) * kSiluPcParamB));
     const HVX_Vector s_idx_lo = p[0].bits, s_idx_hi = p[1].bits;
     const HVX_Vector b_idx_lo = p[2].bits, b_idx_hi = p[3].bits;
     const HVX_Vector s_out_lo = p[4].bits, s_out_hi = p[5].bits;
@@ -255,9 +247,8 @@ struct ResidentConvStream : schedule::Stream<runtime::DmaBypass::kBoth> {
     }
 }
 
-// 2x unrolled 8-op u8->u8 256-entry vlut32 SiLU (~8 cycles/vec, ZERO FP16 math, ZERO spills!).
-[[gnu::noinline]] inline void apply_silu_g32_u8_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst,
-                                                   int cb, int v0, int v1) {
+[[gnu::noinline]] inline void apply_silu_g32_u8_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
+                                                   int v0, int v1) {
     const uint8_t * lp = param_base + static_cast<size_t>(cb) * kSiluLutParamB;
     const HVX_Vector t0 = Q6_Vb_vshuff_Vb(vector::load_unaligned(lp).bits);
     const HVX_Vector t1 = Q6_Vb_vshuff_Vb(vector::load_unaligned(lp + 128).bits);
@@ -298,9 +289,8 @@ struct ResidentConvStream : schedule::Stream<runtime::DmaBypass::kBoth> {
     }
 }
 
-// 2x unrolled 8-op u7->u8 group-16 vlut32 SiLU (lo=ch 0..15, hi=ch 16..31; ~8-9 cycles/vec, ZERO spills!).
-[[gnu::noinline]] inline void apply_silu_g16_u7_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst,
-                                                   int cb, int v0, int v1) {
+[[gnu::noinline]] inline void apply_silu_g16_u7_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
+                                                   int v0, int v1) {
     const uint8_t * lp = param_base + static_cast<size_t>(cb) * kSiluLutParamB;
     const HVX_Vector t_lo = Q6_Vb_vshuff_Vb(vector::load_unaligned(lp).bits);
     const HVX_Vector t_hi = Q6_Vb_vshuff_Vb(vector::load_unaligned(lp + 128).bits);
@@ -344,8 +334,8 @@ struct ResidentConvStream : schedule::Stream<runtime::DmaBypass::kBoth> {
 }
 
 template <SiluMode kMode>
-[[gnu::always_inline]] inline void apply_silu_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst,
-                                                 int cb, int v0, int v1) {
+[[gnu::always_inline]] inline void apply_silu_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
+                                                 int v0, int v1) {
     if constexpr (kMode == SiluMode::kG32U8) {
         apply_silu_g32_u8_cb(param_base, dst, cb, v0, v1);
     } else if constexpr (kMode == SiluMode::kG16U7) {
@@ -355,9 +345,10 @@ template <SiluMode kMode>
     }
 }
 
-[[gnu::always_inline]] inline Vector<uint8_t> combine_u8_native_signed(
-    Vector<uint8_t> qa, Vector<uint8_t> qb, Vector<uint8_t> ma, Vector<uint8_t> mb, Vector<uint16_t> bpos,
-    Vector<uint16_t> bneg, Vector<uint8_t> shift) {
+[[gnu::always_inline]] inline Vector<uint8_t> combine_u8_native_signed(Vector<uint8_t> qa, Vector<uint8_t> qb,
+                                                                       Vector<uint8_t> ma, Vector<uint8_t> mb,
+                                                                       Vector<uint16_t> bpos, Vector<uint16_t> bneg,
+                                                                       Vector<uint8_t> shift) {
     HVX_VectorPair p = Q6_Wuh_vmpy_VubVub(qa.bits, ma.bits);
     p = Q6_Wuh_vmpyacc_WuhVubVub(p, qb.bits, mb.bits);
     const HVX_Vector lo = Q6_Vuh_vsub_VuhVuh_sat(Q6_Vuh_vadd_VuhVuh_sat(Q6_V_lo_W(p), bpos.bits), bneg.bits);
@@ -411,8 +402,6 @@ template <int kRq>
     }
 }
 
-// --------------------------------------------------------------------------- HMX INT8 sat.ub Microkernels
-
 [[gnu::always_inline]] inline void hmx_clear_both_int8() {
     tile::clear_integer_accumulator();
     tile::swap_accumulator();
@@ -456,10 +445,10 @@ template <int kKTiles>
 }
 
 template <int kKTiles>
-[[gnu::always_inline]] inline void hmx_dual_col_strided(const uint8_t * act_base, size_t k_step,
-                                                        const uint8_t * w_col0, const uint8_t * w_col1,
-                                                        const uint8_t * bias0, const uint8_t * bias1,
-                                                        uint8_t * dst_col0, uint8_t * dst_col1, int tiles) {
+[[gnu::always_inline]] inline void hmx_dual_col_strided(const uint8_t * act_base, size_t k_step, const uint8_t * w_col0,
+                                                        const uint8_t * w_col1, const uint8_t * bias0,
+                                                        const uint8_t * bias1, uint8_t * dst_col0, uint8_t * dst_col1,
+                                                        int tiles) {
     if constexpr (kKTiles == 1) {
         hmx_single_col_strided<1>(act_base, k_step, w_col0, bias0, dst_col0, tiles);
         hmx_single_col_strided<1>(act_base, k_step, w_col1, bias1, dst_col1, tiles);
@@ -520,14 +509,12 @@ template <int kKTiles>
     }
 }
 
-// --------------------------------------------------------------------------- 0) Bulk In-Place Per-Channel SiLU Sweep
-
 struct SiluInplaceArgs {
     const uint8_t * aux = nullptr;
-    int total_vecs = 0;       // vectors per cb (e.g., batch * tiles * 16 or strip_vecs)
+    int total_vecs = 0;
     size_t dst_cb_bytes = 0;
     size_t dst_cb_off = 0;
-    size_t dst_vec_off = 0;   // starting vector offset inside each cb
+    size_t dst_vec_off = 0;
 };
 
 using SiluInplaceUses = schedule::Placed<SiluInplaceArgs, Updates<DstPort>>;
@@ -559,13 +546,11 @@ struct SiluInplaceStage {
 };
 
 template <int kOutCb, int kCbStart = 0, SiluMode kMode = SiluMode::kPc>
-using SiluInplacePipe = schedule::Pipeline<
-    SiluInplaceUses,
-    schedule::Chain<
-        schedule::Stage<SiluInplaceStage<kOutCb, kCbStart, kMode>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-    OneSiluUnit>;
-
-// --------------------------------------------------------------------------- 1) Batched 1x1 Conv + Per-Channel SiLU
+using SiluInplacePipe =
+    schedule::Pipeline<SiluInplaceUses,
+                       schedule::Chain<schedule::Stage<SiluInplaceStage<kOutCb, kCbStart, kMode>,
+                                                       schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+                       OneSiluUnit>;
 
 struct Conv1x1Args {
     ConvRef conv{};
@@ -588,9 +573,8 @@ struct Conv1x1SiluHmx {
     static constexpr size_t kTotalW = static_cast<size_t>(kOutCb) * kColB;
     static constexpr int kPairs = (kOutCb + 1) / 2;
 
-    struct Weights
-        : schedule::ProgressiveWeights<cnn::round_up_tile(kTotalW + static_cast<size_t>(kOutCb) * kBiasB),
-                                       runtime::DmaBypass::kBoth> {
+    struct Weights : schedule::ProgressiveWeights<cnn::round_up_tile(kTotalW + static_cast<size_t>(kOutCb) * kBiasB),
+                                                  runtime::DmaBypass::kBoth> {
         static int transfers(const Uses &) { return kPairs + 1; }
         static schedule::Transfer transfer(const Uses & a, int idx) {
             if (idx == 0) {
@@ -617,12 +601,11 @@ struct Conv1x1SiluHmx {
         const uint8_t * src = a.template read<SrcPort>() + a.src_cb_off;
         uint8_t * dst = a.template write<DstPort>() + a.dst_cb_off;
         if (cb0 + 1 < kOutCb) {
-            hmx_dual_col_strided<kInCb>(src, a.src_cb_bytes, w_base + static_cast<size_t>(cb0) * kColB,
-                                        w_base + static_cast<size_t>(cb0 + 1) * kColB,
-                                        b_base + static_cast<size_t>(cb0) * kBiasB,
-                                        b_base + static_cast<size_t>(cb0 + 1) * kBiasB,
-                                        dst + static_cast<size_t>(cb0) * a.dst_cb_bytes,
-                                        dst + static_cast<size_t>(cb0 + 1) * a.dst_cb_bytes, a.tiles);
+            hmx_dual_col_strided<kInCb>(
+                src, a.src_cb_bytes, w_base + static_cast<size_t>(cb0) * kColB,
+                w_base + static_cast<size_t>(cb0 + 1) * kColB, b_base + static_cast<size_t>(cb0) * kBiasB,
+                b_base + static_cast<size_t>(cb0 + 1) * kBiasB, dst + static_cast<size_t>(cb0) * a.dst_cb_bytes,
+                dst + static_cast<size_t>(cb0 + 1) * a.dst_cb_bytes, a.tiles);
         } else {
             hmx_single_col_strided<kInCb>(src, a.src_cb_bytes, w_base + static_cast<size_t>(cb0) * kColB,
                                           b_base + static_cast<size_t>(cb0) * kBiasB,
@@ -665,14 +648,13 @@ using Conv1x1SiluPipe = schedule::Pipeline<
     ColPairUnits<kOutCb>>;
 
 template <int kInCb, int kOutCb, SiluMode kMode = SiluMode::kPc>
-using Conv1x1SiluUpdPipe = schedule::Pipeline<
-    Conv1x1UpdUses,
-    schedule::Chain<
-        schedule::Stage<Conv1x1SiluHmx<Conv1x1UpdUses, kInCb, kOutCb>, schedule::OnDriver<0>, schedule::Ring<4>>,
-        schedule::Stage<Conv1x1SiluHvx<Conv1x1UpdUses, kOutCb, kMode>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-    ColPairUnits<kOutCb>>;
-
-// --------------------------------------------------------------------------- 2) Batched 3x3 Conv (s1/s2) — Pure 2-Stage (Pack3x3 + HMX, bulk SiLU follows!)
+using Conv1x1SiluUpdPipe =
+    schedule::Pipeline<Conv1x1UpdUses,
+                       schedule::Chain<schedule::Stage<Conv1x1SiluHmx<Conv1x1UpdUses, kInCb, kOutCb>,
+                                                       schedule::OnDriver<0>, schedule::Ring<4>>,
+                                       schedule::Stage<Conv1x1SiluHvx<Conv1x1UpdUses, kOutCb, kMode>,
+                                                       schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+                       ColPairUnits<kOutCb>>;
 
 struct Conv3x3Args {
     ConvRef conv{};
@@ -726,7 +708,6 @@ struct Pack3x3Stage {
         const int valid_q = std::min(nt * 16, total_out_q - g_q0);
         const int pad_end_q = nt * 16;
 
-        // Hoist row-run decomposition ONCE for all nt tiles (zero divisions inside inner loops!).
         constexpr int kMaxRuns = kTU * 4 + 2;
         int run_y[kMaxRuns], run_xq[kMaxRuns], run_off[kMaxRuns], run_len[kMaxRuns];
         int n_runs = 0;
@@ -767,9 +748,12 @@ struct Pack3x3Stage {
                 s_ic = vector::vectors(src_b + static_cast<size_t>(ic) * a.src_cb_bytes);
                 prev_ic = ic;
             }
-            Vector<uint8_t> * out_l = vector::vectors(dst + static_cast<size_t>((dy * 3 + 0) * kInCb + ic) * kSliceBytes);
-            Vector<uint8_t> * out_c = vector::vectors(dst + static_cast<size_t>((dy * 3 + 1) * kInCb + ic) * kSliceBytes);
-            Vector<uint8_t> * out_r = vector::vectors(dst + static_cast<size_t>((dy * 3 + 2) * kInCb + ic) * kSliceBytes);
+            Vector<uint8_t> * out_l =
+                vector::vectors(dst + static_cast<size_t>((dy * 3 + 0) * kInCb + ic) * kSliceBytes);
+            Vector<uint8_t> * out_c =
+                vector::vectors(dst + static_cast<size_t>((dy * 3 + 1) * kInCb + ic) * kSliceBytes);
+            Vector<uint8_t> * out_r =
+                vector::vectors(dst + static_cast<size_t>((dy * 3 + 2) * kInCb + ic) * kSliceBytes);
 
             for (int r = 0; r < n_runs; r++) {
                 const int oy = run_y[r];
@@ -866,9 +850,8 @@ struct Hmx3x3Base {
     static constexpr int kPairs = (kOutCb + 1) / 2;
     static constexpr size_t kSliceBytes = static_cast<size_t>(kTU) * kTileB;
 
-    struct Weights
-        : schedule::ProgressiveWeights<cnn::round_up_tile(kTotalW + static_cast<size_t>(kOutCb) * kBiasB),
-                                       runtime::DmaBypass::kBoth> {
+    struct Weights : schedule::ProgressiveWeights<cnn::round_up_tile(kTotalW + static_cast<size_t>(kOutCb) * kBiasB),
+                                                  runtime::DmaBypass::kBoth> {
         static int transfers(const Uses &) { return kPairs + 1; }
         static schedule::Transfer transfer(const Uses & a, int idx) {
             if (idx == 0) {
@@ -1069,8 +1052,6 @@ using StreamedConv3x3SiluUpdPipe = schedule::Pipeline<
                         schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     TileBatchUnits<kInW, kStride, kTU>>;
 
-// --------------------------------------------------------------------------- 3) UDMA RGB Strip + Row-Level Split<4> Streamed Stem0 / Stem1 / Stem2
-
 struct DmaRgbStripArgs {
     const uint8_t * img_ddr = nullptr;
     int y_lo = 0;
@@ -1096,13 +1077,12 @@ struct DmaRgbStripStage {
     }
 };
 
-using DmaRgbStripPipe = schedule::Pipeline<
-    DmaRgbStripUses,
-    schedule::Chain<schedule::Stage<DmaRgbStripStage, schedule::OnWorkers<0>>>,
-    OneRgbDmaUnit>;
+using DmaRgbStripPipe =
+    schedule::Pipeline<DmaRgbStripUses, schedule::Chain<schedule::Stage<DmaRgbStripStage, schedule::OnWorkers<0>>>,
+                       OneRgbDmaUnit>;
 
 struct RowStem0Args {
-    int in_y0 = 0;   // first global RGB row stored in VTCM SrcPort
+    int in_y0 = 0;
     int out_y0 = 0;
     int out_h = 0;
     size_t dst_cb_bytes = 0;
@@ -1117,9 +1097,10 @@ struct RowStem0Args {
 using RowStem0Uses = schedule::Placed<RowStem0Args, Reads<SrcPort>, Writes<DstPort>>;
 
 template <int kInW>
-[[gnu::always_inline]] inline void pack_rgb_stem0_4quads_vtcm(
-    const uint8_t * strip_vtcm, int in_y0, int kInH, int iy, int qg, Vector<uint8_t> pad_tail,
-    Vector<uint8_t> pad_quad_v, Vector<uint8_t> zero, Mask m36, Vector<uint8_t> out4[4]) {
+[[gnu::always_inline]] inline void pack_rgb_stem0_4quads_vtcm(const uint8_t * strip_vtcm, int in_y0, int kInH, int iy,
+                                                              int qg, Vector<uint8_t> pad_tail,
+                                                              Vector<uint8_t> pad_quad_v, Vector<uint8_t> zero,
+                                                              Mask m36, Vector<uint8_t> out4[4]) {
     if (iy < 0 || iy >= kInH) {
         out4[0] = pad_quad_v;
         out4[1] = pad_quad_v;
@@ -1128,9 +1109,8 @@ template <int kInW>
         return;
     }
     const uint8_t * __restrict row = strip_vtcm + static_cast<size_t>(iy - in_y0) * kInW * 3;
-    const Vector<uint8_t> v_all = (qg == 0)
-                                      ? vector::slide_up(vector::load_unaligned(row), pad_tail, 3)
-                                      : vector::load_unaligned(row + static_cast<size_t>(32 * qg - 1) * 3);
+    const Vector<uint8_t> v_all = (qg == 0) ? vector::slide_up(vector::load_unaligned(row), pad_tail, 3)
+                                            : vector::load_unaligned(row + static_cast<size_t>(32 * qg - 1) * 3);
     const Vector<uint8_t> v1 = vector::rotate_right_bytes(v_all, 6);
     const Vector<uint8_t> v2 = vector::rotate_right_bytes(v_all, 12);
     const Vector<uint8_t> v3 = vector::rotate_right_bytes(v_all, 18);
@@ -1166,17 +1146,15 @@ struct RowStem0PackStage {
             for (int q = 0; q < kOutRq; q++) dst[q] = zero;
             return;
         }
-        // Prebuilt constexpr pad vectors for ImageNet RGB (124, 116, 104) -> zero per-unit stack memset/L2 load!
         alignas(128) static constexpr uint8_t kPadTail124[128] = {
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   0,   0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   0,   0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   0,   0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 124, 116, 104,
         };
         alignas(128) static constexpr uint8_t kPadQuad124[128] = {
-            124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104,
-            124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104,
-            124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104,
+            124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104, 124, 124, 124, 124, 116, 116,
+            116, 116, 104, 104, 104, 104, 124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104,
         };
         Vector<uint8_t> pad_tail, pad_quad_v;
         if (a.pad_r == 124 && a.pad_g == 116 && a.pad_b == 104) {
@@ -1209,7 +1187,8 @@ struct RowStem0PackStage {
             Vector<uint8_t> r0[4], r1[4], r2[4];
             pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy - 1, qg, pad_tail, pad_quad_v, zero, m36,
                                              r0);
-            pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy, qg, pad_tail, pad_quad_v, zero, m36, r1);
+            pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy, qg, pad_tail, pad_quad_v, zero, m36,
+                                             r1);
             pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy + 1, qg, pad_tail, pad_quad_v, zero, m36,
                                              r2);
 #pragma clang loop unroll(full)
@@ -1239,10 +1218,9 @@ struct RowStem0HmxStage {
         const uint8_t * b_base = w.data + a.stream_b_off;
         uint8_t * dst = a.write<DstPort>() + static_cast<size_t>(unit.index) * kTilesPerUnit * kTileB;
         for (int cb = 0; cb < kOutCb; cb++) {
-            hmx_single_col_strided<1>(reinterpret_cast<const uint8_t *>(slot.data), kTileB,
-                                      w_base + static_cast<size_t>(cb) * kColB,
-                                      b_base + static_cast<size_t>(cb) * kBiasB,
-                                      dst + static_cast<size_t>(cb) * a.dst_cb_bytes, nt);
+            hmx_single_col_strided<1>(
+                reinterpret_cast<const uint8_t *>(slot.data), kTileB, w_base + static_cast<size_t>(cb) * kColB,
+                b_base + static_cast<size_t>(cb) * kBiasB, dst + static_cast<size_t>(cb) * a.dst_cb_bytes, nt);
         }
     }
 };
@@ -1261,7 +1239,6 @@ using RowStem0Pipe = schedule::Pipeline<
         schedule::Stage<RowStem0HmxStage<kInW, kOutCb, kRowsPerUnit, kTilesPerUnit, WStream>, schedule::OnDriver<0>>>,
     RowStem0Units<kRowsPerUnit>>;
 
-// Row-level Stem1/Stem2 (1 in-cb -> 1 or 2 out-cb, s=1, streamed weights + overlapped SiLU!)
 struct RowStemMidArgs {
     const uint8_t * pad_codes = nullptr;
     int out_h = 0;
@@ -1376,8 +1353,6 @@ using RowStemMidPipe = schedule::Pipeline<
         schedule::Stage<RowStemMidHmxStage<kW, kOutCb, kRowsPerUnit, kTilesPerUnit, WStream>, schedule::OnDriver<0>>>,
     RowStemMidUnits<kRowsPerUnit>>;
 
-// --------------------------------------------------------------------------- 4) Zero-Spill Branchless 8-Quad-Chunked vrmpy 5x5 Depthwise + 4-op vlut32 SiLU
-
 struct Dw5x5Args {
     DwRef dw{};
     int batch = 1;
@@ -1393,12 +1368,10 @@ struct OneDwUnit {
     static int units(const Dw5x5Args &) { return 1; }
 };
 
-// Permute-slot t4 = [cur.b2, cur.b3, nxt.b0, nxt.b1] for all 32 channels (2 permute ops, ZERO shift ops!).
 [[gnu::always_inline]] inline Vector<uint8_t> make_dw_t4_perm(Vector<uint8_t> cur, Vector<uint8_t> nxt) {
     return {Q6_Vh_vshuffe_VhVh(nxt.bits, Q6_V_valign_VVI(cur.bits, cur.bits, 2))};
 }
 
-// Phase A (interior, kPc path): zero L2 spills, t4->tap0 reuse + permute-slot t4 (20 shifts instead of 40!).
 [[gnu::noinline]] inline void dw5x5_accum_interior(const Vector<uint8_t> * const rows[5], int xq0, int cnt,
                                                    const Vector<int8_t> * __restrict wv,
                                                    Vector<int32_t> (*__restrict acc_buf)[4]) {
@@ -1454,14 +1427,14 @@ struct OneDwUnit {
         const Vector<uint8_t> e23 = vector::interleave_even_lanes(t4_3, t4_2);
         const Vector<uint8_t> o01 = vector::interleave_odd_lanes(t4_1, t4_0);
         const Vector<uint8_t> o23 = vector::interleave_odd_lanes(t4_3, t4_2);
-        const Vector<uint8_t> p0_c4 = vector::reinterpret<uint8_t>(vector::interleave_even_lanes(
-            vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
-        const Vector<uint8_t> p2_c4 = vector::reinterpret<uint8_t>(vector::interleave_odd_lanes(
-            vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
-        const Vector<uint8_t> p1_c4 = vector::reinterpret<uint8_t>(vector::interleave_even_lanes(
-            vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
-        const Vector<uint8_t> p3_c4 = vector::reinterpret<uint8_t>(vector::interleave_odd_lanes(
-            vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
+        const Vector<uint8_t> p0_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_even_lanes(vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
+        const Vector<uint8_t> p2_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_odd_lanes(vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
+        const Vector<uint8_t> p1_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_even_lanes(vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
+        const Vector<uint8_t> p3_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_odd_lanes(vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
 
         a0 = vector::dot_product_accumulate(a0, p0_c4, w_col4);
         a1 = vector::dot_product_accumulate(a1, p1_c4, w_col4);
@@ -1475,9 +1448,6 @@ struct OneDwUnit {
     }
 }
 
-// Fused 1-stage software-pipelined interior DW5x5 + vlut32 SiLU:
-// Overlaps quad (i-1)'s FP32 affine + vpack + vshuff + 8x vlut32 DIRECTLY inside quad i's 5-row vrmpy/shift body!
-// ZERO acc_buf round-trip, ZERO L2 stack spills, ZERO serial epilogue stall chain!
 template <SiluMode kMode>
 [[gnu::noinline]] inline void dw5x5_interior_vlut(const Vector<uint8_t> * const rows[5], int xq0, int cnt,
                                                   const Vector<int8_t> * __restrict wv, const uint8_t * __restrict pp,
@@ -1505,19 +1475,19 @@ template <SiluMode kMode>
 
     auto do_row = [](const Vector<uint8_t> * __restrict rp, int i, Vector<int8_t> w, Vector<uint8_t> & t4_reg,
                      Vector<int32_t> & a0, Vector<int32_t> & a1, Vector<int32_t> & a2, Vector<int32_t> & a3)
-        __attribute__((always_inline)) {
-            const Vector<uint8_t> tap0 = t4_reg;
-            const Vector<uint8_t> prev = rp[i - 1];
-            const Vector<uint8_t> cur = rp[i];
-            const Vector<uint8_t> nxt = rp[i + 1];
-            const Vector<uint8_t> tap1{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(prev.bits, 24), cur.bits, 8)};
-            const Vector<uint8_t> tap3{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(cur.bits, 8), nxt.bits, 24)};
-            t4_reg = make_dw_t4_perm(cur, nxt);
-            a0 = vector::dot_product_accumulate(a0, tap0, w);
-            a1 = vector::dot_product_accumulate(a1, tap1, w);
-            a2 = vector::dot_product_accumulate(a2, cur, w);
-            a3 = vector::dot_product_accumulate(a3, tap3, w);
-        };
+                      __attribute__((always_inline)) {
+                          const Vector<uint8_t> tap0 = t4_reg;
+                          const Vector<uint8_t> prev = rp[i - 1];
+                          const Vector<uint8_t> cur = rp[i];
+                          const Vector<uint8_t> nxt = rp[i + 1];
+                          const Vector<uint8_t> tap1{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(prev.bits, 24), cur.bits, 8)};
+                          const Vector<uint8_t> tap3{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(cur.bits, 8), nxt.bits, 24)};
+                          t4_reg = make_dw_t4_perm(cur, nxt);
+                          a0 = vector::dot_product_accumulate(a0, tap0, w);
+                          a1 = vector::dot_product_accumulate(a1, tap1, w);
+                          a2 = vector::dot_product_accumulate(a2, cur, w);
+                          a3 = vector::dot_product_accumulate(a3, tap3, w);
+                      };
 
     auto finish_col4 = [&](const Vector<int8_t> * w_dyn, Vector<int32_t> & a0, Vector<int32_t> & a1,
                            Vector<int32_t> & a2, Vector<int32_t> & a3) __attribute__((always_inline)) {
@@ -1526,14 +1496,14 @@ template <SiluMode kMode>
         const Vector<uint8_t> e23 = vector::interleave_even_lanes(t4_3, t4_2);
         const Vector<uint8_t> o01 = vector::interleave_odd_lanes(t4_1, t4_0);
         const Vector<uint8_t> o23 = vector::interleave_odd_lanes(t4_3, t4_2);
-        const Vector<uint8_t> p0_c4 = vector::reinterpret<uint8_t>(vector::interleave_even_lanes(
-            vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
-        const Vector<uint8_t> p2_c4 = vector::reinterpret<uint8_t>(vector::interleave_odd_lanes(
-            vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
-        const Vector<uint8_t> p1_c4 = vector::reinterpret<uint8_t>(vector::interleave_even_lanes(
-            vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
-        const Vector<uint8_t> p3_c4 = vector::reinterpret<uint8_t>(vector::interleave_odd_lanes(
-            vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
+        const Vector<uint8_t> p0_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_even_lanes(vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
+        const Vector<uint8_t> p2_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_odd_lanes(vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
+        const Vector<uint8_t> p1_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_even_lanes(vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
+        const Vector<uint8_t> p3_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_odd_lanes(vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
         a0 = vector::dot_product_accumulate(a0, p0_c4, w_col4);
         a1 = vector::dot_product_accumulate(a1, p1_c4, w_col4);
         a2 = vector::dot_product_accumulate(a2, p2_c4, w_col4);
@@ -1544,7 +1514,6 @@ template <SiluMode kMode>
         a3 = vector::dot_product_accumulate(a3, t4_4, w_dyn[9]);
     };
 
-    // Prologue: accumulate quad 0 into pa0..pa3
     Vector<int32_t> pa0 = Vector<int32_t>::zero();
     Vector<int32_t> pa1 = Vector<int32_t>::zero();
     Vector<int32_t> pa2 = Vector<int32_t>::zero();
@@ -1556,7 +1525,6 @@ template <SiluMode kMode>
     do_row(r4, 0, w4_p, t4_4, pa0, pa1, pa2, pa3);
     finish_col4(w_init, pa0, pa1, pa2, pa3);
 
-    // Steady-state pipelined loop: ALL weights & pre-vshuff'd LUTs read directly from 1-cycle VTCM -> ZERO L2 spills!
 #pragma clang loop unroll(disable)
     for (int i = 1; i < cnt; i++) {
         Vector<int32_t> a0 = Vector<int32_t>::zero();
@@ -1568,14 +1536,12 @@ template <SiluMode kMode>
         const uint8_t * p_dyn = pp;
         asm volatile("" : "+r"(w_dyn), "+r"(p_dyn));
 
-        // Row 0 + prev int32 -> fp32
         const Vector<float> f0 = vector::to_float(pa0);
         const Vector<float> f1 = vector::to_float(pa1);
         const Vector<float> f2 = vector::to_float(pa2);
         const Vector<float> f3 = vector::to_float(pa3);
         do_row(r0, i, w_dyn[0], t4_0, a0, a1, a2, a3);
 
-        // Row 1 + prev fp32 * s_pre
         const Vector<float> s_pre = vector::load(reinterpret_cast<const float *>(p_dyn + 0));
         const Vector<float> m0 = f0 * s_pre;
         const Vector<float> m1 = f1 * s_pre;
@@ -1583,7 +1549,6 @@ template <SiluMode kMode>
         const Vector<float> m3 = f3 * s_pre;
         do_row(r1, i, w_dyn[1], t4_1, a0, a1, a2, a3);
 
-        // Row 2 + prev + b_pre
         const Vector<float> b_pre = vector::load(reinterpret_cast<const float *>(p_dyn + 128));
         const Vector<float> s0 = m0 + b_pre;
         const Vector<float> s1 = m1 + b_pre;
@@ -1591,7 +1556,6 @@ template <SiluMode kMode>
         const Vector<float> s3 = m3 + b_pre;
         do_row(r2, i, w_dyn[2], t4_2, a0, a1, a2, a3);
 
-        // Row 3 + prev fp32 -> int32 -> u8 pack -> vshuff(vshuff)
         const Vector<int32_t> i0 = vector::truncate_to_int32(s0);
         const Vector<int32_t> i1 = vector::truncate_to_int32(s1);
         const Vector<int32_t> i2 = vector::truncate_to_int32(s2);
@@ -1601,7 +1565,6 @@ template <SiluMode kMode>
         const HVX_Vector q_nat = Q6_Vb_vshuff_Vb(Q6_Vb_vshuff_Vb(q0123));
         do_row(r3, i, w_dyn[3], t4_3, a0, a1, a2, a3);
 
-        // Row 4 + first half of prev vlut32 (t0/t1 already pre-vshuff'd in VTCM p_local!)
         const HVX_Vector t0 = vector::load(p_dyn + 256).bits;
         if constexpr (kMode == SiluMode::kG32U8) {
             HVX_Vector rl = Q6_Vb_vlut32_VbVbI(q_nat, t0, 0);
@@ -1610,7 +1573,6 @@ template <SiluMode kMode>
             rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t0, 3);
             do_row(r4, i, w_dyn[4], t4_4, a0, a1, a2, a3);
 
-            // Col4 + second half of prev vlut32 -> store dst[i - 1]
             const HVX_Vector t1 = vector::load(p_dyn + 384).bits;
             rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t1, 4);
             rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t1, 5);
@@ -1641,7 +1603,6 @@ template <SiluMode kMode>
         pa3 = a3;
     }
 
-    // Epilogue: finalize last quad (cnt - 1)
     {
         const Vector<float> s_pre = vector::load(reinterpret_cast<const float *>(pp + 0));
         const Vector<float> b_pre = vector::load(reinterpret_cast<const float *>(pp + 128));
@@ -1679,7 +1640,6 @@ template <SiluMode kMode>
     }
 }
 
-// Phase A (border): handles OOB rows and left/right edge quads cleanly with zero spills.
 template <int kW>
 [[gnu::noinline]] inline void dw5x5_accum_border(const Vector<uint8_t> * const rows[5], int xq0, int cnt,
                                                  Vector<uint8_t> pad, const Vector<int8_t> * __restrict wv,
@@ -1722,14 +1682,14 @@ template <int kW>
         const Vector<uint8_t> e23 = vector::interleave_even_lanes(t4[3], t4[2]);
         const Vector<uint8_t> o01 = vector::interleave_odd_lanes(t4[1], t4[0]);
         const Vector<uint8_t> o23 = vector::interleave_odd_lanes(t4[3], t4[2]);
-        const Vector<uint8_t> p0_c4 = vector::reinterpret<uint8_t>(vector::interleave_even_lanes(
-            vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
-        const Vector<uint8_t> p2_c4 = vector::reinterpret<uint8_t>(vector::interleave_odd_lanes(
-            vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
-        const Vector<uint8_t> p1_c4 = vector::reinterpret<uint8_t>(vector::interleave_even_lanes(
-            vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
-        const Vector<uint8_t> p3_c4 = vector::reinterpret<uint8_t>(vector::interleave_odd_lanes(
-            vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
+        const Vector<uint8_t> p0_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_even_lanes(vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
+        const Vector<uint8_t> p2_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_odd_lanes(vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
+        const Vector<uint8_t> p1_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_even_lanes(vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
+        const Vector<uint8_t> p3_c4 = vector::reinterpret<uint8_t>(
+            vector::interleave_odd_lanes(vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
 
         a0 = vector::dot_product_accumulate(a0, p0_c4, w_col4);
         a1 = vector::dot_product_accumulate(a1, p1_c4, w_col4);
@@ -1743,7 +1703,6 @@ template <int kW>
     }
 }
 
-// Phase B: zero-spill FP32 -> FP16 + 4-op vlut32-sigmoid SiLU epilogue (+0.5 pre-folded in b_idx!).
 [[gnu::noinline]] inline void dw5x5_silu_epilogue(const Vector<int32_t> (*__restrict acc_buf)[4], int cnt,
                                                   const uint8_t * __restrict pp, HVX_Vector t0, HVX_Vector v127,
                                                   Vector<uint8_t> * __restrict dst) {
@@ -1777,17 +1736,14 @@ template <int kW>
         sig = Q6_Vb_vlut32or_VbVbVbI(sig, idx_0123, t0, 3);
 
         const HVX_VectorPair sw = Q6_Wuh_vunpack_Vub(sig);
-        const HVX_Vector y01 =
-            Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x01, Q6_Vhf_vcvt_Vh(Q6_V_lo_W(sw))), z_post_hf);
-        const HVX_Vector y23 =
-            Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x23, Q6_Vhf_vcvt_Vh(Q6_V_hi_W(sw))), z_post_hf);
+        const HVX_Vector y01 = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x01, Q6_Vhf_vcvt_Vh(Q6_V_lo_W(sw))), z_post_hf);
+        const HVX_Vector y23 = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(x23, Q6_Vhf_vcvt_Vh(Q6_V_hi_W(sw))), z_post_hf);
 
         const HVX_Vector q0123 = Q6_Vub_vpack_VhVh_sat(Q6_Vh_vcvt_Vhf(y23), Q6_Vh_vcvt_Vhf(y01));
         dst[i] = {Q6_Vb_vshuff_Vb(Q6_Vb_vshuff_Vb(q0123))};
     }
 }
 
-// Phase B (fast vlut32): single FP32 affine -> pack_sat -> vshuff -> 8-op vlut32 (ZERO FP16 math, ZERO spills!).
 template <SiluMode kMode>
 [[gnu::noinline]] inline void dw5x5_vlut_epilogue(const Vector<int32_t> (*__restrict acc_buf)[4], int cnt,
                                                   const uint8_t * __restrict pp, Vector<uint8_t> * __restrict dst) {
@@ -1832,7 +1788,7 @@ template <SiluMode kMode>
     }
 }
 
-struct DwScratch : schedule::Staging<uint8_t, 6144> {};  // Per-thread VTCM: w[10] + p[5] + acc_buf[8][4]
+struct DwScratch : schedule::Staging<uint8_t, 6144> {};
 
 template <int kH, int kW, int kCb, SiluMode kMode = SiluMode::kPc>
 struct Dw5x5SiluStage {
@@ -1895,12 +1851,12 @@ struct Dw5x5SiluStage {
                 prev_cb = cb;
             }
 
-            const Vector<uint8_t> * src = vector::vectors(a.read<SrcPort>() + a.src_cb_off +
-                                                          static_cast<size_t>(bi) * a.img_bytes +
-                                                          static_cast<size_t>(cb) * a.cb_bytes);
-            Vector<uint8_t> * dst = vector::vectors(a.write<DstPort>() + a.dst_cb_off +
-                                                    static_cast<size_t>(bi) * a.img_bytes +
-                                                    static_cast<size_t>(cb) * a.cb_bytes);
+            const Vector<uint8_t> * src =
+                vector::vectors(a.read<SrcPort>() + a.src_cb_off + static_cast<size_t>(bi) * a.img_bytes +
+                                static_cast<size_t>(cb) * a.cb_bytes);
+            Vector<uint8_t> * dst =
+                vector::vectors(a.write<DstPort>() + a.dst_cb_off + static_cast<size_t>(bi) * a.img_bytes +
+                                static_cast<size_t>(cb) * a.cb_bytes);
 
             for (int y = y_start; y < y_end; y++) {
                 const Vector<uint8_t> * rows[5];
@@ -1940,12 +1896,11 @@ struct Dw5x5SiluStage {
 };
 
 template <int kH, int kW, int kCb, SiluMode kMode = SiluMode::kPc>
-using Dw5x5SiluPipe = schedule::Pipeline<
-    Dw5x5Uses,
-    schedule::Chain<schedule::Stage<Dw5x5SiluStage<kH, kW, kCb, kMode>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-    OneDwUnit>;
-
-// --------------------------------------------------------------------------- 5) Residual SignedAdd (1 single unit!)
+using Dw5x5SiluPipe =
+    schedule::Pipeline<Dw5x5Uses,
+                       schedule::Chain<schedule::Stage<Dw5x5SiluStage<kH, kW, kCb, kMode>, schedule::OnWorkers<0>,
+                                                       schedule::Split<kWorkers>>>,
+                       OneDwUnit>;
 
 struct ResAddArgs {
     AddRef add{};
@@ -1998,11 +1953,8 @@ struct ResAddStage {
 
 template <int kCb>
 using ResAddPipe = schedule::Pipeline<
-    ResAddUses,
-    schedule::Chain<schedule::Stage<ResAddStage<kCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    ResAddUses, schedule::Chain<schedule::Stage<ResAddStage<kCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneResAddUnit>;
-
-// --------------------------------------------------------------------------- 6) Fast Stack-Free SPPBottleneck MaxPool 5x5 x3
 
 struct SppPoolArgs {
     int batch = 1;
@@ -2061,8 +2013,8 @@ struct SppMaxPoolStage {
         for (int u = u0; u < u1; u++) {
             const int bi = fast_div<kCb>(u);
             const int cb = u - bi * kCb;
-            const Vector<uint8_t> * s0 = vector::vectors(
-                a.read<SrcPort>() + static_cast<size_t>(bi) * a.img_bytes + static_cast<size_t>(cb) * a.cb_bytes);
+            const Vector<uint8_t> * s0 = vector::vectors(a.read<SrcPort>() + static_cast<size_t>(bi) * a.img_bytes +
+                                                         static_cast<size_t>(cb) * a.cb_bytes);
             uint8_t * d_base = a.write<DstPort>() + static_cast<size_t>(bi) * a.img_bytes;
             Vector<uint8_t> * d0 = vector::vectors(d_base + static_cast<size_t>(0 * kCb + cb) * a.cb_bytes);
             Vector<uint8_t> * d1 = vector::vectors(d_base + static_cast<size_t>(1 * kCb + cb) * a.cb_bytes);
@@ -2081,8 +2033,6 @@ using SppMaxPoolPipe = schedule::Pipeline<
     SppPoolUses,
     schedule::Chain<schedule::Stage<SppMaxPoolStage<kH, kW, kCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneSppUnit>;
-
-// --------------------------------------------------------------------------- 7) Batched ChannelAttention + Cat (Reads FC Weights ONCE per Batch!)
 
 struct CaArgs {
     CaRef ca{};
@@ -2183,7 +2133,6 @@ struct CaScaleStage {
                     vector::prefetch_to_l2(a.ca.fc_weights + static_cast<size_t>(oc0 + 4) * kC, kC * 2, kC * 2, 2);
                 }
 
-                // Process B in groups of up to 5 -> single pass over DDR fc_weights for B=1..5 (10 HVX accs, 0 spills!).
                 for (int b0 = 0; b0 < B; b0 += 5) {
                     const int nb = std::min(5, B - b0);
                     Vector<float> a0[5] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
@@ -2191,10 +2140,14 @@ struct CaScaleStage {
                     Vector<float> a1[5] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
                                            Vector<float>::zero(), Vector<float>::zero()};
                     const Vector<_Float16> * g0 = vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 0) * kC);
-                    const Vector<_Float16> * g1 = (nb > 1) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 1) * kC) : g0;
-                    const Vector<_Float16> * g2 = (nb > 2) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 2) * kC) : g0;
-                    const Vector<_Float16> * g3 = (nb > 3) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 3) * kC) : g0;
-                    const Vector<_Float16> * g4 = (nb > 4) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 4) * kC) : g0;
+                    const Vector<_Float16> * g1 =
+                        (nb > 1) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 1) * kC) : g0;
+                    const Vector<_Float16> * g2 =
+                        (nb > 2) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 2) * kC) : g0;
+                    const Vector<_Float16> * g3 =
+                        (nb > 3) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 3) * kC) : g0;
+                    const Vector<_Float16> * g4 =
+                        (nb > 4) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 4) * kC) : g0;
 
                     for (int h = 0; h < kHalfVecs; h++) {
                         const Vector<_Float16> wv0 = vector::load_unaligned(w0 + 64 * h);
@@ -2270,31 +2223,36 @@ struct CaScaleStage {
                 const HVX_Vector va_hi = vector::load(al_hi[bi]).bits;
                 const HVX_Vector vb_lo = vector::load(be_lo[bi]).bits;
                 const HVX_Vector vb_hi = vector::load(be_hi[bi]).bits;
-                const uint8_t * s_ptr =
-                    (cb < kMidCb)
-                        ? (a.read<SrcPort>() + static_cast<size_t>(cb) * a.cb_bytes +
-                           static_cast<size_t>(bi) * a.img_bytes)
-                        : (a.read<SrcBPort>() + static_cast<size_t>(cb - kMidCb) * a.cb_bytes +
-                           static_cast<size_t>(bi) * a.img_bytes);
-                uint8_t * d_ptr = a.write<DstPort>() + static_cast<size_t>(cb) * a.cb_bytes +
-                                  static_cast<size_t>(bi) * a.img_bytes;
+                const uint8_t * s_ptr = (cb < kMidCb)
+                                            ? (a.read<SrcPort>() + static_cast<size_t>(cb) * a.cb_bytes +
+                                               static_cast<size_t>(bi) * a.img_bytes)
+                                            : (a.read<SrcBPort>() + static_cast<size_t>(cb - kMidCb) * a.cb_bytes +
+                                               static_cast<size_t>(bi) * a.img_bytes);
+                uint8_t * d_ptr =
+                    a.write<DstPort>() + static_cast<size_t>(cb) * a.cb_bytes + static_cast<size_t>(bi) * a.img_bytes;
                 const Vector<uint8_t> * __restrict src = vector::vectors(s_ptr);
                 Vector<uint8_t> * __restrict dst = vector::vectors(d_ptr);
                 int v = 0;
                 for (; v + 1 < n_vecs; v += 2) {
                     const HVX_VectorPair w0 = Q6_Wuh_vunpack_Vub(src[v].bits);
                     const HVX_VectorPair w1 = Q6_Wuh_vunpack_Vub(src[v + 1].bits);
-                    const HVX_Vector y0_lo = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(w0)), va_lo), vb_lo);
-                    const HVX_Vector y0_hi = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(w0)), va_hi), vb_hi);
-                    const HVX_Vector y1_lo = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(w1)), va_lo), vb_lo);
-                    const HVX_Vector y1_hi = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(w1)), va_hi), vb_hi);
+                    const HVX_Vector y0_lo =
+                        Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(w0)), va_lo), vb_lo);
+                    const HVX_Vector y0_hi =
+                        Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(w0)), va_hi), vb_hi);
+                    const HVX_Vector y1_lo =
+                        Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(w1)), va_lo), vb_lo);
+                    const HVX_Vector y1_hi =
+                        Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(w1)), va_hi), vb_hi);
                     dst[v] = {Q6_Vub_vpack_VhVh_sat(Q6_Vh_vcvt_Vhf(y0_hi), Q6_Vh_vcvt_Vhf(y0_lo))};
                     dst[v + 1] = {Q6_Vub_vpack_VhVh_sat(Q6_Vh_vcvt_Vhf(y1_hi), Q6_Vh_vcvt_Vhf(y1_lo))};
                 }
                 if (v < n_vecs) {
                     const HVX_VectorPair w0 = Q6_Wuh_vunpack_Vub(src[v].bits);
-                    const HVX_Vector y0_lo = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(w0)), va_lo), vb_lo);
-                    const HVX_Vector y0_hi = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(w0)), va_hi), vb_hi);
+                    const HVX_Vector y0_lo =
+                        Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(w0)), va_lo), vb_lo);
+                    const HVX_Vector y0_hi =
+                        Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(w0)), va_hi), vb_hi);
                     dst[v] = {Q6_Vub_vpack_VhVh_sat(Q6_Vh_vcvt_Vhf(y0_hi), Q6_Vh_vcvt_Vhf(y0_lo))};
                 }
             }
@@ -2304,16 +2262,16 @@ struct CaScaleStage {
 
 template <int kH, int kW, int kCb>
 using CaGapPipe = schedule::Pipeline<
-    CaGapUses, schedule::Chain<schedule::Stage<CaGapStage<kH, kW, kCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    CaGapUses,
+    schedule::Chain<schedule::Stage<CaGapStage<kH, kW, kCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneCaUnit>;
 
 template <int kH, int kW, int kCb, int kMaxB = 8>
-using CaScalePipe = schedule::Pipeline<
-    CaScaleUses,
-    schedule::Chain<schedule::Stage<CaScaleStage<kH, kW, kCb, kMaxB>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-    OneCaUnit>;
-
-// --------------------------------------------------------------------------- 8) Nearest 2x Upsample & Cat Copy (1 single unit!)
+using CaScalePipe =
+    schedule::Pipeline<CaScaleUses,
+                       schedule::Chain<schedule::Stage<CaScaleStage<kH, kW, kCb, kMaxB>, schedule::OnWorkers<0>,
+                                                       schedule::Split<kWorkers>>>,
+                       OneCaUnit>;
 
 struct Upsample2xArgs {
     int batch = 1;
@@ -2351,17 +2309,17 @@ struct Upsample2xStage {
             const int y_end = std::min(kInH, y_start + (r1 - r));
             const Vector<uint8_t> * src = vector::vectors(a.read<SrcPort>() + static_cast<size_t>(cb) * a.src_cb_bytes +
                                                           static_cast<size_t>(bi) * a.src_img_bytes);
-            Vector<uint8_t> * dst = vector::vectors(a.write<DstPort>() + a.dst_cb_off +
-                                                    static_cast<size_t>(cb) * a.dst_cb_bytes +
-                                                    static_cast<size_t>(bi) * a.dst_img_bytes);
+            Vector<uint8_t> * dst =
+                vector::vectors(a.write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.dst_cb_bytes +
+                                static_cast<size_t>(bi) * a.dst_img_bytes);
             for (int y = y_start; y < y_end; y++) {
                 const Vector<uint8_t> * sr = src + y * kInRq;
                 Vector<uint8_t> * dr0 = dst + (2 * y) * kOutRq;
                 Vector<uint8_t> * dr1 = dst + (2 * y + 1) * kOutRq;
                 for (int q = 0; q < kInRq; q++) {
                     const VectorPair<uint8_t> dup = vector::interleave(sr[q], sr[q]);
-                    const VectorPair<uint32_t> w_ev_od = vector::deinterleave(
-                        vector::reinterpret<uint32_t>(dup.high()), vector::reinterpret<uint32_t>(dup.low()));
+                    const VectorPair<uint32_t> w_ev_od = vector::deinterleave(vector::reinterpret<uint32_t>(dup.high()),
+                                                                              vector::reinterpret<uint32_t>(dup.low()));
                     const Vector<uint8_t> q_lo = vector::reinterpret<uint8_t>(w_ev_od.low());
                     const Vector<uint8_t> q_hi = vector::reinterpret<uint8_t>(w_ev_od.high());
                     dr0[2 * q + 0] = q_lo;
@@ -2376,10 +2334,11 @@ struct Upsample2xStage {
 };
 
 template <int kInH, int kInW, int kCb>
-using Upsample2xPipe = schedule::Pipeline<
-    Upsample2xUses,
-    schedule::Chain<schedule::Stage<Upsample2xStage<kInH, kInW, kCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-    OneUpsampleUnit>;
+using Upsample2xPipe =
+    schedule::Pipeline<Upsample2xUses,
+                       schedule::Chain<schedule::Stage<Upsample2xStage<kInH, kInW, kCb>, schedule::OnWorkers<0>,
+                                                       schedule::Split<kWorkers>>>,
+                       OneUpsampleUnit>;
 
 struct CopyPlanesArgs {
     int tiles = 0;
@@ -2424,10 +2383,8 @@ using CopyPlanesPipe = schedule::Pipeline<
     schedule::Chain<schedule::Stage<CopyPlanesStage<kCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneCopyUnit>;
 
-// --------------------------------------------------------------------------- 9) UDMA DDR <-> VTCM Transfer (kBoth)
-
 struct DmaPlanesArgs {
-    uint8_t * ddr_base = nullptr;  // [batch][cb_count][img_cb_bytes]
+    uint8_t * ddr_base = nullptr;
     int batch = 1;
     int cb_count = 0;
     size_t img_cb_bytes = 0;
@@ -2472,17 +2429,15 @@ struct DmaPlanesStage {
 
 using DmaLoadPlanesPipe = schedule::Pipeline<
     DmaPlanesWriteUses,
-    schedule::Chain<schedule::Stage<DmaPlanesStage<DmaPlanesWriteUses, true>, schedule::OnWorkers<0>>>,
-    OneDmaUnit>;
+    schedule::Chain<schedule::Stage<DmaPlanesStage<DmaPlanesWriteUses, true>, schedule::OnWorkers<0>>>, OneDmaUnit>;
 
-using DmaLoadPlanesUpdPipe = schedule::Pipeline<
-    DmaPlanesUpdUses,
-    schedule::Chain<schedule::Stage<DmaPlanesStage<DmaPlanesUpdUses, true>, schedule::OnWorkers<0>>>,
-    OneDmaUnit>;
+using DmaLoadPlanesUpdPipe =
+    schedule::Pipeline<DmaPlanesUpdUses,
+                       schedule::Chain<schedule::Stage<DmaPlanesStage<DmaPlanesUpdUses, true>, schedule::OnWorkers<0>>>,
+                       OneDmaUnit>;
 
 using DmaStorePlanesPipe = schedule::Pipeline<
     DmaPlanesReadUses,
-    schedule::Chain<schedule::Stage<DmaPlanesStage<DmaPlanesReadUses, false>, schedule::OnWorkers<0>>>,
-    OneDmaUnit>;
+    schedule::Chain<schedule::Stage<DmaPlanesStage<DmaPlanesReadUses, false>, schedule::OnWorkers<0>>>, OneDmaUnit>;
 
-}  // namespace benzene::models::cspnext
+}
