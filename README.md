@@ -1,6 +1,6 @@
 # Arduino VENTUNO Q NPU development (benzene)
 
-**benzene** runs computer vision, 3D reconstruction, segmentation, and vision-language models directly on the Arduino VENTUNO Q's Hexagon NPU (Qualcomm QCS8275, Hexagon v75 cDSP) using custom HVX / HMX / UDMA kernels over FastRPC—without QAIRT or QNN. This repository contains benzene, its host-side Python quantization/evaluation/export toolchain, Hexagon v75 performance documentation, and the development container.
+**benzene** runs computer vision, object detection, 3D reconstruction, segmentation, and vision-language models directly on the Arduino VENTUNO Q's Hexagon NPU (Qualcomm QCS8275, Hexagon v75 cDSP) using custom HVX / HMX / UDMA kernels over FastRPC—without QAIRT or QNN. This repository contains benzene, its host-side Python quantization/evaluation/export toolchain, Hexagon v75 performance documentation, and the development container.
 
 ## Repository layout
 
@@ -101,11 +101,11 @@ dsp2x86/build.sh --clean                               # clean rebuild of build/
 build/dsp2x86/benzene_x86 <model> <hexmodel> <bundle> <out_dir>
 ```
 
-`build/dsp2x86/benzene_x86` resolves `libcdsprpc.so` (`-> libbenzene_skel_x86.so`) and `libdsp2x86_rt.so` via `$ORIGIN` RPATH and runs all 11 model families bit-exact against the Hexagon v75 board without requiring board hardware.
+`build/dsp2x86/benzene_x86` resolves `libcdsprpc.so` (`-> libbenzene_skel_x86.so`) and `libdsp2x86_rt.so` via `$ORIGIN` RPATH and runs benzene's models bit-exact against the Hexagon v75 board without requiring board hardware.
 
 ## Supported models and Python workflow
 
-benzene supports 11 models (12 distinct DSP pipelines including shared LightGlue matchers):
+benzene supports 12 models (13 distinct DSP pipelines including shared LightGlue matchers):
 
 | Category | Package (`benzene.models.<name>`) | Upstream model | DSP / Python reuse |
 |---|---|---|---|
@@ -119,6 +119,7 @@ benzene supports 11 models (12 distinct DSP pipelines including shared LightGlue
 | Streaming 3D recon | `horizonstream` | NicolasCC/HorizonStream | VGGT weight layouts & DSP `vision_transformer`, `segment_attention`, `camera_head`, `dpt_head`, `gated_delta_rule` |
 | Streaming 3D recon | `abot_recon` | acvlab/ABot-Recon | VGGT weight layouts & DSP `vision_transformer`, `segment_attention`, `fp16_maps` |
 | Video segmentation | `sam2` | facebook/sam2.1-hiera-small | fp16 conv/GEMM/attention kernels; supports multi-frame mask/box/click prompts |
+| Object detection | `rtdetrv2` | lyuwenyu/RT-DETR (RT-DETRv2-R50: PResNet-50-vd + HybridEncoder + 6-layer decoder) | `convolution_int8` (HMX `sat.ub`), `gemm_w8a8`, VTCM-resident uint8 memory, batched 1–6 images |
 | Vision-language (VLM) | `cosmos3_edge` | nvidia/Cosmos3-Edge (reasoner: vision encoder + projector + 28-layer LLM) | `vision_transformer`, `gemm_w8a8`, `gemv` (int8 & 4-bit decode weights) |
 
 ### Host-side Python package (`benzene/python/benzene`)
@@ -153,6 +154,7 @@ Measured on the Arduino VENTUNO Q's Hexagon v75 cDSP (`1498 MHz`, 4 HVX 128 B co
   - **AnySplat**: medians (time) and means (accuracy) over 24 evaluation samples (`--samples 0-23`).
   - **HorizonStream / ABot-Recon**: medians (time) and means (accuracy) over the 10 evaluation streams (`--samples 0-9`).
   - **SAM 2.1**: per-call medians over the 30 DAVIS 2017 val videos (1999 frames); accuracy over all 30 videos.
+  - **RT-DETRv2-R50**: steady-state per-image medians over 12 images (`--repeat 5`); accuracy over a 500-image evenly spaced COCO `val2017` subset (`--limit 500 --batch 2`).
   - **Cosmos3-Edge**: single check run for `vision`, `llm_prefill`, and `llm_decode`; medians over the 8 evaluation samples for `generate`.
 - **Accuracy**: device outputs compared against the same quantized recipe in PyTorch, unless another reference (`fp32` or `BF16`) is noted.
 
@@ -168,6 +170,7 @@ Measured on the Arduino VENTUNO Q's Hexagon v75 cDSP (`1498 MHz`, 4 HVX 128 B co
 | HorizonStream (`w8a8_tfc`) | 52-frame streams 378×518 (1320 tokens/frame) | first chunk (10 frames) 7.47 s; per later frame 0.94 s, heads 0.11 s (camera 0.04, depth 0.07) | vs fp32: depth 0.34%, metric scale 0.20%, trajectory rotation 0.23°, translation 0.42%; ATE 0.020 m (fp32 0.019) |
 | ABot-Recon (`w8a8_th`) | 52-frame streams 280×504 (725 tokens/frame) | per frame 331 ms, heads 60 ms (camera 22, points 38) | vs fp32: depth 0.31%, trajectory rotation 0.17°, translation 0.43%; ATE 0.026 m (fp32 0.025) |
 | SAM 2.1 Hiera-S (`fp16`) | 30 videos (1999 frames, 1–5 objects), 1024×1024 | image encoder 155 ms/frame; per object & frame 200 ms (memory attn 161, mask dec 15, memory enc 24) | vs fp32: masks IoU 0.999; J&F 0.895 from first-frame masks, 0.848 from boxes (fp32 0.895, 0.848) |
+| RT-DETRv2-R50 (`static_int8+w8a8`) | 640×640 RGB uint8 (batch 1–6) | 14.2 ms/img (`b=1`, 70.4 FPS), 13.0 ms/img (`b=2`, 76.7 FPS), 12.5 ms/img (`b=6`, 80.0 FPS) | COCO `val2017` (500 imgs, `b=2`): AP 55.58, AP50 73.75, AP75 60.46 (fp32: 55.94, 74.28, 60.23) |
 | Cosmos3-Edge vision (`w8a8_sq05s_gptq`) | 8 images, 9600 patches | 1.24 s | relative RMS error 6.5%; vs fp32 6.4% (PyTorch 6.8%) |
 | Cosmos3-Edge LLM prefill | 1024 tokens | 273 ms | relative RMS error 6.4%; vs fp32 7.1% (PyTorch 6.9%) |
 | Cosmos3-Edge LLM decode | 5 tokens after a 2490-token video prompt | 47.8 ms/token; 4-bit decode weights 32.8 ms/token | vs BF16: KL 0.0057, top-1 100% (PyTorch 0.012, 83%); 4-bit KL 0.041, top-1 67% |
@@ -175,7 +178,7 @@ Measured on the Arduino VENTUNO Q's Hexagon v75 cDSP (`1498 MHz`, 4 HVX 128 B co
 
 ### Check commands
 
-Run with `PYTHONPATH=$PWD/benzene/python` and `PY=/opt/torch/venv-models/bin/python` (Cosmos3-Edge checks expect its exported `.hexmodel`, `.tab`, and `embed_tokens.f16` in `~/cosmos3_edge` on the board):
+Run with `PYTHONPATH=$PWD/benzene/python` and `PY=/opt/torch/venv-models/bin/python` (RT-DETRv2 expects COCO `val2017` in `work/datasets/coco` and its checkpoint in `work/rtdetrv2/weights/`; Cosmos3-Edge checks expect its exported `.hexmodel`, `.tab`, and `embed_tokens.f16` in `~/cosmos3_edge` on the board):
 
 ```bash
 $PY -m benzene.models.superpoint_lightglue.checks.end_to_end dev+fp16 --pairs 0 1 2      # and with --adaptive
@@ -189,6 +192,7 @@ $PY -m benzene.models.anysplat.checks.end_to_end w8a8_tfc --samples 0-23
 $PY -m benzene.models.horizonstream.checks.end_to_end w8a8_tfc --samples 0-9
 $PY -m benzene.models.abot_recon.checks.end_to_end w8a8_th --samples 0-9
 $PY -m benzene.models.sam2.checks.end_to_end --samples 0-29
+$PY -m benzene.models.rtdetrv2.checks.end_to_end --limit 500 --batch 2                   # COCO AP (--limit 12 --batch 6 --repeat 5 --no-coco for throughput)
 $PY -m benzene.models.cosmos3_edge.checks.vision w8a8_sq05s_gptq
 $PY -m benzene.models.cosmos3_edge.checks.llm_prefill w8a8_sq05s_gptq --tokens 1024
 $PY -m benzene.models.cosmos3_edge.checks.llm_decode w8a8_sq05s_gptq                     # and with --dec4 dev_w8a8_q4hs
