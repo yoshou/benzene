@@ -37,6 +37,7 @@ from benzene.models.rtmdet.cspnext_pack import (
     quantizer_from_stat,
     safe_post_quantizer,
     silu_post_from_out_stat,
+    silu_vlut_pre_post,
 )
 from benzene.models.rtmdet.calibrate import HIST_BINS, _hist_add
 from benzene.models.rtmdet.recipes import stem0_input_quantizer
@@ -194,15 +195,24 @@ def _gemm_stream_with_zp(codes: np.ndarray, z_in_k: np.ndarray) -> bytes:
     return b"".join(out)
 
 
-def _pack_final_conv(mod: nn.Conv2d, s_in: torch.Tensor, z_in: torch.Tensor) -> list[bytes]:
+def _pack_final_conv(
+    mod: nn.Conv2d, s_in: torch.Tensor, z_in: torch.Tensor, in_map: list[int] | None = None
+) -> list[bytes]:
     """Pack head.final_layer (1024 -> 133->160, 7x7) as 7 dy row-groups of K=7168 deep int8 streams."""
     _, codes_raw, s_w_raw = _quantize_final_layer_rtn(mod, s_in)
     co = mod.out_channels  # 133
     co_pad = 160
-    codes_4d = np.zeros((co_pad, 1024, 7, 7), dtype=np.int8)
-    codes_4d[:co] = codes_raw.numpy()
+    codes_raw_np = codes_raw.numpy()
+    z_in_src = z_in.double().cpu().round().clamp(0, 255).to(torch.int64).numpy()  # [1024]
+    imap = list(range(1024)) if in_map is None else in_map
+    assert len(imap) == 1024
 
-    z_in_np = z_in.double().cpu().round().clamp(0, 255).to(torch.int64).numpy()  # [1024]
+    codes_4d = np.zeros((co_pad, 1024, 7, 7), dtype=np.int8)
+    z_in_np = np.zeros(1024, dtype=np.int64)
+    for src_i, dst_i in enumerate(imap):
+        codes_4d[:co, dst_i] = codes_raw_np[:, src_i]
+        z_in_np[dst_i] = z_in_src[src_i]
+
     z_in_row = np.tile(z_in_np, 7)  # [7168] for dx=0..6
 
     dy_streams = []
@@ -259,65 +269,153 @@ def export(
     pre_ca_stats = _collect_pre_ca_main_stats(net, out_dir, device)
     mods = dict(net.named_modules())
 
-    pre_q: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-    for name in SAT_CONV_NAMES:
-        pre_q[name] = quantizer_from_stat(out_stats[f"{name}.conv"], signed=True)
+    # ------------------------------------------------------------------
+    # Sorted-channel group-16 u7->u8 vlut32 across ALL 57 Convs + ALL 18 DW5x5!
+    # ------------------------------------------------------------------
+    POSE_POST_ALPHAS = (1.0, 0.96, 0.92, 0.88, 0.82, 0.76, 0.70, 0.62, 0.55)
 
-    def conv_out_q(prod: str, stat_key: str | None = None, slice_range: tuple[int, int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        if stat_key is not None:
-            s, z = quantizer_from_stat(stats[stat_key], signed=True)
-            if slice_range is not None:
-                s = s[slice_range[0] : slice_range[1]]
-                z = z[slice_range[0] : slice_range[1]]
+    def make_perm(key: np.ndarray) -> list[int]:
+        order = np.argsort(key)
+        inv = [0] * len(order)
+        for slot, ch in enumerate(order):
+            inv[int(ch)] = slot
+        return inv
+
+    def sort_key(conv_name: str) -> np.ndarray:
+        return out_stats[conv_name]["max"].double().cpu().clamp(min=0.0).numpy()
+
+    def safe_res_out(s_o: torch.Tensor, z_o: torch.Tensor, s_a: torch.Tensor, s_b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        min_s = torch.maximum(s_a, s_b) / 64.0
+        need = s_o < min_s
+        if bool(need.any()):
+            old_lo = -z_o * s_o
+            s_o = torch.where(need, min_s, s_o)
+            z_o = torch.where(need, (-old_lo / s_o).round().clamp(0.0, 255.0), z_o)
+        return s_o, z_o
+
+    t_perm: dict[str, list[int] | None] = {"input": None}
+    for tkey, cname in (
+        ("stem.0", "backbone.stem.0.conv"),
+        ("stem.1", "backbone.stem.1.conv"),
+        ("stem.2", "backbone.stem.2.conv"),
+        ("s1.in", "backbone.stage1.0.conv"),
+        ("s2.in", "backbone.stage2.0.conv"),
+        ("s3.in", "backbone.stage3.0.conv"),
+        ("s4.in", "backbone.stage4.0.conv"),
+        ("spp.mid", "backbone.stage4.1.conv1.conv"),
+        ("s4.spp", "backbone.stage4.1.conv2.conv"),
+    ):
+        t_perm[tkey] = make_perm(sort_key(cname))
+    t_perm["spp.cat"] = [k * 512 + x for k in range(4) for x in t_perm["spp.mid"]]
+
+    def build_csp_perms(prefix: str, out_tensor: str, n_blocks: int, add_id: bool):
+        mid = mods[f"{prefix}.main_conv.conv"].out_channels
+        assert mid % 32 == 0
+        t_perm[f"{prefix}.short"] = make_perm(sort_key(f"{prefix}.short_conv.conv"))
+        if add_id:
+            sconvs = [f"{prefix}.main_conv.conv"] + [
+                f"{prefix}.blocks.{bi}.conv2.pointwise_conv.conv" for bi in range(n_blocks)
+            ]
+            res_p = make_perm(np.stack([sort_key(n) for n in sconvs], axis=0).max(axis=0))
+            for bi in range(n_blocks):
+                t_perm[f"{prefix}.b_in.{bi}"] = res_p
+                t_perm[f"{prefix}.blocks.{bi}.pw"] = res_p
+            t_perm[f"{prefix}.main_end"] = res_p
         else:
-            s, z = silu_post_from_out_stat(out_stats[f"{prod}.conv"])
-        return safe_post_quantizer(s, z, pre_q[prod][0])
-
-    tq: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-    tq["input"] = tuple(t.double().cpu() for t in stem0_input_quantizer())
-    tq["stem.0"] = conv_out_q("backbone.stem.0", "backbone.stem.1.conv")
-    tq["stem.1"] = conv_out_q("backbone.stem.1", "backbone.stem.2.conv")
-    tq["stem.2"] = conv_out_q("backbone.stem.2", "backbone.stage1.0.conv")
-
-    def wire_csp(prefix: str, out_tensor: str, n_blocks: int, add_id: bool, out_stat_key: str):
-        tq[f"{prefix}.short"] = conv_out_q(f"{prefix}.short_conv", None)
-        tq[f"{prefix}.b_in.0"] = conv_out_q(f"{prefix}.main_conv", f"{prefix}.blocks.0.conv1.conv")
+            t_perm[f"{prefix}.b_in.0"] = make_perm(sort_key(f"{prefix}.main_conv.conv"))
+            for bi in range(n_blocks):
+                p_pw = make_perm(sort_key(f"{prefix}.blocks.{bi}.conv2.pointwise_conv.conv"))
+                if bi + 1 < n_blocks:
+                    t_perm[f"{prefix}.b_in.{bi + 1}"] = p_pw
+                else:
+                    t_perm[f"{prefix}.main_end"] = p_pw
         for bi in range(n_blocks):
             b = f"{prefix}.blocks.{bi}"
-            tq[f"{b}.c1"] = conv_out_q(f"{b}.conv1", f"{b}.conv2.depthwise_conv.conv")
-            tq[f"{b}.dw"] = quantizer_from_stat(stats[f"{b}.conv2.pointwise_conv.conv"], signed=True)
+            k1 = sort_key(f"{b}.conv1.conv")
+            k2 = sort_key(f"{b}.conv2.depthwise_conv.conv")
+            blk_p = make_perm(np.maximum(k1 / (np.median(k1) + 1e-6), k2 / (np.median(k2) + 1e-6)))
+            t_perm[f"{b}.c1"] = blk_p
+            t_perm[f"{b}.dw"] = blk_p
+        cat_p = t_perm[f"{prefix}.main_end"] + [mid + x for x in t_perm[f"{prefix}.short"]]
+        t_perm[f"{prefix}.cat_in"] = cat_p
+        t_perm[f"{prefix}.final_in"] = cat_p
+        t_perm[out_tensor] = make_perm(sort_key(f"{prefix}.final_conv.conv"))
+
+    build_csp_perms("backbone.stage1.1", "s1.out", 3, True)
+    build_csp_perms("backbone.stage2.1", "s2.out", 6, True)
+    build_csp_perms("backbone.stage3.1", "s3.out", 6, True)
+    build_csp_perms("backbone.stage4.2", "s4.out", 3, False)
+
+    pre_q: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    dw_pre_q: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    tq: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    tq["input"] = tuple(t.double().cpu() for t in stem0_input_quantizer())
+
+    def conv_out_q(prod: str, out_tensor: str) -> tuple[torch.Tensor, torch.Tensor]:
+        sp, zp, so, zo = silu_vlut_pre_post(
+            out_stats[f"{prod}.conv"],
+            group_size=16,
+            ch_map=t_perm[out_tensor],
+            qmax=127,
+            post_alphas=POSE_POST_ALPHAS,
+        )
+        pre_q[prod] = (sp, zp)
+        return (so, zo)
+
+    tq["stem.0"] = conv_out_q("backbone.stem.0", "stem.0")
+    tq["stem.1"] = conv_out_q("backbone.stem.1", "stem.1")
+    tq["stem.2"] = conv_out_q("backbone.stem.2", "stem.2")
+
+    def wire_csp(prefix: str, out_tensor: str, n_blocks: int, add_id: bool):
+        tq[f"{prefix}.short"] = conv_out_q(f"{prefix}.short_conv", f"{prefix}.short")
+        tq[f"{prefix}.b_in.0"] = conv_out_q(f"{prefix}.main_conv", f"{prefix}.b_in.0")
+        for bi in range(n_blocks):
+            b = f"{prefix}.blocks.{bi}"
+            tq[f"{b}.c1"] = conv_out_q(f"{b}.conv1", f"{b}.c1")
+            dw_mod = f"{b}.conv2.depthwise_conv"
+            sp_dw, zp_dw, so_dw, zo_dw = silu_vlut_pre_post(
+                out_stats[f"{dw_mod}.conv"],
+                group_size=16,
+                ch_map=t_perm[f"{b}.dw"],
+                qmax=127,
+                post_alphas=POSE_POST_ALPHAS,
+            )
+            dw_pre_q[dw_mod] = (sp_dw, zp_dw)
+            tq[f"{b}.dw"] = (so_dw, zo_dw)
             if add_id:
-                tq[f"{b}.pw"] = conv_out_q(f"{b}.conv2.pointwise_conv", None)
+                tq[f"{b}.pw"] = conv_out_q(f"{b}.conv2.pointwise_conv", f"{b}.pw")
                 if bi + 1 < n_blocks:
-                    tq[f"{prefix}.b_in.{bi + 1}"] = quantizer_from_stat(stats[f"{prefix}.blocks.{bi + 1}.conv1.conv"], signed=True)
+                    s_o, z_o = quantizer_from_stat(stats[f"{prefix}.blocks.{bi + 1}.conv1.conv"], signed=True)
+                    tq[f"{prefix}.b_in.{bi + 1}"] = safe_res_out(s_o, z_o, tq[f"{b}.pw"][0], tq[f"{prefix}.b_in.{bi}"][0])
                 else:
-                    tq[f"{prefix}.main_end"] = quantizer_from_stat(pre_ca_stats[b], signed=True)
+                    s_o, z_o = quantizer_from_stat(pre_ca_stats[b], signed=True)
+                    tq[f"{prefix}.main_end"] = safe_res_out(s_o, z_o, tq[f"{b}.pw"][0], tq[f"{prefix}.b_in.{bi}"][0])
             else:
                 if bi + 1 < n_blocks:
-                    tq[f"{prefix}.b_in.{bi + 1}"] = conv_out_q(f"{b}.conv2.pointwise_conv", f"{prefix}.blocks.{bi + 1}.conv1.conv")
+                    tq[f"{prefix}.b_in.{bi + 1}"] = conv_out_q(f"{b}.conv2.pointwise_conv", f"{prefix}.b_in.{bi + 1}")
                 else:
-                    tq[f"{prefix}.main_end"] = conv_out_q(f"{b}.conv2.pointwise_conv", None)
+                    tq[f"{prefix}.main_end"] = conv_out_q(f"{b}.conv2.pointwise_conv", f"{prefix}.main_end")
         tq[f"{prefix}.cat_in"] = (
             torch.cat([tq[f"{prefix}.main_end"][0], tq[f"{prefix}.short"][0]]),
             torch.cat([tq[f"{prefix}.main_end"][1], tq[f"{prefix}.short"][1]]),
         )
         tq[f"{prefix}.final_in"] = quantizer_from_stat(stats[f"{prefix}.final_conv.conv"], signed=True)
-        tq[out_tensor] = conv_out_q(f"{prefix}.final_conv", out_stat_key)
+        tq[out_tensor] = conv_out_q(f"{prefix}.final_conv", out_tensor)
 
-    tq["s1.in"] = conv_out_q("backbone.stage1.0", "backbone.stage1.1.main_conv.conv")
-    wire_csp("backbone.stage1.1", "s1.out", 3, True, "backbone.stage2.0.conv")
+    tq["s1.in"] = conv_out_q("backbone.stage1.0", "s1.in")
+    wire_csp("backbone.stage1.1", "s1.out", 3, True)
 
-    tq["s2.in"] = conv_out_q("backbone.stage2.0", "backbone.stage2.1.main_conv.conv")
-    wire_csp("backbone.stage2.1", "s2.out", 6, True, "backbone.stage3.0.conv")
+    tq["s2.in"] = conv_out_q("backbone.stage2.0", "s2.in")
+    wire_csp("backbone.stage2.1", "s2.out", 6, True)
 
-    tq["s3.in"] = conv_out_q("backbone.stage3.0", "backbone.stage3.1.main_conv.conv")
-    wire_csp("backbone.stage3.1", "s3.out", 6, True, "backbone.stage4.0.conv")
+    tq["s3.in"] = conv_out_q("backbone.stage3.0", "s3.in")
+    wire_csp("backbone.stage3.1", "s3.out", 6, True)
 
-    tq["s4.in"] = conv_out_q("backbone.stage4.0", "backbone.stage4.1.conv1.conv")
-    tq["spp.mid"] = conv_out_q("backbone.stage4.1.conv1", "backbone.stage4.1.conv2.conv", (0, 512))
+    tq["s4.in"] = conv_out_q("backbone.stage4.0", "s4.in")
+    tq["spp.mid"] = conv_out_q("backbone.stage4.1.conv1", "spp.mid")
     tq["spp.cat"] = (torch.cat([tq["spp.mid"][0]] * 4), torch.cat([tq["spp.mid"][1]] * 4))
-    tq["s4.spp"] = conv_out_q("backbone.stage4.1.conv2", "backbone.stage4.2.main_conv.conv")
-    wire_csp("backbone.stage4.2", "s4.out", 3, False, "head.final_layer")
+    tq["s4.spp"] = conv_out_q("backbone.stage4.1.conv2", "s4.spp")
+    wire_csp("backbone.stage4.2", "s4.out", 3, False)
 
     conv_io: dict[str, tuple[str, str]] = {
         "backbone.stem.0": ("input", "stem.0"),
@@ -360,7 +458,10 @@ def export(
             *tq[out_k],
             device=device,
             out_dir=out_dir,
+            in_map=t_perm[in_k],
+            out_map=t_perm[out_k],
             is_stem0=(idx == 0),
+            silu_mode="g16_u7",
         )
         w.blob(f"rtp.conv.{idx}", pack_parts(parts))
 
@@ -368,7 +469,19 @@ def export(
     for idx, name in enumerate(DW_NAMES):
         conv_name = f"{name}.conv"
         b = name.rsplit(".conv2.depthwise_conv", 1)[0]
-        parts = pack_dw5x5_silu(conv_name, mods[conv_name], stats[conv_name], *tq[f"{b}.c1"], *tq[f"{b}.dw"], out_dir)
+        sp_dw, zp_dw = dw_pre_q[name]
+        parts = pack_dw5x5_silu(
+            conv_name,
+            mods[conv_name],
+            stats[conv_name],
+            *tq[f"{b}.c1"],
+            *tq[f"{b}.dw"],
+            out_dir,
+            ch_map=t_perm[f"{b}.dw"],
+            silu_mode="g16_u7",
+            s_pre=sp_dw,
+            z_pre=zp_dw,
+        )
         w.blob(f"rtp.dw.{idx}", pack_parts(parts))
 
     # 3. 15 Residual Adds
@@ -377,17 +490,19 @@ def export(
         bi = int(bi_s)
         nb = 3 if "stage1" in prefix else 6
         out_k = f"{prefix}.b_in.{bi + 1}" if bi + 1 < nb else f"{prefix}.main_end"
-        parts = pack_signed_add(*tq[f"{b}.pw"], *tq[f"{prefix}.b_in.{bi}"], *tq[out_k])
+        parts = pack_signed_add(*tq[f"{b}.pw"], *tq[f"{prefix}.b_in.{bi}"], *tq[out_k], ch_map=t_perm[out_k])
         w.blob(f"rtp.add.{idx}", pack_parts(parts))
 
     # 4. 4 ChannelAttentions
     for idx, name in enumerate(CA_NAMES):
         prefix = name.rsplit(".attention", 1)[0]
-        parts = pack_channel_attention(mods[f"{name}.fc"], *tq[f"{prefix}.cat_in"], *tq[f"{prefix}.final_in"])
+        parts = pack_channel_attention(
+            mods[f"{name}.fc"], *tq[f"{prefix}.cat_in"], *tq[f"{prefix}.final_in"], ch_map=t_perm[f"{prefix}.cat_in"]
+        )
         w.blob(f"rtp.ca.{idx}", pack_parts(parts))
 
-    # 5. head.final_layer (7x7 Conv 1024 -> 133->160)
-    parts = _pack_final_conv(mods["head.final_layer"], *tq["s4.out"])
+    # 5. head.final_layer (7x7 Conv 1024 -> 133->160, input channels permuted to match s4.out!)
+    parts = _pack_final_conv(mods["head.final_layer"], *tq["s4.out"], in_map=t_perm["s4.out"])
     w.blob("rtp.head.final", pack_parts(parts))
 
     # 6. 4 Head W8A8 Linears: 0=mlp.1 (108->128 pad -> 256), 1=gau.uv (256->1152), 2=gau.o (512->256), 3=fused cls_xy (256->1344)

@@ -114,8 +114,14 @@ int run_rtmdet(int argc, char ** argv) {
     print_model_load(total_model_bytes, static_cast<int>(weights.ranges.size()), now_microseconds() - load_start);
 
     size_t input_bytes = 0;
-    auto all_images = load_file<uint8_t>(inputs_path, &input_bytes);
-    if (!all_images || input_bytes == 0 || (input_bytes % static_cast<size_t>(rtm::kImageBytes)) != 0) {
+    auto * rpc_images = static_cast<uint8_t *>(load_file_into_rpc_memory(inputs_path, &input_bytes));
+    MallocBuffer<uint8_t> fallback_images;
+    const uint8_t * images_base = rpc_images;
+    if (images_base == nullptr) {
+        fallback_images = load_file<uint8_t>(inputs_path, &input_bytes);
+        images_base = fallback_images.get();
+    }
+    if (images_base == nullptr || input_bytes == 0 || (input_bytes % static_cast<size_t>(rtm::kImageBytes)) != 0) {
         fprintf(stderr, "inputs size %zu not a non-zero multiple of %d\n", input_bytes, rtm::kImageBytes);
         return 1;
     }
@@ -123,17 +129,30 @@ int run_rtmdet(int argc, char ** argv) {
     constexpr int kClsPerImg = rtm::kNumAnchors;
     constexpr int kRegPerImg = rtm::kNumAnchors * 4;
 
-    std::vector<float> all_cls(static_cast<size_t>(total_images) * kClsPerImg);
-    std::vector<float> all_reg(static_cast<size_t>(total_images) * kRegPerImg);
+    const size_t cls_total = static_cast<size_t>(total_images) * kClsPerImg;
+    const size_t reg_total = static_cast<size_t>(total_images) * kRegPerImg;
+    auto * rpc_cls = static_cast<float *>(allocate_rpc_memory(cls_total * sizeof(float)));
+    auto * rpc_reg = static_cast<float *>(allocate_rpc_memory(reg_total * sizeof(float)));
+    std::vector<float> fallback_cls, fallback_reg;
+    float * all_cls = rpc_cls;
+    float * all_reg = rpc_reg;
+    if (all_cls == nullptr) {
+        fallback_cls.resize(cls_total);
+        all_cls = fallback_cls.data();
+    }
+    if (all_reg == nullptr) {
+        fallback_reg.resize(reg_total);
+        all_reg = fallback_reg.data();
+    }
     std::vector<double> per_img_ms;
     std::vector<double> per_call_ms;
 
     for (int rep = 0; rep < repeat; rep++) {
         for (int start = 0; start < total_images; start += batch_size) {
             const int cur_b = std::min(batch_size, total_images - start);
-            const uint8_t * img_ptr = all_images.get() + static_cast<size_t>(start) * rtm::kImageBytes;
-            float * cls_ptr = all_cls.data() + static_cast<size_t>(start) * kClsPerImg;
-            float * reg_ptr = all_reg.data() + static_cast<size_t>(start) * kRegPerImg;
+            const uint8_t * img_ptr = images_base + static_cast<size_t>(start) * rtm::kImageBytes;
+            float * cls_ptr = all_cls + static_cast<size_t>(start) * kClsPerImg;
+            float * reg_ptr = all_reg + static_cast<size_t>(start) * kRegPerImg;
 
             const double t0 = now_microseconds();
             const AEEResult rc = benzene_rtmdet(
@@ -149,9 +168,9 @@ int run_rtmdet(int argc, char ** argv) {
         }
     }
 
-    std::vector<uint8_t> out_bytes((all_cls.size() + all_reg.size()) * sizeof(float));
-    memcpy(out_bytes.data(), all_cls.data(), all_cls.size() * sizeof(float));
-    memcpy(out_bytes.data() + all_cls.size() * sizeof(float), all_reg.data(), all_reg.size() * sizeof(float));
+    std::vector<uint8_t> out_bytes((cls_total + reg_total) * sizeof(float));
+    memcpy(out_bytes.data(), all_cls, cls_total * sizeof(float));
+    memcpy(out_bytes.data() + cls_total * sizeof(float), all_reg, reg_total * sizeof(float));
     if (!write_file(outputs_path, out_bytes.data(), out_bytes.size())) return 1;
 
     if (!per_img_ms.empty()) {

@@ -121,8 +121,14 @@ int run_rtmpose(int argc, char ** argv) {
     print_model_load(total_model_bytes, static_cast<int>(weights.ranges.size()), now_microseconds() - load_start);
 
     size_t input_bytes = 0;
-    auto all_images = load_file<uint8_t>(inputs_path, &input_bytes);
-    if (!all_images || input_bytes == 0 || (input_bytes % static_cast<size_t>(rtp::kImageBytes)) != 0) {
+    auto * rpc_images = static_cast<uint8_t *>(load_file_into_rpc_memory(inputs_path, &input_bytes));
+    MallocBuffer<uint8_t> fallback_images;
+    const uint8_t * images_base = rpc_images;
+    if (images_base == nullptr) {
+        fallback_images = load_file<uint8_t>(inputs_path, &input_bytes);
+        images_base = fallback_images.get();
+    }
+    if (images_base == nullptr || input_bytes == 0 || (input_bytes % static_cast<size_t>(rtp::kImageBytes)) != 0) {
         fprintf(stderr, "inputs size %zu not a non-zero multiple of %d\n", input_bytes, rtp::kImageBytes);
         return 1;
     }
@@ -130,17 +136,30 @@ int run_rtmpose(int argc, char ** argv) {
     constexpr int kSimXPerImg = rtp::kKeypoints * rtp::kSimccX;
     constexpr int kSimYPerImg = rtp::kKeypoints * rtp::kSimccY;
 
-    std::vector<float> all_x(static_cast<size_t>(total_images) * kSimXPerImg);
-    std::vector<float> all_y(static_cast<size_t>(total_images) * kSimYPerImg);
+    const size_t x_total = static_cast<size_t>(total_images) * kSimXPerImg;
+    const size_t y_total = static_cast<size_t>(total_images) * kSimYPerImg;
+    auto * rpc_x = static_cast<float *>(allocate_rpc_memory(x_total * sizeof(float)));
+    auto * rpc_y = static_cast<float *>(allocate_rpc_memory(y_total * sizeof(float)));
+    std::vector<float> fallback_x, fallback_y;
+    float * all_x = rpc_x;
+    float * all_y = rpc_y;
+    if (all_x == nullptr) {
+        fallback_x.resize(x_total);
+        all_x = fallback_x.data();
+    }
+    if (all_y == nullptr) {
+        fallback_y.resize(y_total);
+        all_y = fallback_y.data();
+    }
     std::vector<double> per_img_ms;
     std::vector<double> per_call_ms;
 
     for (int rep = 0; rep < repeat; rep++) {
         for (int start = 0; start < total_images; start += batch_size) {
             const int cur_b = std::min(batch_size, total_images - start);
-            const uint8_t * img_ptr = all_images.get() + static_cast<size_t>(start) * rtp::kImageBytes;
-            float * x_ptr = all_x.data() + static_cast<size_t>(start) * kSimXPerImg;
-            float * y_ptr = all_y.data() + static_cast<size_t>(start) * kSimYPerImg;
+            const uint8_t * img_ptr = images_base + static_cast<size_t>(start) * rtp::kImageBytes;
+            float * x_ptr = all_x + static_cast<size_t>(start) * kSimXPerImg;
+            float * y_ptr = all_y + static_cast<size_t>(start) * kSimYPerImg;
 
             const double t0 = now_microseconds();
             const AEEResult rc = benzene_rtmpose(
@@ -156,9 +175,9 @@ int run_rtmpose(int argc, char ** argv) {
         }
     }
 
-    std::vector<uint8_t> out_bytes((all_x.size() + all_y.size()) * sizeof(float));
-    memcpy(out_bytes.data(), all_x.data(), all_x.size() * sizeof(float));
-    memcpy(out_bytes.data() + all_x.size() * sizeof(float), all_y.data(), all_y.size() * sizeof(float));
+    std::vector<uint8_t> out_bytes((x_total + y_total) * sizeof(float));
+    memcpy(out_bytes.data(), all_x, x_total * sizeof(float));
+    memcpy(out_bytes.data() + x_total * sizeof(float), all_y, y_total * sizeof(float));
     if (!write_file(outputs_path, out_bytes.data(), out_bytes.size())) return 1;
 
     if (!per_img_ms.empty()) {

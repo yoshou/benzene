@@ -41,10 +41,18 @@ constexpr size_t kTileB = tile::kTileBytes;
 constexpr int kVecsPerTile = i8::kVectors;
 constexpr size_t kWBytes = i8::kWeightBytes;
 constexpr size_t kBiasB = cnn::kBiasBlockBytes;
-constexpr size_t kSiluPcParamB = 10 * vector::kVectorBytes;  // 10 FP16 vecs = 1280 B / cb
-constexpr size_t kDwWeightsCbB = 10 * vector::kVectorBytes;  // 10 int8 vrmpy vecs = 1280 B / cb
-constexpr size_t kDwParamsCbB = 5 * vector::kVectorBytes;    // 4 FP32 + 1 FP16 vec = 640 B / cb
-constexpr size_t kSignedAddParamB = 640;                     // 5 HVX vectors / cb
+constexpr size_t kSiluPcParamB = 10 * vector::kVectorBytes;   // 10 FP16 vecs = 1280 B / cb
+constexpr size_t kSiluLutParamB = 2 * vector::kVectorBytes;   // 2 LUT vecs = 256 B / cb (g32_u8 or g16_u7)
+constexpr size_t kDwWeightsCbB = 10 * vector::kVectorBytes;   // 10 int8 vrmpy vecs = 1280 B / cb
+constexpr size_t kDwParamsPcCbB = 5 * vector::kVectorBytes;   // 4 FP32 + 1 FP16 vec = 640 B / cb
+constexpr size_t kDwParamsLutCbB = 4 * vector::kVectorBytes;  // 2 FP32 + 2 LUT vecs = 512 B / cb
+constexpr size_t kSignedAddParamB = 640;                      // 5 HVX vectors / cb
+
+enum class SiluMode : uint8_t {
+    kPc = 0,     // Per-channel FP16 + 128-entry vlut32 sigmoid (1280 B/cb)
+    kG32U8 = 1,  // Sorted group-32 256-entry u8->u8 vlut32 (256 B/cb, 8 ops/vec!)
+    kG16U7 = 2,  // Sorted group-16 128-entry u7->u8 vlut32 (256 B/cb, 8 ops + vmux!)
+};
 
 constexpr int quads_per_row(int w) { return (w + 3) / 4; }
 constexpr int tiles_for_hw(int h, int w) { return (h * quads_per_row(w) + 15) / 16; }
@@ -247,6 +255,106 @@ struct ResidentConvStream : schedule::Stream<runtime::DmaBypass::kBoth> {
     }
 }
 
+// 2x unrolled 8-op u8->u8 256-entry vlut32 SiLU (~8 cycles/vec, ZERO FP16 math, ZERO spills!).
+[[gnu::noinline]] inline void apply_silu_g32_u8_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst,
+                                                   int cb, int v0, int v1) {
+    const uint8_t * lp = param_base + static_cast<size_t>(cb) * kSiluLutParamB;
+    const HVX_Vector t0 = Q6_Vb_vshuff_Vb(vector::load_unaligned(lp).bits);
+    const HVX_Vector t1 = Q6_Vb_vshuff_Vb(vector::load_unaligned(lp + 128).bits);
+    int v = v0;
+    for (; v + 1 < v1; v += 2) {
+        const HVX_Vector x0 = dst[v].bits;
+        const HVX_Vector x1 = dst[v + 1].bits;
+        HVX_Vector r0 = Q6_Vb_vlut32_VbVbI(x0, t0, 0);
+        HVX_Vector r1 = Q6_Vb_vlut32_VbVbI(x1, t0, 0);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t0, 1);
+        r1 = Q6_Vb_vlut32or_VbVbVbI(r1, x1, t0, 1);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t0, 2);
+        r1 = Q6_Vb_vlut32or_VbVbVbI(r1, x1, t0, 2);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t0, 3);
+        r1 = Q6_Vb_vlut32or_VbVbVbI(r1, x1, t0, 3);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t1, 4);
+        r1 = Q6_Vb_vlut32or_VbVbVbI(r1, x1, t1, 4);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t1, 5);
+        r1 = Q6_Vb_vlut32or_VbVbVbI(r1, x1, t1, 5);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t1, 6);
+        r1 = Q6_Vb_vlut32or_VbVbVbI(r1, x1, t1, 6);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t1, 7);
+        r1 = Q6_Vb_vlut32or_VbVbVbI(r1, x1, t1, 7);
+        dst[v] = {r0};
+        dst[v + 1] = {r1};
+    }
+    if (v < v1) {
+        const HVX_Vector x0 = dst[v].bits;
+        HVX_Vector r0 = Q6_Vb_vlut32_VbVbI(x0, t0, 0);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t0, 1);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t0, 2);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t0, 3);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t1, 4);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t1, 5);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t1, 6);
+        r0 = Q6_Vb_vlut32or_VbVbVbI(r0, x0, t1, 7);
+        dst[v] = {r0};
+    }
+}
+
+// 2x unrolled 8-op u7->u8 group-16 vlut32 SiLU (lo=ch 0..15, hi=ch 16..31; ~8-9 cycles/vec, ZERO spills!).
+[[gnu::noinline]] inline void apply_silu_g16_u7_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst,
+                                                   int cb, int v0, int v1) {
+    const uint8_t * lp = param_base + static_cast<size_t>(cb) * kSiluLutParamB;
+    const HVX_Vector t_lo = Q6_Vb_vshuff_Vb(vector::load_unaligned(lp).bits);
+    const HVX_Vector t_hi = Q6_Vb_vshuff_Vb(vector::load_unaligned(lp + 128).bits);
+    const HVX_Vector v127 = Q6_V_vsplat_R(0x7F7F7F7F);
+    const HVX_VectorPred m64 = Mask::first_bytes(64).bits;
+    int v = v0;
+    for (; v + 1 < v1; v += 2) {
+        const HVX_Vector x0 = Q6_Vub_vmin_VubVub(dst[v].bits, v127);
+        const HVX_Vector x1 = Q6_Vub_vmin_VubVub(dst[v + 1].bits, v127);
+        HVX_Vector l0 = Q6_Vb_vlut32_VbVbI(x0, t_lo, 0);
+        HVX_Vector l1 = Q6_Vb_vlut32_VbVbI(x1, t_lo, 0);
+        l0 = Q6_Vb_vlut32or_VbVbVbI(l0, x0, t_lo, 1);
+        l1 = Q6_Vb_vlut32or_VbVbVbI(l1, x1, t_lo, 1);
+        l0 = Q6_Vb_vlut32or_VbVbVbI(l0, x0, t_lo, 2);
+        l1 = Q6_Vb_vlut32or_VbVbVbI(l1, x1, t_lo, 2);
+        l0 = Q6_Vb_vlut32or_VbVbVbI(l0, x0, t_lo, 3);
+        l1 = Q6_Vb_vlut32or_VbVbVbI(l1, x1, t_lo, 3);
+        HVX_Vector h0 = Q6_Vb_vlut32_VbVbI(x0, t_hi, 0);
+        HVX_Vector h1 = Q6_Vb_vlut32_VbVbI(x1, t_hi, 0);
+        h0 = Q6_Vb_vlut32or_VbVbVbI(h0, x0, t_hi, 1);
+        h1 = Q6_Vb_vlut32or_VbVbVbI(h1, x1, t_hi, 1);
+        h0 = Q6_Vb_vlut32or_VbVbVbI(h0, x0, t_hi, 2);
+        h1 = Q6_Vb_vlut32or_VbVbVbI(h1, x1, t_hi, 2);
+        h0 = Q6_Vb_vlut32or_VbVbVbI(h0, x0, t_hi, 3);
+        h1 = Q6_Vb_vlut32or_VbVbVbI(h1, x1, t_hi, 3);
+        dst[v] = {Q6_V_vmux_QVV(m64, l0, h0)};
+        dst[v + 1] = {Q6_V_vmux_QVV(m64, l1, h1)};
+    }
+    if (v < v1) {
+        const HVX_Vector x0 = Q6_Vub_vmin_VubVub(dst[v].bits, v127);
+        HVX_Vector l0 = Q6_Vb_vlut32_VbVbI(x0, t_lo, 0);
+        l0 = Q6_Vb_vlut32or_VbVbVbI(l0, x0, t_lo, 1);
+        l0 = Q6_Vb_vlut32or_VbVbVbI(l0, x0, t_lo, 2);
+        l0 = Q6_Vb_vlut32or_VbVbVbI(l0, x0, t_lo, 3);
+        HVX_Vector h0 = Q6_Vb_vlut32_VbVbI(x0, t_hi, 0);
+        h0 = Q6_Vb_vlut32or_VbVbVbI(h0, x0, t_hi, 1);
+        h0 = Q6_Vb_vlut32or_VbVbVbI(h0, x0, t_hi, 2);
+        h0 = Q6_Vb_vlut32or_VbVbVbI(h0, x0, t_hi, 3);
+        dst[v] = {Q6_V_vmux_QVV(m64, l0, h0)};
+    }
+}
+
+template <SiluMode kMode>
+[[gnu::always_inline]] inline void apply_silu_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst,
+                                                 int cb, int v0, int v1) {
+    if constexpr (kMode == SiluMode::kG32U8) {
+        apply_silu_g32_u8_cb(param_base, dst, cb, v0, v1);
+    } else if constexpr (kMode == SiluMode::kG16U7) {
+        apply_silu_g16_u7_cb(param_base, dst, cb, v0, v1);
+    } else {
+        apply_silu_pc_lut_cb(param_base, dst, cb, v0, v1);
+    }
+}
+
 [[gnu::always_inline]] inline Vector<uint8_t> combine_u8_native_signed(
     Vector<uint8_t> qa, Vector<uint8_t> qb, Vector<uint8_t> ma, Vector<uint8_t> mb, Vector<uint16_t> bpos,
     Vector<uint16_t> bneg, Vector<uint8_t> shift) {
@@ -428,7 +536,7 @@ struct OneSiluUnit {
     static int units(const SiluInplaceArgs &) { return 1; }
 };
 
-template <int kOutCb, int kCbStart = 0>
+template <int kOutCb, int kCbStart = 0, SiluMode kMode = SiluMode::kPc>
 struct SiluInplaceStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -445,15 +553,16 @@ struct SiluInplaceStage {
             const int hi = std::min(w1, (c + 1) * a.total_vecs) - c * a.total_vecs;
             if (lo >= hi) continue;
             const int gcb = kCbStart + c;
-            apply_silu_pc_lut_cb(a.aux, base + static_cast<size_t>(gcb) * plane_vecs, gcb, lo, hi);
+            apply_silu_cb<kMode>(a.aux, base + static_cast<size_t>(gcb) * plane_vecs, gcb, lo, hi);
         }
     }
 };
 
-template <int kOutCb, int kCbStart = 0>
+template <int kOutCb, int kCbStart = 0, SiluMode kMode = SiluMode::kPc>
 using SiluInplacePipe = schedule::Pipeline<
     SiluInplaceUses,
-    schedule::Chain<schedule::Stage<SiluInplaceStage<kOutCb, kCbStart>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    schedule::Chain<
+        schedule::Stage<SiluInplaceStage<kOutCb, kCbStart, kMode>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneSiluUnit>;
 
 // --------------------------------------------------------------------------- 1) Batched 1x1 Conv + Per-Channel SiLU
@@ -522,7 +631,7 @@ struct Conv1x1SiluHmx {
     }
 };
 
-template <class Uses, int kOutCb>
+template <class Uses, int kOutCb, SiluMode kMode = SiluMode::kPc>
 struct Conv1x1SiluHvx {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
@@ -537,7 +646,7 @@ struct Conv1x1SiluHvx {
         const size_t plane_vecs = a.dst_cb_bytes / vector::kVectorBytes;
         Vector<uint8_t> * dst = vector::vectors(a.template write<DstPort>() + a.dst_cb_off);
         for (int c = 0; c < cols; c++) {
-            apply_silu_pc_lut_cb(a.conv.aux, dst + static_cast<size_t>(cb0 + c) * plane_vecs, cb0 + c, v0, v1);
+            apply_silu_cb<kMode>(a.conv.aux, dst + static_cast<size_t>(cb0 + c) * plane_vecs, cb0 + c, v0, v1);
         }
     }
 };
@@ -547,18 +656,20 @@ struct ColPairUnits {
     static int units(const Conv1x1Args &) { return (kOutCb + 1) / 2; }
 };
 
-template <int kInCb, int kOutCb>
+template <int kInCb, int kOutCb, SiluMode kMode = SiluMode::kPc>
 using Conv1x1SiluPipe = schedule::Pipeline<
     Conv1x1Uses,
-    schedule::Chain<schedule::Stage<Conv1x1SiluHmx<Conv1x1Uses, kInCb, kOutCb>, schedule::OnDriver<0>, schedule::Ring<4>>,
-                    schedule::Stage<Conv1x1SiluHvx<Conv1x1Uses, kOutCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    schedule::Chain<
+        schedule::Stage<Conv1x1SiluHmx<Conv1x1Uses, kInCb, kOutCb>, schedule::OnDriver<0>, schedule::Ring<4>>,
+        schedule::Stage<Conv1x1SiluHvx<Conv1x1Uses, kOutCb, kMode>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     ColPairUnits<kOutCb>>;
 
-template <int kInCb, int kOutCb>
+template <int kInCb, int kOutCb, SiluMode kMode = SiluMode::kPc>
 using Conv1x1SiluUpdPipe = schedule::Pipeline<
     Conv1x1UpdUses,
-    schedule::Chain<schedule::Stage<Conv1x1SiluHmx<Conv1x1UpdUses, kInCb, kOutCb>, schedule::OnDriver<0>, schedule::Ring<4>>,
-                    schedule::Stage<Conv1x1SiluHvx<Conv1x1UpdUses, kOutCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    schedule::Chain<
+        schedule::Stage<Conv1x1SiluHmx<Conv1x1UpdUses, kInCb, kOutCb>, schedule::OnDriver<0>, schedule::Ring<4>>,
+        schedule::Stage<Conv1x1SiluHvx<Conv1x1UpdUses, kOutCb, kMode>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     ColPairUnits<kOutCb>>;
 
 // --------------------------------------------------------------------------- 2) Batched 3x3 Conv (s1/s2) — Pure 2-Stage (Pack3x3 + HMX, bulk SiLU follows!)
@@ -692,6 +803,30 @@ struct Pack3x3Stage {
                     }
                 } else {
                     const Vector<uint8_t> * srow = s_ic + static_cast<size_t>(iy) * kInRq;
+                    if constexpr ((kInW & 3) == 0) {
+                        if (2 * (oxq + run_q - 1) + 1 < kInRq) {
+                            Vector<uint8_t> prev_q1 = (oxq > 0) ? srow[2 * oxq - 1] : pad;
+                            const Vector<uint8_t> * sp = srow + 2 * oxq;
+                            for (int i = 0; i < run_q; i++) {
+                                const Vector<uint8_t> q0 = sp[2 * i];
+                                const Vector<uint8_t> q1 = sp[2 * i + 1];
+                                const Vector<uint8_t> ev_p{Q6_Vb_vpacke_VhVh(q1.bits, q0.bits)};
+                                const Vector<uint8_t> od_p{Q6_Vb_vpacko_VhVh(q1.bits, q0.bits)};
+                                const Vector<uint8_t> center = vector::reinterpret<uint8_t>(
+                                    vector::interleave_halves(vector::reinterpret<uint16_t>(ev_p)));
+                                const Vector<uint8_t> right = vector::reinterpret<uint8_t>(
+                                    vector::interleave_halves(vector::reinterpret<uint16_t>(od_p)));
+                                const Vector<uint8_t> left =
+                                    vector::select(mask0, vector::rotate_right_bytes(prev_q1, 3),
+                                                   vector::rotate_right_bytes(right, 127));
+                                prev_q1 = q1;
+                                out_l[off + i] = left;
+                                out_c[off + i] = center;
+                                out_r[off + i] = right;
+                            }
+                            continue;
+                        }
+                    }
                     Vector<uint8_t> prev_q1 = load_quad_clamped<kInW>(srow, 2 * oxq - 1, pad);
                     for (int i = 0; i < run_q; i++) {
                         const Vector<uint8_t> q0 = load_quad_clamped<kInW>(srow, 2 * (oxq + i), pad);
@@ -721,7 +856,7 @@ struct Pack3x3Stage {
 };
 
 template <class Uses, int kInW, int kStride, int kInCb, int kOutCb, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>>
-struct Hmx3x3Stage {
+struct Hmx3x3Base {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
     static constexpr int kOutW = (kStride == 2) ? (kInW / 2) : kInW;
     static constexpr int kOutRq = quads_per_row(kOutW);
@@ -748,8 +883,9 @@ struct Hmx3x3Stage {
         }
     };
 
-    static void run(const Uses & a, schedule::Unit unit, schedule::In<Packed3x3Slot<kInCb, kTU>> slot,
-                    schedule::Resident<Weights> weights) {
+    [[gnu::always_inline]] static void exec(const Uses & a, schedule::Unit unit,
+                                            schedule::In<Packed3x3Slot<kInCb, kTU>> slot,
+                                            schedule::Resident<Weights> weights) {
         if (unit.index == 0) {
             weights.wait(0);
             hmx_clear_both_int8();
@@ -783,6 +919,24 @@ struct Hmx3x3Stage {
     }
 };
 
+template <class Uses, int kInW, int kStride, int kInCb, int kOutCb, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>>
+struct Hmx3x3PlainStage : Hmx3x3Base<Uses, kInW, kStride, kInCb, kOutCb, kCbStart, kTU> {
+    using Base = Hmx3x3Base<Uses, kInW, kStride, kInCb, kOutCb, kCbStart, kTU>;
+    static void run(const Uses & a, schedule::Unit unit, schedule::In<Packed3x3Slot<kInCb, kTU>> slot,
+                    schedule::Resident<typename Base::Weights> weights) {
+        Base::exec(a, unit, slot, weights);
+    }
+};
+
+template <class Uses, int kInW, int kStride, int kInCb, int kOutCb, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>>
+struct Hmx3x3Stage : Hmx3x3Base<Uses, kInW, kStride, kInCb, kOutCb, kCbStart, kTU> {
+    using Base = Hmx3x3Base<Uses, kInW, kStride, kInCb, kOutCb, kCbStart, kTU>;
+    static void run(const Uses & a, schedule::Unit unit, schedule::In<Packed3x3Slot<kInCb, kTU>> slot,
+                    schedule::Resident<typename Base::Weights> weights, schedule::Out<ColPairSignal>) {
+        Base::exec(a, unit, slot, weights);
+    }
+};
+
 template <class Uses, int kInW, int kStride, int kInCb, int kOutCb, class WStream, int kCbStart = 0,
           int kTU = kConv3x3TU<kInCb>>
 struct StreamedHmx3x3Stage {
@@ -795,7 +949,7 @@ struct StreamedHmx3x3Stage {
     static constexpr size_t kSliceBytes = static_cast<size_t>(kTU) * kTileB;
 
     static void run(const Uses & a, schedule::Unit unit, schedule::In<Packed3x3Slot<kInCb, kTU>> slot,
-                    schedule::Streamed<WStream> w) {
+                    schedule::Streamed<WStream> w, schedule::Out<ColPairSignal>) {
         if (unit.index == 0) hmx_clear_both_int8();
         const int t_img = (a.out_h * kOutRq + 15) / 16;
         const int u_img = (t_img + kTU - 1) / kTU;
@@ -825,6 +979,37 @@ struct StreamedHmx3x3Stage {
     }
 };
 
+template <class Uses, int kInW, int kStride, int kOutCb, int kCbStart, int kTU, SiluMode kMode>
+struct Silu3x3Stage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr int kOutW = (kStride == 2) ? (kInW / 2) : kInW;
+    static constexpr int kOutRq = quads_per_row(kOutW);
+
+    template <int kParts>
+    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part, schedule::In<ColPairSignal>) {
+        const int t_img = (a.out_h * kOutRq + 15) / 16;
+        const int u_img = (t_img + kTU - 1) / kTU;
+        const int bi = (a.batch == 1) ? 0 : (unit.index / u_img);
+        const int ti0 = (unit.index - bi * u_img) * kTU;
+        const int nt = std::min(kTU, t_img - ti0);
+        const int vecs_per_cb = nt * kVecsPerTile;
+        const int grand = kOutCb * vecs_per_cb;
+        const int w0 = grand * part.index / kParts;
+        const int w1 = grand * (part.index + 1) / kParts;
+        if (w0 >= w1) return;
+        uint8_t * dst_base = a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(bi) * a.dst_img_bytes +
+                             (a.dst_tile_off + static_cast<size_t>(ti0)) * kTileB;
+        for (int c = 0; c < kOutCb; c++) {
+            const int lo = std::max(w0, c * vecs_per_cb) - c * vecs_per_cb;
+            const int hi = std::min(w1, (c + 1) * vecs_per_cb) - c * vecs_per_cb;
+            if (lo >= hi) continue;
+            const int gcb = kCbStart + c;
+            Vector<uint8_t> * plane = vector::vectors(dst_base + static_cast<size_t>(gcb) * a.dst_cb_bytes);
+            apply_silu_cb<kMode>(a.conv.aux, plane, gcb, lo, hi);
+        }
+    }
+};
+
 template <int kInW, int kStride, int kTU>
 struct TileBatchUnits {
     static constexpr int kOutW = (kStride == 2) ? (kInW / 2) : kInW;
@@ -843,26 +1028,45 @@ using Conv3x3Pipe = schedule::Pipeline<
     Conv3x3Uses,
     schedule::Chain<schedule::Stage<Pack3x3Stage<Conv3x3Uses, kInW, kStride, kInCb, kTU>, schedule::OnWorkers<0>,
                                     schedule::Split<kPack3x3Parts<kInCb>>, schedule::Ring<2>>,
-                    schedule::Stage<Hmx3x3Stage<Conv3x3Uses, kInW, kStride, kInCb, kOutCb, kCbStart, kTU>,
+                    schedule::Stage<Hmx3x3PlainStage<Conv3x3Uses, kInW, kStride, kInCb, kOutCb, kCbStart, kTU>,
                                     schedule::OnDriver<0>>>,
     TileBatchUnits<kInW, kStride, kTU>>;
 
-template <int kInW, int kStride, int kInCb, int kOutCb, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>>
-using Conv3x3UpdPipe = schedule::Pipeline<
+template <int kInW, int kStride, int kInCb, int kOutCb, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>,
+          SiluMode kMode = SiluMode::kPc>
+using Conv3x3SiluPipe = schedule::Pipeline<
+    Conv3x3Uses,
+    schedule::Chain<schedule::Stage<Pack3x3Stage<Conv3x3Uses, kInW, kStride, kInCb, kTU>, schedule::OnWorkers<1>,
+                                    schedule::Split<kPack3x3Parts<kInCb>>, schedule::Ring<2>>,
+                    schedule::Stage<Hmx3x3Stage<Conv3x3Uses, kInW, kStride, kInCb, kOutCb, kCbStart, kTU>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<Silu3x3Stage<Conv3x3Uses, kInW, kStride, kOutCb, kCbStart, kTU, kMode>,
+                                    schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    TileBatchUnits<kInW, kStride, kTU>>;
+
+template <int kInW, int kStride, int kInCb, int kOutCb, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>,
+          SiluMode kMode = SiluMode::kPc>
+using Conv3x3SiluUpdPipe = schedule::Pipeline<
     Conv3x3UpdUses,
-    schedule::Chain<schedule::Stage<Pack3x3Stage<Conv3x3UpdUses, kInW, kStride, kInCb, kTU>, schedule::OnWorkers<0>,
+    schedule::Chain<schedule::Stage<Pack3x3Stage<Conv3x3UpdUses, kInW, kStride, kInCb, kTU>, schedule::OnWorkers<1>,
                                     schedule::Split<kPack3x3Parts<kInCb>>, schedule::Ring<2>>,
                     schedule::Stage<Hmx3x3Stage<Conv3x3UpdUses, kInW, kStride, kInCb, kOutCb, kCbStart, kTU>,
-                                    schedule::OnDriver<0>>>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<Silu3x3Stage<Conv3x3UpdUses, kInW, kStride, kOutCb, kCbStart, kTU, kMode>,
+                                    schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     TileBatchUnits<kInW, kStride, kTU>>;
 
-template <int kInW, int kStride, int kInCb, int kOutCb, class WStream, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>>
-using StreamedConv3x3UpdPipe = schedule::Pipeline<
+template <int kInW, int kStride, int kInCb, int kOutCb, class WStream, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>,
+          SiluMode kMode = SiluMode::kPc>
+using StreamedConv3x3SiluUpdPipe = schedule::Pipeline<
     Conv3x3UpdUses,
-    schedule::Chain<schedule::Stage<Pack3x3Stage<Conv3x3UpdUses, kInW, kStride, kInCb, kTU>, schedule::OnWorkers<0>,
-                                    schedule::Split<kPack3x3Parts<kInCb>>, schedule::Ring<2>>,
-                    schedule::Stage<StreamedHmx3x3Stage<Conv3x3UpdUses, kInW, kStride, kInCb, kOutCb, WStream, kCbStart, kTU>,
-                                    schedule::OnDriver<0>>>,
+    schedule::Chain<
+        schedule::Stage<Pack3x3Stage<Conv3x3UpdUses, kInW, kStride, kInCb, kTU>, schedule::OnWorkers<1>,
+                        schedule::Split<kPack3x3Parts<kInCb>>, schedule::Ring<2>>,
+        schedule::Stage<StreamedHmx3x3Stage<Conv3x3UpdUses, kInW, kStride, kInCb, kOutCb, WStream, kCbStart, kTU>,
+                        schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<Silu3x3Stage<Conv3x3UpdUses, kInW, kStride, kOutCb, kCbStart, kTU, kMode>,
+                        schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     TileBatchUnits<kInW, kStride, kTU>>;
 
 // --------------------------------------------------------------------------- 3) UDMA RGB Strip + Row-Level Split<4> Streamed Stem0 / Stem1 / Stem2
@@ -907,6 +1111,7 @@ struct RowStem0Args {
     uint8_t pad_r = 124;
     uint8_t pad_g = 116;
     uint8_t pad_b = 104;
+    const uint8_t * aux = nullptr;
 };
 
 using RowStem0Uses = schedule::Placed<RowStem0Args, Reads<SrcPort>, Writes<DstPort>>;
@@ -961,21 +1166,38 @@ struct RowStem0PackStage {
             for (int q = 0; q < kOutRq; q++) dst[q] = zero;
             return;
         }
-        alignas(128) uint8_t pt_buf[128] = {};
-        pt_buf[125] = a.pad_r;
-        pt_buf[126] = a.pad_g;
-        pt_buf[127] = a.pad_b;
-        const Vector<uint8_t> pad_tail = vector::load(pt_buf);
-
-        alignas(128) uint8_t pq_buf[128] = {};
-        for (int dx = 0; dx < 3; dx++) {
-            for (int p = 0; p < 4; p++) {
-                pq_buf[(dx * 3 + 0) * 4 + p] = a.pad_r;
-                pq_buf[(dx * 3 + 1) * 4 + p] = a.pad_g;
-                pq_buf[(dx * 3 + 2) * 4 + p] = a.pad_b;
+        // Prebuilt constexpr pad vectors for ImageNet RGB (124, 116, 104) -> zero per-unit stack memset/L2 load!
+        alignas(128) static constexpr uint8_t kPadTail124[128] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 124, 116, 104,
+        };
+        alignas(128) static constexpr uint8_t kPadQuad124[128] = {
+            124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104,
+            124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104,
+            124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104,
+        };
+        Vector<uint8_t> pad_tail, pad_quad_v;
+        if (a.pad_r == 124 && a.pad_g == 116 && a.pad_b == 104) {
+            pad_tail = vector::load(kPadTail124);
+            pad_quad_v = vector::load(kPadQuad124);
+        } else {
+            alignas(128) uint8_t pt_buf[128] = {};
+            pt_buf[125] = a.pad_r;
+            pt_buf[126] = a.pad_g;
+            pt_buf[127] = a.pad_b;
+            pad_tail = vector::load(pt_buf);
+            alignas(128) uint8_t pq_buf[128] = {};
+            for (int dx = 0; dx < 3; dx++) {
+                for (int p = 0; p < 4; p++) {
+                    pq_buf[(dx * 3 + 0) * 4 + p] = a.pad_r;
+                    pq_buf[(dx * 3 + 1) * 4 + p] = a.pad_g;
+                    pq_buf[(dx * 3 + 2) * 4 + p] = a.pad_b;
+                }
             }
+            pad_quad_v = vector::load(pq_buf);
         }
-        const Vector<uint8_t> pad_quad_v = vector::load(pq_buf);
 
         const Mask m36 = Mask::first_bytes(36);
         const Mask m72 = Mask::first_bytes(72);
@@ -1039,7 +1261,7 @@ using RowStem0Pipe = schedule::Pipeline<
         schedule::Stage<RowStem0HmxStage<kInW, kOutCb, kRowsPerUnit, kTilesPerUnit, WStream>, schedule::OnDriver<0>>>,
     RowStem0Units<kRowsPerUnit>>;
 
-// Row-level Stem1/Stem2 (1 in-cb -> 1 or 2 out-cb, s=1, streamed weights!)
+// Row-level Stem1/Stem2 (1 in-cb -> 1 or 2 out-cb, s=1, streamed weights + overlapped SiLU!)
 struct RowStemMidArgs {
     const uint8_t * pad_codes = nullptr;
     int out_h = 0;
@@ -1048,6 +1270,7 @@ struct RowStemMidArgs {
     size_t dst_cb_bytes = 0;
     size_t stream_w_off = 0;
     size_t stream_b_off = 0;
+    const uint8_t * aux = nullptr;
 };
 
 using RowStemMidUses = schedule::Placed<RowStemMidArgs, Reads<SrcPort>, Writes<DstPort>>;
@@ -1170,44 +1393,63 @@ struct OneDwUnit {
     static int units(const Dw5x5Args &) { return 1; }
 };
 
-// Phase A (interior): 100% branchless, loads weights on demand from L1 -> ~18 live regs -> ZERO HVX spills!
+// Permute-slot t4 = [cur.b2, cur.b3, nxt.b0, nxt.b1] for all 32 channels (2 permute ops, ZERO shift ops!).
+[[gnu::always_inline]] inline Vector<uint8_t> make_dw_t4_perm(Vector<uint8_t> cur, Vector<uint8_t> nxt) {
+    return {Q6_Vh_vshuffe_VhVh(nxt.bits, Q6_V_valign_VVI(cur.bits, cur.bits, 2))};
+}
+
+// Phase A (interior, kPc path): zero L2 spills, t4->tap0 reuse + permute-slot t4 (20 shifts instead of 40!).
 [[gnu::noinline]] inline void dw5x5_accum_interior(const Vector<uint8_t> * const rows[5], int xq0, int cnt,
                                                    const Vector<int8_t> * __restrict wv,
                                                    Vector<int32_t> (*__restrict acc_buf)[4]) {
+    if (cnt <= 0) return;
     const Vector<uint8_t> * __restrict r0 = rows[0] + xq0;
     const Vector<uint8_t> * __restrict r1 = rows[1] + xq0;
     const Vector<uint8_t> * __restrict r2 = rows[2] + xq0;
     const Vector<uint8_t> * __restrict r3 = rows[3] + xq0;
     const Vector<uint8_t> * __restrict r4 = rows[4] + xq0;
 
+    const Vector<int8_t> w0 = wv[0];
+    const Vector<int8_t> w1 = wv[1];
+    const Vector<int8_t> w2 = wv[2];
+    const Vector<int8_t> w3 = wv[3];
+    const Vector<int8_t> w4 = wv[4];
+
+    Vector<uint8_t> t4_0 = make_dw_t4_perm(r0[-1], r0[0]);
+    Vector<uint8_t> t4_1 = make_dw_t4_perm(r1[-1], r1[0]);
+    Vector<uint8_t> t4_2 = make_dw_t4_perm(r2[-1], r2[0]);
+    Vector<uint8_t> t4_3 = make_dw_t4_perm(r3[-1], r3[0]);
+    Vector<uint8_t> t4_4 = make_dw_t4_perm(r4[-1], r4[0]);
+
+#pragma clang loop unroll(disable)
     for (int i = 0; i < cnt; i++) {
         Vector<int32_t> a0 = Vector<int32_t>::zero();
         Vector<int32_t> a1 = Vector<int32_t>::zero();
         Vector<int32_t> a2 = Vector<int32_t>::zero();
         Vector<int32_t> a3 = Vector<int32_t>::zero();
-        Vector<uint8_t> t4_0, t4_1, t4_2, t4_3, t4_4;
 
-        auto do_row = [&](const Vector<uint8_t> * __restrict rp, int widx, Vector<uint8_t> & t4_out) {
-            const Vector<int8_t> w = wv[widx];
+        auto do_row = [&](const Vector<uint8_t> * __restrict rp, Vector<int8_t> w, Vector<uint8_t> & t4_reg) {
+            const Vector<uint8_t> tap0 = t4_reg;
             const Vector<uint8_t> prev = rp[i - 1];
             const Vector<uint8_t> cur = rp[i];
             const Vector<uint8_t> nxt = rp[i + 1];
-            const Vector<uint8_t> tap0{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(prev.bits, 16), cur.bits, 16)};
             const Vector<uint8_t> tap1{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(prev.bits, 24), cur.bits, 8)};
             const Vector<uint8_t> tap3{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(cur.bits, 8), nxt.bits, 24)};
-            t4_out = {Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(cur.bits, 16), nxt.bits, 16)};
+            t4_reg = make_dw_t4_perm(cur, nxt);
             a0 = vector::dot_product_accumulate(a0, tap0, w);
             a1 = vector::dot_product_accumulate(a1, tap1, w);
             a2 = vector::dot_product_accumulate(a2, cur, w);
             a3 = vector::dot_product_accumulate(a3, tap3, w);
         };
-        do_row(r0, 0, t4_0);
-        do_row(r1, 1, t4_1);
-        do_row(r2, 2, t4_2);
-        do_row(r3, 3, t4_3);
-        do_row(r4, 4, t4_4);
+        do_row(r0, w0, t4_0);
+        do_row(r1, w1, t4_1);
+        do_row(r2, w2, t4_2);
+        do_row(r3, w3, t4_3);
+        do_row(r4, w4, t4_4);
 
-        const Vector<int8_t> w_col4 = wv[5];
+        const Vector<int8_t> * w_dyn = wv;
+        asm volatile("" : "+r"(w_dyn));
+        const Vector<int8_t> w_col4 = w_dyn[5];
         const Vector<uint8_t> e01 = vector::interleave_even_lanes(t4_1, t4_0);
         const Vector<uint8_t> e23 = vector::interleave_even_lanes(t4_3, t4_2);
         const Vector<uint8_t> o01 = vector::interleave_odd_lanes(t4_1, t4_0);
@@ -1226,10 +1468,214 @@ struct OneDwUnit {
         a2 = vector::dot_product_accumulate(a2, p2_c4, w_col4);
         a3 = vector::dot_product_accumulate(a3, p3_c4, w_col4);
 
-        acc_buf[i][0] = vector::dot_product_accumulate(a0, t4_4, wv[6]);
-        acc_buf[i][1] = vector::dot_product_accumulate(a1, t4_4, wv[7]);
-        acc_buf[i][2] = vector::dot_product_accumulate(a2, t4_4, wv[8]);
-        acc_buf[i][3] = vector::dot_product_accumulate(a3, t4_4, wv[9]);
+        acc_buf[i][0] = vector::dot_product_accumulate(a0, t4_4, w_dyn[6]);
+        acc_buf[i][1] = vector::dot_product_accumulate(a1, t4_4, w_dyn[7]);
+        acc_buf[i][2] = vector::dot_product_accumulate(a2, t4_4, w_dyn[8]);
+        acc_buf[i][3] = vector::dot_product_accumulate(a3, t4_4, w_dyn[9]);
+    }
+}
+
+// Fused 1-stage software-pipelined interior DW5x5 + vlut32 SiLU:
+// Overlaps quad (i-1)'s FP32 affine + vpack + vshuff + 8x vlut32 DIRECTLY inside quad i's 5-row vrmpy/shift body!
+// ZERO acc_buf round-trip, ZERO L2 stack spills, ZERO serial epilogue stall chain!
+template <SiluMode kMode>
+[[gnu::noinline]] inline void dw5x5_interior_vlut(const Vector<uint8_t> * const rows[5], int xq0, int cnt,
+                                                  const Vector<int8_t> * __restrict wv, const uint8_t * __restrict pp,
+                                                  Vector<uint8_t> * __restrict dst) {
+    static_assert(kMode == SiluMode::kG32U8 || kMode == SiluMode::kG16U7);
+    if (cnt <= 0) return;
+    const Vector<uint8_t> * __restrict r0 = rows[0] + xq0;
+    const Vector<uint8_t> * __restrict r1 = rows[1] + xq0;
+    const Vector<uint8_t> * __restrict r2 = rows[2] + xq0;
+    const Vector<uint8_t> * __restrict r3 = rows[3] + xq0;
+    const Vector<uint8_t> * __restrict r4 = rows[4] + xq0;
+
+    const Vector<int8_t> * w_init = wv;
+    const Vector<int8_t> w0_p = w_init[0];
+    const Vector<int8_t> w1_p = w_init[1];
+    const Vector<int8_t> w2_p = w_init[2];
+    const Vector<int8_t> w3_p = w_init[3];
+    const Vector<int8_t> w4_p = w_init[4];
+
+    Vector<uint8_t> t4_0 = make_dw_t4_perm(r0[-1], r0[0]);
+    Vector<uint8_t> t4_1 = make_dw_t4_perm(r1[-1], r1[0]);
+    Vector<uint8_t> t4_2 = make_dw_t4_perm(r2[-1], r2[0]);
+    Vector<uint8_t> t4_3 = make_dw_t4_perm(r3[-1], r3[0]);
+    Vector<uint8_t> t4_4 = make_dw_t4_perm(r4[-1], r4[0]);
+
+    auto do_row = [](const Vector<uint8_t> * __restrict rp, int i, Vector<int8_t> w, Vector<uint8_t> & t4_reg,
+                     Vector<int32_t> & a0, Vector<int32_t> & a1, Vector<int32_t> & a2, Vector<int32_t> & a3)
+        __attribute__((always_inline)) {
+            const Vector<uint8_t> tap0 = t4_reg;
+            const Vector<uint8_t> prev = rp[i - 1];
+            const Vector<uint8_t> cur = rp[i];
+            const Vector<uint8_t> nxt = rp[i + 1];
+            const Vector<uint8_t> tap1{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(prev.bits, 24), cur.bits, 8)};
+            const Vector<uint8_t> tap3{Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(cur.bits, 8), nxt.bits, 24)};
+            t4_reg = make_dw_t4_perm(cur, nxt);
+            a0 = vector::dot_product_accumulate(a0, tap0, w);
+            a1 = vector::dot_product_accumulate(a1, tap1, w);
+            a2 = vector::dot_product_accumulate(a2, cur, w);
+            a3 = vector::dot_product_accumulate(a3, tap3, w);
+        };
+
+    auto finish_col4 = [&](const Vector<int8_t> * w_dyn, Vector<int32_t> & a0, Vector<int32_t> & a1,
+                           Vector<int32_t> & a2, Vector<int32_t> & a3) __attribute__((always_inline)) {
+        const Vector<int8_t> w_col4 = w_dyn[5];
+        const Vector<uint8_t> e01 = vector::interleave_even_lanes(t4_1, t4_0);
+        const Vector<uint8_t> e23 = vector::interleave_even_lanes(t4_3, t4_2);
+        const Vector<uint8_t> o01 = vector::interleave_odd_lanes(t4_1, t4_0);
+        const Vector<uint8_t> o23 = vector::interleave_odd_lanes(t4_3, t4_2);
+        const Vector<uint8_t> p0_c4 = vector::reinterpret<uint8_t>(vector::interleave_even_lanes(
+            vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
+        const Vector<uint8_t> p2_c4 = vector::reinterpret<uint8_t>(vector::interleave_odd_lanes(
+            vector::reinterpret<uint16_t>(e23), vector::reinterpret<uint16_t>(e01)));
+        const Vector<uint8_t> p1_c4 = vector::reinterpret<uint8_t>(vector::interleave_even_lanes(
+            vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
+        const Vector<uint8_t> p3_c4 = vector::reinterpret<uint8_t>(vector::interleave_odd_lanes(
+            vector::reinterpret<uint16_t>(o23), vector::reinterpret<uint16_t>(o01)));
+        a0 = vector::dot_product_accumulate(a0, p0_c4, w_col4);
+        a1 = vector::dot_product_accumulate(a1, p1_c4, w_col4);
+        a2 = vector::dot_product_accumulate(a2, p2_c4, w_col4);
+        a3 = vector::dot_product_accumulate(a3, p3_c4, w_col4);
+        a0 = vector::dot_product_accumulate(a0, t4_4, w_dyn[6]);
+        a1 = vector::dot_product_accumulate(a1, t4_4, w_dyn[7]);
+        a2 = vector::dot_product_accumulate(a2, t4_4, w_dyn[8]);
+        a3 = vector::dot_product_accumulate(a3, t4_4, w_dyn[9]);
+    };
+
+    // Prologue: accumulate quad 0 into pa0..pa3
+    Vector<int32_t> pa0 = Vector<int32_t>::zero();
+    Vector<int32_t> pa1 = Vector<int32_t>::zero();
+    Vector<int32_t> pa2 = Vector<int32_t>::zero();
+    Vector<int32_t> pa3 = Vector<int32_t>::zero();
+    do_row(r0, 0, w0_p, t4_0, pa0, pa1, pa2, pa3);
+    do_row(r1, 0, w1_p, t4_1, pa0, pa1, pa2, pa3);
+    do_row(r2, 0, w2_p, t4_2, pa0, pa1, pa2, pa3);
+    do_row(r3, 0, w3_p, t4_3, pa0, pa1, pa2, pa3);
+    do_row(r4, 0, w4_p, t4_4, pa0, pa1, pa2, pa3);
+    finish_col4(w_init, pa0, pa1, pa2, pa3);
+
+    // Steady-state pipelined loop: ALL weights & pre-vshuff'd LUTs read directly from 1-cycle VTCM -> ZERO L2 spills!
+#pragma clang loop unroll(disable)
+    for (int i = 1; i < cnt; i++) {
+        Vector<int32_t> a0 = Vector<int32_t>::zero();
+        Vector<int32_t> a1 = Vector<int32_t>::zero();
+        Vector<int32_t> a2 = Vector<int32_t>::zero();
+        Vector<int32_t> a3 = Vector<int32_t>::zero();
+
+        const Vector<int8_t> * w_dyn = wv;
+        const uint8_t * p_dyn = pp;
+        asm volatile("" : "+r"(w_dyn), "+r"(p_dyn));
+
+        // Row 0 + prev int32 -> fp32
+        const Vector<float> f0 = vector::to_float(pa0);
+        const Vector<float> f1 = vector::to_float(pa1);
+        const Vector<float> f2 = vector::to_float(pa2);
+        const Vector<float> f3 = vector::to_float(pa3);
+        do_row(r0, i, w_dyn[0], t4_0, a0, a1, a2, a3);
+
+        // Row 1 + prev fp32 * s_pre
+        const Vector<float> s_pre = vector::load(reinterpret_cast<const float *>(p_dyn + 0));
+        const Vector<float> m0 = f0 * s_pre;
+        const Vector<float> m1 = f1 * s_pre;
+        const Vector<float> m2 = f2 * s_pre;
+        const Vector<float> m3 = f3 * s_pre;
+        do_row(r1, i, w_dyn[1], t4_1, a0, a1, a2, a3);
+
+        // Row 2 + prev + b_pre
+        const Vector<float> b_pre = vector::load(reinterpret_cast<const float *>(p_dyn + 128));
+        const Vector<float> s0 = m0 + b_pre;
+        const Vector<float> s1 = m1 + b_pre;
+        const Vector<float> s2 = m2 + b_pre;
+        const Vector<float> s3 = m3 + b_pre;
+        do_row(r2, i, w_dyn[2], t4_2, a0, a1, a2, a3);
+
+        // Row 3 + prev fp32 -> int32 -> u8 pack -> vshuff(vshuff)
+        const Vector<int32_t> i0 = vector::truncate_to_int32(s0);
+        const Vector<int32_t> i1 = vector::truncate_to_int32(s1);
+        const Vector<int32_t> i2 = vector::truncate_to_int32(s2);
+        const Vector<int32_t> i3 = vector::truncate_to_int32(s3);
+        const HVX_Vector q0123 =
+            Q6_Vub_vpack_VhVh_sat(Q6_Vh_vpack_VwVw_sat(i3.bits, i2.bits), Q6_Vh_vpack_VwVw_sat(i1.bits, i0.bits));
+        const HVX_Vector q_nat = Q6_Vb_vshuff_Vb(Q6_Vb_vshuff_Vb(q0123));
+        do_row(r3, i, w_dyn[3], t4_3, a0, a1, a2, a3);
+
+        // Row 4 + first half of prev vlut32 (t0/t1 already pre-vshuff'd in VTCM p_local!)
+        const HVX_Vector t0 = vector::load(p_dyn + 256).bits;
+        if constexpr (kMode == SiluMode::kG32U8) {
+            HVX_Vector rl = Q6_Vb_vlut32_VbVbI(q_nat, t0, 0);
+            rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t0, 1);
+            rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t0, 2);
+            rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t0, 3);
+            do_row(r4, i, w_dyn[4], t4_4, a0, a1, a2, a3);
+
+            // Col4 + second half of prev vlut32 -> store dst[i - 1]
+            const HVX_Vector t1 = vector::load(p_dyn + 384).bits;
+            rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t1, 4);
+            rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t1, 5);
+            rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t1, 6);
+            rl = Q6_Vb_vlut32or_VbVbVbI(rl, q_nat, t1, 7);
+            finish_col4(w_dyn, a0, a1, a2, a3);
+            dst[i - 1] = {rl};
+        } else {
+            const HVX_Vector idx = Q6_Vub_vmin_VubVub(q_nat, Q6_V_vsplat_R(0x7F7F7F7F));
+            HVX_Vector lo = Q6_Vb_vlut32_VbVbI(idx, t0, 0);
+            lo = Q6_Vb_vlut32or_VbVbVbI(lo, idx, t0, 1);
+            lo = Q6_Vb_vlut32or_VbVbVbI(lo, idx, t0, 2);
+            lo = Q6_Vb_vlut32or_VbVbVbI(lo, idx, t0, 3);
+            do_row(r4, i, w_dyn[4], t4_4, a0, a1, a2, a3);
+
+            const HVX_Vector t1 = vector::load(p_dyn + 384).bits;
+            HVX_Vector hi = Q6_Vb_vlut32_VbVbI(idx, t1, 0);
+            hi = Q6_Vb_vlut32or_VbVbVbI(hi, idx, t1, 1);
+            hi = Q6_Vb_vlut32or_VbVbVbI(hi, idx, t1, 2);
+            hi = Q6_Vb_vlut32or_VbVbVbI(hi, idx, t1, 3);
+            finish_col4(w_dyn, a0, a1, a2, a3);
+            dst[i - 1] = {Q6_V_vmux_QVV(Mask::first_bytes(64).bits, lo, hi)};
+        }
+
+        pa0 = a0;
+        pa1 = a1;
+        pa2 = a2;
+        pa3 = a3;
+    }
+
+    // Epilogue: finalize last quad (cnt - 1)
+    {
+        const Vector<float> s_pre = vector::load(reinterpret_cast<const float *>(pp + 0));
+        const Vector<float> b_pre = vector::load(reinterpret_cast<const float *>(pp + 128));
+        const HVX_Vector t0 = vector::load(pp + 256).bits;
+        const HVX_Vector t1 = vector::load(pp + 384).bits;
+        const Vector<int32_t> i0 = vector::truncate_to_int32(vector::to_float(pa0) * s_pre + b_pre);
+        const Vector<int32_t> i1 = vector::truncate_to_int32(vector::to_float(pa1) * s_pre + b_pre);
+        const Vector<int32_t> i2 = vector::truncate_to_int32(vector::to_float(pa2) * s_pre + b_pre);
+        const Vector<int32_t> i3 = vector::truncate_to_int32(vector::to_float(pa3) * s_pre + b_pre);
+        const HVX_Vector q0123 =
+            Q6_Vub_vpack_VhVh_sat(Q6_Vh_vpack_VwVw_sat(i3.bits, i2.bits), Q6_Vh_vpack_VwVw_sat(i1.bits, i0.bits));
+        const HVX_Vector q_nat = Q6_Vb_vshuff_Vb(Q6_Vb_vshuff_Vb(q0123));
+        if constexpr (kMode == SiluMode::kG32U8) {
+            HVX_Vector r = Q6_Vb_vlut32_VbVbI(q_nat, t0, 0);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t0, 1);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t0, 2);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t0, 3);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t1, 4);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t1, 5);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t1, 6);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t1, 7);
+            dst[cnt - 1] = {r};
+        } else {
+            const HVX_Vector idx = Q6_Vub_vmin_VubVub(q_nat, Q6_V_vsplat_R(0x7F7F7F7F));
+            HVX_Vector lo = Q6_Vb_vlut32_VbVbI(idx, t0, 0);
+            lo = Q6_Vb_vlut32or_VbVbVbI(lo, idx, t0, 1);
+            lo = Q6_Vb_vlut32or_VbVbVbI(lo, idx, t0, 2);
+            lo = Q6_Vb_vlut32or_VbVbVbI(lo, idx, t0, 3);
+            HVX_Vector hi = Q6_Vb_vlut32_VbVbI(idx, t1, 0);
+            hi = Q6_Vb_vlut32or_VbVbVbI(hi, idx, t1, 1);
+            hi = Q6_Vb_vlut32or_VbVbVbI(hi, idx, t1, 2);
+            hi = Q6_Vb_vlut32or_VbVbVbI(hi, idx, t1, 3);
+            dst[cnt - 1] = {Q6_V_vmux_QVV(Mask::first_bytes(64).bits, lo, hi)};
+        }
     }
 }
 
@@ -1238,6 +1684,7 @@ template <int kW>
 [[gnu::noinline]] inline void dw5x5_accum_border(const Vector<uint8_t> * const rows[5], int xq0, int cnt,
                                                  Vector<uint8_t> pad, const Vector<int8_t> * __restrict wv,
                                                  Vector<int32_t> (*__restrict acc_buf)[4]) {
+#pragma clang loop unroll(disable)
     for (int i = 0; i < cnt; i++) {
         const int xq = xq0 + i;
         Vector<int32_t> a0 = Vector<int32_t>::zero();
@@ -1340,15 +1787,63 @@ template <int kW>
     }
 }
 
-template <int kH, int kW, int kCb>
+// Phase B (fast vlut32): single FP32 affine -> pack_sat -> vshuff -> 8-op vlut32 (ZERO FP16 math, ZERO spills!).
+template <SiluMode kMode>
+[[gnu::noinline]] inline void dw5x5_vlut_epilogue(const Vector<int32_t> (*__restrict acc_buf)[4], int cnt,
+                                                  const uint8_t * __restrict pp, Vector<uint8_t> * __restrict dst) {
+    static_assert(kMode == SiluMode::kG32U8 || kMode == SiluMode::kG16U7);
+    const Vector<float> s_pre = vector::load(reinterpret_cast<const float *>(pp + 0));
+    const Vector<float> b_pre = vector::load(reinterpret_cast<const float *>(pp + 128));
+    const HVX_Vector t0 = vector::load(pp + 256).bits;
+    const HVX_Vector t1 = vector::load(pp + 384).bits;
+    const HVX_Vector v127 = Q6_V_vsplat_R(0x7F7F7F7F);
+    const HVX_VectorPred m64 = Mask::first_bytes(64).bits;
+
+    for (int i = 0; i < cnt; i++) {
+        const Vector<int32_t> i0 = vector::truncate_to_int32(vector::to_float(acc_buf[i][0]) * s_pre + b_pre);
+        const Vector<int32_t> i1 = vector::truncate_to_int32(vector::to_float(acc_buf[i][1]) * s_pre + b_pre);
+        const Vector<int32_t> i2 = vector::truncate_to_int32(vector::to_float(acc_buf[i][2]) * s_pre + b_pre);
+        const Vector<int32_t> i3 = vector::truncate_to_int32(vector::to_float(acc_buf[i][3]) * s_pre + b_pre);
+        const HVX_Vector q0123 =
+            Q6_Vub_vpack_VhVh_sat(Q6_Vh_vpack_VwVw_sat(i3.bits, i2.bits), Q6_Vh_vpack_VwVw_sat(i1.bits, i0.bits));
+        const HVX_Vector q_nat = Q6_Vb_vshuff_Vb(Q6_Vb_vshuff_Vb(q0123));
+        if constexpr (kMode == SiluMode::kG32U8) {
+            HVX_Vector r = Q6_Vb_vlut32_VbVbI(q_nat, t0, 0);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t0, 1);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t0, 2);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t0, 3);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t1, 4);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t1, 5);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t1, 6);
+            r = Q6_Vb_vlut32or_VbVbVbI(r, q_nat, t1, 7);
+            dst[i] = {r};
+        } else {
+            const HVX_Vector idx = Q6_Vub_vmin_VubVub(q_nat, v127);
+            HVX_Vector lo = Q6_Vb_vlut32_VbVbI(idx, t0, 0);
+            lo = Q6_Vb_vlut32or_VbVbVbI(lo, idx, t0, 1);
+            lo = Q6_Vb_vlut32or_VbVbVbI(lo, idx, t0, 2);
+            lo = Q6_Vb_vlut32or_VbVbVbI(lo, idx, t0, 3);
+            HVX_Vector hi = Q6_Vb_vlut32_VbVbI(idx, t1, 0);
+            hi = Q6_Vb_vlut32or_VbVbVbI(hi, idx, t1, 1);
+            hi = Q6_Vb_vlut32or_VbVbVbI(hi, idx, t1, 2);
+            hi = Q6_Vb_vlut32or_VbVbVbI(hi, idx, t1, 3);
+            dst[i] = {Q6_V_vmux_QVV(m64, lo, hi)};
+        }
+    }
+}
+
+struct DwScratch : schedule::Staging<uint8_t, 6144> {};  // Per-thread VTCM: w[10] + p[5] + acc_buf[8][4]
+
+template <int kH, int kW, int kCb, SiluMode kMode = SiluMode::kPc>
 struct Dw5x5SiluStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
     static constexpr int kRq = quads_per_row(kW);
     static constexpr int kIntEnd = ((kW & 3) == 0) ? (kRq - 1) : (kRq - 2);
     static constexpr int kChunk = 8;
+    static constexpr size_t kParamsCbB = (kMode == SiluMode::kPc) ? kDwParamsPcCbB : kDwParamsLutCbB;
 
     template <int kParts>
-    static void run(const Dw5x5Uses & a, schedule::Part<kParts> part) {
+    static void run(const Dw5x5Uses & a, schedule::Part<kParts> part, schedule::Local<DwScratch> scratch) {
         const int total_rows = a.batch * kCb * kH;
         const int r0 = total_rows * part.index / kParts;
         const int r1 = total_rows * (part.index + 1) / kParts;
@@ -1357,12 +1852,20 @@ struct Dw5x5SiluStage {
         const HVX_Vector t0 = Q6_Vb_vshuff_Vb(vector::load(kSigmoidLut128).bits);
         const HVX_Vector v127 = Q6_V_vsplat_R(0x7F7F7F7F);
 
-        alignas(128) Vector<int32_t> acc_buf[kChunk][4];
-        alignas(128) Vector<int8_t> w_local[10];
-        alignas(128) uint8_t p_local[kDwParamsCbB];
+        auto * w_local = reinterpret_cast<Vector<int8_t> *>(scratch.data + 0);
+        uint8_t * p_local = scratch.data + 1280;
+        auto * acc_buf = reinterpret_cast<Vector<int32_t>(*)[4]>(scratch.data + 2048);
 
         int prev_cb = -1;
         Vector<uint8_t> pad = Vector<uint8_t>::zero();
+
+        auto run_epilogue = [&](int cnt, Vector<uint8_t> * dst_out) {
+            if constexpr (kMode == SiluMode::kPc) {
+                dw5x5_silu_epilogue(acc_buf, cnt, p_local, t0, v127, dst_out);
+            } else {
+                dw5x5_vlut_epilogue<kMode>(acc_buf, cnt, p_local, dst_out);
+            }
+        };
 
         int r = r0;
         while (r < r1) {
@@ -1378,7 +1881,17 @@ struct Dw5x5SiluStage {
                     reinterpret_cast<const int8_t *>(a.dw.weights + static_cast<size_t>(cb) * kDwWeightsCbB));
 #pragma clang loop unroll(full)
                 for (int k = 0; k < 10; k++) w_local[k] = wv[k];
-                std::memcpy(p_local, a.dw.params + static_cast<size_t>(cb) * kDwParamsCbB, kDwParamsCbB);
+                const Vector<uint8_t> * pv = vector::vectors(a.dw.params + static_cast<size_t>(cb) * kParamsCbB);
+                Vector<uint8_t> * pd = vector::vectors(p_local);
+                if constexpr (kMode == SiluMode::kPc) {
+#pragma clang loop unroll(full)
+                    for (int k = 0; k < 5; k++) pd[k] = pv[k];
+                } else {
+                    pd[0] = pv[0];
+                    pd[1] = pv[1];
+                    pd[2] = {Q6_Vb_vshuff_Vb(pv[2].bits)};
+                    pd[3] = {Q6_Vb_vshuff_Vb(pv[3].bits)};
+                }
                 prev_cb = cb;
             }
 
@@ -1399,24 +1912,25 @@ struct Dw5x5SiluStage {
                 Vector<uint8_t> * out_row = dst + static_cast<size_t>(y) * kRq;
 
                 if (y >= 2 && y < kH - 2 && kIntEnd > 1) {
-                    // Left border quad xq = 0
                     dw5x5_accum_border<kW>(rows, 0, 1, pad, w_local, acc_buf);
-                    dw5x5_silu_epilogue(acc_buf, 1, p_local, t0, v127, out_row);
-                    // Branchless interior chunks xq = 1 .. kIntEnd - 1
-                    for (int xq0 = 1; xq0 < kIntEnd; xq0 += kChunk) {
-                        const int cnt = std::min(kChunk, kIntEnd - xq0);
-                        dw5x5_accum_interior(rows, xq0, cnt, w_local, acc_buf);
-                        dw5x5_silu_epilogue(acc_buf, cnt, p_local, t0, v127, out_row + xq0);
+                    run_epilogue(1, out_row);
+                    if constexpr (kMode == SiluMode::kPc) {
+                        for (int xq0 = 1; xq0 < kIntEnd; xq0 += kChunk) {
+                            const int cnt = std::min(kChunk, kIntEnd - xq0);
+                            dw5x5_accum_interior(rows, xq0, cnt, w_local, acc_buf);
+                            run_epilogue(cnt, out_row + xq0);
+                        }
+                    } else {
+                        dw5x5_interior_vlut<kMode>(rows, 1, kIntEnd - 1, w_local, p_local, out_row + 1);
                     }
-                    // Right border quad(s) xq = kIntEnd .. kRq - 1
                     const int tail_cnt = kRq - kIntEnd;
                     dw5x5_accum_border<kW>(rows, kIntEnd, tail_cnt, pad, w_local, acc_buf);
-                    dw5x5_silu_epilogue(acc_buf, tail_cnt, p_local, t0, v127, out_row + kIntEnd);
+                    run_epilogue(tail_cnt, out_row + kIntEnd);
                 } else {
                     for (int xq0 = 0; xq0 < kRq; xq0 += kChunk) {
                         const int cnt = std::min(kChunk, kRq - xq0);
                         dw5x5_accum_border<kW>(rows, xq0, cnt, pad, w_local, acc_buf);
-                        dw5x5_silu_epilogue(acc_buf, cnt, p_local, t0, v127, out_row + xq0);
+                        run_epilogue(cnt, out_row + xq0);
                     }
                 }
             }
@@ -1425,10 +1939,10 @@ struct Dw5x5SiluStage {
     }
 };
 
-template <int kH, int kW, int kCb>
+template <int kH, int kW, int kCb, SiluMode kMode = SiluMode::kPc>
 using Dw5x5SiluPipe = schedule::Pipeline<
     Dw5x5Uses,
-    schedule::Chain<schedule::Stage<Dw5x5SiluStage<kH, kW, kCb>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    schedule::Chain<schedule::Stage<Dw5x5SiluStage<kH, kW, kCb, kMode>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
     OneDwUnit>;
 
 // --------------------------------------------------------------------------- 5) Residual SignedAdd (1 single unit!)
@@ -1669,17 +2183,18 @@ struct CaScaleStage {
                     vector::prefetch_to_l2(a.ca.fc_weights + static_cast<size_t>(oc0 + 4) * kC, kC * 2, kC * 2, 2);
                 }
 
-                // Process B in groups of up to 4 -> 8 HVX accumulators (ZERO register spills, w0/w1 L1-hot!).
-                for (int b0 = 0; b0 < B; b0 += 4) {
-                    const int nb = std::min(4, B - b0);
-                    Vector<float> a0[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
-                                           Vector<float>::zero()};
-                    Vector<float> a1[4] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
-                                           Vector<float>::zero()};
+                // Process B in groups of up to 5 -> single pass over DDR fc_weights for B=1..5 (10 HVX accs, 0 spills!).
+                for (int b0 = 0; b0 < B; b0 += 5) {
+                    const int nb = std::min(5, B - b0);
+                    Vector<float> a0[5] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
+                                           Vector<float>::zero(), Vector<float>::zero()};
+                    Vector<float> a1[5] = {Vector<float>::zero(), Vector<float>::zero(), Vector<float>::zero(),
+                                           Vector<float>::zero(), Vector<float>::zero()};
                     const Vector<_Float16> * g0 = vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 0) * kC);
                     const Vector<_Float16> * g1 = (nb > 1) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 1) * kC) : g0;
                     const Vector<_Float16> * g2 = (nb > 2) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 2) * kC) : g0;
                     const Vector<_Float16> * g3 = (nb > 3) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 3) * kC) : g0;
+                    const Vector<_Float16> * g4 = (nb > 4) ? vector::vectors(gap_vtcm + static_cast<size_t>(b0 + 4) * kC) : g0;
 
                     for (int h = 0; h < kHalfVecs; h++) {
                         const Vector<_Float16> wv0 = vector::load_unaligned(w0 + 64 * h);
@@ -1702,13 +2217,22 @@ struct CaScaleStage {
                             a0[3] = vector::dot_product_accumulate(a0[3], wv0, gv3);
                             a1[3] = vector::dot_product_accumulate(a1[3], wv1, gv3);
                         }
+                        if (nb > 4) {
+                            const Vector<_Float16> gv4 = g4[h];
+                            a0[4] = vector::dot_product_accumulate(a0[4], wv0, gv4);
+                            a1[4] = vector::dot_product_accumulate(a1[4], wv1, gv4);
+                        }
                     }
 
-                    vector::sum_to_all_lanes_batch<4>(a0);
-                    vector::sum_to_all_lanes_batch<4>(a1);
+                    vector::sum_to_all_lanes_batch<5>(a0);
+                    vector::sum_to_all_lanes_batch<5>(a1);
                     alignas(128) float s0_buf[32], s1_buf[32];
                     vector::store(s0_buf, vector::collect_lane0_of_four(a0[0], a0[1], a0[2], a0[3]));
                     vector::store(s1_buf, vector::collect_lane0_of_four(a1[0], a1[1], a1[2], a1[3]));
+                    if (nb > 4) {
+                        s0_buf[4] = vector::extract_lane(a0[4], 0);
+                        s1_buf[4] = vector::extract_lane(a1[4], 0);
+                    }
 
                     auto store_ch = [&](int lc, int oc, const float * sbuf) {
                         const float fcb = a.ca.fc_bias[oc];

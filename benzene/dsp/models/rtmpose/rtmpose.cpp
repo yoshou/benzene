@@ -241,6 +241,8 @@ struct P1RgbDmaOf {
     }
 };
 
+constexpr SiluMode kFastSilu = SiluMode::kG16U7;
+
 struct P1Stem0Of {
     static RowStem0Args of(const P1StripScope & v) {
         return {v.y_rgb_lo,
@@ -251,13 +253,8 @@ struct P1Stem0Of {
                 kP1StemLayout.off[0].bias_off,
                 124,
                 116,
-                104};
-    }
-};
-
-struct P1Stem0SiluOf {
-    static SiluInplaceArgs of(const P1StripScope & v) {
-        return {v.img->convs[0].aux, v.h0 * 36, 162 * kTileB, 0, 0};
+                104,
+                v.img->convs[0].aux};
     }
 };
 
@@ -269,13 +266,8 @@ struct P1Stem1Of {
                 v.h0,
                 153 * kTileB,
                 kP1StemLayout.off[1].w_off,
-                kP1StemLayout.off[1].bias_off};
-    }
-};
-
-struct P1Stem1SiluOf {
-    static SiluInplaceArgs of(const P1StripScope & v) {
-        return {v.img->convs[1].aux, v.h1 * 36, 153 * kTileB, 0, 0};
+                kP1StemLayout.off[1].bias_off,
+                v.img->convs[1].aux};
     }
 };
 
@@ -287,13 +279,8 @@ struct P1Stem2Of {
                 v.h1,
                 153 * kTileB,
                 kP1StemLayout.off[2].w_off,
-                kP1StemLayout.off[2].bias_off};
-    }
-};
-
-struct P1Stem2SiluOf {
-    static SiluInplaceArgs of(const P1StripScope & v) {
-        return {v.img->convs[2].aux, v.h2 * 36, 153 * kTileB, 0, 0};
+                kP1StemLayout.off[2].bias_off,
+                v.img->convs[2].aux};
     }
 };
 
@@ -322,6 +309,24 @@ struct P1StoreS1InOf {
     }
 };
 
+struct P1Stem0SiluOf {
+    static SiluInplaceArgs of(const P1StripScope & v) {
+        return {v.img->convs[0].aux, v.h0 * quads_per_row(kW1), 162 * kTileB, 0, 0};
+    }
+};
+
+struct P1Stem1SiluOf {
+    static SiluInplaceArgs of(const P1StripScope & v) {
+        return {v.img->convs[1].aux, v.h1 * quads_per_row(kW1), 153 * kTileB, 0, 0};
+    }
+};
+
+struct P1Stem2SiluOf {
+    static SiluInplaceArgs of(const P1StripScope & v) {
+        return {v.img->convs[2].aux, v.h2 * quads_per_row(kW1), 153 * kTileB, 0, 0};
+    }
+};
+
 using P1ImgSeq = schedule::Sequence<
     schedule::Serial<DeclareTensors<P1ImgScope, P1S1In>>,
     schedule::Repeat<
@@ -330,13 +335,13 @@ using P1ImgSeq = schedule::Sequence<
             P1StripOf,
             schedule::Bound<DmaRgbStripPipe, P1RgbDmaOf, P1RgbStrip>,
             schedule::Bound<RowStem0Pipe<kH0, kW0, 1, 4, 9, P1StemStream>, P1Stem0Of, P1RgbStrip, P1Stem0Buf>,
-            schedule::Bound<SiluInplacePipe<1>, P1Stem0SiluOf, P1Stem0Buf>,
+            schedule::Bound<SiluInplacePipe<1, 0, kFastSilu>, P1Stem0SiluOf, P1Stem0Buf>,
             schedule::Bound<RowStemMidPipe<kW1, 1, 4, 9, P1StemStream>, P1Stem1Of, P1Stem0Buf, P1Stem1Buf>,
-            schedule::Bound<SiluInplacePipe<1>, P1Stem1SiluOf, P1Stem1Buf>,
+            schedule::Bound<SiluInplacePipe<1, 0, kFastSilu>, P1Stem1SiluOf, P1Stem1Buf>,
             schedule::Bound<RowStemMidPipe<kW1, 2, 4, 9, P1StemStream>, P1Stem2Of, P1Stem1Buf, P1Stem2Buf>,
-            schedule::Bound<SiluInplacePipe<2>, P1Stem2SiluOf, P1Stem2Buf>,
-            schedule::Bound<StreamedConv3x3UpdPipe<kW1, 2, 2, 4, P1StemStream>, P1Stage10Of, P1Stem2Buf, P1S1In>>>,
-    schedule::Bound<SiluInplacePipe<4>, SiluOf<P1ImgScope, 3, kT2>, P1S1In>,
+            schedule::Bound<SiluInplacePipe<2, 0, kFastSilu>, P1Stem2SiluOf, P1Stem2Buf>,
+            schedule::Bound<StreamedConv3x3SiluUpdPipe<kW1, 2, 2, 4, P1StemStream, 0, kConv3x3TU<2>, kFastSilu>,
+                            P1Stage10Of, P1Stem2Buf, P1S1In>>>,
     schedule::Bound<DmaStorePlanesPipe, P1StoreS1InOf, P1S1In>>;
 
 using P1Seq = schedule::Sequence<
@@ -393,8 +398,8 @@ struct Stage1Def {
     using Seq = schedule::Sequence<
         schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::s1_in_ddr, 4, kT2, true>, S1In>,
         typename CspLayerBuilder<V, kH2, kW2, 4, 2, 4, 3, true, true, kMaxB, 4, 0, 0, 0,
-                                 S1In, S1Short, S1Main, S1TmpA, S1TmpB, S1Cat, S1CaTmp, S1Out>::Seq,
-        Conv3x3SiluSeq<V, 13, kH2, kW2, 2, 4, 8, S1Out, S2In>,
+                                 S1In, S1Short, S1Main, S1TmpA, S1TmpB, S1Cat, S1CaTmp, S1Out, kFastSilu>::Seq,
+        Conv3x3SiluSeq<V, 13, kH2, kW2, 2, 4, 8, S1Out, S2In, kConv3x3TU<4>, kFastSilu>,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::s2_in_ddr, 8, kT3, false>, S2In>>;
 
     struct Layout : StaticLayout<V> {};
@@ -421,8 +426,8 @@ struct Stage2Def {
     using Seq = schedule::Sequence<
         schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::s2_in_ddr, 8, kT3, true>, S2In>,
         typename CspLayerBuilder<V, kH3, kW3, 8, 4, 8, 6, true, true, kMaxB, 14, 3, 3, 1,
-                                 S2In, S2Short, S2Main, S2TmpA, S2TmpB, S2Cat, S2CaTmp, S2Out>::Seq,
-        Conv3x3SiluSeq<V, 29, kH3, kW3, 2, 8, 16, S2Out, S3In>,
+                                 S2In, S2Short, S2Main, S2TmpA, S2TmpB, S2Cat, S2CaTmp, S2Out, kFastSilu>::Seq,
+        Conv3x3SiluSeq<V, 29, kH3, kW3, 2, 8, 16, S2Out, S3In, kConv3x3TU<8>, kFastSilu>,
         schedule::Bound<DmaStorePlanesPipe, BatchDmaOf<&V::s3_in_ddr, 16, kT4, false>, S3In>>;
 
     struct Layout : StaticLayout<V> {};
@@ -655,37 +660,69 @@ struct OneFinalNormUnit {
     static int units(const FinalNormArgs &) { return 1; }
 };
 
+struct FinalNormScratch : schedule::Staging<Vector<uint32_t>, 128 + 64 + 2> {};  // 24.25 KiB/thread VTCM
+
 struct FinalNormStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const FinalNormUses & a, schedule::Part<kParts> part) {
+    static void run(const FinalNormUses & a, schedule::Part<kParts> part, schedule::Local<FinalNormScratch> scratch) {
         const auto * acc = reinterpret_cast<const int32_t *>(a.read<SrcPort>());
         auto * mlp_in = reinterpret_cast<_Float16 *>(a.write<DstPort>());
-        const int total = a.batch * rtp::kKeypoints;
-        const int t0 = total * part.index / kParts;
-        const int t1 = total * (part.index + 1) / kParts;
-        if (t0 >= t1) return;
+        constexpr int kBlocks = rtp::kKeypointsPad / 32;  // 5
+        const int total_blocks = a.batch * kBlocks;
+        const int b0 = total_blocks * part.index / kParts;
+        const int b1 = total_blocks * (part.index + 1) / kParts;
+        if (b0 >= b1) return;
+
         const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(rtp::kFeatSpatial));
-        alignas(128) float buf[128];
-        for (int tok = t0; tok < t1; tok++) {
-            const int bi = fast_div<rtp::kKeypoints>(tok);
-            const int k = tok - bi * rtp::kKeypoints;
-            const int32_t * src = acc + static_cast<size_t>(bi) * rtp::kFeatSpatial * rtp::kKeypointsPad + k;
-            const float sc = a.fc.col_scales[k];
-            const float bi_v = a.fc.bias[k];
-            float sum_sq = 0.0f;
+        auto * tmp_f32 = reinterpret_cast<Vector<float> *>(scratch.data);       // [128]
+        Vector<uint32_t> * t_a = scratch.data + 128;                            // [32]
+        Vector<uint32_t> * t_b = scratch.data + 160;                            // [32]
+        auto * sum_buf = reinterpret_cast<float *>(scratch.data + 192);         // [32]
+        auto * mul_buf = reinterpret_cast<float *>(scratch.data + 193);         // [32]
+        const Vector<float> vzero = Vector<float>::zero();
+
+        for (int gb = b0; gb < b1; gb++) {
+            const int bi = fast_div<kBlocks>(gb);
+            const int kb = gb - bi * kBlocks;
+            const int k_start = kb * 32;
+            const int n_valid = std::min(32, rtp::kKeypoints - k_start);
+            const int32_t * acc_b = acc + static_cast<size_t>(bi) * rtp::kFeatSpatial * rtp::kKeypointsPad + k_start;
+
+            const Vector<float> vsc = vector::load_unaligned(a.fc.col_scales + k_start);
+            const Vector<float> vbi = vector::load_unaligned(a.fc.bias + k_start);
+            Vector<float> vsum_sq = vzero;
             for (int s = 0; s < rtp::kFeatSpatial; s++) {
-                const float v = static_cast<float>(src[static_cast<size_t>(s) * rtp::kKeypointsPad]) * sc + bi_v;
-                buf[s] = v;
-                sum_sq += v * v;
+                const Vector<float> v = vector::to_float(vector::load(acc_b + static_cast<size_t>(s) * rtp::kKeypointsPad)) * vsc + vbi;
+                vsum_sq = vsum_sq + v * v;
+                tmp_f32[s] = v;
             }
-            for (int s = rtp::kFeatSpatial; s < 128; s++) buf[s] = 0.0f;
-            const float norm = std::max(1e-5f, std::sqrt(sum_sq) * inv_sqrt_d);
-            const Vector<float> vmul = Vector<float>::splat(a.meta.mlp_g / norm);
-            Vector<_Float16> * dst = vector::vectors(mlp_in + static_cast<size_t>(tok) * 128);
-            dst[0] = vector::to_float16(vector::load(buf + 0) * vmul, vector::load(buf + 32) * vmul);
-            dst[1] = vector::to_float16(vector::load(buf + 64) * vmul, vector::load(buf + 96) * vmul);
+            for (int s = rtp::kFeatSpatial; s < 128; s++) tmp_f32[s] = vzero;
+
+            vector::store(sum_buf, vsum_sq);
+            for (int c = 0; c < 32; c++) {
+                const float norm = std::max(1e-5f, std::sqrt(sum_buf[c]) * inv_sqrt_d);
+                mul_buf[c] = a.meta.mlp_g / norm;
+            }
+            const Vector<float> vmul = vector::load(mul_buf);
+            for (int s = 0; s < rtp::kFeatSpatial; s++) tmp_f32[s] = tmp_f32[s] * vmul;
+
+            // 4x 32x32 in-register word transposes -> contiguous FP16 tokens [B*133][128] (ZERO scalar strided loads!)
+            vector::transpose_words_32x32_in_registers(tmp_f32 + 0, 128, t_a, t_a + 16);
+            vector::transpose_words_32x32_in_registers(tmp_f32 + 32, 128, t_b, t_b + 16);
+            for (int c = 0; c < n_valid; c++) {
+                const int tok = bi * rtp::kKeypoints + k_start + c;
+                vector::vectors(mlp_in + static_cast<size_t>(tok) * 128)[0] =
+                    vector::to_float16(vector::reinterpret<float>(t_a[c]), vector::reinterpret<float>(t_b[c]));
+            }
+            vector::transpose_words_32x32_in_registers(tmp_f32 + 64, 128, t_a, t_a + 16);
+            vector::transpose_words_32x32_in_registers(tmp_f32 + 96, 128, t_b, t_b + 16);
+            for (int c = 0; c < n_valid; c++) {
+                const int tok = bi * rtp::kKeypoints + k_start + c;
+                vector::vectors(mlp_in + static_cast<size_t>(tok) * 128)[1] =
+                    vector::to_float16(vector::reinterpret<float>(t_a[c]), vector::reinterpret<float>(t_b[c]));
+            }
         }
     }
 };
@@ -1318,18 +1355,19 @@ struct Stage34HeadDef {
 
     using Stage40Seq = schedule::Sequence<
         schedule::Serial<DeclareTensors<V, S4In>>,
-        schedule::Bound<Conv3x3UpdPipe<kW4, 2, 16, 16, 0>, Conv3x3Of<V, 45, kH4, kW4, 2>, S3Out, S4In>,
-        schedule::Bound<Conv3x3UpdPipe<kW4, 2, 16, 16, 16>, Conv3x3Of<V, 45, kH4, kW4, 2>, S3Out, S4In>,
-        schedule::Bound<SiluInplacePipe<32>, SiluOf<V, 45, kT5>, S4In>>;
+        schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 16, 16, 0, kConv3x3TU<16>, kFastSilu>,
+                        Conv3x3Of<V, 45, kH4, kW4, 2>, S3Out, S4In>,
+        schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 16, 16, 16, kConv3x3TU<16>, kFastSilu>,
+                        Conv3x3Of<V, 45, kH4, kW4, 2>, S3Out, S4In>>;
 
     using Seq = schedule::Sequence<
         schedule::Bound<DmaLoadPlanesPipe, BatchDmaOf<&V::s3_in_ddr, 16, kT4, true>, S3In>,
         typename CspLayerBuilder<V, kH4, kW4, 16, 8, 16, 6, true, true, kMaxB, 30, 9, 9, 2,
-                                 S3In, S3Short, S3Main, S3TmpA, S3TmpB, S3Cat, S3CaTmp, S3Out>::Seq,
+                                 S3In, S3Short, S3Main, S3TmpA, S3TmpB, S3Cat, S3CaTmp, S3Out, kFastSilu>::Seq,
         Stage40Seq,
-        typename SppBottleneckBuilder<V, kH5, kW5, 32, 46, S4In, SppMid, SppCat, S4SppOut>::Seq,
+        typename SppBottleneckBuilder<V, kH5, kW5, 32, 46, S4In, SppMid, SppCat, S4SppOut, kFastSilu>::Seq,
         typename CspLayerBuilder<V, kH5, kW5, 32, 16, 32, 3, false, true, kMaxB, 48, 15, 0, 3,
-                                 S4SppOut, S4Short, S4Main, S4TmpA, S4TmpB, S4Cat, S4CaTmp, S4Out>::Seq,
+                                 S4SppOut, S4Short, S4Main, S4TmpA, S4TmpB, S4Cat, S4CaTmp, S4Out, kFastSilu>::Seq,
         // Fused 100% VTCM RTMCCHead (ZERO DDR!)
         schedule::Bound<UnpackS4Pipe, UnpackS4Of, S4Out, S4Flat>,
         schedule::Serial<DeclareTensors<V, FinalAcc>>,
