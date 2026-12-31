@@ -9,6 +9,7 @@
 #include "dsp/schedule/pipeline.h"
 #include "dsp/tile/accumulator.h"
 #include "dsp/tile/attention.h"
+#include "dsp/tile/cnn_int8.h"
 #include "dsp/tile/fp16.h"
 #include "dsp/tile/int8.h"
 #include "dsp/vector/lane_movement.h"
@@ -23,6 +24,9 @@ namespace benzene::models::rtdetrv2::w8a8 {
 
 namespace rtd = protocol::rtdetrv2;
 namespace lin_part = rtd::w8a8_linear_part;
+namespace sat_lin_part = rtd::sat_linear_part;
+namespace i32_lin_part = rtd::i32_linear_part;
+namespace cnn = tile::cnn_int8;
 namespace fp16 = tile::fp16;
 namespace i8 = tile::int8;
 using vector::Vector;
@@ -30,6 +34,10 @@ using vector::VectorPair;
 
 constexpr int kVecsPerTile = i8::kVectors;
 constexpr size_t kTileB = tile::kTileBytes;
+constexpr size_t kWBytes = i8::kWeightBytes;
+constexpr size_t kBiasB = cnn::kBiasBlockBytes;
+constexpr int kValHeadPad = 4;  // 4 zero guard tokens (128B aligned) before & after each head plane
+constexpr size_t kValHeadStride = static_cast<size_t>(rtd::kMemoryTokens + 2 * kValHeadPad) * rtd::kHeadDim;
 
 struct LinearRef {
     const uint8_t * stream;
@@ -38,9 +46,139 @@ struct LinearRef {
     const float * inv_smooth;
 };
 
+struct SatLinearRef {
+    const uint8_t * weights;
+    const uint8_t * out_blocks;
+    const uint8_t * aux;
+};
+
+struct I32LinearRef {
+    const uint8_t * stream;
+    const float * col_scales;
+    const float * bias;
+};
+
 inline LinearRef linear_ref(const LayerWeights & lw, int n_pad) {
     const float * sb = lw.part<float>(lin_part::kScalesBias);
     return {lw.part<uint8_t>(lin_part::kStream), sb, sb + n_pad, lw.part<float>(lin_part::kInvSmooth)};
+}
+
+inline SatLinearRef sat_linear_ref(const LayerWeights & lw) {
+    return {lw.part<uint8_t>(sat_lin_part::kWeights), lw.part<uint8_t>(sat_lin_part::kOutputBlocks),
+            lw.part<uint8_t>(sat_lin_part::kAux)};
+}
+
+inline I32LinearRef i32_linear_ref(const LayerWeights & lw, int n) {
+    const float * sb = lw.part<float>(i32_lin_part::kScalesBias);
+    return {lw.part<uint8_t>(i32_lin_part::kStream), sb, sb + n};
+}
+
+// --------------------------------------------------------------------------- Shared HMX INT8 sat.ub Microkernels
+[[gnu::always_inline]] inline schedule::Transfer contiguous_transfer(size_t offset, const void * source,
+                                                                     uint32_t bytes) {
+    return {offset, source, bytes, 1, bytes, bytes};
+}
+
+[[gnu::always_inline]] inline void hmx_clear_both_int8() {
+    tile::clear_integer_accumulator();
+    tile::swap_accumulator();
+    tile::clear_integer_accumulator();
+    tile::swap_accumulator();
+}
+
+template <int kKTiles>
+[[gnu::always_inline]] inline void hmx_single_col_strided(const uint8_t * act_base, size_t k_step,
+                                                          const uint8_t * w_col0, const uint8_t * bias0,
+                                                          uint8_t * dst_col0, int tiles) {
+    const uint32_t ar = kTileB - 1;
+    const uint32_t wr = kWBytes - 1;
+    const uint32_t zero = 0;
+    const uint8_t * tb = act_base;
+    uint8_t * d0 = dst_col0;
+    hmx_clear_both_int8();
+    for (int t = 0; t < tiles; t++) {
+        const uint8_t * a = tb;
+        const uint8_t * w = w_col0;
+        for (int k = 0; k < kKTiles; k++) {
+            asm volatile(
+                "{\n"
+                " activation.ub = mxmem(%[a], %[ar]):deep\n"
+                " weight.b = mxmem(%[w], %[wr])\n"
+                "}\n"
+                :
+                : [a] "r"(a), [w] "r"(w), [ar] "r"(ar), [wr] "r"(wr)
+                : "memory");
+            a += k_step;
+            w += kWBytes;
+        }
+        asm volatile(
+            "bias = mxmem2(%[b0])\n"
+            "mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            :
+            : [b0] "r"(bias0), [d0] "r"(d0), [z] "r"(zero)
+            : "memory");
+        tb += kTileB;
+        d0 += kTileB;
+    }
+}
+
+template <int kKTiles>
+[[gnu::always_inline]] inline void hmx_colpair_strided_tiles(const uint8_t * act_base, size_t k_step,
+                                                             const uint8_t * w_col0, const uint8_t * w_col1,
+                                                             const uint8_t * bias0, const uint8_t * bias1,
+                                                             uint8_t * dst_col0, uint8_t * dst_col1, int tiles) {
+    static_assert(kKTiles >= 2 && kKTiles <= 1023);
+    const uint32_t act_range = kTileB - 1;
+    const uint32_t w_range = kWBytes - 1;
+    const uint32_t zero = 0;
+    const uint8_t * tb = act_base;
+    uint8_t * d0 = dst_col0;
+    uint8_t * d1 = dst_col1;
+    const uint8_t * a;
+    const uint8_t * w0;
+    const uint8_t * w1;
+    asm volatile(
+        "loop1(0f, %[tiles])\n"
+        "0:\n"
+        "{\n"
+        " %[a] = %[tb]\n"
+        " %[w0] = %[w0b]\n"
+        " %[w1] = %[w1b]\n"
+        " loop0(1f, #%[kt])\n"
+        "}\n"
+        "1:\n"
+        "{\n"
+        " activation.ub = mxmem(%[a], %[ar]):deep\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[w0] = add(%[w0], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a], %[ar]):deep\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[w1] = add(%[w1], #1024)\n"
+        " %[a] = add(%[a], %[kstep])\n"
+        "}\n"
+        "{\n"
+        " mxswapacc\n"
+        "}:endloop0\n"
+        "{\n"
+        " bias = mxmem2(%[b0])\n"
+        " %[tb] = add(%[tb], #2048)\n"
+        "}\n"
+        "{\n"
+        " mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+        " %[d0] = add(%[d0], #2048)\n"
+        "}\n"
+        "bias = mxmem2(%[b1])\n"
+        "{\n"
+        " mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+        " %[d1] = add(%[d1], #2048)\n"
+        "}:endloop1\n"
+        : [tb] "+&r"(tb), [d0] "+&r"(d0), [d1] "+&r"(d1), [a] "=&r"(a), [w0] "=&r"(w0), [w1] "=&r"(w1)
+        : [w0b] "r"(w_col0), [w1b] "r"(w_col1), [b0] "r"(bias0), [b1] "r"(bias1), [kstep] "r"(k_step),
+          [ar] "r"(act_range), [wr] "r"(w_range), [z] "r"(zero), [tiles] "r"(tiles), [kt] "i"(kKTiles)
+        : "lc0", "sa0", "lc1", "sa1", "memory");
 }
 
 // --------------------------------------------------------------------------- HVX Vector Utilities
@@ -66,27 +204,6 @@ inline LinearRef linear_ref(const LayerWeights & lw, int n_pad) {
     out[1] = vector::to_float(vector::reinterpret<int32_t>(w01.high())) * sc + off;
     out[2] = vector::to_float(vector::reinterpret<int32_t>(w23.low())) * sc + off;
     out[3] = vector::to_float(vector::reinterpret<int32_t>(w23.high())) * sc + off;
-}
-
-[[gnu::always_inline]] inline void silu_batch4(Vector<float> x[4]) {
-    Vector<float> t[4], d[4], inv[4];
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 4; r++) {
-        t[r] = vector::exp2_softmax(vector::minus_absolute(x[r]) * vector::math_constants::kLog2E);
-        d[r] = t[r] + 1.0f;
-        inv[r] = vector::reinterpret<float>(0x7EF311C3 - vector::reinterpret<int32_t>(d[r]));
-    }
-    // 2 Newton steps on d in [1, 2] -> < 1e-6 rel error (4000x finer than uint8)
-#pragma clang loop unroll(full)
-    for (int step = 0; step < 2; step++) {
-#pragma clang loop unroll(full)
-        for (int r = 0; r < 4; r++) inv[r] = inv[r] * (2.0f - d[r] * inv[r]);
-    }
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 4; r++) {
-        const Vector<float> sig = vector::select(vector::sign_bit_set(x[r]), t[r] * inv[r], inv[r]);
-        x[r] = x[r] * sig;
-    }
 }
 
 template <int kVecs>
@@ -147,10 +264,11 @@ enum class OutMode {
     kFp16Gelu,
     kFp16AddLn,
     kFp16Ln,
+    kFp16Split2,
     kFp32,
     kFp32Trunc,
+    kFp32Split2,
     kMaxScore80,
-    kQuantU8,
 };
 
 struct LinearArgs {
@@ -160,12 +278,12 @@ struct LinearArgs {
     const void * src_b = nullptr;
     const uint8_t * valid_mask = nullptr;
     void * dst = nullptr;
+    void * dst2 = nullptr;
     const _Float16 * residual = nullptr;
     const float * ln_gamma = nullptr;
     const float * ln_beta = nullptr;
-    const float * quant_inv = nullptr;
-    const float * quant_zp = nullptr;
     int out_cols = 0;
+    int split_cols = 0;
 };
 
 template <int kK>
@@ -187,7 +305,7 @@ struct QuantizeLinearInput {
         constexpr int kHalfVecs = kK / 64;
         const int base_quad = unit.index * 16 + part.index * 4;
 
-        // Fast 1-pass native FP16 quantization (uses kInt8Scales + store_int8_line_pair: 0 DDR re-reads, 0 to_float32!)
+        // Fast 1-pass native FP16 quantization (uses kInt8Scales + store_int8_line_pair: 0 re-reads, 0 to_float32!)
         if constexpr (kIn == InMode::kFp16 || kIn == InMode::kFp16Masked || kIn == InMode::kFp16AddFp16) {
             Vector<_Float16> is_hf[kHalfVecs];
 #pragma clang loop unroll(full)
@@ -261,9 +379,6 @@ struct QuantizeLinearInput {
 
         auto load_vec = [&](int row, int v) __attribute__((always_inline)) -> Vector<float> {
             if (row >= a.rows) return zero;
-            if constexpr (kIn == InMode::kFp16Masked) {
-                if (a.valid_mask != nullptr && a.valid_mask[row] == 0) return zero;
-            }
             if constexpr (kIn == InMode::kFp32) {
                 return vector::load_unaligned(static_cast<const float *>(a.src_a) + static_cast<size_t>(row) * kK +
                                               32 * v);
@@ -274,10 +389,6 @@ struct QuantizeLinearInput {
                 if constexpr (kIn == InMode::kFp16AddFp32) {
                     const auto * pb = static_cast<const float *>(a.src_b) + static_cast<size_t>(row) * kK;
                     x = x + vector::load_unaligned(pb + 32 * v);
-                } else if constexpr (kIn == InMode::kFp16AddFp16) {
-                    const auto * pb = static_cast<const _Float16 *>(a.src_b) + static_cast<size_t>(row) * kK;
-                    const VectorPair<float> fb = vector::to_float32(vector::vectors(pb)[v >> 1]);
-                    x = x + ((v & 1) ? fb.high() : fb.low());
                 }
                 return x;
             }
@@ -289,45 +400,12 @@ struct QuantizeLinearInput {
             Vector<int32_t> vmax[4] = {Vector<int32_t>::zero(), Vector<int32_t>::zero(), Vector<int32_t>::zero(),
                                        Vector<int32_t>::zero()};
 
-            if constexpr (kIn != InMode::kFp32) {
-                for (int hv = 0; hv < kHalfVecs; hv++) {
-                    const int v0 = 2 * hv;
-                    const int v1 = 2 * hv + 1;
-                    const Vector<float> is0 = vector::load_unaligned(a.lin.inv_smooth + 32 * v0);
-                    const Vector<float> is1 = vector::load_unaligned(a.lin.inv_smooth + 32 * v1);
+            for (int v = 0; v < kVecs; v++) {
+                const Vector<float> is = vector::load_unaligned(a.lin.inv_smooth + 32 * v);
 #pragma clang loop unroll(full)
-                    for (int r = 0; r < 4; r++) {
-                        const int row = r0 + r;
-                        if (row >= a.rows) continue;
-                        if constexpr (kIn == InMode::kFp16Masked) {
-                            if (a.valid_mask != nullptr && a.valid_mask[row] == 0) continue;
-                        }
-                        const auto * pa = static_cast<const _Float16 *>(a.src_a) + static_cast<size_t>(row) * kK;
-                        const VectorPair<float> fa = vector::to_float32(vector::vectors(pa)[hv]);
-                        Vector<float> x0 = fa.low();
-                        Vector<float> x1 = fa.high();
-                        if constexpr (kIn == InMode::kFp16AddFp32) {
-                            const auto * pb = static_cast<const float *>(a.src_b) + static_cast<size_t>(row) * kK;
-                            x0 = x0 + vector::load_unaligned(pb + 32 * v0);
-                            x1 = x1 + vector::load_unaligned(pb + 32 * v1);
-                        } else if constexpr (kIn == InMode::kFp16AddFp16) {
-                            const auto * pb = static_cast<const _Float16 *>(a.src_b) + static_cast<size_t>(row) * kK;
-                            const VectorPair<float> fb = vector::to_float32(vector::vectors(pb)[hv]);
-                            x0 = x0 + fb.low();
-                            x1 = x1 + fb.high();
-                        }
-                        vmax[r] = max(vmax[r], vector::reinterpret<int32_t>(vector::absolute(x0 * is0)));
-                        vmax[r] = max(vmax[r], vector::reinterpret<int32_t>(vector::absolute(x1 * is1)));
-                    }
-                }
-            } else {
-                for (int v = 0; v < kVecs; v++) {
-                    const Vector<float> is = vector::load_unaligned(a.lin.inv_smooth + 32 * v);
-#pragma clang loop unroll(full)
-                    for (int r = 0; r < 4; r++) {
-                        const Vector<float> x = load_vec(r0 + r, v) * is;
-                        vmax[r] = max(vmax[r], vector::reinterpret<int32_t>(vector::absolute(x)));
-                    }
+                for (int r = 0; r < 4; r++) {
+                    const Vector<float> x = load_vec(r0 + r, v) * is;
+                    vmax[r] = max(vmax[r], vector::reinterpret<int32_t>(vector::absolute(x)));
                 }
             }
 
@@ -341,51 +419,14 @@ struct QuantizeLinearInput {
                 inv[r] = Vector<float>::splat(sc > 0.0f ? (1.0f / sc) : 0.0f);
             }
 
-            if constexpr (kIn != InMode::kFp32) {
-                for (int hv = 0; hv < kHalfVecs; hv++) {
-                    const int v0 = 2 * hv;
-                    const int v1 = 2 * hv + 1;
-                    const Vector<float> is0 = vector::load_unaligned(a.lin.inv_smooth + 32 * v0);
-                    const Vector<float> is1 = vector::load_unaligned(a.lin.inv_smooth + 32 * v1);
-                    Vector<float> y0[4], y1[4];
+            for (int v = 0; v < kVecs; v++) {
+                const Vector<float> is = vector::load_unaligned(a.lin.inv_smooth + 32 * v);
+                Vector<float> y[4];
 #pragma clang loop unroll(full)
-                    for (int r = 0; r < 4; r++) {
-                        const int row = r0 + r;
-                        if (row >= a.rows || (kIn == InMode::kFp16Masked && a.valid_mask != nullptr && a.valid_mask[row] == 0)) {
-                            y0[r] = zero;
-                            y1[r] = zero;
-                            continue;
-                        }
-                        const auto * pa = static_cast<const _Float16 *>(a.src_a) + static_cast<size_t>(row) * kK;
-                        const VectorPair<float> fa = vector::to_float32(vector::vectors(pa)[hv]);
-                        Vector<float> x0 = fa.low();
-                        Vector<float> x1 = fa.high();
-                        if constexpr (kIn == InMode::kFp16AddFp32) {
-                            const auto * pb = static_cast<const float *>(a.src_b) + static_cast<size_t>(row) * kK;
-                            x0 = x0 + vector::load_unaligned(pb + 32 * v0);
-                            x1 = x1 + vector::load_unaligned(pb + 32 * v1);
-                        } else if constexpr (kIn == InMode::kFp16AddFp16) {
-                            const auto * pb = static_cast<const _Float16 *>(a.src_b) + static_cast<size_t>(row) * kK;
-                            const VectorPair<float> fb = vector::to_float32(vector::vectors(pb)[hv]);
-                            x0 = x0 + fb.low();
-                            x1 = x1 + fb.high();
-                        }
-                        y0[r] = min(max(x0 * is0 * inv[r], lo), hi);
-                        y1[r] = min(max(x1 * is1 * inv[r], lo), hi);
-                    }
-                    tiles.data[v0 * kVecsPerTile + quad_idx] = vector::int8_activation_line(y0[0], y0[1], y0[2], y0[3]);
-                    tiles.data[v1 * kVecsPerTile + quad_idx] = vector::int8_activation_line(y1[0], y1[1], y1[2], y1[3]);
+                for (int r = 0; r < 4; r++) {
+                    y[r] = min(max(load_vec(r0 + r, v) * is * inv[r], lo), hi);
                 }
-            } else {
-                for (int v = 0; v < kVecs; v++) {
-                    const Vector<float> is = vector::load_unaligned(a.lin.inv_smooth + 32 * v);
-                    Vector<float> y[4];
-#pragma clang loop unroll(full)
-                    for (int r = 0; r < 4; r++) {
-                        y[r] = min(max(load_vec(r0 + r, v) * is * inv[r], lo), hi);
-                    }
-                    tiles.data[v * kVecsPerTile + quad_idx] = vector::int8_activation_line(y[0], y[1], y[2], y[3]);
-                }
+                tiles.data[v * kVecsPerTile + quad_idx] = vector::int8_activation_line(y[0], y[1], y[2], y[3]);
             }
         }
     }
@@ -506,6 +547,46 @@ struct WriteLinearOutput {
                         vector::vectors(dst + static_cast<size_t>(r0 + r) * kN)[h] = vector::to_float16(v0[r], v1[r]);
                     }
                 }
+            } else if constexpr (kOut == OutMode::kFp16Split2) {
+                static_assert(kBlocks % 4 == 0);
+                constexpr int kHalfBlocks = kBlocks / 2;
+                constexpr int kHalfN = kN / 2;
+                auto * dst1 = static_cast<_Float16 *>(a.dst);
+                auto * dst2 = static_cast<_Float16 *>(a.dst2);
+                for (int h = 0; h < kHalfBlocks / 2; h++) {
+                    const int b0 = 2 * h;
+                    const int b1 = 2 * h + 1;
+                    Vector<float> v0[4], v1[4];
+                    i8::quad_values(sums.data + static_cast<size_t>(b0) * i8::kSumVectors, quad_idx, rsc,
+                                    vector::load_unaligned(a.lin.col_scales + 32 * b0),
+                                    vector::load_unaligned(a.lin.bias + 32 * b0), v0);
+                    i8::quad_values(sums.data + static_cast<size_t>(b1) * i8::kSumVectors, quad_idx, rsc,
+                                    vector::load_unaligned(a.lin.col_scales + 32 * b1),
+                                    vector::load_unaligned(a.lin.bias + 32 * b1), v1);
+#pragma clang loop unroll(full)
+                    for (int r = 0; r < 4; r++) {
+                        if (r0 + r >= a.rows) break;
+                        vector::vectors(dst1 + static_cast<size_t>(r0 + r) * kHalfN)[h] =
+                            vector::to_float16(v0[r], v1[r]);
+                    }
+                }
+                for (int h = 0; h < kHalfBlocks / 2; h++) {
+                    const int b0 = kHalfBlocks + 2 * h;
+                    const int b1 = kHalfBlocks + 2 * h + 1;
+                    Vector<float> v0[4], v1[4];
+                    i8::quad_values(sums.data + static_cast<size_t>(b0) * i8::kSumVectors, quad_idx, rsc,
+                                    vector::load_unaligned(a.lin.col_scales + 32 * b0),
+                                    vector::load_unaligned(a.lin.bias + 32 * b0), v0);
+                    i8::quad_values(sums.data + static_cast<size_t>(b1) * i8::kSumVectors, quad_idx, rsc,
+                                    vector::load_unaligned(a.lin.col_scales + 32 * b1),
+                                    vector::load_unaligned(a.lin.bias + 32 * b1), v1);
+#pragma clang loop unroll(full)
+                    for (int r = 0; r < 4; r++) {
+                        if (r0 + r >= a.rows) break;
+                        vector::vectors(dst2 + static_cast<size_t>(r0 + r) * kHalfN)[h] =
+                            vector::to_float16(v0[r], v1[r]);
+                    }
+                }
             } else if constexpr (kOut == OutMode::kFp32) {
                 auto * dst = static_cast<float *>(a.dst);
                 for (int b = 0; b < kBlocks; b++) {
@@ -517,6 +598,34 @@ struct WriteLinearOutput {
                     for (int r = 0; r < 4; r++) {
                         if (r0 + r >= a.rows) break;
                         vector::store_unaligned(dst + static_cast<size_t>(r0 + r) * kN + 32 * b, rows[r]);
+                    }
+                }
+            } else if constexpr (kOut == OutMode::kFp32Split2) {
+                auto * dst1 = static_cast<float *>(a.dst);
+                auto * dst2 = static_cast<float *>(a.dst2);
+                const int split_blocks = a.split_cols / 32;
+                const int cols2 = kN - a.split_cols;
+                for (int b = 0; b < split_blocks; b++) {
+                    Vector<float> rows[4];
+                    i8::quad_values(sums.data + static_cast<size_t>(b) * i8::kSumVectors, quad_idx, rsc,
+                                    vector::load_unaligned(a.lin.col_scales + 32 * b),
+                                    vector::load_unaligned(a.lin.bias + 32 * b), rows);
+#pragma clang loop unroll(full)
+                    for (int r = 0; r < 4; r++) {
+                        if (r0 + r >= a.rows) break;
+                        vector::store_unaligned(dst1 + static_cast<size_t>(r0 + r) * a.split_cols + 32 * b, rows[r]);
+                    }
+                }
+                for (int b = split_blocks; b < kBlocks; b++) {
+                    Vector<float> rows[4];
+                    i8::quad_values(sums.data + static_cast<size_t>(b) * i8::kSumVectors, quad_idx, rsc,
+                                    vector::load_unaligned(a.lin.col_scales + 32 * b),
+                                    vector::load_unaligned(a.lin.bias + 32 * b), rows);
+                    const int c2 = 32 * (b - split_blocks);
+#pragma clang loop unroll(full)
+                    for (int r = 0; r < 4; r++) {
+                        if (r0 + r >= a.rows) break;
+                        vector::store_unaligned(dst2 + static_cast<size_t>(r0 + r) * cols2 + c2, rows[r]);
                     }
                 }
             } else if constexpr (kOut == OutMode::kFp32Trunc) {
@@ -558,51 +667,16 @@ struct WriteLinearOutput {
                                 vector::load_unaligned(a.lin.col_scales + 64), vector::load_unaligned(a.lin.bias + 64), v2);
                 const vector::Mask m16 = vector::Mask::first_bytes(64);
                 const Vector<float> neg_inf = Vector<float>::splat(-1e30f);
-                alignas(128) float buf[32];
+                Vector<float> best[4];
+#pragma clang loop unroll(full)
+                for (int r = 0; r < 4; r++) {
+                    best[r] = vector::max_to_all_lanes(max(max(v0[r], v1[r]), vector::select(m16, v2[r], neg_inf)));
+                }
+#pragma clang loop unroll(full)
                 for (int r = 0; r < 4; r++) {
                     const int row = r0 + r;
                     if (row >= a.rows) break;
-                    if (a.valid_mask != nullptr && a.valid_mask[row] == 0) {
-                        dst[row] = -1e9f;
-                        continue;
-                    }
-                    Vector<float> m = max(max(v0[r], v1[r]), vector::select(m16, v2[r], neg_inf));
-                    vector::store(buf, m);
-                    float best = buf[0];
-                    for (int i = 1; i < 32; i++) {
-                        if (buf[i] > best) best = buf[i];
-                    }
-                    dst[row] = best;
-                }
-            } else if constexpr (kOut == OutMode::kQuantU8) {
-                static_assert(kBlocks == 8, "kQuantU8 expects N=256");
-                auto * dst = static_cast<uint8_t *>(a.dst);
-                const Vector<float> half = Vector<float>::splat(0.5f);
-                for (int half_idx = 0; half_idx < 2; half_idx++) {
-                    Vector<uint8_t> packed[4];
-#pragma clang loop unroll(full)
-                    for (int k = 0; k < 4; k++) {
-                        const int b = 4 * half_idx + k;
-                        Vector<float> rows[4];
-                        i8::quad_values(sums.data + static_cast<size_t>(b) * i8::kSumVectors, quad_idx, rsc,
-                                        vector::load_unaligned(a.lin.col_scales + 32 * b),
-                                        vector::load_unaligned(a.lin.bias + 32 * b), rows);
-                        const Vector<float> qinv = vector::load_unaligned(a.quant_inv + 32 * b);
-                        const Vector<float> qzp = vector::load_unaligned(a.quant_zp + 32 * b) + half;
-#pragma clang loop unroll(full)
-                        for (int r = 0; r < 4; r++) rows[r] = rows[r] * qinv + qzp;
-                        packed[k] = i8::codes_of_rows(rows);
-                    }
-                    const VectorPair<uint8_t> p01 = vector::interleave_chunks<32>(packed[1], packed[0]);
-                    const VectorPair<uint8_t> p23 = vector::interleave_chunks<32>(packed[3], packed[2]);
-                    const VectorPair<uint8_t> r01 = vector::interleave_chunks<64>(p23.low(), p01.low());
-                    const VectorPair<uint8_t> r23 = vector::interleave_chunks<64>(p23.high(), p01.high());
-                    const Vector<uint8_t> out_rows[4] = {r01.low(), r01.high(), r23.low(), r23.high()};
-#pragma clang loop unroll(full)
-                    for (int r = 0; r < 4; r++) {
-                        if (r0 + r >= a.rows) break;
-                        vector::store(dst + static_cast<size_t>(r0 + r) * 256 + 128 * half_idx, out_rows[r]);
-                    }
+                    dst[row] = (a.valid_mask != nullptr && a.valid_mask[row] == 0) ? -1e9f : vector::extract_lane(best[r], 0);
                 }
             }
         }
@@ -621,6 +695,125 @@ using W8A8LinearPipe = schedule::Pipeline<
                     schedule::Stage<MultiplyLinear<kK, kN>, schedule::OnDriver<0>, schedule::Ring<2>>,
                     schedule::Stage<WriteLinearOutput<kN, kOut>, schedule::OnWorkers<1>, schedule::Split<4>>>,
     LinearUnits>;
+
+// --------------------------------------------------------------------------- Static INT8 -> INT32 Slice Linear Pipeline
+// Reads native-tile uint8 directly from VTCM (zero input quant!), produces exact FP32->LN->FP16 (zero output quant!).
+enum class StaticI32Out {
+    kFp16Ln,
+    kFp16AddLn,
+};
+
+struct StaticI32Args {
+    I32LinearRef lin{};
+    const uint8_t * src_u8 = nullptr;  // [kK/32][tiles][2048 B] in VTCM
+    size_t src_plane_bytes = 0;
+    int rows = 0;
+    int tiles = 0;
+    _Float16 * dst = nullptr;
+    const _Float16 * residual = nullptr;  // may alias dst for in-place Add+LN
+    const float * ln_gamma = nullptr;
+    const float * ln_beta = nullptr;
+};
+
+template <int kK, int kN>
+struct StaticI32Hmx {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+    static constexpr int kKT = kK / 32;
+    static constexpr int kBlocks = kN / 32;
+    struct DeepWeights
+        : schedule::ProgressiveWeights<static_cast<size_t>(kBlocks + 1) / 2 * 2 * i8::column_block_bytes<kK>(),
+                                       runtime::DmaBypass::kBoth> {
+        static int transfers(const StaticI32Args &) { return kBlocks; }
+        static schedule::Transfer transfer(const StaticI32Args & a, int block) {
+            return i8::deep_transfer<kK>(a.lin.stream, block);
+        }
+    };
+
+    static void run(const StaticI32Args & a, schedule::Unit unit, schedule::Resident<DeepWeights> weights,
+                    schedule::Out<SumsBuf<kN>> sums) {
+        const uint8_t * act0 = a.src_u8 + static_cast<size_t>(unit.index) * kTileB;
+        for (int b = 0; b < kBlocks; b++) {
+            if (unit.index == 0) weights.wait(b);
+            const uint8_t * w = weights.data + static_cast<size_t>(b / 2) * 2 * i8::column_block_bytes<kK>() +
+                                static_cast<size_t>(b % 2) * kWBytes;
+            tile::clear_integer_accumulator();
+            for (int k = 0; k < kKT; k++) {
+                tile::multiply_uint8_int8_deep_weights(act0 + static_cast<size_t>(k) * a.src_plane_bytes,
+                                                       w + static_cast<size_t>(k) * 2 * kWBytes, kTileB - 1);
+            }
+            i8::store_int32_as_uint8_slices(sums.data + static_cast<size_t>(b) * i8::kSumVectors,
+                                            w + static_cast<size_t>(kKT) * 2 * kWBytes);
+        }
+    }
+};
+
+template <int kN, StaticI32Out kOut>
+struct StaticI32Write {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static constexpr int kBlocks = kN / 32;
+
+    template <int kParts>
+    static void run(const StaticI32Args & a, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::In<SumsBuf<kN>> sums) {
+        static_assert(kBlocks == 8, "StaticI32Write LN expects N=256");
+        const int base_quad = unit.index * 16 + part.index * 4;
+        Vector<float> sc[8], bi[8], vg[8], vb[8];
+#pragma clang loop unroll(full)
+        for (int b = 0; b < 8; b++) {
+            sc[b] = vector::load_unaligned(a.lin.col_scales + 32 * b);
+            bi[b] = vector::load_unaligned(a.lin.bias + 32 * b);
+            vg[b] = vector::load_unaligned(a.ln_gamma + 32 * b);
+            vb[b] = vector::load_unaligned(a.ln_beta + 32 * b);
+        }
+        for (int q = 0; q < 4; q++) {
+            const int quad_idx = part.index * 4 + q;
+            const int r0 = (base_quad + q) * 4;
+            if (r0 >= a.rows) return;
+            Vector<float> x[4][8];
+#pragma clang loop unroll(full)
+            for (int b = 0; b < 8; b++) {
+                Vector<int32_t> isum[4];
+                i8::load_int32_row_quad(sums.data + static_cast<size_t>(b) * i8::kSumVectors, quad_idx, isum);
+#pragma clang loop unroll(full)
+                for (int r = 0; r < 4; r++) x[r][b] = vector::to_float(isum[r]) * sc[b] + bi[b];
+            }
+            if constexpr (kOut == StaticI32Out::kFp16AddLn) {
+#pragma clang loop unroll(full)
+                for (int r = 0; r < 4; r++) {
+                    if (r0 + r >= a.rows) continue;
+                    const Vector<_Float16> * res = vector::vectors(a.residual + static_cast<size_t>(r0 + r) * kN);
+#pragma clang loop unroll(full)
+                    for (int h = 0; h < 4; h++) {
+                        const VectorPair<float> fr = vector::to_float32(res[h]);
+                        x[r][2 * h + 0] = x[r][2 * h + 0] + fr.low();
+                        x[r][2 * h + 1] = x[r][2 * h + 1] + fr.high();
+                    }
+                }
+            }
+            ln_4_rows<8>(x, vg, vb);
+#pragma clang loop unroll(full)
+            for (int r = 0; r < 4; r++) {
+                if (r0 + r >= a.rows) break;
+                Vector<_Float16> * out = vector::vectors(a.dst + static_cast<size_t>(r0 + r) * kN);
+#pragma clang loop unroll(full)
+                for (int h = 0; h < 4; h++) {
+                    out[h] = vector::to_float16(x[r][2 * h + 0], x[r][2 * h + 1]);
+                }
+            }
+        }
+    }
+};
+
+struct StaticI32Units {
+    static constexpr int units(const StaticI32Args & a) { return a.tiles; }
+};
+
+template <int kK, int kN, StaticI32Out kOut>
+using StaticI32LinearPipe = schedule::Pipeline<
+    StaticI32Args,
+    schedule::Chain<schedule::Stage<StaticI32Hmx<kK, kN>, schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<StaticI32Write<kN, kOut>, schedule::OnWorkers<0>, schedule::Split<4>>>,
+    StaticI32Units>;
 
 // --------------------------------------------------------------------------- FP16 Self-Attention (8 heads x head_dim 32)
 struct SelfAttnArgs {
@@ -664,7 +857,6 @@ struct PackKvStage {
         auto * k_all = vector::vectors(reinterpret_cast<_Float16 *>(a.template write<AttnKTiles<kMaxBlocks>>()));
         auto * v_all = vector::vectors(reinterpret_cast<_Float16 *>(a.template write<AttnVTiles<kMaxBlocks>>()));
 
-        // Pack K (not transposed): lines_of_rows(row[2*i], row[2*i+1]) -> h0 (.low) and h1 (.high)
         Vector<_Float16> * k0 = k_all + (static_cast<size_t>(h0) * kMaxBlocks + block) * kVecsPerTile;
         Vector<_Float16> * k1 = k_all + (static_cast<size_t>(h1) * kMaxBlocks + block) * kVecsPerTile;
         for (int line = 0; line < 16; line++) {
@@ -679,7 +871,6 @@ struct PackKvStage {
             k1[line] = p.high();
         }
 
-        // Pack V (transposed): 32 tokens x 64 dims -> V^T[h0] and V^T[h1]
         fp16::Words v_words[32];
         for (int r = 0; r < 32; r++) {
             const int row = t0 + r;
@@ -703,7 +894,7 @@ using PackKvPipe =
     schedule::Pipeline<PackKvUses<kMaxBlocks>, schedule::Chain<schedule::Stage<PackKvStage<kMaxBlocks>, schedule::OnWorkers<0>>>,
                        PairBlockUnits>;
 
-struct AttnQSlot : fp16::Buffer<4> {};  // 2 heads x (1 Q tile + 1 score output block)
+struct AttnQSlot : fp16::Buffer<4> {};
 template <int kMaxBlocks>
 struct AttnScoreSlot : fp16::Buffer<2 * kMaxBlocks> {};
 template <int kMaxBlocks>

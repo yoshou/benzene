@@ -1,13 +1,14 @@
-"""Export RT-DETRv2-R50 (device_exact_mem_fp16) to a benzene .hexmodel + .tab file.
+"""Export RT-DETRv2-R50 (Wave 2 optimized) to a benzene .hexmodel + .tab file.
 
 Packs every blob in the exact order defined by benzene/include/benzene/protocol.h
 (namespace benzene::protocol::rtdetrv2):
-  - rtd.conv.0 .. rtd.conv.81       (82 static INT8 sat.ub Conv2d blobs: PResNet-50-vd + HybridEncoder)
-  - rtd.memproj.0 .. rtd.memproj.2  (3 INT8->FP16 Conv2d blobs: decoder.input_proj.{0,1,2})
-  - rtd.lin.0 .. rtd.lin.83         (84 W8A8 Linear blobs: AIFI + Decoder Common + 6 Decoder Layers)
-  - rtd.aifi.meta                   (AIFI LN1/LN2, pos_embed2, P5 output quantizer)
+  - rtd.conv.0 .. rtd.conv.84       (85 static INT8 sat.ub Conv2d blobs: PResNet-50-vd + HybridEncoder + decoder.input_proj)
+  - rtd.satlin.0 .. rtd.satlin.11   (12 static INT8 sat.ub Linear blobs: 6 value_proj + 6 ffn.linear1)
+  - rtd.i32lin.0 .. rtd.i32lin.6    (7 static INT8->INT32 Linear blobs: enc_output.proj + 6 ffn.linear2)
+  - rtd.lin.0 .. rtd.lin.51         (52 W8A8 Linear blobs with fused AIFI QK, Self QK, Cross Off+Attw)
+  - rtd.aifi.meta                   (AIFI LN1/LN2, FP16 pos_embed2, P5 output quantizer)
   - rtd.dec.common                  (enc_norm, enc_bbox.2, query_pos.0, anchors, valid_mask)
-  - rtd.dec.meta.0 .. rtd.dec.meta.5 (per-layer LN1/2/3, value_proj quant/dequant, dec_bbox.2)
+  - rtd.dec.meta.0 .. rtd.dec.meta.5 (per-layer LN1/2/3, value_proj dequant, dec_bbox.2)
 
 Usage:
   python -m benzene.models.rtdetrv2.export_hexmodel
@@ -23,10 +24,10 @@ import torch
 import torch.nn as nn
 
 from benzene.kernels.convolution_int8 import cnn_output_blocks, convolution_int8_stream
-from benzene.kernels.gemm_w8a8 import gemm_w8a8_stream, int8_codes
+from benzene.kernels.gemm_w8a8 import SLICE_SCALE, gemm_w8a8_stream, int8_codes
 from benzene.model_file import Writer, pack_parts
 from benzene.models.vggt.convolution_quantization import taps, weight_matrix
-from benzene.quantization import activation_quantizer, int8_weight_codes
+from benzene.quantization import FORMATS, activation_quantizer, gptq, int8_weight_codes, smooth_vector
 
 from .calibrate import load_calibration
 from .network import FP32, load_rtdetrv2
@@ -35,7 +36,7 @@ from .recipes import STATIC_INT8_MSE, W8A8_GPTQ, quantize_module_record
 
 DEAD_SCALE = 1e-9
 
-# Exact ordered list of 82 static INT8 sat.ub Conv2d module names (matches protocol::rtdetrv2::kSatConvs)
+# Exact ordered list of 85 static INT8 sat.ub Conv2d module names (matches protocol::rtdetrv2::kSatConvs)
 SAT_CONV_NAMES: list[str] = [
     # Stem (0..2)
     "backbone.conv1.conv1_1.conv",
@@ -131,26 +132,22 @@ SAT_CONV_NAMES: list[str] = [
     "encoder.pan_blocks.1.bottlenecks.1.conv",
     "encoder.pan_blocks.1.bottlenecks.2.conv",
     "encoder.pan_blocks.1.conv2.conv",
-]
-assert len(SAT_CONV_NAMES) == 82
-
-MEM_PROJ_NAMES: list[str] = [
+    # Decoder input_proj (82..84) -> unified uint8 memory
     "decoder.input_proj.0.conv",
     "decoder.input_proj.1.conv",
     "decoder.input_proj.2.conv",
 ]
+assert len(SAT_CONV_NAMES) == 85
 
-# Exact ordered list of 84 W8A8 Linear module names (matches protocol::rtdetrv2::kTotalLinears)
-W8A8_LINEAR_NAMES: list[str] = [
-    # AIFI (0..5)
-    "encoder.encoder.0.layers.0.self_attn.q_proj",
-    "encoder.encoder.0.layers.0.self_attn.k_proj",
+# Exact ordered list of 52 W8A8 Linear specs: str (single) or (name1, name2) (fused)
+W8A8_LINEAR_SPECS: list[str | tuple[str, str]] = [
+    # AIFI (0..4)
+    ("encoder.encoder.0.layers.0.self_attn.q_proj", "encoder.encoder.0.layers.0.self_attn.k_proj"),
     "encoder.encoder.0.layers.0.self_attn.v_proj",
     "encoder.encoder.0.layers.0.self_attn.out_proj",
     "encoder.encoder.0.layers.0.linear1",
     "encoder.encoder.0.layers.0.linear2",
-    # Decoder Common (6..11)
-    "decoder.enc_output.proj",
+    # Decoder Common (5..9)
     "decoder.enc_score_head",
     "decoder.enc_bbox_head.layers.0",
     "decoder.enc_bbox_head.layers.1",
@@ -159,23 +156,18 @@ W8A8_LINEAR_NAMES: list[str] = [
 ]
 for _l in range(6):
     _p = f"decoder.decoder.layers.{_l}"
-    W8A8_LINEAR_NAMES.extend(
+    W8A8_LINEAR_SPECS.extend(
         [
-            f"{_p}.self_attn.q_proj",
-            f"{_p}.self_attn.k_proj",
+            (f"{_p}.self_attn.q_proj", f"{_p}.self_attn.k_proj"),
             f"{_p}.self_attn.v_proj",
             f"{_p}.self_attn.out_proj",
-            f"{_p}.cross_attn.value_proj",
-            f"{_p}.cross_attn.sampling_offsets",
-            f"{_p}.cross_attn.attention_weights",
+            (f"{_p}.cross_attn.sampling_offsets", f"{_p}.cross_attn.attention_weights"),
             f"{_p}.cross_attn.output_proj",
-            f"{_p}.linear1",
-            f"{_p}.linear2",
             f"decoder.dec_bbox_head.{_l}.layers.0",
             f"decoder.dec_bbox_head.{_l}.layers.1",
         ]
     )
-assert len(W8A8_LINEAR_NAMES) == 84
+assert len(W8A8_LINEAR_SPECS) == 52
 
 
 def _f32(t: torch.Tensor | np.ndarray) -> np.ndarray:
@@ -254,26 +246,188 @@ def pack_u8_add_params(
     return b"".join(chunks)
 
 
+def pack_u8_add_params_signed(
+    s_a: torch.Tensor,
+    z_a: torch.Tensor,
+    s_b: torch.Tensor,
+    z_b: torch.Tensor,
+    s_out: torch.Tensor,
+    z_out: torch.Tensor,
+) -> bytes:
+    """Pack per-channel 7-op HVX native-quad signed integer add params (640 B per 32 channels: ma, mb, bpos, bneg, shift)."""
+    s_a, z_a = s_a.double().cpu(), z_a.double().cpu()
+    s_b, z_b = s_b.double().cpu(), z_b.double().cpu()
+    s_out, z_out = s_out.double().cpu(), z_out.double().cpu()
+    dead = s_out < DEAD_SCALE
+    safe_so = torch.where(dead, torch.ones_like(s_out), s_out)
+    ma = torch.where(dead, torch.zeros_like(s_a), s_a / safe_so).numpy()
+    mb = torch.where(dead, torch.zeros_like(s_b), s_b / safe_so).numpy()
+    b = torch.where(dead, z_out, (-(z_a * s_a + z_b * s_b)) / safe_so + z_out).numpy()
+    c = len(ma)
+    assert c % 32 == 0
+    ma_u8 = np.zeros(c, dtype=np.uint8)
+    mb_u8 = np.zeros(c, dtype=np.uint8)
+    bpos_u16 = np.zeros(c, dtype=np.uint16)
+    bneg_u16 = np.zeros(c, dtype=np.uint16)
+    shift_u8 = np.zeros(c, dtype=np.uint8)
+    for i in range(c):
+        best_s = -1
+        for s in range(7, -1, -1):
+            sc = float(1 << s)
+            aq = int(round(ma[i] * sc))
+            bq = int(round(mb[i] * sc))
+            bp = int(round(max(0.0, b[i]) * sc))
+            bn = int(round(max(0.0, -b[i]) * sc))
+            if aq <= 255 and bq <= 255 and 255 * (aq + bq) + bp <= 65535 and bn <= 65535:
+                best_s = s
+                break
+        assert best_s >= 0, f"signed add overflow at ch {i}: ma={ma[i]} mb={mb[i]} b={b[i]}"
+        sc = float(1 << best_s)
+        ma_u8[i] = int(round(ma[i] * sc))
+        mb_u8[i] = int(round(mb[i] * sc))
+        bpos_u16[i] = int(round(max(0.0, b[i]) * sc))
+        bneg_u16[i] = int(round(max(0.0, -b[i]) * sc))
+        shift_u8[i] = best_s
+    chunks = []
+    for cb in range(0, c, 32):
+        chunks.append(np.ascontiguousarray(np.repeat(ma_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
+        chunks.append(np.ascontiguousarray(np.repeat(mb_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
+        chunks.append(np.ascontiguousarray(np.repeat(bpos_u16[cb : cb + 32], 2), dtype="<u2").tobytes())
+        chunks.append(np.ascontiguousarray(np.repeat(bneg_u16[cb : cb + 32], 2), dtype="<u2").tobytes())
+        chunks.append(np.ascontiguousarray(np.repeat(shift_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
+    return b"".join(chunks)
+
+
 def _silu_np(x: np.ndarray) -> np.ndarray:
     return x / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
 
 
-def _silu_post_quantizer(pre_stat: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact analytic per-channel uint8 quantizer for SiLU(x) from pre-SiLU [min, max]."""
-    lo = pre_stat["min"].double().cpu().numpy()
-    hi = pre_stat["max"].double().cpu().numpy()
-    # SiLU minimum is -0.27846454 at x* = -1.27846454
-    x_star = -1.2784645427610738
-    y_star = -0.2784645427610738
-    y_lo = np.minimum(_silu_np(lo), _silu_np(hi))
-    contains_star = (lo <= x_star) & (hi >= x_star)
-    y_min = np.where(contains_star, np.minimum(y_lo, y_star), y_lo)
-    y_min = np.minimum(y_min, 0.0)
-    y_max = np.maximum(np.maximum(_silu_np(lo), _silu_np(hi)), 0.0)
-    span = np.maximum(y_max - y_min, 1e-6)
-    s = span / 255.0
-    z = np.clip(np.round(-y_min / s), 0.0, 255.0)
-    return torch.from_numpy(s), torch.from_numpy(z)
+def _silu_post_quantizer_group32_mse(pre_stat: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """Histogram-MSE group-32 uint8 quantizer for SiLU(x) — avoids 60x outlier inflation in CSPRepLayer SignedAdd."""
+    h = pre_stat["hist"].double().cpu()
+    lo = pre_stat["min"].double().cpu().clamp(max=0.0)
+    hi = pre_stat["max"].double().cpu().clamp(min=0.0)
+    hi = torch.where(hi <= lo, lo + 1e-6, hi)
+    c, bins = h.shape
+    fracs = torch.linspace(0.5 / bins, 1.0 - 0.5 / bins, bins, dtype=torch.float64)
+    x_c = lo[:, None] + (hi - lo)[:, None] * fracs[None, :]
+    y_c = torch.from_numpy(_silu_np(x_c.numpy()))
+    g = c // 32
+    s_out = torch.empty(g, dtype=torch.float64)
+    z_out = torch.empty(g, dtype=torch.float64)
+    for gi in range(g):
+        yc = y_c[32 * gi : 32 * (gi + 1)]
+        hc = h[32 * gi : 32 * (gi + 1)]
+        ylo = min(float(yc.min().item()), 0.0)
+        yhi = max(float(yc.max().item()), 0.0)
+        best_err = float("inf")
+        best_s, best_z = max((yhi - ylo) / 255.0, 1e-7), 0.0
+        for alpha in (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.25, 0.2, 0.15):
+            al = ylo
+            ah = yhi * alpha
+            s = max((ah - al) / 255.0, 1e-7)
+            z = max(0.0, min(255.0, float(round(-al / s))))
+            q = torch.round(yc / s + z).clamp(0.0, 255.0)
+            err = float((((q - z) * s - yc) ** 2 * hc).sum().item())
+            if err < best_err:
+                best_err = err
+                best_s, best_z = s, z
+        s_out[gi] = best_s
+        z_out[gi] = best_z
+    return s_out.repeat_interleave(32), z_out.repeat_interleave(32)
+
+
+def _group_mse_quantizer(stat: dict, group_size: int = 32, signed: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+    """Histogram MSE quantizer sharing (s, z) per 32-channel block so HVX vlut32 applies 1 LUT per cb."""
+    h = stat["hist"].double().cpu()
+    lo = stat["min"].double().cpu()
+    hi = stat["max"].double().cpu()
+    c, bins = h.shape
+    g = c // group_size
+    g_lo = lo.reshape(g, group_size).min(dim=1).values
+    g_hi = hi.reshape(g, group_size).max(dim=1).values
+    fracs = torch.linspace(0.5 / bins, 1.0 - 0.5 / bins, bins, dtype=torch.float64)
+    s_out = torch.empty(g, dtype=torch.float64)
+    z_out = torch.empty(g, dtype=torch.float64)
+    for gi in range(g):
+        c0, c1 = gi * group_size, (gi + 1) * group_size
+        lo_g = 0.0 if not signed else min(float(g_lo[gi].item()), 0.0)
+        hi_g = max(float(g_hi[gi].item()), 0.0)
+        ch_lo = lo[c0:c1].clamp(max=0.0)
+        ch_hi = hi[c0:c1].clamp(min=0.0)
+        ch_hi = torch.where(ch_hi <= ch_lo, ch_lo + 1e-6, ch_hi)
+        ch_h = h[c0:c1]
+        centers = ch_lo[:, None] + (ch_hi - ch_lo)[:, None] * fracs[None, :]
+        best_err = float("inf")
+        best_s, best_z = max((hi_g - lo_g) / 255.0, 1e-7), 0.0
+        for alpha in (1.0, 0.98, 0.95, 0.92, 0.88, 0.84, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35):
+            a_lo = lo_g * alpha if signed else 0.0
+            a_hi = hi_g * alpha
+            s = max((a_hi - a_lo) / 255.0, 1e-7)
+            z = 0.0 if not signed else max(0.0, min(255.0, float(round(-a_lo / s))))
+            q = torch.round(centers / s + z).clamp(0.0, 255.0)
+            dq = (q - z) * s
+            err = float((((dq - centers) ** 2) * ch_h).sum().item())
+            if err < best_err:
+                best_err = err
+                best_s, best_z = s, z
+        s_out[gi] = best_s
+        z_out[gi] = best_z
+    return s_out.repeat_interleave(group_size), z_out.repeat_interleave(group_size)
+
+
+def _unified_memory_mse_quantizer(out_stats: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric-alpha MSE quantizer across all 3 concatenated decoder.input_proj memory levels (128 disjoint calib imgs)."""
+    names = [f"decoder.input_proj.{i}.conv" for i in range(3)]
+    lo = torch.stack([out_stats[n]["min"].double().cpu() for n in names]).min(dim=0).values.clamp(max=0.0)
+    hi = torch.stack([out_stats[n]["max"].double().cpu() for n in names]).max(dim=0).values.clamp(min=0.0)
+    bins = out_stats[names[0]]["hist"].shape[1]
+    fracs = torch.linspace(0.5 / bins, 1.0 - 0.5 / bins, bins, dtype=torch.float64)
+    lvl_data = []
+    for n in names:
+        st = out_stats[n]
+        l_i = st["min"].double().cpu().clamp(max=0.0)
+        h_i = st["max"].double().cpu().clamp(min=0.0)
+        h_i = torch.where(h_i <= l_i, l_i + 1e-6, h_i)
+        centers = l_i[:, None] + (h_i - l_i)[:, None] * fracs[None, :]
+        lvl_data.append((centers, st["hist"].double().cpu()))
+    s_best = torch.empty(256, dtype=torch.float64)
+    z_best = torch.empty(256, dtype=torch.float64)
+    for c in range(256):
+        l0, h0 = float(lo[c].item()), float(hi[c].item())
+        best_e = float("inf")
+        bs, bz = max((h0 - l0) / 255.0, 1e-7), 0.0
+        for alpha in (1.0, 0.96, 0.92, 0.88, 0.84, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55):
+            al, ah = l0 * alpha, h0 * alpha
+            s = max((ah - al) / 255.0, 1e-7)
+            z = max(0.0, min(255.0, float(round(-al / s))))
+            e = 0.0
+            for centers, hist in lvl_data:
+                vc = centers[c]
+                q = torch.round(vc / s + z).clamp(0.0, 255.0)
+                e += float((((q - z) * s - vc) ** 2 * hist[c]).sum().item())
+            if e < best_e:
+                best_e, bs, bz = e, s, z
+        s_best[c], z_best[c] = bs, bz
+    return s_best, z_best
+
+
+def _pack_silu_lut(q_pre: tuple[torch.Tensor, torch.Tensor], q_post: tuple[torch.Tensor, torch.Tensor]) -> bytes:
+    """Pack 8 x 256-byte exact SiLU LUTs (2048 B total, 1 per 32-ch block) for 8-cycle HVX vlut32."""
+    s_pre, z_pre = q_pre[0].double().cpu().numpy(), q_pre[1].double().cpu().numpy()
+    s_post, z_post = q_post[0].double().cpu().numpy(), q_post[1].double().cpu().numpy()
+    assert len(s_pre) == 256 and len(s_post) == 256
+    lut = np.empty((8, 256), dtype=np.uint8)
+    codes = np.arange(256, dtype=np.float64)
+    for cb in range(8):
+        c0 = 32 * cb
+        assert np.allclose(s_pre[c0 : c0 + 32], s_pre[c0]) and np.allclose(z_pre[c0 : c0 + 32], z_pre[c0])
+        assert np.allclose(s_post[c0 : c0 + 32], s_post[c0]) and np.allclose(z_post[c0 : c0 + 32], z_post[c0])
+        x = (codes - z_pre[c0]) * s_pre[c0]
+        y = _silu_np(x)
+        q = np.clip(np.round(y / max(s_post[c0], 1e-9) + z_post[c0]), 0.0, 255.0).astype(np.uint8)
+        lut[cb] = q
+    return lut.tobytes()
 
 
 def _quantizer_from_stat(stat: dict, signed: bool | None = None, clip: str = "mse") -> tuple[torch.Tensor, torch.Tensor]:
@@ -303,6 +457,7 @@ def _pack_sat_conv(
     device: str,
     out_dir: Path,
     aux_bytes: bytes = b"",
+    check_exact_out_scale: bool = False,
 ) -> list:
     """Pack a Conv2d as 4-part sat_conv_part [compact_weights, output_blocks, aux, pad_codes]."""
     rec = quantize_module_record(name, mod, stats[name], STATIC_INT8_MSE, device=device, out_dir=out_dir)
@@ -318,7 +473,6 @@ def _pack_sat_conv(
 
     co, ci, kh, kw = mod.weight.shape
     taps_n = kh * kw
-    # Tap-major [co, taps * ci]
     codes_tm = np.ascontiguousarray(codes.numpy().reshape(co, ci, taps_n).transpose(0, 2, 1).reshape(co, taps_n * ci))
     z_in_np = z_in.round().clamp(0, 255).to(torch.int64).cpu().numpy()
     z_in_tm = np.tile(z_in_np, taps_n) if taps_n > 1 else z_in_np
@@ -328,8 +482,10 @@ def _pack_sat_conv(
     z_out_d = z_out.double().cpu().clone()
     zero_w = torch.from_numpy(~codes_tm.any(axis=1))
     dead = (s_out_d < DEAD_SCALE) | zero_w
-    # Ensure 512 * m <= FP16 max (65504)
-    s_out_d = torch.maximum(s_out_d, s_w * (512.0 / 60000.0))
+    s_out_clamped = torch.maximum(s_out_d, s_w * (512.0 / 60000.0))
+    if check_exact_out_scale:
+        assert torch.allclose(s_out_clamped, s_out_d), f"FP16 scale clamp triggered on {name}"
+    s_out_d = s_out_clamped
     safe_so = torch.where(dead, torch.ones_like(s_out_d), s_out_d)
 
     m = torch.where(dead, torch.zeros_like(s_w), s_w / safe_so).float().numpy()
@@ -346,53 +502,74 @@ def _pack_sat_conv(
     return [compact_w, out_blocks, aux, pad_codes.tobytes()]
 
 
-def _pack_mem_proj_conv(
+def _pack_sat_linear(
     name: str,
-    mod: nn.Conv2d,
+    mod: nn.Linear,
+    stats: dict,
+    s_in: torch.Tensor,
+    z_in: torch.Tensor,
+    s_out: torch.Tensor,
+    z_out: torch.Tensor,
+    device: str,
+    aux_bytes: bytes = b"",
+) -> tuple[list, torch.Tensor, torch.Tensor]:
+    """Pack nn.Linear(K->N) as 3-part sat_linear_part [compact_weights, output_blocks, aux], returning actual (s_out, z_out)."""
+    w = weight_matrix(mod).double().cpu()
+    codes, s_w = int8_weight_codes(w, s_in.double().cpu(), stats[name]["H"], "gptq", device)
+    codes_np = np.ascontiguousarray(codes.to(torch.int8).cpu().numpy())
+    s_w = s_w.double().cpu()
+    n, k = codes_np.shape
+    assert n % 32 == 0 and k % 32 == 0
+
+    z_in_np = z_in.round().clamp(0, 255).to(torch.int64).cpu().numpy()
+    bias = mod.bias.detach().double().cpu() if mod.bias is not None else torch.zeros(n, dtype=torch.float64)
+    s_out_d = s_out.double().cpu().clone()
+    z_out_d = z_out.double().cpu().clone()
+    zero_w = torch.from_numpy(~codes_np.any(axis=1))
+    dead = (s_out_d < DEAD_SCALE) | zero_w
+    s_out_d = torch.maximum(s_out_d, s_w * (512.0 / 60000.0))
+    safe_so = torch.where(dead, torch.ones_like(s_out_d), s_out_d)
+
+    m = torch.where(dead, torch.zeros_like(s_w), s_w / safe_so).float().numpy()
+    b = torch.where(dead, z_out_d + 0.5, bias / safe_so + z_out_d + 0.5).float().numpy()
+
+    base_stream = convolution_int8_stream(codes_np, u8=(m, b), zero_point=z_in_np)
+    out_blocks = cnn_output_blocks(base_stream, k, n)
+    compact_w = pack_compact_int8_weights(base_stream, k, n)
+    aux = aux_bytes if aux_bytes else np.zeros(32, dtype=np.float32).tobytes()
+    return [compact_w, out_blocks, aux], s_out_d, z_out_d
+
+
+def _pack_i32_linear(
+    name: str,
+    mod: nn.Linear,
     stats: dict,
     s_in: torch.Tensor,
     z_in: torch.Tensor,
     device: str,
-    out_dir: Path,
 ) -> list:
-    """Pack decoder.input_proj.{0,1,2} (256->256 1x1) as INT8->FP16 stream [kStream, kScalesBias]."""
-    rec = quantize_module_record(name, mod, stats[name], STATIC_INT8_MSE, device=device, out_dir=out_dir)
-    if not torch.allclose(rec["act_scale"].double(), s_in.double(), rtol=1e-4, atol=1e-7):
-        w = weight_matrix(mod).double().cpu()
-        codes, s_w = int8_weight_codes(w, s_in.double(), stats[name]["H"], "gptq", device)
-        codes = codes.to(torch.int8).cpu()
-        s_w = s_w.double().cpu()
-    else:
-        codes = rec["codes"].to(torch.int8).cpu()
-        s_w = rec["s_w"].double().cpu()
-
-    co, ci, kh, kw = mod.weight.shape
-    assert kh == 1 and kw == 1 and co == 256 and ci == 256
-    codes_np = np.ascontiguousarray(codes.numpy().reshape(co, ci))
+    """Pack nn.Linear(K->N) as 2-part i32_linear_part [kStream, kScalesBias] (uint8 input -> exact INT32 slices)."""
+    w = weight_matrix(mod).double().cpu()
+    codes, s_w = int8_weight_codes(w, s_in.double().cpu(), stats[name]["H"], "gptq", device)
+    codes_np = np.ascontiguousarray(codes.to(torch.int8).cpu().numpy())
+    n, k = codes_np.shape
+    assert n % 32 == 0 and k % 32 == 0
     z_in_np = z_in.round().clamp(0, 255).to(torch.int64).cpu().numpy()
-    bias = mod.bias.detach().float().cpu().numpy() if mod.bias is not None else np.zeros(co, np.float32)
-    s_w_f32 = s_w.float().numpy()
-
-    # Pack exact tile::int8 column-block format (K/32 * 1024 B weights + 4 * 256 B slice bias2 blocks!)
-    # Same binary layout as gemm_w8a8_stream, except bias2 = -sum_k(codes[c,k] * z_in[k])!
-    from benzene.kernels.gemm_w8a8 import SLICE_SCALE
+    bias = mod.bias.detach().float().cpu().numpy() if mod.bias is not None else np.zeros(n, np.float32)
+    s_w_f32 = s_w.float().cpu().numpy()
 
     chunks = []
-    for cb in range(co // 32):
+    for cb in range(n // 32):
         blk = codes_np[cb * 32 : (cb + 1) * 32]
-        tiles = blk.reshape(32, ci // 32, 8, 4).transpose(1, 2, 0, 3)
+        tiles = blk.reshape(32, k // 32, 8, 4).transpose(1, 2, 0, 3)
         chunks.append(np.ascontiguousarray(tiles).astype(np.int8).tobytes())
         bias2 = (-(blk.astype(np.int64) * z_in_np[None, :]).sum(1) & 0xFFFFFFFF).astype(np.uint32)
         for s in SLICE_SCALE:
             chunks.append(np.concatenate([np.full(32, s, np.uint32), bias2]).tobytes())
-    stream = b"".join(chunks)
-    scales_bias = _cat_f32(s_w_f32, bias)
-    return [stream, scales_bias]
+    return [b"".join(chunks), _cat_f32(s_w_f32, bias)]
 
 
-def _pack_w8a8_linear(
-    name: str, mod: nn.Linear, stats: dict, device: str, out_dir: Path
-) -> list:
+def _pack_w8a8_linear(name: str, mod: nn.Linear, stats: dict, device: str, out_dir: Path) -> list:
     """Pack nn.Linear(K->N) as 3-part w8a8_linear_part [kStream, kScalesBias, kInvSmooth], padding N to multiple of 32."""
     rec = quantize_module_record(name, mod, stats[name], W8A8_GPTQ, device=device, out_dir=out_dir)
     codes, col_scales = int8_codes(rec)
@@ -408,9 +585,34 @@ def _pack_w8a8_linear(
         bias_pad[:n] = _f32(mod.bias)
     smooth = rec["smooth"]
     inv_smooth = (1.0 / smooth.float().numpy()).astype(np.float32) if smooth is not None else np.ones(k, dtype=np.float32)
+    return [gemm_w8a8_stream(codes_pad), _cat_f32(sc_pad, bias_pad), np.ascontiguousarray(inv_smooth, dtype=np.float32)]
 
-    stream = gemm_w8a8_stream(codes_pad)
-    return [stream, _cat_f32(sc_pad, bias_pad), np.ascontiguousarray(inv_smooth, dtype=np.float32)]
+
+def _pack_fused_w8a8_linear(
+    n1: str, mod1: nn.Linear, n2: str, mod2: nn.Linear, stats: dict, device: str
+) -> list:
+    """Pack two sibling nn.Linear sharing the same input as one fused W8A8 Linear [N1+N2, K]."""
+    w1 = weight_matrix(mod1).float().to(device)
+    w2 = weight_matrix(mod2).float().to(device)
+    w_cat = torch.cat([w1, w2], dim=0)
+    n, k = w_cat.shape
+    assert n % 32 == 0 and k % 32 == 0
+    s_ch = smooth_vector(stats[n1]["amax"].to(device), w_cat, 0.5)
+    inv_s = 1.0 / s_ch
+    H = stats[n1]["H"].float().to(device) * inv_s[:, None] * inv_s[None, :]
+    q_w, _ = gptq(w_cat * s_ch[None, :], H, FORMATS["int8_pc"])
+    q_w = q_w.cpu()
+    col_scales = q_w.abs().amax(dim=1).clamp(min=1e-12) / 127.0
+    codes = torch.round(q_w / col_scales[:, None]).clamp(-127, 127).to(torch.int8).numpy()
+    b1 = _f32(mod1.bias) if mod1.bias is not None else np.zeros(mod1.out_features, dtype=np.float32)
+    b2 = _f32(mod2.bias) if mod2.bias is not None else np.zeros(mod2.out_features, dtype=np.float32)
+    bias = np.concatenate([b1, b2])
+    inv_smooth = (1.0 / s_ch.cpu().float().numpy()).astype(np.float32)
+    return [
+        gemm_w8a8_stream(np.ascontiguousarray(codes)),
+        _cat_f32(col_scales.float().numpy(), bias),
+        np.ascontiguousarray(inv_smooth, dtype=np.float32),
+    ]
 
 
 def _pack_ln(ln: nn.LayerNorm) -> np.ndarray:
@@ -445,34 +647,50 @@ def export_model(
             return _mm_quantizer(out_stats[name], signed=signed)
         return _quantizer_from_stat(out_stats[name], signed=signed, clip=clip)
 
+    def in_q_g32(name: str, signed: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        return _group_mse_quantizer(stats[name], group_size=32, signed=signed)
+
+    def out_q_g32(name: str, signed: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        return _group_mse_quantizer(out_stats[name], group_size=32, signed=signed)
+
     # Canonical shared feature quantizers across multi-consumer boundaries
     q_rgb = (torch.full((3,), 1.0 / 255.0, dtype=torch.float64), torch.zeros(3, dtype=torch.float64))
     q_s3 = in_q("backbone.res_layers.2.blocks.0.branch2a.conv", signed=False)
     q_s4 = in_q("backbone.res_layers.3.blocks.0.branch2a.conv", signed=False)
     q_s5 = in_q("encoder.input_proj.2.conv", signed=False)
 
-    q_fpn0_cat = in_q("encoder.fpn_blocks.0.conv1.conv", signed=True)
-    q_l5 = (q_fpn0_cat[0][:256], q_fpn0_cat[1][:256])
-    q_p4 = (q_fpn0_cat[0][256:], q_fpn0_cat[1][256:])
+    # CCFF tensors produced by vlut32 SiLU MUST use group-32 quantizers; encoder.input_proj & SignedAdd outputs stay per-channel!
+    q_fpn0_cat_g32 = in_q_g32("encoder.fpn_blocks.0.conv1.conv", signed=True)
+    q_fpn0_cat_pc = in_q("encoder.fpn_blocks.0.conv1.conv", signed=True)
+    q_l5 = (q_fpn0_cat_g32[0][:256], q_fpn0_cat_g32[1][:256])
+    q_p4 = (q_fpn0_cat_pc[0][256:], q_fpn0_cat_pc[1][256:])
+    q_fpn0_cat = (torch.cat([q_l5[0], q_p4[0]]), torch.cat([q_l5[1], q_p4[1]]))
 
-    q_fpn1_cat = in_q("encoder.fpn_blocks.1.conv1.conv", signed=True)
-    q_l4 = (q_fpn1_cat[0][:256], q_fpn1_cat[1][:256])
-    q_p3 = (q_fpn1_cat[0][256:], q_fpn1_cat[1][256:])
+    q_fpn1_cat_g32 = in_q_g32("encoder.fpn_blocks.1.conv1.conv", signed=True)
+    q_fpn1_cat_pc = in_q("encoder.fpn_blocks.1.conv1.conv", signed=True)
+    q_l4 = (q_fpn1_cat_g32[0][:256], q_fpn1_cat_g32[1][:256])
+    q_p3 = (q_fpn1_cat_pc[0][256:], q_fpn1_cat_pc[1][256:])
+    q_fpn1_cat = (torch.cat([q_l4[0], q_p3[0]]), torch.cat([q_l4[1], q_p3[1]]))
 
     q_p5_in = out_q("encoder.input_proj.2.conv", signed=True, clip="mse")
     q_p5_enc = in_q("encoder.lateral_convs.0.conv", signed=True)
 
     q_f4 = in_q("encoder.lateral_convs.1.conv", signed=True)
     q_o3 = in_q("encoder.downsample_convs.0.conv", signed=True)
-    q_d4 = (in_q("encoder.pan_blocks.0.conv1.conv", signed=True)[0][:256], in_q("encoder.pan_blocks.0.conv1.conv", signed=True)[1][:256])
+    q_d4_full = in_q_g32("encoder.pan_blocks.0.conv1.conv", signed=True)
+    q_d4 = (q_d4_full[0][:256], q_d4_full[1][:256])
     q_pan0_cat = (torch.cat([q_d4[0], q_l4[0]]), torch.cat([q_d4[1], q_l4[1]]))
     q_o4 = in_q("encoder.downsample_convs.1.conv", signed=True)
-    q_d5 = (in_q("encoder.pan_blocks.1.conv1.conv", signed=True)[0][:256], in_q("encoder.pan_blocks.1.conv1.conv", signed=True)[1][:256])
+    q_d5_full = in_q_g32("encoder.pan_blocks.1.conv1.conv", signed=True)
+    q_d5 = (q_d5_full[0][:256], q_d5_full[1][:256])
     q_pan1_cat = (torch.cat([q_d5[0], q_l5[0]]), torch.cat([q_d5[1], q_l5[1]]))
     q_o5 = in_q("decoder.input_proj.2.conv", signed=True)
 
-    # Map every sat conv index (0..81) -> (q_in, q_out_sat, aux_bytes)
-    conv_specs: list[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor], bytes]] = [None] * 82  # type: ignore
+    # Unified symmetric-alpha MSE quantizer for all 3 levels of decoder memory_u8
+    q_mem = _unified_memory_mse_quantizer(out_stats)
+
+    # Map every sat conv index (0..84) -> (q_in, q_out_sat, aux_bytes)
+    conv_specs: list[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor], bytes]] = [None] * 85  # type: ignore
 
     # Stem (0..2)
     q_c12 = in_q(SAT_CONV_NAMES[1], signed=False)
@@ -484,18 +702,11 @@ def export_model(
 
     # ResNet Stages 0..3 (3..54)
     stage_blocks = [(0, 3), (1, 4), (2, 6), (3, 3)]
-    stage_out_q = [
-        in_q("backbone.res_layers.1.blocks.0.branch2a.conv", signed=False),
-        q_s3,
-        q_s4,
-        q_s5,
-    ]
+    stage_out_q = [in_q("backbone.res_layers.1.blocks.0.branch2a.conv", signed=False), q_s3, q_s4, q_s5]
     idx = 3
     for st, n_bl in stage_blocks:
         for bl in range(n_bl):
-            n_2a = SAT_CONV_NAMES[idx + 0]
-            n_2b = SAT_CONV_NAMES[idx + 1]
-            n_2c = SAT_CONV_NAMES[idx + 2]
+            n_2a, n_2b, n_2c = SAT_CONV_NAMES[idx : idx + 3]
             if st == 1 and bl == 0:
                 q_in = stage_out_q[0]
             elif st == 2 and bl == 0:
@@ -533,39 +744,17 @@ def export_model(
     p5_dq = _cat_f32(q_p5_in[0], -q_p5_in[1] * q_p5_in[0]).tobytes()
     conv_specs[57] = (q_s5, q_p5_in, p5_dq)
 
-    def _silu_aux(q_pre: tuple[torch.Tensor, torch.Tensor], q_post: tuple[torch.Tensor, torch.Tensor]) -> np.ndarray:
-        s_pre, z_pre = q_pre
-        s_post, z_post = q_post
-        inv_sp = 1.0 / s_post.clamp(min=1e-9)
-        return _cat_f32(s_pre, -z_pre * s_pre, inv_sp, z_post)
+    # CCFF lateral_convs (58..59) & downsample_convs (70..71) with 256-entry vlut32 SiLU LUTs
+    for c_idx, q_in_c, q_post_c in [
+        (58, q_p5_enc, q_l5),
+        (59, q_f4, q_l4),
+        (70, q_o3, q_d4),
+        (71, q_o4, q_d5),
+    ]:
+        q_pre = out_q_g32(SAT_CONV_NAMES[c_idx], signed=True)
+        conv_specs[c_idx] = (q_in_c, q_pre, _pack_silu_lut(q_pre, q_post_c))
 
-    def _signed_add_aux(
-        q1: tuple[torch.Tensor, torch.Tensor],
-        q2: tuple[torch.Tensor, torch.Tensor],
-        q_out: tuple[torch.Tensor, torch.Tensor],
-    ) -> np.ndarray:
-        s1, z1 = q1
-        s2, z2 = q2
-        so, zo = q_out
-        inv_so = 1.0 / so.clamp(min=1e-9)
-        m1 = s1 * inv_so
-        m2 = s2 * inv_so
-        b_add = (-(z1 * s1 + z2 * s2)) * inv_so + zo
-        return _cat_f32(m1, m2, b_add)
-
-    # CCFF lateral_convs (58..59)
-    q_lat0_pre = out_q(SAT_CONV_NAMES[58], signed=True, clip="mse")
-    conv_specs[58] = (q_p5_enc, q_lat0_pre, _silu_aux(q_lat0_pre, q_l5).tobytes())
-    q_lat1_pre = out_q(SAT_CONV_NAMES[59], signed=True, clip="mse")
-    conv_specs[59] = (q_f4, q_lat1_pre, _silu_aux(q_lat1_pre, q_l4).tobytes())
-
-    # CCFF downsample_convs (70..71)
-    q_dn0_pre = out_q(SAT_CONV_NAMES[70], signed=True, clip="mse")
-    conv_specs[70] = (q_o3, q_dn0_pre, _silu_aux(q_dn0_pre, q_d4).tobytes())
-    q_dn1_pre = out_q(SAT_CONV_NAMES[71], signed=True, clip="mse")
-    conv_specs[71] = (q_o4, q_dn1_pre, _silu_aux(q_dn1_pre, q_d5).tobytes())
-
-    # 4 CSPRepLayers: (base_idx, q_cat_in, q_block_out)
+    # 4 CSPRepLayers: 8-cycle vlut32 SiLU + 7-cycle integer SignedAdd
     csp_blocks = [
         (60, q_fpn0_cat, q_f4),
         (65, q_fpn1_cat, q_o3),
@@ -574,54 +763,107 @@ def export_model(
     ]
     for base, q_cat, q_out in csp_blocks:
         n_c1, n_r0, n_r1, n_r2, n_c2 = SAT_CONV_NAMES[base : base + 5]
-        q_r0_in = in_q(n_r0, signed=True)
-        q_r1_in = in_q(n_r1, signed=True)
-        q_r2_in = in_q(n_r2, signed=True)
-        q_c1_pre = out_q(n_c1, signed=True, clip="mse")
-        q_r0_pre = out_q(n_r0, signed=True, clip="mse")
-        q_r1_pre = out_q(n_r1, signed=True, clip="mse")
-        q_r2_pre = out_q(n_r2, signed=True, clip="mse")
-        q_c2_pre = out_q(n_c2, signed=True, clip="mse")
-        q_x1 = _silu_post_quantizer(out_stats[n_r2])
-        q_x2 = _silu_post_quantizer(out_stats[n_c2])
+        q_r0_in = in_q_g32(n_r0, signed=True)
+        q_r1_in = in_q_g32(n_r1, signed=True)
+        q_r2_in = in_q_g32(n_r2, signed=True)
+        q_c1_pre = out_q_g32(n_c1, signed=True)
+        q_r0_pre = out_q_g32(n_r0, signed=True)
+        q_r1_pre = out_q_g32(n_r1, signed=True)
+        q_r2_pre = out_q_g32(n_r2, signed=True)
+        q_c2_pre = out_q_g32(n_c2, signed=True)
+        q_x1 = _silu_post_quantizer_group32_mse(out_stats[n_r2])
+        q_x2 = _silu_post_quantizer_group32_mse(out_stats[n_c2])
 
-        conv_specs[base + 0] = (q_cat, q_c1_pre, _silu_aux(q_c1_pre, q_r0_in).tobytes())
-        conv_specs[base + 1] = (q_r0_in, q_r0_pre, _silu_aux(q_r0_pre, q_r1_in).tobytes())
-        conv_specs[base + 2] = (q_r1_in, q_r1_pre, _silu_aux(q_r1_pre, q_r2_in).tobytes())
-        conv_specs[base + 3] = (q_r2_in, q_r2_pre, _silu_aux(q_r2_pre, q_x1).tobytes())
-        c2_aux = _cat_f32(_silu_aux(q_c2_pre, q_x2), _signed_add_aux(q_x1, q_x2, q_out)).tobytes()
+        conv_specs[base + 0] = (q_cat, q_c1_pre, _pack_silu_lut(q_c1_pre, q_r0_in))
+        conv_specs[base + 1] = (q_r0_in, q_r0_pre, _pack_silu_lut(q_r0_pre, q_r1_in))
+        conv_specs[base + 2] = (q_r1_in, q_r1_pre, _pack_silu_lut(q_r1_pre, q_r2_in))
+        conv_specs[base + 3] = (q_r2_in, q_r2_pre, _pack_silu_lut(q_r2_pre, q_x1))
+        c2_aux = _pack_silu_lut(q_c2_pre, q_x2) + pack_u8_add_params_signed(
+            q_x1[0], q_x1[1], q_x2[0], q_x2[1], q_out[0], q_out[1]
+        )
         conv_specs[base + 4] = (q_cat, q_c2_pre, c2_aux)
+
+    # Decoder input_proj.{0,1,2} (82..84) -> unified memory_u8
+    conv_specs[82] = (q_o3, q_mem, b"")
+    conv_specs[83] = (q_o4, q_mem, b"")
+    conv_specs[84] = (q_o5, q_mem, b"")
 
     # Write hexmodel
     writer = Writer(out_path)
-    # 1. 82 static INT8 sat.ub convs
+
+    # 1. 85 static INT8 sat.ub convs
     for i, cname in enumerate(SAT_CONV_NAMES):
         mod = net.get_submodule(cname)
         q_in, q_out_sat, aux = conv_specs[i]
-        parts = _pack_sat_conv(cname, mod, stats, q_in[0], q_in[1], q_out_sat[0], q_out_sat[1], device, out_dir, aux)
+        parts = _pack_sat_conv(
+            cname,
+            mod,
+            stats,
+            q_in[0],
+            q_in[1],
+            q_out_sat[0],
+            q_out_sat[1],
+            device,
+            out_dir,
+            aux,
+            check_exact_out_scale=(i >= 58),
+        )
         writer.blob(f"rtd.conv.{i}", pack_parts(parts))
 
-    # 2. 3 decoder.input_proj convs (INT8 -> FP16 memory)
-    mem_in_qs = (q_o3, q_o4, q_o5)
-    for i, cname in enumerate(MEM_PROJ_NAMES):
-        mod = net.get_submodule(cname)
-        q_in = mem_in_qs[i]
-        parts = _pack_mem_proj_conv(cname, mod, stats, q_in[0], q_in[1], device, out_dir)
-        writer.blob(f"rtd.memproj.{i}", pack_parts(parts))
+    # 2. 12 static INT8 sat.ub Linears: 0..5 value_proj, 6..11 ffn.linear1 (ReLU fused!)
+    val_dq_list: list[np.ndarray] = []
+    ffn2_in_qs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for l in range(6):
+        vname = f"decoder.decoder.layers.{l}.cross_attn.value_proj"
+        vmod = net.get_submodule(vname)
+        s_val, z_val = _quantizer_from_stat(out_stats[vname], signed=True, clip="mse")
+        parts, actual_s, actual_z = _pack_sat_linear(vname, vmod, stats, q_mem[0], q_mem[1], s_val, z_val, device)
+        writer.blob(f"rtd.satlin.{l}", pack_parts(parts))
+        val_dq_list.append(_cat_f32(actual_s, -actual_z * actual_s))
 
-    # 3. 84 W8A8 Linears
-    for i, lname in enumerate(W8A8_LINEAR_NAMES):
-        mod = net.get_submodule(lname)
-        parts = _pack_w8a8_linear(lname, mod, stats, device, out_dir)
+    for l in range(6):
+        l1_name = f"decoder.decoder.layers.{l}.linear1"
+        l2_name = f"decoder.decoder.layers.{l}.linear2"
+        l1_mod = net.get_submodule(l1_name)
+        s_in, z_in = _mm_quantizer(stats[l1_name], signed=True)
+        s_mid, z_mid = _mm_quantizer(stats[l2_name], signed=False)
+        l1_aux = _cat_f32(1.0 / s_in.clamp(min=1e-9), z_in).tobytes()
+        parts, actual_sm, actual_zm = _pack_sat_linear(l1_name, l1_mod, stats, s_in, z_in, s_mid, z_mid, device, l1_aux)
+        writer.blob(f"rtd.satlin.{6 + l}", pack_parts(parts))
+        ffn2_in_qs.append((actual_sm, actual_zm))
+
+    # 3. 7 static INT8->INT32 Linears: 0 enc_output.proj, 1..6 ffn.linear2
+    enc_out_mod = net.get_submodule("decoder.enc_output.proj")
+    writer.blob(
+        "rtd.i32lin.0",
+        pack_parts(_pack_i32_linear("decoder.enc_output.proj", enc_out_mod, stats, q_mem[0], q_mem[1], device)),
+    )
+    for l in range(6):
+        l2_name = f"decoder.decoder.layers.{l}.linear2"
+        l2_mod = net.get_submodule(l2_name)
+        sm, zm = ffn2_in_qs[l]
+        writer.blob(
+            f"rtd.i32lin.{1 + l}",
+            pack_parts(_pack_i32_linear(l2_name, l2_mod, stats, sm, zm, device)),
+        )
+
+    # 4. 52 W8A8 Linears (with fused AIFI QK, Self QK, Cross Off+Attw)
+    for i, spec in enumerate(W8A8_LINEAR_SPECS):
+        if isinstance(spec, tuple):
+            n1, n2 = spec
+            parts = _pack_fused_w8a8_linear(n1, net.get_submodule(n1), n2, net.get_submodule(n2), stats, device)
+        else:
+            parts = _pack_w8a8_linear(spec, net.get_submodule(spec), stats, device, out_dir)
         writer.blob(f"rtd.lin.{i}", pack_parts(parts))
 
-    # 4. AIFI meta
+    # 5. AIFI meta (pos_embed2 stored as FP16 [400, 256] for 1-pass FP16 quant!)
     aifi = net.encoder.encoder[0].layers[0]
     p5_out_q = _cat_f32(1.0 / q_p5_enc[0].clamp(min=1e-9), q_p5_enc[1])
-    aifi_parts = [_pack_ln(aifi.norm1), _pack_ln(aifi.norm2), _f32(net.encoder.pos_embed2[0]), p5_out_q]
+    aifi_pos_f16 = np.ascontiguousarray(net.encoder.pos_embed2[0].detach().cpu().float().numpy(), dtype=np.float16)
+    aifi_parts = [_pack_ln(aifi.norm1), _pack_ln(aifi.norm2), aifi_pos_f16.tobytes(), p5_out_q]
     writer.blob("rtd.aifi.meta", pack_parts(aifi_parts))
 
-    # 5. Decoder common
+    # 6. Decoder common
     dec = net.decoder
     anchors = dec.anchors[0].detach().cpu().float().numpy().copy()
     valid_mask = dec.valid_mask[0, :, 0].detach().cpu().numpy().astype(np.uint8)
@@ -635,24 +877,19 @@ def export_model(
     ]
     writer.blob("rtd.dec.common", pack_parts(dec_common_parts))
 
-    # 6. Per-layer Decoder meta (0..5)
+    # 7. Per-layer Decoder meta (0..5)
     for l in range(6):
         layer = dec.decoder.layers[l]
-        vname = f"decoder.decoder.layers.{l}.cross_attn.value_proj"
-        s_val, z_val = _quantizer_from_stat(out_stats[vname], signed=True, clip="mse")
-        val_q = _cat_f32(1.0 / s_val.clamp(min=1e-9), z_val)
-        val_dq = _cat_f32(s_val, -z_val * s_val)
         l_parts = [
             _pack_ln(layer.norm1),
             _pack_ln(layer.norm2),
             _pack_ln(layer.norm3),
-            val_q,
-            val_dq,
+            val_dq_list[l],
             _pack_fp32_linear(dec.dec_bbox_head[l].layers[2], transpose_w=False),
         ]
         writer.blob(f"rtd.dec.meta.{l}", pack_parts(l_parts))
 
-    writer.finish({"model": "rtdetrv2_r50vd", "recipe": "device_exact_mem_fp16"})
+    writer.finish({"model": "rtdetrv2_r50vd", "recipe": "wave2_unified_u8_vlut32_satffn"})
 
     mb = out_path.stat().st_size / (1024 * 1024)
     print(f"Exported {out_path} ({mb:.2f} MiB) in {time.time() - t0:.1f}s")

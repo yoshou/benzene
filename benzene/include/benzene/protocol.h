@@ -1098,19 +1098,26 @@ constexpr int kClassesPad = 96;
 constexpr int kDecoderLayers = 6;
 constexpr int kAifiTokens = 400;
 constexpr int kMemoryTokens = 8400;
+constexpr int kMemTiles = 132;  // 100 (80x80) + 25 (40x40) + 7 (20x20)
+constexpr int kMemU8ImgBytes = 8 * kMemTiles * 2048;
 
-constexpr int kSatConvs = 82;
-constexpr int kMemProjConvs = 3;
-constexpr int kAifiLinears = 6;
-constexpr int kDecCommonLinears = 6;
-constexpr int kDecLayerLinears = 12;
+constexpr int kSatConvs = 85;    // 82 backbone/encoder + 3 decoder.input_proj.{0,1,2}
+constexpr int kSatLinears = 12;  // 6 value_proj + 6 ffn.linear1
+constexpr int kI32Linears = 7;   // 1 enc_output.proj + 6 ffn.linear2
+constexpr int kAifiLinears = 5;  // fused qk, v, out, fc1, fc2
+constexpr int kDecCommonLinears = 5;  // enc_score, enc_bbox0/1, qpos1, dec_score5
+constexpr int kDecLayerLinears = 7;   // fused self_qk, self_v, self_out, fused cross_off_attw, cross_out, bbox0/1
 constexpr int kTotalLinears = kAifiLinears + kDecCommonLinears + kDecoderLayers * kDecLayerLinears;
 
 namespace sat_conv_part {
 enum : int { kWeights = 0, kOutputBlocks, kAux, kPadCodes, kCount };
 }
 
-namespace mem_proj_part {
+namespace sat_linear_part {
+enum : int { kWeights = 0, kOutputBlocks, kAux, kCount };
+}
+
+namespace i32_linear_part {
 enum : int { kStream = 0, kScalesBias, kCount };
 }
 
@@ -1127,12 +1134,13 @@ enum : int { kEncNorm = 0, kEncBbox2, kQPos0, kAnchors, kValidMask, kCount };
 }
 
 namespace dec_layer_meta_part {
-enum : int { kNorm1 = 0, kNorm2, kNorm3, kValQ, kValDq, kBbox2, kCount };
+enum : int { kNorm1 = 0, kNorm2, kNorm3, kValDq, kBbox2, kCount };
 }
 
 constexpr int kReferences =
     kSatConvs * blob_references(sat_conv_part::kCount) +
-    kMemProjConvs * blob_references(mem_proj_part::kCount) +
+    kSatLinears * blob_references(sat_linear_part::kCount) +
+    kI32Linears * blob_references(i32_linear_part::kCount) +
     kTotalLinears * blob_references(w8a8_linear_part::kCount) +
     blob_references(aifi_meta_part::kCount) +
     blob_references(dec_common_part::kCount) +

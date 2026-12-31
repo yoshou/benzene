@@ -55,10 +55,15 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
         if (!blob_reference(table, name, rtd::sat_conv_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(rtd::sat_conv_part::kCount);
     }
-    for (int i = 0; i < rtd::kMemProjConvs; i++) {
-        snprintf(name, sizeof name, "rtd.memproj.%d", i);
-        if (!blob_reference(table, name, rtd::mem_proj_part::kCount, &ranges, at)) return false;
-        at += protocol::blob_references(rtd::mem_proj_part::kCount);
+    for (int i = 0; i < rtd::kSatLinears; i++) {
+        snprintf(name, sizeof name, "rtd.satlin.%d", i);
+        if (!blob_reference(table, name, rtd::sat_linear_part::kCount, &ranges, at)) return false;
+        at += protocol::blob_references(rtd::sat_linear_part::kCount);
+    }
+    for (int i = 0; i < rtd::kI32Linears; i++) {
+        snprintf(name, sizeof name, "rtd.i32lin.%d", i);
+        if (!blob_reference(table, name, rtd::i32_linear_part::kCount, &ranges, at)) return false;
+        at += protocol::blob_references(rtd::i32_linear_part::kCount);
     }
     for (int i = 0; i < rtd::kTotalLinears; i++) {
         snprintf(name, sizeof name, "rtd.lin.%d", i);

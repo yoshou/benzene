@@ -20,7 +20,8 @@ struct Arguments {
 
 struct LoadedModel {
     LayerWeights sat_convs[protocol::rtdetrv2::kSatConvs];
-    LayerWeights mem_projs[protocol::rtdetrv2::kMemProjConvs];
+    LayerWeights sat_linears[protocol::rtdetrv2::kSatLinears];
+    LayerWeights i32_linears[protocol::rtdetrv2::kI32Linears];
     LayerWeights linears[protocol::rtdetrv2::kTotalLinears];
     LayerWeights aifi_meta;
     LayerWeights dec_common;
@@ -28,15 +29,15 @@ struct LoadedModel {
 };
 
 // Runs Backbone (PResNet-50-vd) + HybridEncoder (AIFI + CCFF) + decoder.input_proj for `batch` images,
-// writing FP16 memory [batch][8400][256] into `memory_fp16` (DDR, 128B aligned).
+// writing unified native-tile uint8 memory [batch][8 cb][132 tiles][2048 B] into `memory_u8` (DDR, 2048B aligned).
 runtime::Status run_backbone_encoder(runtime::Session & session, const schedule::GraphUse & use,
                                      const LoadedModel & model, const uint8_t * images, int batch,
-                                     _Float16 * memory_fp16);
+                                     uint8_t * memory_u8);
 
 // Runs Query Selection (enc_output/score/top-300/bbox) + 6-layer RTDETRTransformerv2 Decoder for `batch` images
-// from `memory_fp16` [batch][8400][256], writing pred_logits [batch][300][80] and pred_boxes [batch][300][4].
+// from `memory_u8` [batch][8 cb][132 tiles][2048 B], writing pred_logits [batch][300][80] and pred_boxes [batch][300][4].
 runtime::Status run_decoder(runtime::Session & session, const schedule::GraphUse & use, const LoadedModel & model,
-                            const _Float16 * memory_fp16, int batch, float * pred_logits, float * pred_boxes);
+                            const uint8_t * memory_u8, int batch, float * pred_logits, float * pred_boxes);
 
 runtime::Status run(runtime::Session & session, const Arguments & a);
 
