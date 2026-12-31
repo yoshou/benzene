@@ -21,11 +21,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from benzene.model_file import Writer, pack_parts
-
-from .calibrate import load_calibration
-from .cspnext import FP32
-from .cspnext_pack import (
+from benzene.kernels.planar_int8 import (
     cat_f32,
     pack_channel_attention,
     pack_dw5x5_silu,
@@ -36,9 +32,13 @@ from .cspnext_pack import (
     silu_post_from_out_stat,
     silu_vlut_pre_post,
 )
+from benzene.model_file import Writer, pack_parts
+from benzene.models.cspnext.network import FP32
+from benzene.models.cspnext.quantization import stem0_input_delta, stem0_input_quantizer
+
+from .calibrate import load_calibration
 from .network import load_rtmdet
 from .paths import OUT_DIR, WEIGHTS
-from .recipes import stem0_input_quantizer
 
 # Exact ordered list of 92 standard ConvBNAct modules (matches rtmdet.cpp!)
 SAT_CONV_NAMES: list[str] = [
@@ -533,7 +533,7 @@ def export(
         s_post, z_post = tq[out_k]
         in_map = t_perm[in_k]
         out_map = t_perm[out_k]
-        in_pad = 128 if name == "backbone.stage1.1.final_conv" else None
+        in_pad = 3 if idx == 0 else (128 if name == "backbone.stage1.1.final_conv" else None)
         out_pad = None
         parts = pack_sat_conv_silu(
             conv_name,
@@ -551,7 +551,8 @@ def export(
             out_pad=out_pad,
             in_map=in_map,
             out_map=out_map,
-            is_stem0=(idx == 0),
+            input_delta=stem0_input_delta() if idx == 0 else None,
+            zero_pad_codes=(idx == 0),
             silu_mode="pc" if is_pc_layer(name) else "g16_u7",
         )
         w.blob(f"rtm.conv.{idx}", pack_parts(parts))

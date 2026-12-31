@@ -17,10 +17,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from benzene.coco import load_coco_gt
 from benzene.models.vggt.convolution_quantization import channel_amax, gemm_rows
 
 from .evaluate import load_resized_rgb_u8
-from .metrics import load_coco_gt
 from .network import FP32, load_rtdetrv2
 from .paths import COCO_ANN, COCO_IMAGES, OUT_DIR
 

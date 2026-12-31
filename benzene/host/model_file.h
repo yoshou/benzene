@@ -47,6 +47,9 @@ struct WeightRange {
 
 bool add_range(const char * model, uint64_t offset, uint64_t bytes, int maximum, std::vector<WeightRange> * ranges);
 
+bool append_blob_reference(const ModelTable & table, const char * name, int parts, std::vector<WeightRange> * ranges,
+                           int32_t * reference);
+
 bool allocate_range(WeightRange * range);
 bool read_range(const WeightRange & range);
 

@@ -56,8 +56,13 @@ set(MODEL_SOURCES
     models/romav2/fine.cpp
     models/romav2/match.cpp
     models/romav2/refine.cpp
-    models/rtdetrv2/backbone_encoder.cpp
+    models/rtdetrv2/backbone_aifi.cpp
+    models/rtdetrv2/backbone_early.cpp
     models/rtdetrv2/decoder.cpp
+    models/rtdetrv2/encoder_pan.cpp
+    models/rtdetrv2/rtdetrv2.cpp
+    models/rtmdet/backbone.cpp
+    models/rtmdet/neck_head.cpp
     models/rtmdet/rtmdet.cpp
     models/rtmpose/rtmpose.cpp
     models/sam2/image_encoder.cpp

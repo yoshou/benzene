@@ -14,8 +14,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from benzene.models.rtdetrv2.evaluate import select_eval_subset
-from benzene.models.rtdetrv2.metrics import evaluate_coco, load_coco_gt
+from benzene.coco import evaluate_coco, load_coco_gt, select_eval_subset
 
 from .network import decode_rtmdet, load_letterbox_rgb_u8, load_rtmdet
 from .paths import COCO_ANN, COCO_IMAGES, WEIGHTS

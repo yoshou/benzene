@@ -16,7 +16,8 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .metrics import evaluate_coco, load_coco_gt
+from benzene.coco import evaluate_coco, load_coco_gt, select_eval_subset
+
 from .network import load_rtdetrv2, postprocess
 from .paths import COCO_ANN, COCO_IMAGES, OUT_DIR, WEIGHTS
 
@@ -88,14 +89,6 @@ def evaluate_model(
     metrics["inf_s"] = inf_s
     metrics["eval_s"] = time.time() - t1
     return metrics, preds
-
-
-def select_eval_subset(images_meta: list[dict], limit: int | None) -> list[dict]:
-    """Deterministic evenly-spaced subset of COCO val2017 (or full 5000 if limit is None/0)."""
-    if not limit or limit >= len(images_meta):
-        return images_meta
-    idx = np.linspace(0, len(images_meta) - 1, limit, dtype=int)
-    return [images_meta[int(i)] for i in idx]
 
 
 def main():

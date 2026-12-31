@@ -17,15 +17,14 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from benzene.models.rtmdet.cspnext import FP16, FP32, ConvBNAct
-from benzene.models.rtmdet.recipes import (
+from benzene.kernels.planar_int8 import group_mse_quantizer, silu_post_quantizer
+from benzene.models.cspnext.network import FP16, FP32, ConvBNAct
+from benzene.models.cspnext.quantization import (
     QuantOutConv,
     QuantSiLU,
     StaticInt8Conv,
-    _set_submodule,
-    group_mse_quantizer,
     quantize_conv_record,
-    silu_post_quantizer_group32_mse,
+    set_submodule,
     stem0_input_quantizer,
 )
 from benzene.quantization import FORMATS, ActQuantLinear, activation_quantizer, gptq, smooth_vector
@@ -35,7 +34,7 @@ from .network import load_rtmpose
 from .paths import OUT_DIR, WEIGHTS
 
 
-def _quantize_linear_w8a8(name: str, mod: nn.Linear, stat: dict, device: str, out_dir: Path) -> dict:
+def quantize_linear_w8a8(name: str, mod: nn.Linear, stat: dict, device: str, out_dir: Path) -> dict:
     key = {"kind": "w8a8_gptq_sq05", "name": name}
     digest = hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:10]
     path = out_dir / "qweights" / digest / f"{name}.pt"
@@ -54,7 +53,7 @@ def _quantize_linear_w8a8(name: str, mod: nn.Linear, stat: dict, device: str, ou
     return rec
 
 
-def _quantize_final_layer_rtn(mod: nn.Conv2d, s_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def quantize_final_layer_rtn(mod: nn.Conv2d, s_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Per-output-channel RTN static INT8 for head.final_layer (133 x 1024 x 7 x 7)."""
     w = mod.weight.detach().double().cpu()  # [133, 1024, 7, 7]
     s_rep = s_in.double().cpu().reshape(1, -1, 1, 1)
@@ -97,9 +96,9 @@ def build_recipe(
                     continue
                 st = stats[name]
                 s_in, z_in = activation_quantizer(st, "mse", "channel", signed=True)
-                w_dq, _, _ = _quantize_final_layer_rtn(mod, s_in)
+                w_dq, _, _ = quantize_final_layer_rtn(mod, s_in)
                 rep = StaticInt8Conv(mod, w_dq.to(device), s_in.to(device), z_in.to(device)).to(device)
-                _set_submodule(net, name, rep)
+                set_submodule(net, name, rep)
                 continue
 
             st = stats[name]
@@ -118,14 +117,14 @@ def build_recipe(
             elif use_pc_silu:
                 s_pre, z_pre = activation_quantizer(out_stats[name], "mse", "channel", signed=True)
                 rep = QuantOutConv(rep, s_pre.to(device), z_pre.to(device)).to(device)
-            _set_submodule(net, name, rep)
+            set_submodule(net, name, rep)
 
         elif isinstance(mod, nn.Linear) and quant_lin_w8a8:
             if (name in ("head.cls_x", "head.cls_y")) and not quant_cls_w8a8:
                 continue
-            rec = _quantize_linear_w8a8(name, mod, stats[name], device=device, out_dir=out_dir)
+            rec = quantize_linear_w8a8(name, mod, stats[name], device=device, out_dir=out_dir)
             rep = ActQuantLinear(mod, rec["w"].to(device), rec["smooth"].to(device), mode="tok").to(device)
-            _set_submodule(net, name, rep)
+            set_submodule(net, name, rep)
 
     if use_g32 or use_pc_silu:
         for name, mod in list(net.named_modules()):
@@ -133,10 +132,10 @@ def build_recipe(
                 conv_name = f"{name}.conv"
                 is_dw = "depthwise_conv" in name
                 if use_g32 and ((not is_dw) or dw_g32):
-                    s_post, z_post = silu_post_quantizer_group32_mse(out_stats[conv_name], group_size=32)
+                    s_post, z_post = silu_post_quantizer(out_stats[conv_name], group_size=32)
                     mod.activate = QuantSiLU(s_post.to(device), z_post.to(device)).to(device)
                 elif use_pc_silu:
-                    s_post, z_post = silu_post_quantizer_group32_mse(out_stats[conv_name], group_size=1)
+                    s_post, z_post = silu_post_quantizer(out_stats[conv_name], group_size=1)
                     mod.activate = QuantSiLU(s_post.to(device), z_post.to(device)).to(device)
 
     return net

@@ -4,248 +4,17 @@
 #include <cstdint>
 #include <cstring>
 
-#include "dsp/models/modules/layer_weights.h"
-#include "dsp/schedule/graph.h"
-#include "dsp/schedule/pipeline.h"
+#include "dsp/primitives/w8a8_linear/layout.h"
+#include "dsp/schedule/primitive.h"
+#include "dsp/schedule/storage.h"
 #include "dsp/tile/accumulator.h"
-#include "dsp/tile/attention.h"
-#include "dsp/tile/cnn_int8.h"
-#include "dsp/tile/fp16.h"
 #include "dsp/tile/int8.h"
-#include "dsp/vector/lane_movement.h"
 #include "dsp/vector/math.h"
 #include "dsp/vector/prefetch.h"
 #include "dsp/vector/quantization.h"
 #include "dsp/vector/reductions.h"
-#include "dsp/vector/vector.h"
-#include "benzene/protocol.h"
 
-namespace benzene::models::rtdetrv2::w8a8 {
-
-namespace rtd = protocol::rtdetrv2;
-namespace lin_part = rtd::w8a8_linear_part;
-namespace sat_lin_part = rtd::sat_linear_part;
-namespace i32_lin_part = rtd::i32_linear_part;
-namespace cnn = tile::cnn_int8;
-namespace fp16 = tile::fp16;
-namespace i8 = tile::int8;
-using vector::Vector;
-using vector::VectorPair;
-
-constexpr int kVecsPerTile = i8::kVectors;
-constexpr size_t kTileB = tile::kTileBytes;
-constexpr size_t kWBytes = i8::kWeightBytes;
-constexpr size_t kBiasB = cnn::kBiasBlockBytes;
-constexpr int kValHeadPad = 4;
-constexpr size_t kValHeadStride = static_cast<size_t>(rtd::kMemoryTokens + 2 * kValHeadPad) * rtd::kHeadDim;
-
-struct LinearRef {
-    const uint8_t * stream;
-    const float * col_scales;
-    const float * bias;
-    const float * inv_smooth;
-};
-
-struct SatLinearRef {
-    const uint8_t * weights;
-    const uint8_t * out_blocks;
-    const uint8_t * aux;
-};
-
-struct I32LinearRef {
-    const uint8_t * stream;
-    const float * col_scales;
-    const float * bias;
-};
-
-inline LinearRef linear_ref(const LayerWeights & lw, int n_pad) {
-    const float * sb = lw.part<float>(lin_part::kScalesBias);
-    return {lw.part<uint8_t>(lin_part::kStream), sb, sb + n_pad, lw.part<float>(lin_part::kInvSmooth)};
-}
-
-inline SatLinearRef sat_linear_ref(const LayerWeights & lw) {
-    return {lw.part<uint8_t>(sat_lin_part::kWeights), lw.part<uint8_t>(sat_lin_part::kOutputBlocks),
-            lw.part<uint8_t>(sat_lin_part::kAux)};
-}
-
-inline I32LinearRef i32_linear_ref(const LayerWeights & lw, int n) {
-    const float * sb = lw.part<float>(i32_lin_part::kScalesBias);
-    return {lw.part<uint8_t>(i32_lin_part::kStream), sb, sb + n};
-}
-
-[[gnu::always_inline]] inline schedule::Transfer contiguous_transfer(size_t offset, const void * source,
-                                                                     uint32_t bytes) {
-    return {offset, source, bytes, 1, bytes, bytes};
-}
-
-[[gnu::always_inline]] inline void hmx_clear_both_int8() {
-    tile::clear_integer_accumulator();
-    tile::swap_accumulator();
-    tile::clear_integer_accumulator();
-    tile::swap_accumulator();
-}
-
-template <int kKTiles>
-[[gnu::always_inline]] inline void hmx_single_col_strided(const uint8_t * act_base, size_t k_step,
-                                                          const uint8_t * w_col0, const uint8_t * bias0,
-                                                          uint8_t * dst_col0, int tiles) {
-    const uint32_t ar = kTileB - 1;
-    const uint32_t wr = kWBytes - 1;
-    const uint32_t zero = 0;
-    const uint8_t * tb = act_base;
-    uint8_t * d0 = dst_col0;
-    hmx_clear_both_int8();
-    for (int t = 0; t < tiles; t++) {
-        const uint8_t * a = tb;
-        const uint8_t * w = w_col0;
-        for (int k = 0; k < kKTiles; k++) {
-            asm volatile(
-                "{\n"
-                " activation.ub = mxmem(%[a], %[ar]):deep\n"
-                " weight.b = mxmem(%[w], %[wr])\n"
-                "}\n"
-                :
-                : [a] "r"(a), [w] "r"(w), [ar] "r"(ar), [wr] "r"(wr)
-                : "memory");
-            a += k_step;
-            w += kWBytes;
-        }
-        asm volatile(
-            "bias = mxmem2(%[b0])\n"
-            "mxmem(%[d0], %[z]):after:sat.ub = acc\n"
-            :
-            : [b0] "r"(bias0), [d0] "r"(d0), [z] "r"(zero)
-            : "memory");
-        tb += kTileB;
-        d0 += kTileB;
-    }
-}
-
-template <int kKTiles>
-[[gnu::always_inline]] inline void hmx_colpair_strided_tiles(const uint8_t * act_base, size_t k_step,
-                                                             const uint8_t * w_col0, const uint8_t * w_col1,
-                                                             const uint8_t * bias0, const uint8_t * bias1,
-                                                             uint8_t * dst_col0, uint8_t * dst_col1, int tiles) {
-    static_assert(kKTiles >= 2 && kKTiles <= 1023);
-    const uint32_t act_range = kTileB - 1;
-    const uint32_t w_range = kWBytes - 1;
-    const uint32_t zero = 0;
-    const uint8_t * tb = act_base;
-    uint8_t * d0 = dst_col0;
-    uint8_t * d1 = dst_col1;
-    const uint8_t * a;
-    const uint8_t * w0;
-    const uint8_t * w1;
-    asm volatile(
-        "loop1(0f, %[tiles])\n"
-        "0:\n"
-        "{\n"
-        " %[a] = %[tb]\n"
-        " %[w0] = %[w0b]\n"
-        " %[w1] = %[w1b]\n"
-        " loop0(1f, #%[kt])\n"
-        "}\n"
-        "1:\n"
-        "{\n"
-        " activation.ub = mxmem(%[a], %[ar]):deep\n"
-        " weight.b = mxmem(%[w0], %[wr])\n"
-        " %[w0] = add(%[w0], #1024)\n"
-        "}\n"
-        "mxswapacc\n"
-        "{\n"
-        " activation.ub = mxmem(%[a], %[ar]):deep\n"
-        " weight.b = mxmem(%[w1], %[wr])\n"
-        " %[w1] = add(%[w1], #1024)\n"
-        " %[a] = add(%[a], %[kstep])\n"
-        "}\n"
-        "{\n"
-        " mxswapacc\n"
-        "}:endloop0\n"
-        "{\n"
-        " bias = mxmem2(%[b0])\n"
-        " %[tb] = add(%[tb], #2048)\n"
-        "}\n"
-        "{\n"
-        " mxmem(%[d0], %[z]):after:sat.ub = acc\n"
-        " %[d0] = add(%[d0], #2048)\n"
-        "}\n"
-        "bias = mxmem2(%[b1])\n"
-        "{\n"
-        " mxmem(%[d1], %[z]):after:sat.ub = acc\n"
-        " %[d1] = add(%[d1], #2048)\n"
-        "}:endloop1\n"
-        : [tb] "+&r"(tb), [d0] "+&r"(d0), [d1] "+&r"(d1), [a] "=&r"(a), [w0] "=&r"(w0), [w1] "=&r"(w1)
-        : [w0b] "r"(w_col0), [w1b] "r"(w_col1), [b0] "r"(bias0), [b1] "r"(bias1), [kstep] "r"(k_step),
-          [ar] "r"(act_range), [wr] "r"(w_range), [z] "r"(zero), [tiles] "r"(tiles), [kt] "i"(kKTiles)
-        : "lc0", "sa0", "lc1", "sa1", "memory");
-}
-
-[[gnu::always_inline]] inline Vector<uint8_t> quant_4_prescaled_to_quad(Vector<float> q0, Vector<float> q1,
-                                                                        Vector<float> q2, Vector<float> q3) {
-    const Vector<float> rows[4] = {q0, q1, q2, q3};
-    return i8::line_of_rows(rows);
-}
-
-[[gnu::always_inline]] inline Vector<uint8_t> quant_4_f32_to_quad(Vector<float> r0, Vector<float> r1, Vector<float> r2,
-                                                                  Vector<float> r3, Vector<float> inv_s,
-                                                                  Vector<float> zp_p05) {
-    return quant_4_prescaled_to_quad(r0 * inv_s + zp_p05, r1 * inv_s + zp_p05, r2 * inv_s + zp_p05,
-                                     r3 * inv_s + zp_p05);
-}
-
-[[gnu::always_inline]] inline void unpack_quad_to_4_f32(Vector<uint8_t> quad, Vector<float> sc, Vector<float> off,
-                                                        Vector<float> out[4]) {
-    const VectorPair<uint16_t> h = vector::widen(i8::unpack_saturated_quad(quad));
-    const VectorPair<uint32_t> w01 = vector::widen(h.low());
-    const VectorPair<uint32_t> w23 = vector::widen(h.high());
-    out[0] = vector::to_float(vector::reinterpret<int32_t>(w01.low())) * sc + off;
-    out[1] = vector::to_float(vector::reinterpret<int32_t>(w01.high())) * sc + off;
-    out[2] = vector::to_float(vector::reinterpret<int32_t>(w23.low())) * sc + off;
-    out[3] = vector::to_float(vector::reinterpret<int32_t>(w23.high())) * sc + off;
-}
-
-template <int kVecs>
-[[gnu::always_inline]] inline void ln_4_rows(Vector<float> (&x)[4][kVecs], const Vector<float> * gamma,
-                                             const Vector<float> * beta) {
-    constexpr float kInvN = 1.0f / static_cast<float>(kVecs * 32);
-    Vector<float> sums[4];
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 4; r++) {
-        Vector<float> s = x[r][0];
-#pragma clang loop unroll(full)
-        for (int v = 1; v < kVecs; v++) s = s + x[r][v];
-        sums[r] = s;
-    }
-    vector::sum_to_all_lanes_batch<4>(sums);
-
-    Vector<float> sq[4];
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 4; r++) {
-        const Vector<float> mean = sums[r] * kInvN;
-        Vector<float> s2 = Vector<float>::zero();
-#pragma clang loop unroll(full)
-        for (int v = 0; v < kVecs; v++) {
-            const Vector<float> d = x[r][v] - mean;
-            x[r][v] = d;
-            s2 = s2 + d * d;
-        }
-        sq[r] = s2;
-    }
-    vector::sum_to_all_lanes_batch<4>(sq);
-
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 4; r++) sq[r] = sq[r] * kInvN + 1e-5f;
-    vector::precise_reciprocal_square_root_batch<4>(sq);
-
-#pragma clang loop unroll(full)
-    for (int r = 0; r < 4; r++) {
-        const Vector<float> inv_std = sq[r];
-#pragma clang loop unroll(full)
-        for (int v = 0; v < kVecs; v++) {
-            x[r][v] = x[r][v] * inv_std * gamma[v] + beta[v];
-        }
-    }
-}
+namespace benzene::primitives::w8a8_linear {
 
 enum class InMode {
     kFp16,
@@ -473,7 +242,7 @@ struct WriteLinearOutput {
             const float * rsc = scales.data + quad_idx * 4;
 
             if constexpr (kOut == OutMode::kFp16AddLn || kOut == OutMode::kFp16Ln) {
-                static_assert(kBlocks == 8, "LN output expects hidden=256");
+                static_assert(kBlocks == 8);
                 Vector<float> x[4][8];
                 Vector<float> vg[8], vb[8];
 #pragma clang loop unroll(full)
@@ -649,7 +418,7 @@ struct WriteLinearOutput {
                     }
                 }
             } else if constexpr (kOut == OutMode::kMaxScore80) {
-                static_assert(kBlocks == 3, "kMaxScore80 expects N_pad=96 (80 classes)");
+                static_assert(kBlocks == 3);
                 auto * dst = static_cast<float *>(a.dst);
                 Vector<float> v0[4], v1[4], v2[4];
                 i8::quad_values(sums.data + 0 * i8::kSumVectors, quad_idx, rsc,
@@ -684,15 +453,6 @@ struct LinearUnits {
     static constexpr int units(const LinearArgs & a) { return (a.rows + 63) / 64; }
 };
 
-template <int kK, int kN, InMode kIn, OutMode kOut>
-using W8A8LinearPipe = schedule::Pipeline<
-    LinearArgs,
-    schedule::Chain<
-        schedule::Stage<QuantizeLinearInput<kK, kIn>, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<2>>,
-        schedule::Stage<MultiplyLinear<kK, kN>, schedule::OnDriver<0>, schedule::Ring<2>>,
-        schedule::Stage<WriteLinearOutput<kN, kOut>, schedule::OnWorkers<1>, schedule::Split<4>>>,
-    LinearUnits>;
-
 enum class StaticI32Out {
     kFp16Ln,
     kFp16AddLn,
@@ -726,18 +486,18 @@ struct StaticI32Hmx {
 
     static void run(const StaticI32Args & a, schedule::Unit unit, schedule::Resident<DeepWeights> weights,
                     schedule::Out<SumsBuf<kN>> sums) {
-        const uint8_t * act0 = a.src_u8 + static_cast<size_t>(unit.index) * kTileB;
+        const uint8_t * act0 = a.src_u8 + static_cast<size_t>(unit.index) * kTileBytes;
         for (int b = 0; b < kBlocks; b++) {
             if (unit.index == 0) weights.wait(b);
             const uint8_t * w = weights.data + static_cast<size_t>(b / 2) * 2 * i8::column_block_bytes<kK>() +
-                                static_cast<size_t>(b % 2) * kWBytes;
+                                static_cast<size_t>(b % 2) * kWeightBytes;
             tile::clear_integer_accumulator();
             for (int k = 0; k < kKT; k++) {
                 tile::multiply_uint8_int8_deep_weights(act0 + static_cast<size_t>(k) * a.src_plane_bytes,
-                                                       w + static_cast<size_t>(k) * 2 * kWBytes, kTileB - 1);
+                                                       w + static_cast<size_t>(k) * 2 * kWeightBytes, kTileBytes - 1);
             }
             i8::store_int32_as_uint8_slices(sums.data + static_cast<size_t>(b) * i8::kSumVectors,
-                                            w + static_cast<size_t>(kKT) * 2 * kWBytes);
+                                            w + static_cast<size_t>(kKT) * 2 * kWeightBytes);
         }
     }
 };
@@ -750,7 +510,7 @@ struct StaticI32Write {
     template <int kParts>
     static void run(const StaticI32Args & a, schedule::Unit unit, schedule::Part<kParts> part,
                     schedule::In<SumsBuf<kN>> sums) {
-        static_assert(kBlocks == 8, "StaticI32Write LN expects N=256");
+        static_assert(kBlocks == 8);
         const int base_quad = unit.index * 16 + part.index * 4;
         Vector<float> sc[8], bi[8], vg[8], vb[8];
 #pragma clang loop unroll(full)
@@ -802,197 +562,5 @@ struct StaticI32Write {
 struct StaticI32Units {
     static constexpr int units(const StaticI32Args & a) { return a.tiles; }
 };
-
-template <int kK, int kN, StaticI32Out kOut>
-using StaticI32LinearPipe = schedule::Pipeline<
-    StaticI32Args,
-    schedule::Chain<schedule::Stage<StaticI32Hmx<kK, kN>, schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<StaticI32Write<kN, kOut>, schedule::OnWorkers<0>, schedule::Split<4>>>,
-    StaticI32Units>;
-
-struct SelfAttnArgs {
-    const _Float16 * q;
-    const _Float16 * k;
-    const _Float16 * v;
-    _Float16 * out;
-    int tokens;
-    int blocks;
-};
-
-template <int kMaxBlocks>
-struct AttnKTiles : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return static_cast<size_t>(rtd::kHeads) * kMaxBlocks * kTileB; }
-};
-template <int kMaxBlocks>
-struct AttnVTiles : schedule::Tensor<uint8_t, schedule::Memory::kVtcm> {
-    static constexpr size_t bytes() { return static_cast<size_t>(rtd::kHeads) * kMaxBlocks * kTileB; }
-};
-
-template <int kMaxBlocks>
-using PackKvUses =
-    schedule::Placed<SelfAttnArgs, schedule::Writes<AttnKTiles<kMaxBlocks>>, schedule::Writes<AttnVTiles<kMaxBlocks>>>;
-
-template <int kMaxBlocks>
-using SelfAttnUses =
-    schedule::Placed<SelfAttnArgs, schedule::Reads<AttnKTiles<kMaxBlocks>>, schedule::Reads<AttnVTiles<kMaxBlocks>>>;
-
-template <int kMaxBlocks>
-struct PackKvStage {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const PackKvUses<kMaxBlocks> & a, schedule::Unit unit) {
-        const int pair = unit.index / a.blocks;
-        const int block = unit.index - pair * a.blocks;
-        const int h0 = 2 * pair;
-        const int h1 = 2 * pair + 1;
-        const int t0 = 32 * block;
-        const Vector<_Float16> zero = Vector<_Float16>::zero();
-
-        auto * k_all = vector::vectors(reinterpret_cast<_Float16 *>(a.template write<AttnKTiles<kMaxBlocks>>()));
-        auto * v_all = vector::vectors(reinterpret_cast<_Float16 *>(a.template write<AttnVTiles<kMaxBlocks>>()));
-
-        Vector<_Float16> * k0 = k_all + (static_cast<size_t>(h0) * kMaxBlocks + block) * kVecsPerTile;
-        Vector<_Float16> * k1 = k_all + (static_cast<size_t>(h1) * kMaxBlocks + block) * kVecsPerTile;
-        for (int line = 0; line < 16; line++) {
-            const int r_even = t0 + 2 * line;
-            const int r_odd = t0 + 2 * line + 1;
-            const Vector<_Float16> ev =
-                (r_even < a.tokens) ? vector::vectors(a.k + static_cast<size_t>(r_even) * rtd::kHidden)[pair] : zero;
-            const Vector<_Float16> od =
-                (r_odd < a.tokens) ? vector::vectors(a.k + static_cast<size_t>(r_odd) * rtd::kHidden)[pair] : zero;
-            const VectorPair<_Float16> p = fp16::lines_of_rows(ev, od);
-            k0[line] = p.low();
-            k1[line] = p.high();
-        }
-
-        fp16::Words v_words[32];
-        for (int r = 0; r < 32; r++) {
-            const int row = t0 + r;
-            v_words[r] = (row < a.tokens) ? vector::reinterpret<uint32_t>(
-                                                vector::vectors(a.v + static_cast<size_t>(row) * rtd::kHidden)[pair])
-                                          : fp16::Words::zero();
-        }
-        Vector<_Float16> * v0 = v_all + (static_cast<size_t>(h0) * kMaxBlocks + block) * kVecsPerTile;
-        Vector<_Float16> * v1 = v_all + (static_cast<size_t>(h1) * kMaxBlocks + block) * kVecsPerTile;
-        fp16::transpose_rows(v_words, v0, v1);
-    }
-};
-
-struct PairBlockUnits {
-    static constexpr int units(const SelfAttnArgs & a) { return 4 * a.blocks; }
-};
-
-template <int kMaxBlocks>
-using PackKvPipe = schedule::Pipeline<PackKvUses<kMaxBlocks>,
-                                      schedule::Chain<schedule::Stage<PackKvStage<kMaxBlocks>, schedule::OnWorkers<0>>>,
-                                      PairBlockUnits>;
-
-struct AttnQSlot : fp16::Buffer<4> {};
-template <int kMaxBlocks>
-struct AttnScoreSlot : fp16::Buffer<2 * kMaxBlocks> {};
-template <int kMaxBlocks>
-struct AttnProbSlot : fp16::Buffer<2 * (kMaxBlocks + 1)> {};
-struct AttnOutSlot : fp16::Buffer<2> {};
-
-template <int kMaxBlocks>
-struct AttnPackQ {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const SelfAttnUses<kMaxBlocks> & a, schedule::Unit unit, schedule::Out<AttnQSlot> q_slot) {
-        const int pair = unit.index / a.blocks;
-        const int block = unit.index - pair * a.blocks;
-        const int t0 = 32 * block;
-        fp16::Words q_words[32];
-        for (int r = 0; r < 32; r++) {
-            const int row = t0 + r;
-            q_words[r] = (row < a.tokens) ? vector::reinterpret<uint32_t>(
-                                                vector::vectors(a.q + static_cast<size_t>(row) * rtd::kHidden)[pair])
-                                          : fp16::Words::zero();
-        }
-        fp16::transpose_rows(q_words, q_slot.data + 0 * kVecsPerTile, q_slot.data + 2 * kVecsPerTile);
-        tile::attention::write_score_block(q_slot.data + 1 * kVecsPerTile, rtd::kHeadDim);
-        tile::attention::write_score_block(q_slot.data + 3 * kVecsPerTile, rtd::kHeadDim);
-    }
-};
-
-template <int kMaxBlocks>
-struct AttnScores {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-
-    static void run(const SelfAttnUses<kMaxBlocks> & a, schedule::Unit unit, schedule::In<AttnQSlot> q_slot,
-                    schedule::Out<AttnScoreSlot<kMaxBlocks>> scores) {
-        const int pair = unit.index / a.blocks;
-        const auto * k_all =
-            vector::vectors(reinterpret_cast<const _Float16 *>(a.template read<AttnKTiles<kMaxBlocks>>()));
-        tile::clear_fp16_accumulator();
-        for (int sub = 0; sub < 2; sub++) {
-            const int head = 2 * pair + sub;
-            tile::attention::multiply_keys(k_all + static_cast<size_t>(head) * kMaxBlocks * kVecsPerTile,
-                                           q_slot.data + static_cast<size_t>(sub) * 2 * kVecsPerTile, 1, a.blocks,
-                                           scores.data + static_cast<size_t>(sub) * kMaxBlocks * kVecsPerTile);
-        }
-    }
-};
-
-template <int kMaxBlocks>
-struct AttnSoftmax {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const SelfAttnUses<kMaxBlocks> & a, schedule::In<AttnScoreSlot<kMaxBlocks>> scores,
-                    schedule::Out<AttnProbSlot<kMaxBlocks>> probs) {
-        for (int sub = 0; sub < 2; sub++) {
-            tile::attention::softmax(scores.data + static_cast<size_t>(sub) * kMaxBlocks * kVecsPerTile, a.tokens,
-                                     probs.data + static_cast<size_t>(sub) * (kMaxBlocks + 1) * kVecsPerTile);
-        }
-    }
-};
-
-template <int kMaxBlocks>
-struct AttnValues {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-
-    static void run(const SelfAttnUses<kMaxBlocks> & a, schedule::Unit unit,
-                    schedule::In<AttnProbSlot<kMaxBlocks>> probs, schedule::Out<AttnOutSlot> out_slot) {
-        const int pair = unit.index / a.blocks;
-        const auto * v_all =
-            vector::vectors(reinterpret_cast<const _Float16 *>(a.template read<AttnVTiles<kMaxBlocks>>()));
-        tile::clear_fp16_accumulator();
-        for (int sub = 0; sub < 2; sub++) {
-            const int head = 2 * pair + sub;
-            tile::attention::multiply_values(v_all + static_cast<size_t>(head) * kMaxBlocks * kVecsPerTile,
-                                             static_cast<size_t>(a.blocks) * kVecsPerTile,
-                                             probs.data + static_cast<size_t>(sub) * (kMaxBlocks + 1) * kVecsPerTile, 1,
-                                             a.blocks, out_slot.data + static_cast<size_t>(sub) * kVecsPerTile);
-        }
-    }
-};
-
-template <int kMaxBlocks>
-struct AttnUnpackOut {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const SelfAttnUses<kMaxBlocks> & a, schedule::Unit unit, schedule::In<AttnOutSlot> out_slot) {
-        const int pair = unit.index / a.blocks;
-        const int block = unit.index - pair * a.blocks;
-        const int t0 = 32 * block;
-        fp16::Words rows[32];
-        fp16::untranspose_rows(out_slot.data + 0 * kVecsPerTile, out_slot.data + 1 * kVecsPerTile, rows);
-        const int valid = (a.tokens - t0 < 32) ? (a.tokens - t0) : 32;
-        for (int r = 0; r < valid; r++) {
-            vector::vectors(a.out + static_cast<size_t>(t0 + r) * rtd::kHidden)[pair] =
-                vector::reinterpret<_Float16>(rows[r]);
-        }
-    }
-};
-
-template <int kMaxBlocks>
-using SelfAttnCorePipe = schedule::Pipeline<
-    SelfAttnUses<kMaxBlocks>,
-    schedule::Chain<schedule::Stage<AttnPackQ<kMaxBlocks>, schedule::OnWorkers<0>, schedule::Ring<2>>,
-                    schedule::Stage<AttnScores<kMaxBlocks>, schedule::OnDriver<0>, schedule::Ring<2>>,
-                    schedule::Stage<AttnSoftmax<kMaxBlocks>, schedule::OnWorkers<1>, schedule::Ring<2>>,
-                    schedule::Stage<AttnValues<kMaxBlocks>, schedule::OnDriver<1>, schedule::Ring<2>>,
-                    schedule::Stage<AttnUnpackOut<kMaxBlocks>, schedule::OnWorkers<2>>>,
-    PairBlockUnits>;
 
 }

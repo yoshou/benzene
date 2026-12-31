@@ -1,4 +1,4 @@
-"""Exact COCO bbox AP@[.50:.05:.95] evaluator in pure NumPy (matches pycocotools COCOeval)."""
+"""Shared COCO dataset metadata, subset selection, and exact pure-NumPy bbox AP evaluator."""
 
 from __future__ import annotations
 
@@ -8,8 +8,18 @@ from pathlib import Path
 
 import numpy as np
 
-from .network import MSCOCO_LABEL_TO_CAT
-from .paths import COCO_ANN
+MSCOCO_CATEGORY_IDS: tuple[int, ...] = (
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+    11, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    22, 23, 24, 25, 27, 28, 31, 32, 33, 34,
+    35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+    46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+    56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+    67, 70, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 84, 85, 86, 87, 88, 89, 90,
+)
+MSCOCO_LABEL_TO_CAT: dict[int, int] = {i: cid for i, cid in enumerate(MSCOCO_CATEGORY_IDS)}
+MSCOCO_CAT_TO_LABEL: dict[int, int] = {cid: i for i, cid in enumerate(MSCOCO_CATEGORY_IDS)}
 
 IOU_THRS = np.linspace(0.50, 0.95, 10, dtype=np.float64)
 REC_THRS = np.linspace(0.00, 1.00, 101, dtype=np.float64)
@@ -22,8 +32,8 @@ AREA_RANGES = (
 MAX_DETS = 100
 
 
-def load_coco_gt(ann_path: Path = COCO_ANN) -> tuple[list[dict], dict[int, list[dict]], list[int]]:
-    """Load COCO val2017 image metadata and per-image GT annotations."""
+def load_coco_gt(ann_path: Path) -> tuple[list[dict], dict[int, list[dict]], list[int]]:
+    """Load COCO image metadata and per-image GT annotations."""
     with open(ann_path, "r") as f:
         data = json.load(f)
     images = sorted(data["images"], key=lambda x: x["id"])
@@ -32,6 +42,14 @@ def load_coco_gt(ann_path: Path = COCO_ANN) -> tuple[list[dict], dict[int, list[
         gt_by_img[ann["image_id"]].append(ann)
     cat_ids = sorted(c["id"] for c in data["categories"])
     return images, gt_by_img, cat_ids
+
+
+def select_eval_subset(images_meta: list[dict], limit: int | None) -> list[dict]:
+    """Deterministic evenly-spaced subset of COCO val2017 (or full set if limit is None/0)."""
+    if not limit or limit >= len(images_meta):
+        return images_meta
+    idx = np.linspace(0, len(images_meta) - 1, limit, dtype=int)
+    return [images_meta[int(i)] for i in idx]
 
 
 def _box_iou_xywh(dt: np.ndarray, gt: np.ndarray, iscrowd: np.ndarray) -> np.ndarray:
@@ -128,7 +146,6 @@ def evaluate_coco(
                 dt_ig = np.zeros((n_t, n_d), dtype=bool)
                 n_valid_g = int((~gt_ignore_s).sum())
 
-                # Fast path: only iterate detections that have max IoU >= 0.50
                 max_iou_per_d = ious.max(axis=1)
                 active_ds = np.flatnonzero(max_iou_per_d >= 0.50)
                 if active_ds.size > 0:

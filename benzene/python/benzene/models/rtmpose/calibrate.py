@@ -17,8 +17,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from benzene.models.rtmdet.calibrate import HIST_BINS, _dw_gram_add, _hist_add
-from benzene.models.rtmdet.cspnext import FP32
+from benzene.models.cspnext.calibration import HIST_BINS, dw_gram_add, hist_add
+from benzene.models.cspnext.network import FP32
 from benzene.models.vggt.convolution_quantization import channel_amax, gemm_rows
 
 from .evaluate import preload_crops
@@ -99,7 +99,7 @@ def calibrate(
 
             if not skip_H:
                 if is_dw:
-                    _dw_gram_add(rec["H"], x, mod.kernel_size[0], mod.padding[0])
+                    dw_gram_add(rec["H"], x, mod.kernel_size[0], mod.padding[0])
                     rec["n"] += x.shape[0] * min(x.shape[2] * x.shape[3], 4096)
                 else:
                     for rows in gemm_rows(mod, x, max_rows=16384):
@@ -137,9 +137,9 @@ def calibrate(
 
         def hook(_m, inputs, output):
             x = inputs[0].detach().float()
-            _hist_add(rec["hist"], x.permute(1, 0, 2, 3).reshape(x.shape[1], -1), lo_i, hi_i)
+            hist_add(rec["hist"], x.permute(1, 0, 2, 3).reshape(x.shape[1], -1), lo_i, hi_i)
             y = output.detach().float()
-            _hist_add(orec["hist"], y.permute(1, 0, 2, 3).reshape(y.shape[1], -1), lo_o, hi_o)
+            hist_add(orec["hist"], y.permute(1, 0, 2, 3).reshape(y.shape[1], -1), lo_o, hi_o)
 
         return hook
 

@@ -17,16 +17,14 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from benzene.models.rtdetrv2.metrics import load_coco_gt
+from benzene.coco import load_coco_gt
+from benzene.models.cspnext.calibration import HIST_BINS, dw_gram_add, hist_add
+from benzene.models.cspnext.network import CSPNeXtBlock, ChannelAttention
 from benzene.models.vggt.convolution_quantization import channel_amax, gemm_rows
 
-from .cspnext import CSPNeXtBlock, ChannelAttention
 from .network import FP32, load_letterbox_rgb_u8, load_rtmdet
 from .paths import COCO_ANN, COCO_IMAGES, OUT_DIR
-
-HIST_BINS = 2048
 
 
 def select_calib_images(images_meta: list[dict], n_calib: int = 128) -> list[dict]:
@@ -35,30 +33,6 @@ def select_calib_images(images_meta: list[dict], n_calib: int = 128) -> list[dic
     pool = [i for i in range(len(images_meta)) if i not in eval_idx]
     pick = np.linspace(0, len(pool) - 1, n_calib, dtype=int)
     return [images_meta[pool[int(p)]] for p in pick]
-
-
-def _hist_add(hist: torch.Tensor, vals: torch.Tensor, lo: torch.Tensor, hi: torch.Tensor) -> None:
-    """Accumulate per-channel 1D histograms for [C, N] float tensor vals into [C, BINS] int64 hist."""
-    c, bins = hist.shape
-    span = (hi - lo).clamp(min=1e-6)
-    idx = torch.floor((vals - lo[:, None]) / span[:, None] * bins).clamp(0, bins - 1).long()
-    ones = torch.ones_like(idx, dtype=torch.int64)
-    hist.scatter_add_(1, idx, ones)
-
-
-def _dw_gram_add(H_dw: torch.Tensor, x: torch.Tensor, k: int, pad: int) -> None:
-    """Accumulate per-channel [C, k*k, k*k] Gram matrix for depthwise Conv2d."""
-    b, c, h, w = x.shape
-    # Unfold per channel: [B, C, k*k, H*W]
-    u = F.unfold(x.float(), kernel_size=k, padding=pad).reshape(b, c, k * k, -1)
-    # Subsample spatial locations if huge so pass1 stays fast
-    n_sp = u.shape[-1]
-    if n_sp > 4096:
-        step = max(1, n_sp // 4096)
-        u = u[..., ::step]
-    # [C, k*k, B*S] @ [C, B*S, k*k] -> [C, k*k, k*k]
-    u_c = u.permute(1, 2, 0, 3).reshape(c, k * k, -1)
-    H_dw.add_(torch.bmm(u_c, u_c.transpose(1, 2)).double())
 
 
 @torch.no_grad()
@@ -116,7 +90,7 @@ def calibrate(
 
             if not skip_H:
                 if is_dw:
-                    _dw_gram_add(rec["H"], x, mod.kernel_size[0], mod.padding[0])
+                    dw_gram_add(rec["H"], x, mod.kernel_size[0], mod.padding[0])
                     rec["n"] += x.shape[0] * min(x.shape[2] * x.shape[3], 4096)
                 else:
                     for rows in gemm_rows(mod, x, max_rows=16384):
@@ -169,9 +143,9 @@ def calibrate(
 
         def hook(_m, inputs, output):
             x = inputs[0].detach().float()
-            _hist_add(rec["hist"], x.permute(1, 0, 2, 3).reshape(x.shape[1], -1), lo_i, hi_i)
+            hist_add(rec["hist"], x.permute(1, 0, 2, 3).reshape(x.shape[1], -1), lo_i, hi_i)
             y = output.detach().float()
-            _hist_add(orec["hist"], y.permute(1, 0, 2, 3).reshape(y.shape[1], -1), lo_o, hi_o)
+            hist_add(orec["hist"], y.permute(1, 0, 2, 3).reshape(y.shape[1], -1), lo_o, hi_o)
 
         return hook
 
@@ -181,7 +155,7 @@ def calibrate(
 
         def hook(_m, _inputs, output):
             y = output.detach().float()
-            _hist_add(orec["hist"], y.permute(1, 0, 2, 3).reshape(y.shape[1], -1), lo_o, hi_o)
+            hist_add(orec["hist"], y.permute(1, 0, 2, 3).reshape(y.shape[1], -1), lo_o, hi_o)
 
         return hook
 

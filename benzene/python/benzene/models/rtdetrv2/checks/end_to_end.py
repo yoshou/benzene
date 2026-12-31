@@ -20,9 +20,9 @@ import numpy as np
 import torch
 
 from benzene import board
+from benzene.coco import evaluate_coco, load_coco_gt, select_eval_subset
 
-from ..evaluate import preload_images, select_eval_subset
-from ..metrics import evaluate_coco, load_coco_gt
+from ..evaluate import preload_images
 from ..network import load_rtdetrv2, postprocess
 from ..paths import COCO_ANN, COCO_IMAGES, OUT_DIR, WEIGHTS
 from ..recipes import build_recipe

@@ -24,6 +24,12 @@ BENZENE_VECTOR_FUNCTION Vector<Lane> slide_down(Vector<Lane> high, Vector<Lane> 
     return {Q6_V_valign_VVR(high.bits, low.bits, bytes)};
 }
 
+template <int kBytes, class Lane>
+BENZENE_VECTOR_FUNCTION Vector<Lane> slide_down_immediate(Vector<Lane> high, Vector<Lane> low) {
+    static_assert(kBytes >= 0 && kBytes <= 7);
+    return {Q6_V_valign_VVI(high.bits, low.bits, kBytes)};
+}
+
 template <class Lane>
 BENZENE_VECTOR_FUNCTION Vector<Lane> slide_up(Vector<Lane> high, Vector<Lane> low, int bytes) {
     return {Q6_V_vlalign_VVR(high.bits, low.bits, bytes)};
@@ -125,6 +131,30 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> pack_to_uint8_interleaved(Vector<int32_t
     const Vector<int16_t> odd = pack_to_int16_saturating(v3, v1);
     return reinterpret<uint8_t>(
         interleave_halves(reinterpret<uint16_t>(interleave_halves(pack_to_uint8_saturating(odd, even)))));
+}
+
+template <class Lane>
+BENZENE_VECTOR_FUNCTION auto pack_high_halves(Vector<Lane> high, Vector<Lane> low) {
+    static_assert(sizeof(Lane) == 2, "2-byte lanes");
+    return Vector<std::conditional_t<std::is_signed_v<Lane>, int8_t, uint8_t>>{Q6_Vb_vpacko_VhVh(high.bits, low.bits)};
+}
+
+BENZENE_VECTOR_FUNCTION Vector<uint8_t> pack_shift_right_round_saturate(VectorPair<uint16_t> pair,
+                                                                        Vector<uint8_t> shift) {
+    return {Q6_Vub_vasr_WuhVub_rnd_sat(pair.bits, shift.bits)};
+}
+
+template <int kBank>
+BENZENE_VECTOR_FUNCTION Vector<uint8_t> lookup_table32(Vector<uint8_t> indices, Vector<uint8_t> table) {
+    static_assert(kBank >= 0 && kBank <= 7);
+    return {Q6_Vb_vlut32_VbVbI(indices.bits, table.bits, kBank)};
+}
+
+template <int kBank>
+BENZENE_VECTOR_FUNCTION Vector<uint8_t> lookup_table32_or(Vector<uint8_t> accumulator, Vector<uint8_t> indices,
+                                                          Vector<uint8_t> table) {
+    static_assert(kBank >= 0 && kBank <= 7);
+    return {Q6_Vb_vlut32or_VbVbVbI(accumulator.bits, indices.bits, table.bits, kBank)};
 }
 
 BENZENE_VECTOR_FUNCTION VectorPair<uint16_t> widen(Vector<uint8_t> v) {

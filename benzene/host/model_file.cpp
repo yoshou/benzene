@@ -179,4 +179,22 @@ bool add_range(const char * model, uint64_t offset, uint64_t bytes, int maximum,
     return true;
 }
 
+bool append_blob_reference(const ModelTable & table, const char * name, int parts, std::vector<WeightRange> * ranges,
+                           int32_t * reference) {
+    const TensorRecord * record = find_layer(table, name, parts);
+    if (record == nullptr) return false;
+    WeightRange & range = ranges->back();
+    if (record->offset < range.offset) {
+        fprintf(stderr, "%s before its range\n", name);
+        return false;
+    }
+    if (record->offset + record->bytes > range.offset + range.bytes) {
+        range.bytes = record->offset + record->bytes - range.offset;
+    }
+    reference[0] = static_cast<int32_t>(ranges->size() - 1);
+    reference[1] = static_cast<int32_t>(record->offset - range.offset);
+    for (int i = 0; i < parts; i++) reference[2 + i] = static_cast<int32_t>(record->parts[i]);
+    return true;
+}
+
 }

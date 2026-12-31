@@ -2,38 +2,124 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <memory>
+#include <type_traits>
 
-#include "dsp/models/modules/cspnext/ops.h"
-#include "dsp/runtime/cache.h"
-#include "dsp/runtime/status.h"
+#include "dsp/kernels/planar_int8.h"
+#include "dsp/models/modules/layer_weights.h"
 #include "dsp/schedule/graph.h"
+#include "benzene/protocol.h"
 
 namespace benzene::models::cspnext {
 
-struct AlignedDeleter {
-    void operator()(uint8_t * p) const { std::free(p); }
-};
-using AlignedBuf = std::unique_ptr<uint8_t[], AlignedDeleter>;
+namespace proto = protocol::cspnext;
+namespace p8 = kernels::planar_int8;
+using p8::AddRef;
+using p8::CaArgs;
+using p8::CaGapPipe;
+using p8::CaRef;
+using p8::CaScalePipe;
+using p8::Conv1x1Args;
+using p8::Conv1x1SiluPipe;
+using p8::Conv1x1SiluUpdPipe;
+using p8::Conv3x3Args;
+using p8::Conv3x3Pipe;
+using p8::Conv3x3SiluPipe;
+using p8::Conv3x3SiluUpdPipe;
+using p8::ConvRef;
+using p8::ConvStreamEntry;
+using p8::CopyPlanesArgs;
+using p8::CopyPlanesPipe;
+using p8::DeclareTensors;
+using p8::DmaLoadPlanesPipe;
+using p8::DmaLoadPlanesUpdPipe;
+using p8::DmaPlanesArgs;
+using p8::DmaRgbStripArgs;
+using p8::DmaRgbStripPipe;
+using p8::DmaStorePlanesPipe;
+using p8::DmaStorePlanesUpdPipe;
+using p8::Dw5x5Args;
+using p8::Dw5x5SiluPipe;
+using p8::DwRef;
+using p8::FixedTensor;
+using p8::kBiasBytes;
+using p8::kConv3x3TU;
+using p8::kTileBytes;
+using p8::kVecsPerTile;
+using p8::make_stream_layout;
+using p8::quads_per_row;
+using p8::ResAddArgs;
+using p8::ResAddPipe;
+using p8::ResidentConvStream;
+using p8::RowStem0Args;
+using p8::RowStem0Pipe;
+using p8::RowStemMidArgs;
+using p8::RowStemMidPipe;
+using p8::SiluInplaceArgs;
+using p8::SiluInplacePipe;
+using p8::SiluMode;
+using p8::SppMaxPoolPipe;
+using p8::SppPoolArgs;
+using p8::StaticLayout;
+using p8::StreamedConv3x3SiluUpdPipe;
+using p8::StreamLayoutInfo;
+using p8::tiles_for_hw;
+using p8::Upsample2xArgs;
+using p8::Upsample2xPipe;
 
-inline AlignedBuf alloc_aligned(size_t bytes) {
-    void * p = nullptr;
-    if (posix_memalign(&p, kTileB, ((bytes + kTileB - 1) / kTileB) * kTileB) != 0) return nullptr;
-    return AlignedBuf(static_cast<uint8_t *>(p));
+inline ConvRef conv_ref(const LayerWeights & lw) {
+    return {lw.part<uint8_t>(proto::sat_conv_part::kWeights), lw.part<uint8_t>(proto::sat_conv_part::kOutputBlocks),
+            lw.part<uint8_t>(proto::sat_conv_part::kAux), lw.part<uint8_t>(proto::sat_conv_part::kPadCodes)};
 }
 
-template <size_t kBytes, schedule::Memory kMem = schedule::Memory::kVtcm>
-struct FixedTensor : schedule::Tensor<uint8_t, kMem> {
-    static constexpr size_t bytes() { return kBytes; }
+inline DwRef dw_ref(const LayerWeights & lw) {
+    return {lw.part<uint8_t>(proto::dw5x5_part::kWeights), lw.part<uint8_t>(proto::dw5x5_part::kParams),
+            lw.part<uint8_t>(proto::dw5x5_part::kPadCodes)};
+}
+
+inline AddRef add_ref(const LayerWeights & lw) {
+    return {lw.part<uint8_t>(proto::add_part::kParams)};
+}
+
+inline CaRef ca_ref(const LayerWeights & lw) {
+    return {lw.part<_Float16>(proto::ca_part::kFcWeights), lw.part<float>(proto::ca_part::kFcBias),
+            lw.part<float>(proto::ca_part::kInQ), lw.part<float>(proto::ca_part::kOutQ)};
+}
+
+template <class Root, int kMaxB>
+struct BatchChunkCount {
+    static constexpr int count(const Root & v) { return (v.batch + kMaxB - 1) / kMaxB; }
 };
 
-template <class Values>
-struct StaticLayout {
-    static constexpr Values planned() { return {}; }
-    template <class T>
-    static constexpr size_t bytes(const Values &, const T *) {
-        return T::bytes();
+template <class Root>
+struct BatchChunkScope {
+    const Root * root = nullptr;
+    int b0 = 0;
+    int batch = 1;
+    const ConvRef * convs = nullptr;
+    const DwRef * dws = nullptr;
+    const AddRef * adds = nullptr;
+    const CaRef * cas = nullptr;
+};
+
+template <class Root, int kMaxB>
+struct BatchChunkOf {
+    static constexpr BatchChunkScope<Root> of(const Root & v, int idx) {
+        const int chunks = (v.batch + kMaxB - 1) / kMaxB;
+        const int base = v.batch / chunks;
+        const int extra = v.batch % chunks;
+        const int b0 = idx * base + (idx < extra ? idx : extra);
+        const int cur_b = base + (idx < extra ? 1 : 0);
+        return {&v, b0, cur_b, v.convs, v.dws, v.adds, v.cas};
+    }
+};
+
+template <class Values, int kCb, int kTilesPerImg, size_t kVtcmCbOffPlanes = 0>
+struct ChunkDmaOf {
+    static DmaPlanesArgs of(const Values & v) {
+        const size_t img_cb_b = static_cast<size_t>(kTilesPerImg) * kTileBytes;
+        const size_t vtcm_cb_b = static_cast<size_t>(v.batch) * img_cb_b;
+        const size_t ddr_img_b = static_cast<size_t>(kCb) * img_cb_b;
+        return {static_cast<size_t>(v.b0) * ddr_img_b, v.batch, kCb, img_cb_b, vtcm_cb_b, kVtcmCbOffPlanes * vtcm_cb_b};
     }
 };
 
@@ -41,7 +127,7 @@ template <class Values, int kIdx, int kTilesPerImg>
 struct Conv1x1Of {
     static Conv1x1Args of(const Values & v) {
         const int tot_t = v.batch * kTilesPerImg;
-        const size_t cb_b = static_cast<size_t>(tot_t) * kTileB;
+        const size_t cb_b = static_cast<size_t>(tot_t) * kTileBytes;
         return {v.convs[kIdx], tot_t, cb_b, cb_b, 0, 0};
     }
 };
@@ -59,10 +145,10 @@ struct Conv3x3Of {
                 kOutH,
                 0,
                 kInH,
-                static_cast<size_t>(v.batch * kInT) * kTileB,
-                static_cast<size_t>(v.batch * kOutT) * kTileB,
-                static_cast<size_t>(kInT) * kTileB,
-                static_cast<size_t>(kOutT) * kTileB,
+                static_cast<size_t>(v.batch * kInT) * kTileBytes,
+                static_cast<size_t>(v.batch * kOutT) * kTileBytes,
+                static_cast<size_t>(kInT) * kTileBytes,
+                static_cast<size_t>(kOutT) * kTileBytes,
                 0,
                 0,
                 0,
@@ -75,7 +161,7 @@ template <class Values, int kIdx, int kTilesPerImg>
 struct SiluOf {
     static SiluInplaceArgs of(const Values & v) {
         const int tot_t = v.batch * kTilesPerImg;
-        return {v.convs[kIdx].aux, tot_t * kVecsPerTile, static_cast<size_t>(tot_t) * kTileB, 0, 0};
+        return {v.convs[kIdx].aux, tot_t * kVecsPerTile, static_cast<size_t>(tot_t) * kTileBytes, 0, 0};
     }
 };
 
@@ -83,8 +169,9 @@ template <class Values, int kIdx, int kH, int kW>
 struct Dw5x5Of {
     static constexpr int kT = tiles_for_hw(kH, kW);
     static Dw5x5Args of(const Values & v) {
-        return {v.dws[kIdx], v.batch, static_cast<size_t>(v.batch * kT) * kTileB, static_cast<size_t>(kT) * kTileB,
-                0,           0};
+        return {
+            v.dws[kIdx], v.batch, static_cast<size_t>(v.batch * kT) * kTileBytes, static_cast<size_t>(kT) * kTileBytes,
+            0,           0};
     }
 };
 
@@ -92,7 +179,7 @@ template <class Values, int kIdx, int kTilesPerImg>
 struct ResAddOf {
     static ResAddArgs of(const Values & v) {
         const int tot_t = v.batch * kTilesPerImg;
-        return {v.adds[kIdx], tot_t, static_cast<size_t>(tot_t) * kTileB};
+        return {v.adds[kIdx], tot_t, static_cast<size_t>(tot_t) * kTileBytes};
     }
 };
 
@@ -100,7 +187,8 @@ template <class Values, int kIdx, int kH, int kW>
 struct CaOf {
     static constexpr int kT = tiles_for_hw(kH, kW);
     static CaArgs of(const Values & v) {
-        return {v.cas[kIdx], v.batch, static_cast<size_t>(v.batch * kT) * kTileB, static_cast<size_t>(kT) * kTileB};
+        return {v.cas[kIdx], v.batch, static_cast<size_t>(v.batch * kT) * kTileBytes,
+                static_cast<size_t>(kT) * kTileBytes};
     }
 };
 
@@ -108,7 +196,7 @@ template <class Values, int kH, int kW>
 struct SppPoolOf {
     static constexpr int kT = tiles_for_hw(kH, kW);
     static SppPoolArgs of(const Values & v) {
-        return {v.batch, static_cast<size_t>(v.batch * kT) * kTileB, static_cast<size_t>(kT) * kTileB};
+        return {v.batch, static_cast<size_t>(v.batch * kT) * kTileBytes, static_cast<size_t>(kT) * kTileBytes};
     }
 };
 
@@ -117,9 +205,9 @@ struct Upsample2xOf {
     static constexpr int kInT = tiles_for_hw(kInH, kInW);
     static constexpr int kOutT = tiles_for_hw(2 * kInH, 2 * kInW);
     static Upsample2xArgs of(const Values & v) {
-        const size_t dst_cb_b = static_cast<size_t>(v.batch * kOutT) * kTileB;
-        return {v.batch,  static_cast<size_t>(v.batch * kInT) * kTileB, static_cast<size_t>(kInT) * kTileB,
-                dst_cb_b, static_cast<size_t>(kOutT) * kTileB,          kDstCbOffPlanes * dst_cb_b};
+        const size_t dst_cb_b = static_cast<size_t>(v.batch * kOutT) * kTileBytes;
+        return {v.batch,  static_cast<size_t>(v.batch * kInT) * kTileBytes, static_cast<size_t>(kInT) * kTileBytes,
+                dst_cb_b, static_cast<size_t>(kOutT) * kTileBytes,          kDstCbOffPlanes * dst_cb_b};
     }
 };
 
@@ -127,7 +215,7 @@ template <class Values, int kTilesPerImg, int kDstCbOffsetPlanes>
 struct CopyPlanesOf {
     static CopyPlanesArgs of(const Values & v) {
         const int tot_t = v.batch * kTilesPerImg;
-        const size_t cb_b = static_cast<size_t>(tot_t) * kTileB;
+        const size_t cb_b = static_cast<size_t>(tot_t) * kTileBytes;
         return {tot_t, cb_b, cb_b, 0, static_cast<size_t>(kDstCbOffsetPlanes) * cb_b};
     }
 };

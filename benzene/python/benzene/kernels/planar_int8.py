@@ -1,15 +1,10 @@
-"""Shared binary weight/parameter packers for CSPNeXt DSP modules (RTMDet & RTMPose).
-
-Every packer matches the exact binary layout consumed by:
-  - benzene/include/benzene/protocol.h (namespace benzene::protocol::cspnext)
-  - benzene/dsp/models/modules/cspnext/ops.h
-"""
+"""Binary weight/parameter packers for planar-int8 DSP kernels (benzene/dsp/kernels/planar_int8.h)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import math
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -17,16 +12,12 @@ import torch
 import torch.nn as nn
 
 from benzene.kernels.convolution_int8 import cnn_output_blocks, convolution_int8_stream
-from benzene.models.vggt.convolution_quantization import taps, weight_matrix
 from benzene.quantization import FORMATS, activation_quantizer, gptq, int8_weight_codes
-
-from .cspnext import IMAGENET_RGB_MEAN, IMAGENET_RGB_STD
-from .recipes import quantize_dw_conv, silu_post_quantizer_group32_mse
 
 DEAD_SCALE = 1e-9
 SILU_LUT_RMAX = 8.0
 SILU_LUT_MID = 63.5
-SILU_LUT_SCALE = SILU_LUT_MID / SILU_LUT_RMAX  # 7.9375 (128-entry vlut32, 4 ops!)
+SILU_LUT_SCALE = SILU_LUT_MID / SILU_LUT_RMAX
 SILU_FP16_MAX_RATIO = 200.0
 SILU_MIN_POST_SCALE = 1e-4
 
@@ -39,6 +30,10 @@ def f32(t: torch.Tensor | np.ndarray) -> np.ndarray:
 
 def cat_f32(*arrs) -> np.ndarray:
     return np.ascontiguousarray(np.concatenate([f32(a).reshape(-1) for a in arrs]), dtype=np.float32)
+
+
+def _silu_np(x: np.ndarray) -> np.ndarray:
+    return x / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
 
 
 def pack_compact_int8_weights(base_stream: bytes, K: int, N: int) -> bytes:
@@ -60,6 +55,109 @@ def pack_compact_int8_weights(base_stream: bytes, K: int, N: int) -> bytes:
     return out
 
 
+def pack_pad_codes_quad(z_in_pad: np.ndarray) -> bytes:
+    """Pack per-channel uint8 zero-points into native-quad 128B vectors (4x repeated per channel)."""
+    z = np.asarray(z_in_pad, dtype=np.uint8).reshape(-1)
+    assert z.size % 32 == 0
+    return np.ascontiguousarray(np.repeat(z, 4), dtype=np.uint8).tobytes()
+
+
+def group_mse_quantizer(stat: dict, group_size: int = 32, signed: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+    """Histogram-MSE quantizer sharing (s, z) per group_size channels."""
+    h = stat["hist"].double().cpu()
+    lo = stat["min"].double().cpu()
+    hi = stat["max"].double().cpu()
+    c, bins = h.shape
+    fracs = torch.linspace(0.5 / bins, 1.0 - 0.5 / bins, bins, dtype=torch.float64)
+    s_out = torch.empty(c, dtype=torch.float64)
+    z_out = torch.empty(c, dtype=torch.float64)
+    for c0 in range(0, c, group_size):
+        c1 = min(c0 + group_size, c)
+        lo_g = 0.0 if not signed else min(float(lo[c0:c1].min().item()), 0.0)
+        hi_g = max(float(hi[c0:c1].max().item()), 0.0)
+        ch_lo = lo[c0:c1].clamp(max=0.0)
+        ch_hi = hi[c0:c1].clamp(min=0.0)
+        ch_hi = torch.where(ch_hi <= ch_lo, ch_lo + 1e-6, ch_hi)
+        ch_h = h[c0:c1]
+        centers = ch_lo[:, None] + (ch_hi - ch_lo)[:, None] * fracs[None, :]
+        best_err = float("inf")
+        best_s, best_z = max((hi_g - lo_g) / 255.0, 1e-7), 0.0
+        for alpha in (1.0, 0.98, 0.95, 0.92, 0.88, 0.84, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35):
+            a_lo = lo_g * alpha if signed else 0.0
+            a_hi = hi_g * alpha
+            s = max((a_hi - a_lo) / 255.0, 1e-7)
+            z = 0.0 if not signed else max(0.0, min(255.0, float(round(-a_lo / s))))
+            q = torch.round(centers / s + z).clamp(0.0, 255.0)
+            err = float((((q - z) * s - centers) ** 2 * ch_h).sum().item())
+            if err < best_err:
+                best_err, best_s, best_z = err, s, z
+        s_out[c0:c1] = best_s
+        z_out[c0:c1] = best_z
+    return s_out.float(), z_out.float()
+
+
+def silu_post_quantizer(pre_stat: dict, group_size: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
+    """Histogram-MSE group uint8 quantizer for SiLU(x)."""
+    h = pre_stat["hist"].double().cpu()
+    lo = pre_stat["min"].double().cpu().clamp(max=0.0)
+    hi = pre_stat["max"].double().cpu().clamp(min=0.0)
+    hi = torch.where(hi <= lo, lo + 1e-6, hi)
+    c, bins = h.shape
+    fracs = torch.linspace(0.5 / bins, 1.0 - 0.5 / bins, bins, dtype=torch.float64)
+    x_c = lo[:, None] + (hi - lo)[:, None] * fracs[None, :]
+    y_c = torch.from_numpy(_silu_np(x_c.numpy()))
+    s_out = torch.empty(c, dtype=torch.float64)
+    z_out = torch.empty(c, dtype=torch.float64)
+    for c0 in range(0, c, group_size):
+        c1 = min(c0 + group_size, c)
+        yc = y_c[c0:c1]
+        hc = h[c0:c1]
+        ylo = min(float(yc.min().item()), 0.0)
+        yhi = max(float(yc.max().item()), 0.0)
+        best_err = float("inf")
+        best_s, best_z = max((yhi - ylo) / 255.0, 1e-7), 0.0
+        for alpha in (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25):
+            al = ylo
+            ah = yhi * alpha
+            s = max((ah - al) / 255.0, 1e-7)
+            z = max(0.0, min(255.0, float(round(-al / s))))
+            q = torch.round(yc / s + z).clamp(0.0, 255.0)
+            err = float((((q - z) * s - yc) ** 2 * hc).sum().item())
+            if err < best_err:
+                best_err, best_s, best_z = err, s, z
+        s_out[c0:c1] = best_s
+        z_out[c0:c1] = best_z
+    return s_out.float(), z_out.float()
+
+
+def quantize_dw_conv(
+    mod: nn.Conv2d, s_in: torch.Tensor, H_dw: torch.Tensor | None, method: str = "gptq"
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-channel int8 quantization of depthwise Conv2d weights [C, 1, K, K]."""
+    w = mod.weight.detach().double().cpu().reshape(mod.out_channels, -1)
+    c = w.shape[0]
+    codes = torch.empty_like(w)
+    s_w = torch.empty(c, dtype=torch.float64)
+    fmt = FORMATS["int8_pc"]
+    if method == "gptq" and H_dw is not None:
+        H_all = H_dw.double().cpu()
+        for ch in range(c):
+            w_eff = w[ch : ch + 1] * float(s_in[ch])
+            Hc = H_all[ch] / (float(s_in[ch]) ** 2 + 1e-18)
+            q, sc = gptq(w_eff, Hc, fmt)
+            s_c = float(sc[0])
+            codes[ch] = torch.round(q[0] / max(s_c, 1e-12)).clamp(-127, 127)
+            s_w[ch] = max(s_c, 1e-12)
+    else:
+        for ch in range(c):
+            w_eff = w[ch] * float(s_in[ch])
+            s_c = max(float(w_eff.abs().max().item()) / 127.0, 1e-12)
+            codes[ch] = torch.round(w_eff / s_c).clamp(-127, 127)
+            s_w[ch] = s_c
+    w_dq = (codes * s_w[:, None] / s_in.double()[:, None]).reshape(mod.weight.shape).float()
+    return w_dq, codes.to(torch.int8), s_w.float()
+
+
 def safe_post_quantizer(
     s_post: torch.Tensor, z_post: torch.Tensor, s_pre: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -71,7 +169,6 @@ def safe_post_quantizer(
         min_s = torch.maximum(min_s, s_pre.double().cpu() / SILU_FP16_MAX_RATIO)
     need = s < min_s
     if bool(need.any()):
-        # Keep zero-point anchored at 0 when widening scale on tiny/dead channels
         old_lo = -z * s
         s = torch.where(need, min_s, s)
         z = torch.where(need, (-old_lo / s).round().clamp(0.0, 255.0), z)
@@ -84,7 +181,7 @@ def quantizer_from_stat(stat: dict, signed: bool = True) -> tuple[torch.Tensor, 
 
 
 def silu_post_from_out_stat(out_stat: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    s, z = silu_post_quantizer_group32_mse(out_stat, group_size=1)
+    s, z = silu_post_quantizer(out_stat, group_size=1)
     return s.double().cpu(), z.double().cpu().round().clamp(0.0, 255.0)
 
 
@@ -96,13 +193,7 @@ def pack_silu_pc_hf(
     z_post: torch.Tensor,
     dead: torch.Tensor | None = None,
 ) -> bytes:
-    """Pack per-channel FP16 + universal 128-entry vlut32-sigmoid params (10 FP16 HVX vecs = 1280 B / 32 ch).
-
-    For each channel:
-      idx = clamp(round(q * s_idx + b_idx), 0, 127)       where x = (q - z_pre) * s_pre in [-8, +8]
-      sig = kSigmoidLut128[idx] in [0..255]               (~ 255 * sigmoid(x))
-      y   = round(clamp((q * s_out + b_out) * sig + z_post, 0, 255))
-    """
+    """Pack per-channel FP16 + universal 128-entry vlut32-sigmoid params (10 FP16 HVX vecs = 1280 B / 32 ch)."""
     sp = s_pre.double().cpu()
     zp = z_pre.double().cpu()
     so = s_post.double().cpu()
@@ -134,10 +225,6 @@ def pack_silu_pc_hf(
     out = b"".join(chunks)
     assert len(out) == (c // 32) * 1280
     return out
-
-
-def _silu_np(x: np.ndarray) -> np.ndarray:
-    return x / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
 
 
 def silu_vlut_pre_post(
@@ -258,13 +345,6 @@ def pack_silu_vlut(
     return out
 
 
-def pack_pad_codes_quad(z_in_pad: np.ndarray) -> bytes:
-    """Pack per-channel uint8 zero-points into native-quad 128B vectors (4x repeated per channel)."""
-    z = np.asarray(z_in_pad, dtype=np.uint8).reshape(-1)
-    assert z.size % 32 == 0
-    return np.ascontiguousarray(np.repeat(z, 4), dtype=np.uint8).tobytes()
-
-
 @torch.no_grad()
 def _gptq_conv_cached(
     name: str,
@@ -280,8 +360,8 @@ def _gptq_conv_cached(
     if path.exists():
         rec = torch.load(path, map_location="cpu", weights_only=False)
         return rec["codes"], rec["s_w"]
-    t = taps(mod)
-    w = weight_matrix(mod).double().cpu()
+    t = mod.kernel_size[0] * mod.kernel_size[1]
+    w = mod.weight.detach().reshape(mod.weight.shape[0], -1).double().cpu()
     codes, s_w = int8_weight_codes(w, s_in.double().cpu().repeat_interleave(t), stat["H"], "gptq", device)
     codes = codes.to(torch.int8).cpu()
     s_w = s_w.double().cpu()
@@ -307,26 +387,24 @@ def pack_sat_conv_silu(
     out_pad: int | None = None,
     in_map: list[int] | None = None,
     out_map: list[int] | None = None,
-    is_stem0: bool = False,
+    input_delta: Sequence[float] | None = None,
+    zero_pad_codes: bool = False,
     silu_mode: str = "pc",
 ) -> list[bytes]:
-    """Pack ConvBNAct as 4-part cspnext::sat_conv_part [weights, out_blocks, silu_aux, pad_codes]."""
+    """Pack ConvBNAct as 4-part sat_conv_part [weights, out_blocks, silu_aux, pad_codes]."""
     assert silu_mode in ("pc", "g32_u8", "g16_u7")
     codes_raw, s_w_raw = _gptq_conv_cached(name, mod, stat, s_in, device, out_dir)
     co, ci, kh, kw = mod.weight.shape
     taps_n = kh * kw
     bias_raw = mod.bias.detach().double().cpu().clone() if mod.bias is not None else torch.zeros(co, dtype=torch.float64)
 
-    if is_stem0:
-        # Absorb sub-integer RGB mean delta (round(mean) - mean) / std into stem.0 bias
-        delta = torch.tensor(
-            [(round(m) - m) / s for m, s in zip(IMAGENET_RGB_MEAN, IMAGENET_RGB_STD)], dtype=torch.float64
-        )
+    if input_delta is not None:
+        delta = torch.tensor(list(input_delta), dtype=torch.float64)
         w64 = mod.weight.detach().double().cpu()
-        bias_raw = bias_raw + (w64 * delta.reshape(1, 3, 1, 1)).sum(dim=(1, 2, 3))
+        bias_raw = bias_raw + (w64 * delta.reshape(1, -1, 1, 1)).sum(dim=(1, 2, 3))
 
     co_p = out_pad if out_pad is not None else (((co + 31) // 32) * 32)
-    ci_p = in_pad if in_pad is not None else (ci if is_stem0 else (((ci + 31) // 32) * 32))
+    ci_p = in_pad if in_pad is not None else (((ci + 31) // 32) * 32)
     i_idx = list(range(ci)) if in_map is None else in_map
     o_idx = list(range(co)) if out_map is None else out_map
     assert len(i_idx) == ci and len(o_idx) == co
@@ -378,7 +456,6 @@ def pack_sat_conv_silu(
     else:
         gs = 32 if silu_mode == "g32_u8" else 16
         qmax = 255.0 if silu_mode == "g32_u8" else 127.0
-        # Ensure group-uniform s_pre respects HMX FP16 m range AND inactive padding slots share group z_pre
         for g0 in range(0, co_p, gs):
             g_act = active_mask[g0 : g0 + gs]
             if not bool(g_act.any()):
@@ -413,7 +490,7 @@ def pack_sat_conv_silu(
     else:
         aux_bytes = pack_silu_vlut(s_pre_d, z_pre_d, s_post_d, z_post_d, silu_mode, active_mask)
 
-    if is_stem0:
+    if zero_pad_codes:
         pad_bytes = np.zeros(128, dtype=np.uint8).tobytes()
     else:
         pad_bytes = pack_pad_codes_quad(z_in_pad.astype(np.uint8))
@@ -437,16 +514,7 @@ def pack_dw5x5_silu(
     s_pre: torch.Tensor | None = None,
     z_pre: torch.Tensor | None = None,
 ) -> list[bytes]:
-    """Pack 5x5 DW ConvBNAct as 3-part cspnext::dw5x5_part [weights, params, pad_codes].
-
-    vrmpy int8 weight layout (10 HVX vecs = 1280 B / cb):
-      - vecs 0..4 (dy=0..4): word c = [w(c,dy,0), w(c,dy,1), w(c,dy,2), w(c,dy,3)]
-      - vec 5 (col4 dy=0..3): word c = [w(c,0,4), w(c,1,4), w(c,2,4), w(c,3,4)]
-      - vecs 6..9 (tap (4,4) at byte p=0..3): word c = [w(c,4,4) at byte p, 0 elsewhere]
-    param layout:
-      - silu_mode='pc' (640 B / cb): s_idx, b_idx, s_out, b_out (FP32) + z_post dup (FP16)
-      - silu_mode='g32_u8'|'g16_u7' (512 B / cb): s_pre, b_pre (FP32, +0.5 folded) + 256B vlut32 tables
-    """
+    """Pack 5x5 DW ConvBNAct as 3-part dw5x5_part [weights, params, pad_codes]."""
     assert silu_mode in ("pc", "g32_u8", "g16_u7")
     _, codes_raw, s_w_raw = quantize_dw_conv(mod, s_in.float(), stat.get("H"), method="gptq")
     c = mod.out_channels
@@ -485,7 +553,7 @@ def pack_dw5x5_silu(
 
     w_chunks = []
     for cb in range(0, c_p, 32):
-        sub = codes_np[cb : cb + 32]  # [32, 5, 5]
+        sub = codes_np[cb : cb + 32]
         for dy in range(5):
             w_chunks.append(np.ascontiguousarray(sub[:, dy, :4], dtype=np.int8).tobytes())
         w_chunks.append(np.ascontiguousarray(sub[:, :4, 4], dtype=np.int8).tobytes())
@@ -542,8 +610,55 @@ def pack_dw5x5_silu(
     return [w_bytes, p_bytes, pad_bytes]
 
 
+def pack_u8_add_params(
+    s_a: torch.Tensor,
+    z_a: torch.Tensor,
+    s_b: torch.Tensor,
+    z_b: torch.Tensor,
+    s_out: torch.Tensor,
+    z_out: torch.Tensor,
+) -> bytes:
+    """Pack per-channel 5-op HVX native-quad unsigned integer add params (512 B / 32 ch) for ReLU residual add."""
+    s_a, z_a = s_a.double().cpu(), z_a.double().cpu()
+    s_b, z_b = s_b.double().cpu(), z_b.double().cpu()
+    s_out, z_out = s_out.double().cpu(), z_out.double().cpu()
+    dead = s_out < DEAD_SCALE
+    safe_so = torch.where(dead, torch.ones_like(s_out), s_out)
+    ma = torch.where(dead, torch.zeros_like(s_a), s_a / safe_so).numpy()
+    mb = torch.where(dead, torch.zeros_like(s_b), s_b / safe_so).numpy()
+    b = torch.where(dead, z_out, (-(z_a * s_a + z_b * s_b)) / safe_so + z_out).numpy()
+    c = len(ma)
+    assert c % 32 == 0
+    ma_u8 = np.zeros(c, dtype=np.uint8)
+    mb_u8 = np.zeros(c, dtype=np.uint8)
+    bneg_u16 = np.zeros(c, dtype=np.uint16)
+    shift_u8 = np.zeros(c, dtype=np.uint8)
+    for i in range(c):
+        best_s = 0
+        for s in range(7, -1, -1):
+            sc = float(1 << s)
+            aq = int(round(ma[i] * sc))
+            bq = int(round(mb[i] * sc))
+            bn = int(round(max(0.0, -b[i]) * sc))
+            if aq <= 255 and bq <= 255 and 255 * (aq + bq) <= 65535 and bn <= 65535:
+                best_s = s
+                break
+        sc = float(1 << best_s)
+        ma_u8[i] = int(round(ma[i] * sc))
+        mb_u8[i] = int(round(mb[i] * sc))
+        bneg_u16[i] = int(round(max(0.0, -b[i]) * sc))
+        shift_u8[i] = best_s
+    chunks = []
+    for cb in range(0, c, 32):
+        chunks.append(np.ascontiguousarray(np.repeat(ma_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
+        chunks.append(np.ascontiguousarray(np.repeat(mb_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
+        chunks.append(np.ascontiguousarray(np.repeat(bneg_u16[cb : cb + 32], 2), dtype="<u2").tobytes())
+        chunks.append(np.ascontiguousarray(np.repeat(shift_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
+    return b"".join(chunks)
+
+
 @torch.no_grad()
-def pack_signed_add(
+def pack_signed_add_bytes(
     s_a: torch.Tensor,
     z_a: torch.Tensor,
     s_b: torch.Tensor,
@@ -552,7 +667,7 @@ def pack_signed_add(
     z_out: torch.Tensor,
     ch_pad: int | None = None,
     ch_map: list[int] | None = None,
-) -> list[bytes]:
+) -> bytes:
     """Pack per-channel 7-op HVX native-quad signed integer add (640 B / 32 ch) for ResAddPipe."""
     c = len(s_a)
     cmap = list(range(c)) if ch_map is None else ch_map
@@ -610,7 +725,20 @@ def pack_signed_add(
         chunks.append(np.ascontiguousarray(np.repeat(bpos_u16[cb : cb + 32], 2), dtype="<u2").tobytes())
         chunks.append(np.ascontiguousarray(np.repeat(bneg_u16[cb : cb + 32], 2), dtype="<u2").tobytes())
         chunks.append(np.ascontiguousarray(np.repeat(shift_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
-    return [b"".join(chunks)]
+    return b"".join(chunks)
+
+
+def pack_signed_add(
+    s_a: torch.Tensor,
+    z_a: torch.Tensor,
+    s_b: torch.Tensor,
+    z_b: torch.Tensor,
+    s_out: torch.Tensor,
+    z_out: torch.Tensor,
+    ch_pad: int | None = None,
+    ch_map: list[int] | None = None,
+) -> list[bytes]:
+    return [pack_signed_add_bytes(s_a, z_a, s_b, z_b, s_out, z_out, ch_pad=ch_pad, ch_map=ch_map)]
 
 
 @torch.no_grad()
@@ -623,7 +751,7 @@ def pack_channel_attention(
     ch_pad: int | None = None,
     ch_map: list[int] | None = None,
 ) -> list[bytes]:
-    """Pack ChannelAttention as 4-part cspnext::ca_part [fc_w_fp16, fc_b_fp32, in_q, out_q]."""
+    """Pack ChannelAttention as 4-part ca_part [fc_w_fp16, fc_b_fp32, in_q, out_q]."""
     c = fc_mod.out_channels
     c_p = ch_pad if ch_pad is not None else c
     idx = list(range(c)) if ch_map is None else ch_map

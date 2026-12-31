@@ -25,6 +25,14 @@ import torch.nn as nn
 
 from benzene.kernels.convolution_int8 import cnn_output_blocks, convolution_int8_stream
 from benzene.kernels.gemm_w8a8 import SLICE_SCALE, gemm_w8a8_stream, int8_codes
+from benzene.kernels.planar_int8 import (
+    DEAD_SCALE,
+    cat_f32 as _cat_f32,
+    f32 as _f32,
+    pack_compact_int8_weights,
+    pack_signed_add_bytes as pack_u8_add_params_signed,
+    pack_u8_add_params,
+)
 from benzene.model_file import Writer, pack_parts
 from benzene.models.vggt.convolution_quantization import taps, weight_matrix
 from benzene.quantization import FORMATS, activation_quantizer, gptq, int8_weight_codes, smooth_vector
@@ -33,8 +41,6 @@ from .calibrate import load_calibration
 from .network import FP32, load_rtdetrv2
 from .paths import OUT_DIR, WEIGHTS
 from .recipes import STATIC_INT8_MSE, W8A8_GPTQ, quantize_module_record
-
-DEAD_SCALE = 1e-9
 
 # Exact ordered list of 85 static INT8 sat.ub Conv2d module names (matches protocol::rtdetrv2::kSatConvs)
 SAT_CONV_NAMES: list[str] = [
@@ -168,134 +174,6 @@ for _l in range(6):
         ]
     )
 assert len(W8A8_LINEAR_SPECS) == 52
-
-
-def _f32(t: torch.Tensor | np.ndarray) -> np.ndarray:
-    if isinstance(t, torch.Tensor):
-        t = t.detach().cpu().float().numpy()
-    return np.ascontiguousarray(t, dtype=np.float32)
-
-
-def _cat_f32(*arrs) -> np.ndarray:
-    return np.ascontiguousarray(np.concatenate([_f32(a).reshape(-1) for a in arrs]), dtype=np.float32)
-
-
-def pack_compact_int8_weights(base_stream: bytes, K: int, N: int) -> bytes:
-    """Strip 1 KiB zero-padding from 2 KiB weight.b:deep tiles into compact 1 KiB cnn_int8 column blocks."""
-    kt = -(-K // 32)
-    col_src = (kt + 1) * 2048
-    col_dst = ((kt * 1024 + 2047) // 2048) * 2048
-    pad_bytes = col_dst - kt * 1024
-    pad = b"\x00" * pad_bytes
-    chunks = []
-    for cb in range(N // 32):
-        o = cb * col_src
-        tiles = np.frombuffer(base_stream, dtype=np.uint8, count=kt * 2048, offset=o).reshape(kt, 2048)[:, :1024]
-        chunks.append(np.ascontiguousarray(tiles).tobytes())
-        if pad_bytes:
-            chunks.append(pad)
-    out = b"".join(chunks)
-    assert len(out) == (N // 32) * col_dst
-    return out
-
-
-def pack_u8_add_params(
-    s_a: torch.Tensor,
-    z_a: torch.Tensor,
-    s_b: torch.Tensor,
-    z_b: torch.Tensor,
-    s_out: torch.Tensor,
-    z_out: torch.Tensor,
-) -> bytes:
-    """Pack per-channel 5-op HVX native-quad integer add params (512 B per 32 channels) for ReLU residual add."""
-    s_a, z_a = s_a.double().cpu(), z_a.double().cpu()
-    s_b, z_b = s_b.double().cpu(), z_b.double().cpu()
-    s_out, z_out = s_out.double().cpu(), z_out.double().cpu()
-    dead = s_out < DEAD_SCALE
-    safe_so = torch.where(dead, torch.ones_like(s_out), s_out)
-    ma = torch.where(dead, torch.zeros_like(s_a), s_a / safe_so).numpy()
-    mb = torch.where(dead, torch.zeros_like(s_b), s_b / safe_so).numpy()
-    b = torch.where(dead, z_out, (-(z_a * s_a + z_b * s_b)) / safe_so + z_out).numpy()
-    c = len(ma)
-    assert c % 32 == 0
-    ma_u8 = np.zeros(c, dtype=np.uint8)
-    mb_u8 = np.zeros(c, dtype=np.uint8)
-    bneg_u16 = np.zeros(c, dtype=np.uint16)
-    shift_u8 = np.zeros(c, dtype=np.uint8)
-    for i in range(c):
-        best_s = 0
-        for s in range(7, -1, -1):
-            sc = float(1 << s)
-            aq = int(round(ma[i] * sc))
-            bq = int(round(mb[i] * sc))
-            bn = int(round(max(0.0, -b[i]) * sc))
-            if aq <= 255 and bq <= 255 and 255 * (aq + bq) <= 65535 and bn <= 65535:
-                best_s = s
-                break
-        sc = float(1 << best_s)
-        ma_u8[i] = int(round(ma[i] * sc))
-        mb_u8[i] = int(round(mb[i] * sc))
-        bneg_u16[i] = int(round(max(0.0, -b[i]) * sc))
-        shift_u8[i] = best_s
-    chunks = []
-    for cb in range(0, c, 32):
-        chunks.append(np.ascontiguousarray(np.repeat(ma_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
-        chunks.append(np.ascontiguousarray(np.repeat(mb_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
-        chunks.append(np.ascontiguousarray(np.repeat(bneg_u16[cb : cb + 32], 2), dtype="<u2").tobytes())
-        chunks.append(np.ascontiguousarray(np.repeat(shift_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
-    return b"".join(chunks)
-
-
-def pack_u8_add_params_signed(
-    s_a: torch.Tensor,
-    z_a: torch.Tensor,
-    s_b: torch.Tensor,
-    z_b: torch.Tensor,
-    s_out: torch.Tensor,
-    z_out: torch.Tensor,
-) -> bytes:
-    """Pack per-channel 7-op HVX native-quad signed integer add params (640 B per 32 channels: ma, mb, bpos, bneg, shift)."""
-    s_a, z_a = s_a.double().cpu(), z_a.double().cpu()
-    s_b, z_b = s_b.double().cpu(), z_b.double().cpu()
-    s_out, z_out = s_out.double().cpu(), z_out.double().cpu()
-    dead = s_out < DEAD_SCALE
-    safe_so = torch.where(dead, torch.ones_like(s_out), s_out)
-    ma = torch.where(dead, torch.zeros_like(s_a), s_a / safe_so).numpy()
-    mb = torch.where(dead, torch.zeros_like(s_b), s_b / safe_so).numpy()
-    b = torch.where(dead, z_out, (-(z_a * s_a + z_b * s_b)) / safe_so + z_out).numpy()
-    c = len(ma)
-    assert c % 32 == 0
-    ma_u8 = np.zeros(c, dtype=np.uint8)
-    mb_u8 = np.zeros(c, dtype=np.uint8)
-    bpos_u16 = np.zeros(c, dtype=np.uint16)
-    bneg_u16 = np.zeros(c, dtype=np.uint16)
-    shift_u8 = np.zeros(c, dtype=np.uint8)
-    for i in range(c):
-        best_s = -1
-        for s in range(7, -1, -1):
-            sc = float(1 << s)
-            aq = int(round(ma[i] * sc))
-            bq = int(round(mb[i] * sc))
-            bp = int(round(max(0.0, b[i]) * sc))
-            bn = int(round(max(0.0, -b[i]) * sc))
-            if aq <= 255 and bq <= 255 and 255 * (aq + bq) + bp <= 65535 and bn <= 65535:
-                best_s = s
-                break
-        assert best_s >= 0, f"signed add overflow at ch {i}: ma={ma[i]} mb={mb[i]} b={b[i]}"
-        sc = float(1 << best_s)
-        ma_u8[i] = int(round(ma[i] * sc))
-        mb_u8[i] = int(round(mb[i] * sc))
-        bpos_u16[i] = int(round(max(0.0, b[i]) * sc))
-        bneg_u16[i] = int(round(max(0.0, -b[i]) * sc))
-        shift_u8[i] = best_s
-    chunks = []
-    for cb in range(0, c, 32):
-        chunks.append(np.ascontiguousarray(np.repeat(ma_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
-        chunks.append(np.ascontiguousarray(np.repeat(mb_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
-        chunks.append(np.ascontiguousarray(np.repeat(bpos_u16[cb : cb + 32], 2), dtype="<u2").tobytes())
-        chunks.append(np.ascontiguousarray(np.repeat(bneg_u16[cb : cb + 32], 2), dtype="<u2").tobytes())
-        chunks.append(np.ascontiguousarray(np.repeat(shift_u8[cb : cb + 32], 4), dtype=np.uint8).tobytes())
-    return b"".join(chunks)
 
 
 def _silu_np(x: np.ndarray) -> np.ndarray:

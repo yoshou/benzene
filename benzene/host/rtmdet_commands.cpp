@@ -1,11 +1,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <string>
 #include <vector>
 
-#include "host/command_line.h"
 #include "host/commands.h"
 #include "host/fastrpc.h"
 #include "host/files.h"
@@ -26,24 +25,6 @@ struct Weights {
     int32_t refs[rtm::kReferences] = {};
 };
 
-bool blob_reference(const ModelTable & table, const char * name, int parts, std::vector<WeightRange> * ranges,
-                    int32_t * reference) {
-    const TensorRecord * record = find_layer(table, name, parts);
-    if (record == nullptr) return false;
-    WeightRange & range = ranges->back();
-    if (record->offset < range.offset) {
-        fprintf(stderr, "%s before its range\n", name);
-        return false;
-    }
-    if (record->offset + record->bytes > range.offset + range.bytes) {
-        range.bytes = record->offset + record->bytes - range.offset;
-    }
-    reference[0] = static_cast<int32_t>(ranges->size() - 1);
-    reference[1] = static_cast<int32_t>(record->offset - range.offset);
-    for (int i = 0; i < parts; i++) reference[2 + i] = static_cast<int32_t>(record->parts[i]);
-    return true;
-}
-
 bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
     auto & ranges = w->ranges;
     const TensorRecord * first = find_layer(table, "rtm.conv.0", cproto::sat_conv_part::kCount);
@@ -53,25 +34,25 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
     char name[48];
     for (int i = 0; i < rtm::kSatConvs; i++) {
         snprintf(name, sizeof name, "rtm.conv.%d", i);
-        if (!blob_reference(table, name, cproto::sat_conv_part::kCount, &ranges, at)) return false;
+        if (!append_blob_reference(table, name, cproto::sat_conv_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(cproto::sat_conv_part::kCount);
     }
     for (int i = 0; i < rtm::kDwConvs; i++) {
         snprintf(name, sizeof name, "rtm.dw.%d", i);
-        if (!blob_reference(table, name, cproto::dw5x5_part::kCount, &ranges, at)) return false;
+        if (!append_blob_reference(table, name, cproto::dw5x5_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(cproto::dw5x5_part::kCount);
     }
     for (int i = 0; i < rtm::kResAdds; i++) {
         snprintf(name, sizeof name, "rtm.add.%d", i);
-        if (!blob_reference(table, name, cproto::add_part::kCount, &ranges, at)) return false;
+        if (!append_blob_reference(table, name, cproto::add_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(cproto::add_part::kCount);
     }
     for (int i = 0; i < rtm::kChannelAttns; i++) {
         snprintf(name, sizeof name, "rtm.ca.%d", i);
-        if (!blob_reference(table, name, cproto::ca_part::kCount, &ranges, at)) return false;
+        if (!append_blob_reference(table, name, cproto::ca_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(cproto::ca_part::kCount);
     }
-    if (!blob_reference(table, "rtm.head.out", rtm::head_out_part::kCount, &ranges, at)) return false;
+    if (!append_blob_reference(table, "rtm.head.out", rtm::head_out_part::kCount, &ranges, at)) return false;
     return true;
 }
 
@@ -114,9 +95,9 @@ int run_rtmdet(int argc, char ** argv) {
     print_model_load(total_model_bytes, static_cast<int>(weights.ranges.size()), now_microseconds() - load_start);
 
     size_t input_bytes = 0;
-    auto * rpc_images = static_cast<uint8_t *>(load_file_into_rpc_memory(inputs_path, &input_bytes));
+    RpcBuffer<uint8_t> rpc_images = load_file_into_rpc_buffer<uint8_t>(inputs_path, &input_bytes);
     MallocBuffer<uint8_t> fallback_images;
-    const uint8_t * images_base = rpc_images;
+    const uint8_t * images_base = rpc_images.get();
     if (images_base == nullptr) {
         fallback_images = load_file<uint8_t>(inputs_path, &input_bytes);
         images_base = fallback_images.get();
@@ -131,11 +112,12 @@ int run_rtmdet(int argc, char ** argv) {
 
     const size_t cls_total = static_cast<size_t>(total_images) * kClsPerImg;
     const size_t reg_total = static_cast<size_t>(total_images) * kRegPerImg;
-    auto * rpc_cls = static_cast<float *>(allocate_rpc_memory(cls_total * sizeof(float)));
-    auto * rpc_reg = static_cast<float *>(allocate_rpc_memory(reg_total * sizeof(float)));
-    std::vector<float> fallback_cls, fallback_reg;
-    float * all_cls = rpc_cls;
-    float * all_reg = rpc_reg;
+    RpcBuffer<float> rpc_cls = allocate_rpc_buffer<float>(cls_total);
+    RpcBuffer<float> rpc_reg = allocate_rpc_buffer<float>(reg_total);
+    std::vector<float> fallback_cls;
+    std::vector<float> fallback_reg;
+    float * all_cls = rpc_cls.get();
+    float * all_reg = rpc_reg.get();
     if (all_cls == nullptr) {
         fallback_cls.resize(cls_total);
         all_cls = fallback_cls.data();

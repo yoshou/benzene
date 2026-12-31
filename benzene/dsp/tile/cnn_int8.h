@@ -2812,4 +2812,160 @@ template <int kOutBlocks>
     }
 }
 
+[[gnu::always_inline]] inline void clear_both_integer_accumulators() {
+    tile::clear_integer_accumulator();
+    tile::swap_accumulator();
+    tile::clear_integer_accumulator();
+    tile::swap_accumulator();
+}
+
+template <int kKTiles>
+[[gnu::always_inline]] inline void multiply_strided_single_column_saturated(const uint8_t * act_base, size_t k_step,
+                                                                            const uint8_t * w_col0,
+                                                                            const uint8_t * bias0, uint8_t * dst_col0,
+                                                                            int tiles) {
+    const uint32_t ar = kTileBytes - 1;
+    const uint32_t wr = kWeightTileBytes - 1;
+    const uint32_t zero = 0;
+    const uint8_t * tb = act_base;
+    uint8_t * d0 = dst_col0;
+    for (int t = 0; t < tiles; t++) {
+        const uint8_t * a = tb;
+        const uint8_t * w = w_col0;
+        for (int k = 0; k < kKTiles; k++) {
+            asm volatile(
+                "{\n"
+                " activation.ub = mxmem(%[a], %[ar]):deep\n"
+                " weight.b = mxmem(%[w], %[wr])\n"
+                "}\n"
+                :
+                : [a] "r"(a), [w] "r"(w), [ar] "r"(ar), [wr] "r"(wr)
+                : "memory");
+            a += k_step;
+            w += kWeightTileBytes;
+        }
+        asm volatile(
+            "bias = mxmem2(%[b0])\n"
+            "mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            :
+            : [b0] "r"(bias0), [d0] "r"(d0), [z] "r"(zero)
+            : "memory");
+        tb += kTileBytes;
+        d0 += kTileBytes;
+    }
+}
+
+template <int kKTiles>
+[[gnu::always_inline]] inline void multiply_strided_column_pair_saturated(const uint8_t * act_base, size_t k_step,
+                                                                          const uint8_t * w_col0,
+                                                                          const uint8_t * w_col1, const uint8_t * bias0,
+                                                                          const uint8_t * bias1, uint8_t * dst_col0,
+                                                                          uint8_t * dst_col1, int tiles) {
+    if constexpr (kKTiles == 1) {
+        multiply_strided_single_column_saturated<1>(act_base, k_step, w_col0, bias0, dst_col0, tiles);
+        multiply_strided_single_column_saturated<1>(act_base, k_step, w_col1, bias1, dst_col1, tiles);
+        return;
+    } else {
+        static_assert(kKTiles >= 2 && kKTiles <= 1023);
+        const uint32_t act_range = kTileBytes - 1;
+        const uint32_t w_range = kWeightTileBytes - 1;
+        const uint32_t zero = 0;
+        const uint8_t * tb = act_base;
+        uint8_t * d0 = dst_col0;
+        uint8_t * d1 = dst_col1;
+        const uint8_t * a;
+        const uint8_t * w0;
+        const uint8_t * w1;
+        asm volatile(
+            "loop1(0f, %[tiles])\n"
+            "0:\n"
+            "{\n"
+            " %[a] = %[tb]\n"
+            " %[w0] = %[w0b]\n"
+            " %[w1] = %[w1b]\n"
+            " loop0(1f, #%[kt])\n"
+            "}\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w0], %[wr])\n"
+            " %[w0] = add(%[w0], #1024)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w1], %[wr])\n"
+            " %[w1] = add(%[w1], #1024)\n"
+            " %[a] = add(%[a], %[kstep])\n"
+            "}\n"
+            "{\n"
+            " mxswapacc\n"
+            "}:endloop0\n"
+            "{\n"
+            " bias = mxmem2(%[b0])\n"
+            " %[tb] = add(%[tb], #2048)\n"
+            "}\n"
+            "{\n"
+            " mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            " %[d0] = add(%[d0], #2048)\n"
+            "}\n"
+            "bias = mxmem2(%[b1])\n"
+            "{\n"
+            " mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+            " %[d1] = add(%[d1], #2048)\n"
+            "}:endloop1\n"
+            : [tb] "+&r"(tb), [d0] "+&r"(d0), [d1] "+&r"(d1), [a] "=&r"(a), [w0] "=&r"(w0), [w1] "=&r"(w1)
+            : [w0b] "r"(w_col0), [w1b] "r"(w_col1), [b0] "r"(bias0), [b1] "r"(bias1), [kstep] "r"(k_step),
+              [ar] "r"(act_range), [wr] "r"(w_range), [z] "r"(zero), [tiles] "r"(tiles), [kt] "i"(kKTiles)
+            : "lc0", "sa0", "lc1", "sa1", "memory");
+    }
+}
+
+template <int kW>
+[[gnu::always_inline]] inline Mask row_tail_valid_mask() {
+    constexpr int kRem = kW & 3;
+    static_assert(kRem != 0);
+    constexpr uint32_t kPattern = (kRem == 1) ? 0x000000FFu : ((kRem == 2) ? 0x0000FFFFu : 0x00FFFFFFu);
+    return vector::reinterpret<uint8_t>(Vector<uint32_t>::splat(kPattern)) > Vector<uint8_t>::zero();
+}
+
+template <int kW>
+[[gnu::always_inline]] inline Vector<uint8_t> load_quad_clamped(const Vector<uint8_t> * row, int xq,
+                                                                Vector<uint8_t> pad) {
+    constexpr int kRq = row_quads_of(kW);
+    if (xq < 0 || xq >= kRq) return pad;
+    const Vector<uint8_t> v = row[xq];
+    if constexpr ((kW & 3) != 0) {
+        if (xq == kRq - 1) return vector::select(row_tail_valid_mask<kW>(), v, pad);
+    }
+    return v;
+}
+
+template <int kRq>
+[[gnu::always_inline]] inline void shift_row_run_exact(const Vector<uint8_t> * __restrict src_row, int xq0, int run_q,
+                                                       Vector<uint8_t> pad, Vector<uint8_t> pattern0,
+                                                       Vector<uint8_t> zero, Mask mask0,
+                                                       Vector<uint8_t> * __restrict out_l,
+                                                       Vector<uint8_t> * __restrict out_c,
+                                                       Vector<uint8_t> * __restrict out_r) {
+    const Vector<uint8_t> lb = (xq0 > 0) ? src_row[xq0 - 1] : pad;
+    const Vector<uint8_t> rb = (xq0 + run_q < kRq) ? src_row[xq0 + run_q] : pad;
+    if (run_q >= 4 && (run_q & 1) == 0) {
+        shift_quads_all_taps_even(src_row + xq0, lb, rb, pattern0, zero, out_l, out_c, out_r, run_q);
+        return;
+    }
+    Vector<uint8_t> prev = lb;
+    Vector<uint8_t> cur = src_row[xq0];
+    for (int i = 0; i < run_q; i++) {
+        const Vector<uint8_t> nxt = (i + 1 < run_q) ? src_row[xq0 + i + 1] : rb;
+        out_l[i] = vector::select(mask0, vector::rotate_right_bytes(prev, 3), vector::rotate_right_bytes(cur, 127));
+        out_c[i] = cur;
+        out_r[i] = vector::reinterpret<uint8_t>(
+            vector::add_shifted_left(vector::reinterpret<int32_t>(vector::reinterpret<uint32_t>(cur) >> 8),
+                                     vector::reinterpret<int32_t>(nxt), 24));
+        prev = cur;
+        cur = nxt;
+    }
+}
+
 }

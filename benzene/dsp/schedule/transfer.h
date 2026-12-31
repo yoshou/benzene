@@ -17,6 +17,10 @@ struct Transfer {
     uint32_t source_stride;
 };
 
+[[gnu::always_inline]] inline Transfer contiguous_transfer(size_t offset, const void * source, uint32_t bytes) {
+    return {offset, source, bytes, 1, bytes, bytes};
+}
+
 inline void push_transfer(runtime::DmaRing & ring, uint8_t * base, const Transfer & t) {
     if (ring.depth() >= runtime::DmaRing::kCapacity - 1) ring.pop();
     ring.push(base + t.offset, t.source, t.row_bytes, t.rows, t.destination_stride, t.source_stride);

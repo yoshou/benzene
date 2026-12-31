@@ -29,6 +29,7 @@ struct LibraryFunctions {
     int (*handle_close)(remote_handle64 handle);
     int (*session_control)(uint32_t request, void * data, uint32_t length);
     void * (*allocate)(int heap, uint32_t flags, int bytes);
+    void (*release)(void * buffer);
     int (*to_descriptor)(void * buffer);
     int (*map)(int domain, int descriptor, void * address, int offset, size_t bytes, int flags);
     int (*unmap)(int domain, int descriptor, void * address, size_t bytes);
@@ -54,6 +55,7 @@ bool load_library() {
            load_function(handle, "remote_handle64_close", &library.handle_close) &&
            load_function(handle, "remote_session_control", &library.session_control) &&
            load_function(handle, "rpcmem_alloc", &library.allocate) &&
+           load_function(handle, "rpcmem_free", &library.release) &&
            load_function(handle, "rpcmem_to_fd", &library.to_descriptor) &&
            load_function(handle, "fastrpc_mmap", &library.map) &&
            load_function(handle, "fastrpc_munmap", &library.unmap);
@@ -175,6 +177,10 @@ void * allocate_rpc_memory(uint64_t bytes) {
     return buffer;
 }
 
+void free_rpc_memory(void * buffer) {
+    if (buffer != nullptr && library.release != nullptr) library.release(buffer);
+}
+
 void * load_file_into_rpc_memory(const char * path, size_t * bytes) {
     const File file = open_file(path, "rb");
     if (!file || !file_size(file.get(), bytes)) {
@@ -184,6 +190,7 @@ void * load_file_into_rpc_memory(const char * path, size_t * bytes) {
     void * buffer = allocate_rpc_memory(*bytes != 0 ? *bytes : 128);
     if (buffer != nullptr && fread(buffer, 1, *bytes, file.get()) != *bytes) {
         fprintf(stderr, "read %s failed\n", path);
+        free_rpc_memory(buffer);
         return nullptr;
     }
     return buffer;

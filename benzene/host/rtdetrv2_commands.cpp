@@ -1,11 +1,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <string>
 #include <vector>
 
-#include "host/command_line.h"
 #include "host/commands.h"
 #include "host/fastrpc.h"
 #include "host/files.h"
@@ -25,24 +24,6 @@ struct Weights {
     int32_t refs[rtd::kReferences] = {};
 };
 
-bool blob_reference(const ModelTable & table, const char * name, int parts, std::vector<WeightRange> * ranges,
-                    int32_t * reference) {
-    const TensorRecord * record = find_layer(table, name, parts);
-    if (record == nullptr) return false;
-    WeightRange & range = ranges->back();
-    if (record->offset < range.offset) {
-        fprintf(stderr, "%s before its range\n", name);
-        return false;
-    }
-    if (record->offset + record->bytes > range.offset + range.bytes) {
-        range.bytes = record->offset + record->bytes - range.offset;
-    }
-    reference[0] = static_cast<int32_t>(ranges->size() - 1);
-    reference[1] = static_cast<int32_t>(record->offset - range.offset);
-    for (int i = 0; i < parts; i++) reference[2 + i] = static_cast<int32_t>(record->parts[i]);
-    return true;
-}
-
 bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
     auto & ranges = w->ranges;
     const TensorRecord * first = find_layer(table, "rtd.conv.0", rtd::sat_conv_part::kCount);
@@ -52,31 +33,31 @@ bool plan_weights(const ModelTable & table, const char * model, Weights * w) {
     char name[48];
     for (int i = 0; i < rtd::kSatConvs; i++) {
         snprintf(name, sizeof name, "rtd.conv.%d", i);
-        if (!blob_reference(table, name, rtd::sat_conv_part::kCount, &ranges, at)) return false;
+        if (!append_blob_reference(table, name, rtd::sat_conv_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(rtd::sat_conv_part::kCount);
     }
     for (int i = 0; i < rtd::kSatLinears; i++) {
         snprintf(name, sizeof name, "rtd.satlin.%d", i);
-        if (!blob_reference(table, name, rtd::sat_linear_part::kCount, &ranges, at)) return false;
+        if (!append_blob_reference(table, name, rtd::sat_linear_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(rtd::sat_linear_part::kCount);
     }
     for (int i = 0; i < rtd::kI32Linears; i++) {
         snprintf(name, sizeof name, "rtd.i32lin.%d", i);
-        if (!blob_reference(table, name, rtd::i32_linear_part::kCount, &ranges, at)) return false;
+        if (!append_blob_reference(table, name, rtd::i32_linear_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(rtd::i32_linear_part::kCount);
     }
     for (int i = 0; i < rtd::kTotalLinears; i++) {
         snprintf(name, sizeof name, "rtd.lin.%d", i);
-        if (!blob_reference(table, name, rtd::w8a8_linear_part::kCount, &ranges, at)) return false;
+        if (!append_blob_reference(table, name, rtd::w8a8_linear_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(rtd::w8a8_linear_part::kCount);
     }
-    if (!blob_reference(table, "rtd.aifi.meta", rtd::aifi_meta_part::kCount, &ranges, at)) return false;
+    if (!append_blob_reference(table, "rtd.aifi.meta", rtd::aifi_meta_part::kCount, &ranges, at)) return false;
     at += protocol::blob_references(rtd::aifi_meta_part::kCount);
-    if (!blob_reference(table, "rtd.dec.common", rtd::dec_common_part::kCount, &ranges, at)) return false;
+    if (!append_blob_reference(table, "rtd.dec.common", rtd::dec_common_part::kCount, &ranges, at)) return false;
     at += protocol::blob_references(rtd::dec_common_part::kCount);
     for (int i = 0; i < rtd::kDecoderLayers; i++) {
         snprintf(name, sizeof name, "rtd.dec.meta.%d", i);
-        if (!blob_reference(table, name, rtd::dec_layer_meta_part::kCount, &ranges, at)) return false;
+        if (!append_blob_reference(table, name, rtd::dec_layer_meta_part::kCount, &ranges, at)) return false;
         at += protocol::blob_references(rtd::dec_layer_meta_part::kCount);
     }
     return true;
@@ -121,8 +102,14 @@ int run_rtdetrv2(int argc, char ** argv) {
     print_model_load(total_model_bytes, static_cast<int>(weights.ranges.size()), now_microseconds() - load_start);
 
     size_t input_bytes = 0;
-    auto all_images = load_file<uint8_t>(inputs_path, &input_bytes);
-    if (!all_images || input_bytes == 0 || (input_bytes % static_cast<size_t>(rtd::kImageBytes)) != 0) {
+    RpcBuffer<uint8_t> rpc_images = load_file_into_rpc_buffer<uint8_t>(inputs_path, &input_bytes);
+    MallocBuffer<uint8_t> fallback_images;
+    const uint8_t * images_base = rpc_images.get();
+    if (images_base == nullptr) {
+        fallback_images = load_file<uint8_t>(inputs_path, &input_bytes);
+        images_base = fallback_images.get();
+    }
+    if (images_base == nullptr || input_bytes == 0 || (input_bytes % static_cast<size_t>(rtd::kImageBytes)) != 0) {
         fprintf(stderr, "inputs size %zu not a non-zero multiple of %d\n", input_bytes, rtd::kImageBytes);
         return 1;
     }
@@ -130,17 +117,31 @@ int run_rtdetrv2(int argc, char ** argv) {
     constexpr int kLogitsPerImg = rtd::kQueries * rtd::kClasses;
     constexpr int kBoxesPerImg = rtd::kQueries * 4;
 
-    std::vector<float> all_logits(static_cast<size_t>(total_images) * kLogitsPerImg);
-    std::vector<float> all_boxes(static_cast<size_t>(total_images) * kBoxesPerImg);
+    const size_t logits_total = static_cast<size_t>(total_images) * kLogitsPerImg;
+    const size_t boxes_total = static_cast<size_t>(total_images) * kBoxesPerImg;
+    RpcBuffer<float> rpc_logits = allocate_rpc_buffer<float>(logits_total);
+    RpcBuffer<float> rpc_boxes = allocate_rpc_buffer<float>(boxes_total);
+    std::vector<float> fallback_logits;
+    std::vector<float> fallback_boxes;
+    float * all_logits = rpc_logits.get();
+    float * all_boxes = rpc_boxes.get();
+    if (all_logits == nullptr) {
+        fallback_logits.resize(logits_total);
+        all_logits = fallback_logits.data();
+    }
+    if (all_boxes == nullptr) {
+        fallback_boxes.resize(boxes_total);
+        all_boxes = fallback_boxes.data();
+    }
     std::vector<double> per_img_ms;
     std::vector<double> per_call_ms;
 
     for (int rep = 0; rep < repeat; rep++) {
         for (int start = 0; start < total_images; start += batch_size) {
             const int cur_b = std::min(batch_size, total_images - start);
-            const uint8_t * img_ptr = all_images.get() + static_cast<size_t>(start) * rtd::kImageBytes;
-            float * log_ptr = all_logits.data() + static_cast<size_t>(start) * kLogitsPerImg;
-            float * box_ptr = all_boxes.data() + static_cast<size_t>(start) * kBoxesPerImg;
+            const uint8_t * img_ptr = images_base + static_cast<size_t>(start) * rtd::kImageBytes;
+            float * log_ptr = all_logits + static_cast<size_t>(start) * kLogitsPerImg;
+            float * box_ptr = all_boxes + static_cast<size_t>(start) * kBoxesPerImg;
 
             const double t0 = now_microseconds();
             const AEEResult rc = benzene_rtdetrv2(session(), weights.refs, rtd::kReferences, img_ptr,
@@ -156,9 +157,9 @@ int run_rtdetrv2(int argc, char ** argv) {
         }
     }
 
-    std::vector<uint8_t> out_bytes((all_logits.size() + all_boxes.size()) * sizeof(float));
-    memcpy(out_bytes.data(), all_logits.data(), all_logits.size() * sizeof(float));
-    memcpy(out_bytes.data() + all_logits.size() * sizeof(float), all_boxes.data(), all_boxes.size() * sizeof(float));
+    std::vector<uint8_t> out_bytes((logits_total + boxes_total) * sizeof(float));
+    memcpy(out_bytes.data(), all_logits, logits_total * sizeof(float));
+    memcpy(out_bytes.data() + logits_total * sizeof(float), all_boxes, boxes_total * sizeof(float));
     if (!write_file(outputs_path, out_bytes.data(), out_bytes.size())) return 1;
 
     if (!per_img_ms.empty()) {

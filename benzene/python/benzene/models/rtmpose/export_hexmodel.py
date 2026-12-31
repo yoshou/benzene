@@ -25,9 +25,7 @@ import torch
 import torch.nn as nn
 
 from benzene.kernels.gemm_w8a8 import SLICE_SCALE, gemm_w8a8_stream, int8_codes
-from benzene.model_file import Writer, pack_parts
-from benzene.models.rtmdet.cspnext import FP32
-from benzene.models.rtmdet.cspnext_pack import (
+from benzene.kernels.planar_int8 import (
     cat_f32,
     f32,
     pack_channel_attention,
@@ -39,14 +37,16 @@ from benzene.models.rtmdet.cspnext_pack import (
     silu_post_from_out_stat,
     silu_vlut_pre_post,
 )
-from benzene.models.rtmdet.calibrate import HIST_BINS, _hist_add
-from benzene.models.rtmdet.recipes import stem0_input_quantizer
+from benzene.model_file import Writer, pack_parts
+from benzene.models.cspnext.calibration import HIST_BINS, hist_add
+from benzene.models.cspnext.network import FP32
+from benzene.models.cspnext.quantization import stem0_input_delta, stem0_input_quantizer
 from benzene.quantization import FORMATS, gptq, smooth_vector
 
 from .calibrate import load_calibration
 from .network import load_crop_rgb_u8, load_rtmpose
 from .paths import COCO_IMAGES, COCO_WHOLEBODY_ANN, OUT_DIR, WEIGHTS
-from .recipes import _quantize_final_layer_rtn, _quantize_linear_w8a8
+from .recipes import quantize_final_layer_rtn, quantize_linear_w8a8
 
 # Exact ordered list of 57 backbone ConvBNAct modules (matches rtmpose.cpp!)
 SAT_CONV_NAMES: list[str] = [
@@ -162,7 +162,7 @@ def _collect_pre_ca_main_stats(net: nn.Module, out_dir: Path, device: str) -> di
 
         def _h2(_m, _inp, out, key=k, lo=lo_o, hi=hi_o):
             y = out.detach().float()
-            _hist_add(rec[key]["hist"], y.permute(1, 0, 2, 3).reshape(y.shape[1], -1), lo, hi)
+            hist_add(rec[key]["hist"], y.permute(1, 0, 2, 3).reshape(y.shape[1], -1), lo, hi)
 
         handles.append(m.register_forward_hook(_h2))
 
@@ -199,7 +199,7 @@ def _pack_final_conv(
     mod: nn.Conv2d, s_in: torch.Tensor, z_in: torch.Tensor, in_map: list[int] | None = None
 ) -> list[bytes]:
     """Pack head.final_layer (1024 -> 133->160, 7x7) as 7 dy row-groups of K=7168 deep int8 streams."""
-    _, codes_raw, s_w_raw = _quantize_final_layer_rtn(mod, s_in)
+    _, codes_raw, s_w_raw = quantize_final_layer_rtn(mod, s_in)
     co = mod.out_channels  # 133
     co_pad = 160
     codes_raw_np = codes_raw.numpy()
@@ -458,9 +458,11 @@ def export(
             *tq[out_k],
             device=device,
             out_dir=out_dir,
+            in_pad=3 if idx == 0 else None,
             in_map=t_perm[in_k],
             out_map=t_perm[out_k],
-            is_stem0=(idx == 0),
+            input_delta=stem0_input_delta() if idx == 0 else None,
+            zero_pad_codes=(idx == 0),
             silu_mode="g16_u7",
         )
         w.blob(f"rtp.conv.{idx}", pack_parts(parts))
@@ -508,7 +510,7 @@ def export(
     # 6. 4 Head W8A8 Linears: 0=mlp.1 (108->128 pad -> 256), 1=gau.uv (256->1152), 2=gau.o (512->256), 3=fused cls_xy (256->1344)
     for lin_idx, lname in enumerate(("head.mlp.1", "head.gau.uv", "head.gau.o")):
         mod = mods[lname]
-        rec = _quantize_linear_w8a8(lname, mod, stats[lname], device=device, out_dir=out_dir)
+        rec = quantize_linear_w8a8(lname, mod, stats[lname], device=device, out_dir=out_dir)
         codes, sc = int8_codes(rec)
         inv_s = (1.0 / rec["smooth"].float()).numpy()
         bias = np.zeros(mod.out_features, dtype=np.float32) if mod.bias is None else f32(mod.bias)

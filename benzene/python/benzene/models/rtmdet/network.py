@@ -10,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 
-from .cspnext import (
+from benzene.models.cspnext.network import (
     FP32,
     IMAGENET_RGB_MEAN,
     IMAGENET_RGB_STD,
