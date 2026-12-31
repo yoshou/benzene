@@ -206,6 +206,11 @@ interface benzene : remote_handle64 {
     // warp [height][width][2] (positions in B normalized to [-1, 1]), confidence [height][width][4] (the overlap logit,
     // the precision p00, p10, p11) at the image's resolution.
     AEEResult romav2_refine(in sequence<int32> references, rout sequence<float> warp, rout sequence<float> confidence);
+
+    // RT-DETRv2-R50: runs 1..kMaxBatch RGB uint8 images ([batch][640][640][3]) through PResNet-50-vd + HybridEncoder +
+    // RTDETRTransformerv2; outputs raw pred_logits [batch][300][80] and pred_boxes [batch][300][4] (cx, cy, w, h).
+    AEEResult rtdetrv2(in sequence<int32> references, in sequence<uint8> images, in uint32 batch,
+                       rout sequence<float> pred_logits, rout sequence<float> pred_boxes);
 };
 
 #endif

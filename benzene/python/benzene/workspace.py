@@ -17,6 +17,7 @@ MIPNERF360 = DATASETS / "mipnerf360"  # Mip-NeRF 360 scenes (images_8, COLMAP sp
 CV_BENCH = DATASETS / "cv_bench"  # nyu-visionx/CV-Bench
 REALWORLDQA = DATASETS / "realworldqa"  # lmms-lab/RealWorldQA
 DAVIS2017 = DATASETS / "davis2017" / "DAVIS"  # DAVIS 2017 TrainVal 480p (JPEGImages, Annotations, ImageSets)
+COCO = DATASETS / "coco"  # COCO 2017 val2017 images & annotations/instances_val2017.json
 
 
 def board_directory(model: str):

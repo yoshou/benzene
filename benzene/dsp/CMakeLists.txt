@@ -56,6 +56,8 @@ set(MODEL_SOURCES
     models/romav2/fine.cpp
     models/romav2/match.cpp
     models/romav2/refine.cpp
+    models/rtdetrv2/backbone_encoder.cpp
+    models/rtdetrv2/decoder.cpp
     models/sam2/image_encoder.cpp
     models/sam2/mask_decoder.cpp
     models/sam2/memory_attention.cpp
@@ -75,6 +77,7 @@ set(RPC_SOURCES
     rpc/loma_calls.cpp
     rpc/measurement_calls.cpp
     rpc/romav2_calls.cpp
+    rpc/rtdetrv2_calls.cpp
     rpc/sam2_calls.cpp
     rpc/session_calls.cpp
     rpc/vggt_calls.cpp)

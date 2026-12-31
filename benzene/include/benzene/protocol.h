@@ -1078,4 +1078,66 @@ constexpr int kRefineReferences = kRefinerScales * kRefinerReferences;
 
 }
 
+namespace rtdetrv2 {
+
+constexpr int kImageSize = 640;
+constexpr int kImageChannels = 3;
+constexpr int kImageBytes = kImageSize * kImageSize * kImageChannels;
+constexpr int kMaxBatch = 8;
+
+constexpr int kHidden = 256;
+constexpr int kHeads = 8;
+constexpr int kHeadDim = 32;
+constexpr int kFfnDim = 1024;
+constexpr int kLevels = 3;
+constexpr int kPointsPerLevel = 4;
+constexpr int kTotalPoints = kLevels * kPointsPerLevel;
+constexpr int kQueries = 300;
+constexpr int kClasses = 80;
+constexpr int kClassesPad = 96;
+constexpr int kDecoderLayers = 6;
+constexpr int kAifiTokens = 400;
+constexpr int kMemoryTokens = 8400;
+
+constexpr int kSatConvs = 82;
+constexpr int kMemProjConvs = 3;
+constexpr int kAifiLinears = 6;
+constexpr int kDecCommonLinears = 6;
+constexpr int kDecLayerLinears = 12;
+constexpr int kTotalLinears = kAifiLinears + kDecCommonLinears + kDecoderLayers * kDecLayerLinears;
+
+namespace sat_conv_part {
+enum : int { kWeights = 0, kOutputBlocks, kAux, kPadCodes, kCount };
+}
+
+namespace mem_proj_part {
+enum : int { kStream = 0, kScalesBias, kCount };
+}
+
+namespace w8a8_linear_part {
+enum : int { kStream = 0, kScalesBias, kInvSmooth, kCount };
+}
+
+namespace aifi_meta_part {
+enum : int { kNorm1 = 0, kNorm2, kPosEmbed, kP5OutQ, kCount };
+}
+
+namespace dec_common_part {
+enum : int { kEncNorm = 0, kEncBbox2, kQPos0, kAnchors, kValidMask, kCount };
+}
+
+namespace dec_layer_meta_part {
+enum : int { kNorm1 = 0, kNorm2, kNorm3, kValQ, kValDq, kBbox2, kCount };
+}
+
+constexpr int kReferences =
+    kSatConvs * blob_references(sat_conv_part::kCount) +
+    kMemProjConvs * blob_references(mem_proj_part::kCount) +
+    kTotalLinears * blob_references(w8a8_linear_part::kCount) +
+    blob_references(aifi_meta_part::kCount) +
+    blob_references(dec_common_part::kCount) +
+    kDecoderLayers * blob_references(dec_layer_meta_part::kCount);
+
+}
+
 }
