@@ -85,7 +85,7 @@ Build with `BENZENE_MEASUREMENT=ON benzene/build.sh` to enable on-DSP graph prof
 ./benzene --measure selections.txt [--events events.txt] <command> <args...> # QTimer, pcycles & 8-event PMU sets
 ```
 
-See [docs/dsp-performance-notes.md](docs/dsp-performance-notes.md) for L2 cache indexing, VTCM/DDR placement, UDMA contention, HVX spills, LTO alignment effects, and PMU diagnostics.
+See [docs/dsp-template-library.md](docs/dsp-template-library.md) for the DSP template architecture and programming conventions, [docs/dsp-optimization-guide.md](docs/dsp-optimization-guide.md) for multi-engine roofline modeling, analytical lower-bound estimation, and the closed-loop optimization workflow, and [docs/dsp-performance-notes.md](docs/dsp-performance-notes.md) for L2 cache indexing, VTCM/DDR placement, UDMA contention, HVX spills, LTO alignment effects, and PMU diagnostics.
 
 ## License
 

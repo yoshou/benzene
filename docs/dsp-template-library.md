@@ -2,7 +2,7 @@
 
 This document specifies the architecture, template APIs, memory layouts, composition patterns, and engineering conventions of the C++23 DSP library under [`benzene/dsp/`](../benzene/dsp). It is intended as the primary reference for reading, extending, and adding kernels or model graphs to `libbenzene_skel.so` on the Qualcomm QCS8275 Hexagon v75 cDSP (VENTUNO Q).
 
-For empirical hardware PMU measurements, microarchitectural stall mechanisms, and the causal attribution protocol underlying the performance rules in Section 7.5, see [docs/dsp-performance-notes.md](dsp-performance-notes.md).
+For empirical hardware PMU measurements, microarchitectural stall mechanisms, and the causal attribution protocol underlying the performance rules in Section 7.5, see [docs/dsp-performance-notes.md](dsp-performance-notes.md). For multi-engine roofline modeling, analytical lower-bound estimation, and the closed-loop optimization workflow, see [docs/dsp-optimization-guide.md](dsp-optimization-guide.md).
 
 ---
 
