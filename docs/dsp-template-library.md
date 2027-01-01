@@ -277,7 +277,7 @@ Status status_of_code(int code);
 - **Hardware descriptor bounds (`DmaDescriptor`)**:
   - `row_bytes`, `source_stride`, and `destination_stride` are **24-bit unsigned fields** (`DmaDescriptor::kStrideBits = 24`, `kMaximumStride = (1u << 24) - 1` = `16,777,215` bytes). Because `push_contiguous(dst, src, bytes)` delegates to `push(dst, src, bytes, 1, bytes, bytes)`, contiguous transfers are also bounded by `kMaximumStride`.
   - `rows` is a **16-bit unsigned field** (`rows_low` + `rows_high`, `<= 65,535`).
-- **Cache-allocation bypass (`DmaBypass`)**: `kSource = 1`, `kDestination = 2`, `kBoth = 3` control L2 cache-allocation bypass on the source and destination sides (`kBoth` is standard for DDR $\rightarrow$ VTCM weight streaming).
+- **Cache-allocation bypass (`DmaBypass`)**: `kSource = 1`, `kDestination = 2`, `kBoth = 3` control L2 cache-allocation bypass on the source and destination sides (`kBoth` is standard for read-only DDR $\rightarrow$ VTCM weight streaming; reused mutable `kDdr` arenas pair `kDestination` on loads with `kSource` on stores so the DDR side remains L2-coherent).
 - **Initialization & synchronization**:
   - Use `initialize(bypass)` for DDR-resident rings (`Resources::driver_ring`, `LaneRing`), `initialize_single(bypass)` when only one descriptor will be pushed without resetting the whole ring, and `initialize_with_scalar_stores(bypass)` if a ring structure itself resides in VTCM.
   - Callers must ensure `ring.depth() < DmaRing::kCapacity - 1` before `push` (used by `schedule::push_transfer`, which calls `ring.pop()` when full).
@@ -521,7 +521,8 @@ using Uses = schedule::Placed<
 ### 7.2 Symbol Visibility, Linkage, and Translation-Unit Hygiene
 
 - All C++ sources compile with `-fvisibility=hidden -fvisibility-inlines-hidden` ([`benzene/dsp/CMakeLists.txt`](../benzene/dsp/CMakeLists.txt)); do not add `#pragma GCC visibility` blocks unless overriding external headers, and never export symbols other than QAIC entrypoints in `dsp/rpc/`.
-- Define all `.cpp`-local parameter structs, layouts, tensors, primitives, and schedules inside an anonymous `namespace { ... }`. Giving internal types internal linkage lets LTO customize register calling conventions, inline `start` / `driver_main` helpers, and keep `.dynsym` and `.got` compact ([dsp-performance-notes.md §5.3.3](dsp-performance-notes.md#533-header-type-visibility-and-lto-internalization)).
+- Define all `.cpp`-local parameter structs, layouts, tensors, primitives, and schedules inside an anonymous `namespace { ... }`, and keep graph translation units modular (`1` `schedule::Graph` per `.cpp`). Giving internal types internal linkage lets LTO customize register calling conventions, inline `start` / `driver_main` helpers, and keep `.dynsym` and `.got` compact ([dsp-performance-notes.md §5.3.3](dsp-performance-notes.md#533-header-type-visibility-and-lto-internalization)).
+- Preserve strict architectural layer boundaries: `schedule/`, `primitives/`, `kernels/`, and `operators/` must never include [`benzene/protocol.h`](../benzene/include/benzene/protocol.h), and `primitives/`, `kernels/`, `operators/`, and new or modified `models/` TUs must route vector/matrix instructions and heap allocations through `vector/`, `tile/`, and `runtime/` rather than raw `Q6_*` intrinsics, inline assembly, or manual `memalign`/`malloc` calls.
 - Audit exported dynamic symbols after adding headers or entrypoints:
   ```bash
   hexagon-readelf --dyn-syms -W build/benzene/pkg/lib/libbenzene_skel.so | c++filt
