@@ -13,54 +13,50 @@ namespace benzene::models::cspnext {
 
 namespace proto = protocol::cspnext;
 namespace p8 = kernels::planar_int8;
+using p8::ActMode;
+using p8::AddArgs;
+using p8::AddPipe;
 using p8::AddRef;
 using p8::CaArgs;
 using p8::CaGapPipe;
 using p8::CaRef;
 using p8::CaScalePipe;
 using p8::Conv1x1Args;
-using p8::Conv1x1SiluPipe;
-using p8::Conv1x1SiluUpdPipe;
+using p8::Conv1x1Pipe;
 using p8::Conv3x3Args;
 using p8::Conv3x3Pipe;
-using p8::Conv3x3SiluPipe;
-using p8::Conv3x3SiluUpdPipe;
 using p8::ConvRef;
 using p8::ConvStreamEntry;
 using p8::CopyPlanesArgs;
 using p8::CopyPlanesPipe;
 using p8::DeclareTensors;
 using p8::DmaLoadPlanesPipe;
-using p8::DmaLoadPlanesUpdPipe;
 using p8::DmaPlanesArgs;
 using p8::DmaRgbStripArgs;
 using p8::DmaRgbStripPipe;
 using p8::DmaStorePlanesPipe;
-using p8::DmaStorePlanesUpdPipe;
-using p8::Dw5x5Args;
-using p8::Dw5x5SiluPipe;
+using p8::Dw5x5Pipe;
+using p8::DwArgs;
 using p8::DwRef;
 using p8::FixedTensor;
 using p8::kBiasBytes;
 using p8::kConv3x3TU;
 using p8::kTileBytes;
 using p8::kVecsPerTile;
+using p8::LutInplaceArgs;
+using p8::LutInplacePipe;
 using p8::make_stream_layout;
+using p8::PadMode;
 using p8::quads_per_row;
-using p8::ResAddArgs;
-using p8::ResAddPipe;
 using p8::ResidentConvStream;
 using p8::RowStem0Args;
 using p8::RowStem0Pipe;
 using p8::RowStemMidArgs;
 using p8::RowStemMidPipe;
-using p8::SiluInplaceArgs;
-using p8::SiluInplacePipe;
-using p8::SiluMode;
 using p8::SppMaxPoolPipe;
 using p8::SppPoolArgs;
 using p8::StaticLayout;
-using p8::StreamedConv3x3SiluUpdPipe;
+using p8::StreamedConv3x3Pipe;
 using p8::StreamLayoutInfo;
 using p8::tiles_for_hw;
 using p8::Upsample2xArgs;
@@ -159,7 +155,7 @@ struct Conv3x3Of {
 
 template <class Values, int kIdx, int kTilesPerImg>
 struct SiluOf {
-    static SiluInplaceArgs of(const Values & v) {
+    static LutInplaceArgs of(const Values & v) {
         const int tot_t = v.batch * kTilesPerImg;
         return {v.convs[kIdx].aux, tot_t * kVecsPerTile, static_cast<size_t>(tot_t) * kTileBytes, 0, 0};
     }
@@ -168,7 +164,7 @@ struct SiluOf {
 template <class Values, int kIdx, int kH, int kW>
 struct Dw5x5Of {
     static constexpr int kT = tiles_for_hw(kH, kW);
-    static Dw5x5Args of(const Values & v) {
+    static DwArgs of(const Values & v) {
         return {
             v.dws[kIdx], v.batch, static_cast<size_t>(v.batch * kT) * kTileBytes, static_cast<size_t>(kT) * kTileBytes,
             0,           0};
@@ -177,7 +173,7 @@ struct Dw5x5Of {
 
 template <class Values, int kIdx, int kTilesPerImg>
 struct ResAddOf {
-    static ResAddArgs of(const Values & v) {
+    static AddArgs of(const Values & v) {
         const int tot_t = v.batch * kTilesPerImg;
         return {v.adds[kIdx], tot_t, static_cast<size_t>(tot_t) * kTileBytes};
     }
@@ -221,69 +217,68 @@ struct CopyPlanesOf {
 };
 
 template <class Values, int kIdx, int kInH, int kInW, int kStride, int kInCb, int kOutCb, class SrcBuf, class DstBuf,
-          int kTU = kConv3x3TU<kInCb>, SiluMode kMode = SiluMode::kPc>
+          int kTU = kConv3x3TU<kInCb>, ActMode kAct = ActMode::kPc>
 using Conv3x3SiluSeq = std::conditional_t<
     (kOutCb >= 6),
-    schedule::Bound<Conv3x3SiluPipe<kInW, kStride, kInCb, kOutCb, 0, kTU, kMode>,
+    schedule::Bound<Conv3x3Pipe<kInW, kStride, kInCb, kOutCb, 0, kTU, kAct>,
                     Conv3x3Of<Values, kIdx, kInH, kInW, kStride>, SrcBuf, DstBuf>,
     schedule::Sequence<
         schedule::Bound<Conv3x3Pipe<kInW, kStride, kInCb, kOutCb, 0, kTU>, Conv3x3Of<Values, kIdx, kInH, kInW, kStride>,
                         SrcBuf, DstBuf>,
         schedule::Bound<
-            SiluInplacePipe<kOutCb, 0, kMode>,
+            LutInplacePipe<kOutCb, 0, kAct>,
             SiluOf<Values, kIdx, tiles_for_hw((kStride == 2) ? (kInH / 2) : kInH, (kStride == 2) ? (kInW / 2) : kInW)>,
             DstBuf>>>;
 
 template <class Values, int kH, int kW, int kMidCb, int kConv1Idx, int kDwIdx, int kPwIdx, int kAddIdx, bool kAddId,
-          class MainBuf, class TmpA, class TmpB, SiluMode kMode = SiluMode::kPc>
+          class MainBuf, class TmpA, class TmpB, ActMode kAct = ActMode::kPc>
 struct CspBlockBuilder {
     static constexpr int kT = tiles_for_hw(kH, kW);
 
     using Conv1Seq =
-        Conv3x3SiluSeq<Values, kConv1Idx, kH, kW, 1, kMidCb, kMidCb, MainBuf, TmpA, kConv3x3TU<kMidCb>, kMode>;
-    using DwNode = schedule::Bound<Dw5x5SiluPipe<kH, kW, kMidCb, kMode>, Dw5x5Of<Values, kDwIdx, kH, kW>, TmpA, TmpB>;
-    using PwToTmpANode =
-        schedule::Bound<Conv1x1SiluPipe<kMidCb, kMidCb, kMode>, Conv1x1Of<Values, kPwIdx, kT>, TmpB, TmpA>;
-    using AddNode = schedule::Bound<ResAddPipe<kMidCb>, ResAddOf<Values, kAddIdx, kT>, TmpA, MainBuf>;
+        Conv3x3SiluSeq<Values, kConv1Idx, kH, kW, 1, kMidCb, kMidCb, MainBuf, TmpA, kConv3x3TU<kMidCb>, kAct>;
+    using DwNode = schedule::Bound<Dw5x5Pipe<kH, kW, kMidCb, 1, kAct>, Dw5x5Of<Values, kDwIdx, kH, kW>, TmpA, TmpB>;
+    using PwToTmpANode = schedule::Bound<Conv1x1Pipe<kMidCb, kMidCb, kAct>, Conv1x1Of<Values, kPwIdx, kT>, TmpB, TmpA>;
+    using AddNode = schedule::Bound<AddPipe<kMidCb>, ResAddOf<Values, kAddIdx, kT>, TmpA, MainBuf>;
     using PwToMainNode =
-        schedule::Bound<Conv1x1SiluPipe<kMidCb, kMidCb, kMode>, Conv1x1Of<Values, kPwIdx, kT>, TmpB, MainBuf>;
+        schedule::Bound<Conv1x1Pipe<kMidCb, kMidCb, kAct>, Conv1x1Of<Values, kPwIdx, kT>, TmpB, MainBuf>;
 
     using Seq = std::conditional_t<kAddId, schedule::Sequence<Conv1Seq, DwNode, PwToTmpANode, AddNode>,
                                    schedule::Sequence<Conv1Seq, DwNode, PwToMainNode>>;
 };
 
 template <class Values, int kH, int kW, int kMidCb, int kFirstConvIdx, int kFirstDwIdx, int kFirstAddIdx,
-          int kNumBlocks, bool kAddId, class MainBuf, class TmpA, class TmpB, SiluMode kMode = SiluMode::kPc>
+          int kNumBlocks, bool kAddId, class MainBuf, class TmpA, class TmpB, ActMode kAct = ActMode::kPc>
 struct CspBlocksUnroll {
     using Head = typename CspBlockBuilder<Values, kH, kW, kMidCb, kFirstConvIdx, kFirstDwIdx, kFirstConvIdx + 1,
-                                          kFirstAddIdx, kAddId, MainBuf, TmpA, TmpB, kMode>::Seq;
+                                          kFirstAddIdx, kAddId, MainBuf, TmpA, TmpB, kAct>::Seq;
     using Tail = typename CspBlocksUnroll<Values, kH, kW, kMidCb, kFirstConvIdx + 2, kFirstDwIdx + 1,
                                           kFirstAddIdx + (kAddId ? 1 : 0), kNumBlocks - 1, kAddId, MainBuf, TmpA, TmpB,
-                                          kMode>::Seq;
+                                          kAct>::Seq;
     using Seq = schedule::Sequence<Head, Tail>;
 };
 
 template <class Values, int kH, int kW, int kMidCb, int kFirstConvIdx, int kFirstDwIdx, int kFirstAddIdx, bool kAddId,
-          class MainBuf, class TmpA, class TmpB, SiluMode kMode>
+          class MainBuf, class TmpA, class TmpB, ActMode kAct>
 struct CspBlocksUnroll<Values, kH, kW, kMidCb, kFirstConvIdx, kFirstDwIdx, kFirstAddIdx, 1, kAddId, MainBuf, TmpA, TmpB,
-                       kMode> {
+                       kAct> {
     using Seq = typename CspBlockBuilder<Values, kH, kW, kMidCb, kFirstConvIdx, kFirstDwIdx, kFirstConvIdx + 1,
-                                         kFirstAddIdx, kAddId, MainBuf, TmpA, TmpB, kMode>::Seq;
+                                         kFirstAddIdx, kAddId, MainBuf, TmpA, TmpB, kAct>::Seq;
 };
 
 template <class Values, int kH, int kW, int kInCb, int kMidCb, int kOutCb, int kNumBlocks, bool kAddId, bool kHasCa,
           int kMaxB, int kBaseConv, int kBaseDw, int kBaseAdd, int kCaIdx, class InBuf, class ShortBuf, class MainBuf,
-          class TmpA, class TmpB, class CatBuf, class CaTmpBuf, class OutBuf, SiluMode kMode = SiluMode::kPc>
+          class TmpA, class TmpB, class CatBuf, class CaTmpBuf, class OutBuf, ActMode kAct = ActMode::kPc>
 struct CspLayerBuilder {
     static constexpr int kT = tiles_for_hw(kH, kW);
     static constexpr int kFinalConvIdx = kBaseConv + 2 + 2 * kNumBlocks;
 
     using ShortNode =
-        schedule::Bound<Conv1x1SiluPipe<kInCb, kMidCb, kMode>, Conv1x1Of<Values, kBaseConv + 1, kT>, InBuf, ShortBuf>;
+        schedule::Bound<Conv1x1Pipe<kInCb, kMidCb, kAct>, Conv1x1Of<Values, kBaseConv + 1, kT>, InBuf, ShortBuf>;
     using MainNode =
-        schedule::Bound<Conv1x1SiluPipe<kInCb, kMidCb, kMode>, Conv1x1Of<Values, kBaseConv + 0, kT>, InBuf, MainBuf>;
+        schedule::Bound<Conv1x1Pipe<kInCb, kMidCb, kAct>, Conv1x1Of<Values, kBaseConv + 0, kT>, InBuf, MainBuf>;
     using BlocksSeq = typename CspBlocksUnroll<Values, kH, kW, kMidCb, kBaseConv + 2, kBaseDw, kBaseAdd, kNumBlocks,
-                                               kAddId, MainBuf, TmpA, TmpB, kMode>::Seq;
+                                               kAddId, MainBuf, TmpA, TmpB, kAct>::Seq;
 
     using CaCatSeq = schedule::Sequence<
         schedule::Bound<CaGapPipe<kH, kW, 2 * kMidCb>, CaOf<Values, kCaIdx, kH, kW>, MainBuf, ShortBuf, CaTmpBuf>,
@@ -295,23 +290,23 @@ struct CspLayerBuilder {
                            schedule::Bound<CopyPlanesPipe<kMidCb>, CopyPlanesOf<Values, kT, 0>, MainBuf, CatBuf>,
                            schedule::Bound<CopyPlanesPipe<kMidCb>, CopyPlanesOf<Values, kT, kMidCb>, ShortBuf, CatBuf>>;
 
-    using FinalNode = schedule::Bound<Conv1x1SiluPipe<2 * kMidCb, kOutCb, kMode>, Conv1x1Of<Values, kFinalConvIdx, kT>,
-                                      CatBuf, OutBuf>;
+    using FinalNode =
+        schedule::Bound<Conv1x1Pipe<2 * kMidCb, kOutCb, kAct>, Conv1x1Of<Values, kFinalConvIdx, kT>, CatBuf, OutBuf>;
 
     using Seq = schedule::Sequence<ShortNode, MainNode, BlocksSeq, std::conditional_t<kHasCa, CaCatSeq, PlainCatSeq>,
                                    FinalNode>;
 };
 
 template <class Values, int kH, int kW, int kCb, int kConv1Idx, class InBuf, class MidBuf, class CatBuf, class OutBuf,
-          SiluMode kMode = SiluMode::kPc>
+          ActMode kAct = ActMode::kPc>
 struct SppBottleneckBuilder {
     static constexpr int kT = tiles_for_hw(kH, kW);
     static constexpr int kMidCb = kCb / 2;
 
     using Seq = schedule::Sequence<
-        schedule::Bound<Conv1x1SiluPipe<kCb, kMidCb, kMode>, Conv1x1Of<Values, kConv1Idx, kT>, InBuf, MidBuf>,
+        schedule::Bound<Conv1x1Pipe<kCb, kMidCb, kAct>, Conv1x1Of<Values, kConv1Idx, kT>, InBuf, MidBuf>,
         schedule::Bound<SppMaxPoolPipe<kH, kW, kMidCb>, SppPoolOf<Values, kH, kW>, MidBuf, CatBuf>,
-        schedule::Bound<Conv1x1SiluPipe<2 * kCb, kCb, kMode>, Conv1x1Of<Values, kConv1Idx + 1, kT>, CatBuf, OutBuf>>;
+        schedule::Bound<Conv1x1Pipe<2 * kCb, kCb, kAct>, Conv1x1Of<Values, kConv1Idx + 1, kT>, CatBuf, OutBuf>>;
 };
 
 }

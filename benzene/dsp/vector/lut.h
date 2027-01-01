@@ -9,7 +9,8 @@
 namespace benzene::vector {
 
 constexpr size_t kSiluPcParamBytes = 10 * kVectorBytes;
-constexpr size_t kSiluLutParamBytes = 2 * kVectorBytes;
+constexpr size_t kLutParamBytes = 2 * kVectorBytes;
+constexpr size_t kMulParamBytes = 8 * kVectorBytes;
 
 alignas(128) inline constexpr uint8_t kSigmoidLut128[128] = {
     0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   1,   1,   1,   1,   1,   1,
@@ -67,6 +68,31 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> combine_u8_native_signed(Vector<uint8_t>
     return pack_shift_right_round_saturate(make_pair(hi, lo), shift);
 }
 
+BENZENE_VECTOR_FUNCTION Vector<uint8_t> affine_u8_native(Vector<uint8_t> q, Vector<_Float16> alpha_lo,
+                                                         Vector<_Float16> alpha_hi, Vector<_Float16> beta_lo,
+                                                         Vector<_Float16> beta_hi) {
+    const VectorPair<uint16_t> w = widen(q);
+    const Vector<_Float16> y_lo = to_float16(reinterpret<int16_t>(w.low())) * alpha_lo + beta_lo;
+    const Vector<_Float16> y_hi = to_float16(reinterpret<int16_t>(w.high())) * alpha_hi + beta_hi;
+    return pack_to_uint8_saturating(round_to_int16(y_hi), round_to_int16(y_lo));
+}
+
+BENZENE_VECTOR_FUNCTION Vector<uint8_t> multiply_u8_native(Vector<uint8_t> qa, Vector<uint8_t> qb,
+                                                           Vector<_Float16> alpha_lo, Vector<_Float16> alpha_hi,
+                                                           Vector<_Float16> ba_lo, Vector<_Float16> ba_hi,
+                                                           Vector<_Float16> bb_lo, Vector<_Float16> bb_hi,
+                                                           Vector<_Float16> zout_lo, Vector<_Float16> zout_hi) {
+    const VectorPair<uint16_t> wa = widen(qa);
+    const VectorPair<uint16_t> wb = widen(qb);
+    const Vector<_Float16> ua_lo = to_float16(reinterpret<int16_t>(wa.low())) * alpha_lo + ba_lo;
+    const Vector<_Float16> ua_hi = to_float16(reinterpret<int16_t>(wa.high())) * alpha_hi + ba_hi;
+    const Vector<_Float16> ub_lo = to_float16(reinterpret<int16_t>(wb.low())) * alpha_lo + bb_lo;
+    const Vector<_Float16> ub_hi = to_float16(reinterpret<int16_t>(wb.high())) * alpha_hi + bb_hi;
+    const Vector<_Float16> y_lo = ua_lo * ub_lo + zout_lo;
+    const Vector<_Float16> y_hi = ua_hi * ub_hi + zout_hi;
+    return pack_to_uint8_saturating(round_to_int16(y_hi), round_to_int16(y_lo));
+}
+
 [[gnu::noinline]] inline void apply_silu_pc_lut_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
                                                    int v0, int v1) {
     const Vector<uint8_t> t0 = interleave_halves(load(kSigmoidLut128));
@@ -96,9 +122,9 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> combine_u8_native_signed(Vector<uint8_t>
     }
 }
 
-[[gnu::noinline]] inline void apply_silu_g32_u8_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
-                                                   int v0, int v1) {
-    const uint8_t * lp = param_base + static_cast<size_t>(cb) * kSiluLutParamBytes;
+[[gnu::noinline]] inline void apply_lut_g32_u8_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
+                                                  int v0, int v1) {
+    const uint8_t * lp = param_base + static_cast<size_t>(cb) * kLutParamBytes;
     const Vector<uint8_t> t0 = interleave_halves(load_unaligned(lp));
     const Vector<uint8_t> t1 = interleave_halves(load_unaligned(lp + 128));
     int v = v0;
@@ -129,9 +155,9 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> combine_u8_native_signed(Vector<uint8_t>
     }
 }
 
-[[gnu::noinline]] inline void apply_silu_g16_u7_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
-                                                   int v0, int v1) {
-    const uint8_t * lp = param_base + static_cast<size_t>(cb) * kSiluLutParamBytes;
+[[gnu::noinline]] inline void apply_lut_g16_u7_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
+                                                  int v0, int v1) {
+    const uint8_t * lp = param_base + static_cast<size_t>(cb) * kLutParamBytes;
     const Vector<uint8_t> t_lo = interleave_halves(load_unaligned(lp));
     const Vector<uint8_t> t_hi = interleave_halves(load_unaligned(lp + 128));
     const Vector<uint8_t> v127 = Vector<uint8_t>::splat(127);

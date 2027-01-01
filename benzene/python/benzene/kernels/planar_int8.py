@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from math import erf, sqrt
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +35,93 @@ def cat_f32(*arrs) -> np.ndarray:
 
 def _silu_np(x: np.ndarray) -> np.ndarray:
     return x / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
+
+
+def _gelu_np(x: np.ndarray) -> np.ndarray:
+    vec_erf = np.vectorize(erf, otypes=[np.float64])
+    return 0.5 * x * (1.0 + vec_erf(x / sqrt(2.0)))
+
+
+def _hardswish_np(x: np.ndarray) -> np.ndarray:
+    return x * np.clip(x + 3.0, 0.0, 6.0) / 6.0
+
+
+def _hardsigmoid_np(x: np.ndarray) -> np.ndarray:
+    return np.clip(x + 3.0, 0.0, 6.0) / 6.0
+
+
+def _sigmoid_np(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
+
+
+def _mish_np(x: np.ndarray) -> np.ndarray:
+    softplus = np.where(x > 20.0, x, np.log1p(np.exp(np.clip(x, -60.0, 20.0))))
+    return x * np.tanh(softplus)
+
+
+def _relu6_np(x: np.ndarray) -> np.ndarray:
+    return np.clip(x, 0.0, 6.0)
+
+
+def _leaky_relu_np(x: np.ndarray, negative_slope: float = 0.1) -> np.ndarray:
+    return np.where(x >= 0.0, x, negative_slope * x)
+
+
+def _elu_np(x: np.ndarray, alpha: float = 1.0) -> np.ndarray:
+    return np.where(x >= 0.0, x, alpha * np.expm1(np.clip(x, -60.0, 0.0)))
+
+
+UNARY_ACTIVATIONS: dict[str, Callable[[np.ndarray], np.ndarray]] = {
+    "silu": _silu_np,
+    "gelu": _gelu_np,
+    "hardswish": _hardswish_np,
+    "hardsigmoid": _hardsigmoid_np,
+    "sigmoid": _sigmoid_np,
+    "tanh": np.tanh,
+    "mish": _mish_np,
+    "relu6": _relu6_np,
+    "leaky_relu": _leaky_relu_np,
+    "elu": _elu_np,
+}
+
+
+def resolve_unary_activation(act: str | Callable[[np.ndarray], np.ndarray]) -> Callable[[np.ndarray], np.ndarray]:
+    if callable(act):
+        return act
+    if act not in UNARY_ACTIVATIONS:
+        raise ValueError(f"Unknown unary activation {act!r}; expected one of {sorted(UNARY_ACTIVATIONS)}")
+    return UNARY_ACTIVATIONS[act]
+
+
+def pack_planar_u8(x: np.ndarray) -> np.ndarray:
+    """Pack [B, C, H, W] uint8 tensor into blocked-planar [C_pad/32, B, T_img, 16, 32, 4] bytes."""
+    arr = np.asarray(x, dtype=np.uint8)
+    assert arr.ndim == 4
+    b, c, h, w = arr.shape
+    cb = (c + 31) // 32
+    c_pad = cb * 32
+    rq = (w + 3) // 4
+    w_pad = rq * 4
+    t_img = (h * rq + 15) // 16
+    if c_pad != c or w_pad != w:
+        padded = np.zeros((b, c_pad, h, w_pad), dtype=np.uint8)
+        padded[:, :c, :, :w] = arr
+        arr = padded
+    quads = arr.reshape(b, cb, 32, h, rq, 4).transpose(1, 0, 3, 4, 2, 5).reshape(cb, b, h * rq, 32, 4)
+    out = np.zeros((cb, b, t_img * 16, 32, 4), dtype=np.uint8)
+    out[:, :, : h * rq, :, :] = quads
+    return np.ascontiguousarray(out.reshape(cb, b, t_img, 16, 32, 4))
+
+
+def unpack_planar_u8(buf: bytes | np.ndarray, b: int, c: int, h: int, w: int) -> np.ndarray:
+    """Unpack blocked-planar [C_pad/32, B, T_img, 16, 32, 4] bytes back into [B, C, H, W] uint8."""
+    cb = (c + 31) // 32
+    rq = (w + 3) // 4
+    t_img = (h * rq + 15) // 16
+    raw = np.frombuffer(buf, dtype=np.uint8) if isinstance(buf, (bytes, bytearray, memoryview)) else np.asarray(buf, dtype=np.uint8)
+    arr = raw.reshape(cb, b, t_img * 16, 32, 4)[:, :, : h * rq, :, :]
+    arr = arr.reshape(cb, b, h, rq, 32, 4).transpose(1, 0, 4, 2, 3, 5).reshape(b, cb * 32, h, rq * 4)
+    return np.ascontiguousarray(arr[:, :c, :, :w])
 
 
 def pack_compact_int8_weights(base_stream: bytes, K: int, N: int) -> bytes:
@@ -227,16 +315,19 @@ def pack_silu_pc_hf(
     return out
 
 
-def silu_vlut_pre_post(
+def unary_vlut_pre_post(
     out_stat: dict,
+    act: str | Callable[[np.ndarray], np.ndarray] = "silu",
     group_size: int = 32,
     ch_map: list[int] | None = None,
     c_pad: int | None = None,
     qmax: int = 255,
     pre_alphas: tuple[float, ...] = (1.0, 0.96, 0.92, 0.88, 0.82, 0.76, 0.70),
     post_alphas: tuple[float, ...] = (1.0, 0.98, 0.95),
+    neg_caps: tuple[float, ...] = (-8.0, -6.0, -4.5),
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Optimize group-aligned (s_pre, z_pre, s_post, z_post) for exact hardware vlut32 SiLU (u8->u8 or u7->u8)."""
+    """Optimize group-aligned (s_pre, z_pre, s_post, z_post) for any hardware vlut32 unary activation."""
+    fn = resolve_unary_activation(act)
     h = out_stat["hist"].double().cpu()
     lo = out_stat["min"].double().cpu().clamp(max=0.0)
     hi = out_stat["max"].double().cpu().clamp(min=0.0)
@@ -248,7 +339,7 @@ def silu_vlut_pre_post(
 
     fracs = torch.linspace(0.5 / bins, 1.0 - 0.5 / bins, bins, dtype=torch.float64)
     x_c = lo[:, None] + (hi - lo)[:, None] * fracs[None, :]
-    y_c = torch.from_numpy(_silu_np(x_c.numpy()))
+    y_c = torch.from_numpy(fn(x_c.numpy()))
 
     s_pre = torch.ones(c, dtype=torch.float64)
     z_pre = torch.zeros(c, dtype=torch.float64)
@@ -266,22 +357,24 @@ def silu_vlut_pre_post(
         xhi_raw = max(float(hi[idx].max().item()), 1e-4)
 
         best_pre_err = float("inf")
-        best_sp, best_zp = max((xhi_raw - max(xlo_raw, -8.0)) / qmax, 1e-7), 0.0
-        for neg_cap in (-8.0, -6.0, -4.5):
+        best_sp, best_zp = max((xhi_raw - max(xlo_raw, neg_caps[0])) / qmax, 1e-7), 0.0
+        for neg_cap in neg_caps:
             lo_cand = max(xlo_raw, neg_cap)
             for alpha in pre_alphas:
                 hi_cand = max(xhi_raw * alpha, 1e-4)
                 sp = max((hi_cand - lo_cand) / qmax, 1e-7)
                 zp = max(0.0, min(float(qmax), float(round(-lo_cand / sp))))
                 q = torch.round(xc / sp + zp).clamp(0.0, float(qmax))
-                yq = torch.from_numpy(_silu_np(((q - zp) * sp).numpy()))
+                yq = torch.from_numpy(fn(((q - zp) * sp).numpy()))
                 err = float(((yq - yc) ** 2 * hc).sum().item())
                 if err < best_pre_err:
                     best_pre_err, best_sp, best_zp = err, sp, zp
 
         q_pre_bins = torch.round(xc / best_sp + best_zp).clamp(0.0, float(qmax))
-        yq_pre = torch.from_numpy(_silu_np(((q_pre_bins - best_zp) * best_sp).numpy()))
-        ylo = max(min(float(yc.min().item()), 0.0), -0.30)
+        yq_pre = torch.from_numpy(fn(((q_pre_bins - best_zp) * best_sp).numpy()))
+        ylo = min(float(yc.min().item()), 0.0)
+        if act == "silu":
+            ylo = max(ylo, -0.30)
         yhi = max(float(yc.max().item()), 1e-4)
 
         best_post_err = float("inf")
@@ -303,29 +396,53 @@ def silu_vlut_pre_post(
     return s_pre, z_pre, s_post, z_post
 
 
-def pack_silu_vlut(
+def silu_vlut_pre_post(
+    out_stat: dict,
+    group_size: int = 32,
+    ch_map: list[int] | None = None,
+    c_pad: int | None = None,
+    qmax: int = 255,
+    pre_alphas: tuple[float, ...] = (1.0, 0.96, 0.92, 0.88, 0.82, 0.76, 0.70),
+    post_alphas: tuple[float, ...] = (1.0, 0.98, 0.95),
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Optimize group-aligned (s_pre, z_pre, s_post, z_post) for exact hardware vlut32 SiLU (u8->u8 or u7->u8)."""
+    return unary_vlut_pre_post(
+        out_stat,
+        act="silu",
+        group_size=group_size,
+        ch_map=ch_map,
+        c_pad=c_pad,
+        qmax=qmax,
+        pre_alphas=pre_alphas,
+        post_alphas=post_alphas,
+    )
+
+
+def pack_unary_vlut(
     s_pre_d: torch.Tensor,
     z_pre_d: torch.Tensor,
     s_post_d: torch.Tensor,
     z_post_d: torch.Tensor,
-    silu_mode: str,
+    act_mode: str,
     active_mask: torch.Tensor,
+    act: str | Callable[[np.ndarray], np.ndarray] = "silu",
 ) -> bytes:
-    """Pack group-32 (256-entry u8->u8) or group-16 (128-entry u7->u8 x2) vlut32 SiLU tables (256 B / 32 ch)."""
+    """Pack group-32 (256-entry u8->u8) or group-16 (128-entry u7->u8 x2) vlut32 tables (256 B / 32 ch)."""
+    fn = resolve_unary_activation(act)
     c_p = len(s_pre_d)
-    assert c_p % 32 == 0 and silu_mode in ("g32_u8", "g16_u7")
+    assert c_p % 32 == 0 and act_mode in ("g32_u8", "g16_u7")
     sp_np = s_pre_d.double().cpu().numpy()
     zp_np = z_pre_d.double().cpu().numpy()
     so_np = s_post_d.double().cpu().numpy()
     zo_np = z_post_d.double().cpu().numpy()
-    act = active_mask.bool().cpu().numpy()
-    gs = 32 if silu_mode == "g32_u8" else 16
-    n_entries = 256 if silu_mode == "g32_u8" else 128
+    act_m = active_mask.bool().cpu().numpy()
+    gs = 32 if act_mode == "g32_u8" else 16
+    n_entries = 256 if act_mode == "g32_u8" else 128
     q_grid = np.arange(n_entries, dtype=np.float64)
 
     chunks = []
     for g0 in range(0, c_p, gs):
-        g_act = np.where(act[g0 : g0 + gs])[0] + g0
+        g_act = np.where(act_m[g0 : g0 + gs])[0] + g0
         if g_act.size == 0:
             chunks.append(np.zeros(n_entries, dtype=np.uint8).tobytes())
             continue
@@ -337,12 +454,24 @@ def pack_silu_vlut(
         assert np.allclose(zp_np[g_act], zp, rtol=0, atol=1e-5), f"g{gs} z_pre mismatch at {g0}"
         assert np.allclose(so_np[g_act], so, rtol=1e-5, atol=1e-7), f"g{gs} s_post mismatch at {g0}"
         assert np.allclose(zo_np[g_act], zo, rtol=0, atol=1e-5), f"g{gs} z_post mismatch at {g0}"
-        y = _silu_np((q_grid - zp) * sp)
+        y = fn((q_grid - zp) * sp)
         lut = np.clip(np.round(y / max(so, DEAD_SCALE) + zo), 0.0, 255.0).astype(np.uint8)
         chunks.append(lut.tobytes())
     out = b"".join(chunks)
     assert len(out) == (c_p // 32) * 256
     return out
+
+
+def pack_silu_vlut(
+    s_pre_d: torch.Tensor,
+    z_pre_d: torch.Tensor,
+    s_post_d: torch.Tensor,
+    z_post_d: torch.Tensor,
+    silu_mode: str,
+    active_mask: torch.Tensor,
+) -> bytes:
+    """Pack group-32 (256-entry u8->u8) or group-16 (128-entry u7->u8 x2) vlut32 SiLU tables (256 B / 32 ch)."""
+    return pack_unary_vlut(s_pre_d, z_pre_d, s_post_d, z_post_d, silu_mode, active_mask, act="silu")
 
 
 @torch.no_grad()
@@ -517,97 +646,22 @@ def pack_dw5x5_silu(
     """Pack 5x5 DW ConvBNAct as 3-part dw5x5_part [weights, params, pad_codes]."""
     assert silu_mode in ("pc", "g32_u8", "g16_u7")
     _, codes_raw, s_w_raw = quantize_dw_conv(mod, s_in.float(), stat.get("H"), method="gptq")
-    c = mod.out_channels
-    cmap = list(range(c)) if ch_map is None else ch_map
-    assert len(cmap) == c
-    c_p = ch_pad if ch_pad is not None else (((max(cmap) + 32) // 32) * 32)
-
-    codes_4d = codes_raw.numpy().reshape(c, 5, 5).astype(np.int8)
-    codes_np = np.zeros((c_p, 5, 5), dtype=np.int8)
-    s_w = np.zeros(c_p, dtype=np.float64)
-    bias = np.zeros(c_p, dtype=np.float64)
-    z_in_np = np.zeros(c_p, dtype=np.float64)
-    s_post_np = np.ones(c_p, dtype=np.float64)
-    z_post_np = np.zeros(c_p, dtype=np.float64)
-    active = np.zeros(c_p, dtype=bool)
-
-    sw_src = s_w_raw.double().cpu().numpy()
-    b_src = mod.bias.detach().double().cpu().numpy() if mod.bias is not None else np.zeros(c, dtype=np.float64)
-    zi_src = z_in.double().cpu().round().clamp(0, 255).numpy()
-    so_src = np.maximum(s_post.double().cpu().numpy(), DEAD_SCALE)
-    zo_src = z_post.double().cpu().round().clamp(0, 255).numpy()
-
-    for src_i, dst_i in enumerate(cmap):
-        codes_np[dst_i] = codes_4d[src_i]
-        s_w[dst_i] = sw_src[src_i]
-        bias[dst_i] = b_src[src_i]
-        z_in_np[dst_i] = zi_src[src_i]
-        s_post_np[dst_i] = so_src[src_i]
-        z_post_np[dst_i] = zo_src[src_i]
-        active[dst_i] = True
-
-    zero_w = ~(codes_np.reshape(c_p, 25).any(axis=1)) | (s_w < DEAD_SCALE)
-    s_w_eff = np.where(zero_w, 0.0, s_w)
-    b_eff = bias - z_in_np * s_w_eff * codes_np.reshape(c_p, 25).astype(np.float64).sum(axis=1)
-    dead = (~active) | (s_post_np < DEAD_SCALE)
-
-    w_chunks = []
-    for cb in range(0, c_p, 32):
-        sub = codes_np[cb : cb + 32]
-        for dy in range(5):
-            w_chunks.append(np.ascontiguousarray(sub[:, dy, :4], dtype=np.int8).tobytes())
-        w_chunks.append(np.ascontiguousarray(sub[:, :4, 4], dtype=np.int8).tobytes())
-        for p in range(4):
-            v = np.zeros((32, 4), dtype=np.int8)
-            v[:, p] = sub[:, 4, 4]
-            w_chunks.append(v.tobytes())
-    w_bytes = b"".join(w_chunks)
-    assert len(w_bytes) == (c_p // 32) * 1280
-
-    if silu_mode == "pc":
-        safe_sp = np.where(dead, 1.0, s_post_np)
-        s_idx = np.where(dead, 0.0, s_w_eff * SILU_LUT_SCALE)
-        b_idx = np.where(dead, SILU_LUT_MID + 0.5, b_eff * SILU_LUT_SCALE + (SILU_LUT_MID + 0.5))
-        s_out = np.where(dead, 0.0, (s_w_eff / safe_sp) / 255.0)
-        b_out = np.where(dead, 0.0, (b_eff / safe_sp) / 255.0)
-        p_chunks = []
-        for cb in range(0, c_p, 32):
-            for arr in (s_idx, b_idx, s_out, b_out):
-                p_chunks.append(np.ascontiguousarray(arr[cb : cb + 32], dtype="<f4").tobytes())
-            zp_dup = np.concatenate([z_post_np[cb : cb + 32], z_post_np[cb : cb + 32]]).astype("<f2")
-            p_chunks.append(np.ascontiguousarray(zp_dup).tobytes())
-        p_bytes = b"".join(p_chunks)
-        assert len(p_bytes) == (c_p // 32) * 640
-    else:
-        assert s_pre is not None and z_pre is not None
-        sp_src = s_pre.double().cpu().numpy()
-        zp_src = z_pre.double().cpu().numpy()
-        s_pre_np = np.ones(c_p, dtype=np.float64)
-        z_pre_np = np.zeros(c_p, dtype=np.float64)
-        for src_i, dst_i in enumerate(cmap):
-            s_pre_np[dst_i] = sp_src[src_i]
-            z_pre_np[dst_i] = zp_src[src_i]
-        safe_sp = np.where(dead, 1.0, np.maximum(s_pre_np, 1e-7))
-        s_pre_v = np.where(dead, 0.0, s_w_eff / safe_sp)
-        b_pre_v = np.where(dead, z_pre_np + 0.5, b_eff / safe_sp + z_pre_np + 0.5)
-        lut_all = pack_silu_vlut(
-            torch.from_numpy(s_pre_np),
-            torch.from_numpy(z_pre_np),
-            torch.from_numpy(s_post_np),
-            torch.from_numpy(z_post_np),
-            silu_mode,
-            torch.from_numpy(active),
-        )
-        p_chunks = []
-        for cb_idx, cb in enumerate(range(0, c_p, 32)):
-            p_chunks.append(np.ascontiguousarray(s_pre_v[cb : cb + 32], dtype="<f4").tobytes())
-            p_chunks.append(np.ascontiguousarray(b_pre_v[cb : cb + 32], dtype="<f4").tobytes())
-            p_chunks.append(lut_all[cb_idx * 256 : (cb_idx + 1) * 256])
-        p_bytes = b"".join(p_chunks)
-        assert len(p_bytes) == (c_p // 32) * 512
-
-    pad_bytes = pack_pad_codes_quad(z_in_np.astype(np.uint8))
-    return [w_bytes, p_bytes, pad_bytes]
+    bias_np = mod.bias.detach().double().cpu().numpy() if mod.bias is not None else np.zeros(mod.out_channels, dtype=np.float64)
+    return pack_dw_weights_and_params(
+        codes_raw.numpy(),
+        s_w_raw.double().cpu().numpy(),
+        bias_np,
+        z_in.double().cpu().numpy(),
+        s_post.double().cpu().numpy(),
+        z_post.double().cpu().numpy(),
+        kernel_size=5,
+        act_mode=silu_mode,
+        s_pre=s_pre.double().cpu().numpy() if s_pre is not None else None,
+        z_pre=z_pre.double().cpu().numpy() if z_pre is not None else None,
+        act="silu",
+        ch_pad=ch_pad,
+        ch_map=ch_map,
+    )
 
 
 def pack_u8_add_params(
@@ -784,3 +838,275 @@ def pack_channel_attention(
     in_q = cat_f32(s_in_p, z_in_p)
     out_q = cat_f32(inv_so_p, z_out_p)
     return [np.ascontiguousarray(w_pad, dtype="<f2").tobytes(), b_pad.tobytes(), in_q.tobytes(), out_q.tobytes()]
+
+
+def pack_u8_mul_params(
+    s_a: torch.Tensor,
+    z_a: torch.Tensor,
+    s_b: torch.Tensor,
+    z_b: torch.Tensor,
+    s_out: torch.Tensor,
+    z_out: torch.Tensor,
+    ch_pad: int | None = None,
+    ch_map: list[int] | None = None,
+) -> bytes:
+    """Pack balanced FP16 quantized multiply params (1024 B / 32 ch) for MulPipe and MulChannelPipe."""
+    c = len(s_a)
+    cmap = list(range(c)) if ch_map is None else ch_map
+    assert len(cmap) == c
+    c_p = ch_pad if ch_pad is not None else (((max(cmap) + 32) // 32) * 32)
+
+    def _pad(t: torch.Tensor, fill: float = 0.0) -> np.ndarray:
+        out = np.full((c_p,), fill, dtype=np.float64)
+        src = t.double().cpu().numpy()
+        for si, di in enumerate(cmap):
+            out[di] = src[si]
+        return out
+
+    active = np.zeros(c_p, dtype=bool)
+    for di in cmap:
+        active[di] = True
+
+    sa, za = _pad(s_a), _pad(z_a)
+    sb, zb = _pad(s_b), _pad(z_b)
+    so, zo = _pad(s_out), _pad(z_out)
+    dead = (~active) | (so < DEAD_SCALE)
+    safe_so = np.where(dead, 1.0, so)
+    ratio = np.where(dead, 0.0, (sa * sb) / safe_so)
+    alpha = np.sqrt(np.maximum(ratio, 0.0))
+    ba = -za * alpha
+    bb = -zb * alpha
+    zout = np.where(dead, 0.0, zo)
+
+    chunks = []
+    for cb in range(0, c_p, 32):
+        for arr in (alpha, ba, bb, zout):
+            lo = np.repeat(arr[cb : cb + 16], 4).astype("<f2")
+            hi = np.repeat(arr[cb + 16 : cb + 32], 4).astype("<f2")
+            chunks.append(np.ascontiguousarray(lo).tobytes())
+            chunks.append(np.ascontiguousarray(hi).tobytes())
+    out = b"".join(chunks)
+    assert len(out) == (c_p // 32) * 1024
+    return out
+
+
+def pack_dw_weights_and_params(
+    codes_raw: np.ndarray,
+    s_w_raw: np.ndarray,
+    bias_raw: np.ndarray,
+    z_in_raw: np.ndarray,
+    s_out: np.ndarray,
+    z_out: np.ndarray,
+    kernel_size: int,
+    act_mode: str = "none",
+    s_pre: np.ndarray | None = None,
+    z_pre: np.ndarray | None = None,
+    act: str | Callable[[np.ndarray], np.ndarray] = "silu",
+    ch_pad: int | None = None,
+    ch_map: list[int] | None = None,
+) -> list[bytes]:
+    """Pack DW3x3 (384 B/CB), DW5x5 (1280 B/CB), or DW7x7 (1792 B/CB) weights + params + quad pad_codes."""
+    assert kernel_size in (3, 5, 7)
+    assert act_mode in ("none", "pc", "g32_u8", "g16_u7")
+    k2 = kernel_size * kernel_size
+    c = codes_raw.shape[0]
+    cmap = list(range(c)) if ch_map is None else ch_map
+    assert len(cmap) == c
+    c_p = ch_pad if ch_pad is not None else (((max(cmap) + 32) // 32) * 32)
+
+    codes_4d = np.asarray(codes_raw, dtype=np.int8).reshape(c, kernel_size, kernel_size)
+    codes_np = np.zeros((c_p, kernel_size, kernel_size), dtype=np.int8)
+    s_w = np.zeros(c_p, dtype=np.float64)
+    bias = np.zeros(c_p, dtype=np.float64)
+    z_in_np = np.zeros(c_p, dtype=np.float64)
+    s_out_np = np.ones(c_p, dtype=np.float64)
+    z_out_np = np.zeros(c_p, dtype=np.float64)
+    active = np.zeros(c_p, dtype=bool)
+
+    sw_src = np.asarray(s_w_raw, dtype=np.float64)
+    b_src = np.asarray(bias_raw, dtype=np.float64)
+    zi_src = np.clip(np.round(np.asarray(z_in_raw, dtype=np.float64)), 0, 255)
+    so_src = np.maximum(np.asarray(s_out, dtype=np.float64), DEAD_SCALE)
+    zo_src = np.clip(np.round(np.asarray(z_out, dtype=np.float64)), 0, 255)
+
+    for si, di in enumerate(cmap):
+        codes_np[di] = codes_4d[si]
+        s_w[di] = sw_src[si]
+        bias[di] = b_src[si]
+        z_in_np[di] = zi_src[si]
+        s_out_np[di] = so_src[si]
+        z_out_np[di] = zo_src[si]
+        active[di] = True
+
+    zero_w = ~(codes_np.reshape(c_p, k2).any(axis=1)) | (s_w < DEAD_SCALE)
+    s_w_eff = np.where(zero_w, 0.0, s_w)
+    b_eff = bias - z_in_np * s_w_eff * codes_np.reshape(c_p, k2).astype(np.float64).sum(axis=1)
+    dead = (~active) | (s_out_np < DEAD_SCALE)
+
+    w_chunks = []
+    for cb in range(0, c_p, 32):
+        sub = codes_np[cb : cb + 32]
+        if kernel_size == 3:
+            for dy in range(3):
+                v = np.zeros((32, 4), dtype=np.int8)
+                v[:, :3] = sub[:, dy, :3]
+                w_chunks.append(v.tobytes())
+        elif kernel_size == 5:
+            for dy in range(5):
+                w_chunks.append(np.ascontiguousarray(sub[:, dy, :4], dtype=np.int8).tobytes())
+            w_chunks.append(np.ascontiguousarray(sub[:, :4, 4], dtype=np.int8).tobytes())
+            for p in range(4):
+                v = np.zeros((32, 4), dtype=np.int8)
+                v[:, p] = sub[:, 4, 4]
+                w_chunks.append(v.tobytes())
+        else:
+            for dy in range(7):
+                w_chunks.append(np.ascontiguousarray(sub[:, dy, :4], dtype=np.int8).tobytes())
+                vb = np.zeros((32, 4), dtype=np.int8)
+                vb[:, :3] = sub[:, dy, 4:7]
+                w_chunks.append(vb.tobytes())
+    w_bytes = b"".join(w_chunks)
+
+    if act_mode == "none":
+        safe_so = np.where(dead, 1.0, s_out_np)
+        so_v = np.where(dead, 0.0, s_w_eff / safe_so)
+        bo_v = np.where(dead, z_out_np + 0.5, b_eff / safe_so + z_out_np + 0.5)
+        p_chunks = []
+        for cb in range(0, c_p, 32):
+            p_chunks.append(np.ascontiguousarray(so_v[cb : cb + 32], dtype="<f4").tobytes())
+            p_chunks.append(np.ascontiguousarray(bo_v[cb : cb + 32], dtype="<f4").tobytes())
+        p_bytes = b"".join(p_chunks)
+    elif act_mode == "pc":
+        safe_sp = np.where(dead, 1.0, s_out_np)
+        s_idx = np.where(dead, 0.0, s_w_eff * SILU_LUT_SCALE)
+        b_idx = np.where(dead, SILU_LUT_MID + 0.5, b_eff * SILU_LUT_SCALE + (SILU_LUT_MID + 0.5))
+        s_o = np.where(dead, 0.0, (s_w_eff / safe_sp) / 255.0)
+        b_o = np.where(dead, 0.0, (b_eff / safe_sp) / 255.0)
+        p_chunks = []
+        for cb in range(0, c_p, 32):
+            for arr in (s_idx, b_idx, s_o, b_o):
+                p_chunks.append(np.ascontiguousarray(arr[cb : cb + 32], dtype="<f4").tobytes())
+            zp_dup = np.concatenate([z_out_np[cb : cb + 32], z_out_np[cb : cb + 32]]).astype("<f2")
+            p_chunks.append(np.ascontiguousarray(zp_dup).tobytes())
+        p_bytes = b"".join(p_chunks)
+    else:
+        assert s_pre is not None and z_pre is not None
+        sp_src = np.asarray(s_pre, dtype=np.float64)
+        zp_src = np.asarray(z_pre, dtype=np.float64)
+        s_pre_np = np.ones(c_p, dtype=np.float64)
+        z_pre_np = np.zeros(c_p, dtype=np.float64)
+        for si, di in enumerate(cmap):
+            s_pre_np[di] = sp_src[si]
+            z_pre_np[di] = zp_src[si]
+        safe_sp = np.where(dead, 1.0, np.maximum(s_pre_np, 1e-7))
+        s_pre_v = np.where(dead, 0.0, s_w_eff / safe_sp)
+        b_pre_v = np.where(dead, z_pre_np + 0.5, b_eff / safe_sp + z_pre_np + 0.5)
+        lut_all = pack_unary_vlut(
+            torch.from_numpy(s_pre_np),
+            torch.from_numpy(z_pre_np),
+            torch.from_numpy(s_out_np),
+            torch.from_numpy(z_out_np),
+            act_mode,
+            torch.from_numpy(active),
+            act=act,
+        )
+        p_chunks = []
+        for cb_idx, cb in enumerate(range(0, c_p, 32)):
+            p_chunks.append(np.ascontiguousarray(s_pre_v[cb : cb + 32], dtype="<f4").tobytes())
+            p_chunks.append(np.ascontiguousarray(b_pre_v[cb : cb + 32], dtype="<f4").tobytes())
+            p_chunks.append(lut_all[cb_idx * 256 : (cb_idx + 1) * 256])
+        p_bytes = b"".join(p_chunks)
+
+    pad_bytes = pack_pad_codes_quad(z_in_np.astype(np.uint8))
+    return [w_bytes, p_bytes, pad_bytes]
+
+
+def pack_grouped_sat_conv(
+    codes_raw: np.ndarray,
+    s_w_raw: np.ndarray,
+    bias_raw: np.ndarray,
+    z_in_raw: np.ndarray,
+    s_out: np.ndarray,
+    z_out: np.ndarray,
+    groups: int = 1,
+) -> tuple[bytes, bytes, bytes]:
+    """Pack dense or grouped (group_width % 32 == 0) conv weights [Co, Ci/G, Kh, Kw] into compact HMX sat.ub streams."""
+    w4 = np.asarray(codes_raw, dtype=np.int8)
+    co, ci_g, kh, kw = w4.shape
+    taps = kh * kw
+    assert co % groups == 0 and (co // groups) % 32 == 0
+    assert ci_g % 32 == 0 or (groups == 1 and ci_g == 3)
+    co_g = co // groups
+    ci_g_pad = ((ci_g + 31) // 32) * 32 if groups > 1 else (3 if ci_g == 3 else ((ci_g + 31) // 32) * 32)
+    z_in = np.clip(np.round(np.asarray(z_in_raw, dtype=np.float64)), 0, 255).astype(np.int64)
+    s_w = np.asarray(s_w_raw, dtype=np.float64)
+    bias = np.asarray(bias_raw, dtype=np.float64)
+    so = np.maximum(np.asarray(s_out, dtype=np.float64), DEAD_SCALE)
+    zo = np.clip(np.round(np.asarray(z_out, dtype=np.float64)), 0, 255)
+
+    w_parts, b_parts = [], []
+    for g in range(groups):
+        c0, c1 = g * co_g, (g + 1) * co_g
+        i0, i1 = g * ci_g, (g + 1) * ci_g
+        wg = w4[c0:c1].reshape(co_g, ci_g, taps)
+        if ci_g_pad != ci_g:
+            wp = np.zeros((co_g, ci_g_pad, taps), dtype=np.int8)
+            wp[:, :ci_g, :] = wg
+            wg = wp
+            zi_g = np.zeros(ci_g_pad, dtype=np.int64)
+            zi_g[:ci_g] = z_in[i0:i1]
+        else:
+            zi_g = z_in[i0:i1]
+        codes_tm = np.ascontiguousarray(wg.transpose(0, 2, 1).reshape(co_g, taps * ci_g_pad))
+        zi_tm = np.tile(zi_g, taps) if taps > 1 else zi_g
+        m = (s_w[c0:c1] / so[c0:c1]).astype(np.float32)
+        b = (bias[c0:c1] / so[c0:c1] + zo[c0:c1] + 0.5).astype(np.float32)
+        base = convolution_int8_stream(codes_tm, u8=(m, b), zero_point=zi_tm)
+        b_parts.append(cnn_output_blocks(base, taps * ci_g_pad, co_g))
+        w_parts.append(pack_compact_int8_weights(base, taps * ci_g_pad, co_g))
+    pad_bytes = pack_pad_codes_quad(z_in.astype(np.uint8)) if (z_in.size % 32 == 0) else b""
+    return b"".join(w_parts), b"".join(b_parts), pad_bytes
+
+
+def conv_transpose_2x2_s2_to_conv1x1(weight: torch.Tensor, bias: torch.Tensor | None = None) -> nn.Conv2d:
+    """Convert ConvTranspose2d(Ci, Co, k=2, s=2, p=0) into equivalent Conv2d(Ci, 4*Co_pad, k=1) for DepthToSpace2x."""
+    ci, co, kh, kw = weight.shape
+    assert kh == 2 and kw == 2
+    co_pad = ((co + 31) // 32) * 32
+    w_out = torch.zeros((4 * co_pad, ci, 1, 1), dtype=weight.dtype, device=weight.device)
+    b_out = torch.zeros((4 * co_pad,), dtype=weight.dtype, device=weight.device)
+    for dy in range(2):
+        for dx in range(2):
+            ph = dy * 2 + dx
+            w_out[ph * co_pad : ph * co_pad + co, :, 0, 0] = weight[:, :, dy, dx].transpose(0, 1)
+            if bias is not None:
+                b_out[ph * co_pad : ph * co_pad + co] = bias
+    conv = nn.Conv2d(ci, 4 * co_pad, kernel_size=1, bias=True)
+    with torch.no_grad():
+        conv.weight.copy_(w_out)
+        conv.bias.copy_(b_out)
+    return conv
+
+
+def conv_transpose_4x4_s2_to_conv3x3(weight: torch.Tensor, bias: torch.Tensor | None = None) -> nn.Conv2d:
+    """Convert ConvTranspose2d(Ci, Co, k=4, s=2, p=1) into equivalent Conv2d(Ci, 4*Co_pad, k=3, p=1) for DepthToSpace2x."""
+    ci, co, kh, kw = weight.shape
+    assert kh == 4 and kw == 4
+    co_pad = ((co + 31) // 32) * 32
+    w_out = torch.zeros((4 * co_pad, ci, 3, 3), dtype=weight.dtype, device=weight.device)
+    b_out = torch.zeros((4 * co_pad,), dtype=weight.dtype, device=weight.device)
+    y_map = {0: [(0, 3), (1, 1)], 1: [(1, 2), (2, 0)]}
+    x_map = {0: [(0, 3), (1, 1)], 1: [(1, 2), (2, 0)]}
+    for dy in range(2):
+        for dx in range(2):
+            ph = dy * 2 + dx
+            for ty, ky in y_map[dy]:
+                for tx, kx in x_map[dx]:
+                    w_out[ph * co_pad : ph * co_pad + co, :, ty, tx] = weight[:, :, ky, kx].transpose(0, 1)
+            if bias is not None:
+                b_out[ph * co_pad : ph * co_pad + co] = bias
+    conv = nn.Conv2d(ci, 4 * co_pad, kernel_size=3, padding=1, bias=True)
+    with torch.no_grad():
+        conv.weight.copy_(w_out)
+        conv.bias.copy_(b_out)
+    return conv

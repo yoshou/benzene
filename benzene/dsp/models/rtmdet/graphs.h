@@ -34,7 +34,7 @@ constexpr size_t kP3ImgBytes = 6 * kT3 * cspnext::kTileBytes;
 constexpr size_t kP4ImgBytes = 12 * kT4 * cspnext::kTileBytes;
 constexpr size_t kP5ImgBytes = 24 * kT5 * cspnext::kTileBytes;
 
-constexpr cspnext::SiluMode kFastSilu = cspnext::SiluMode::kG16U7;
+constexpr cspnext::ActMode kFastSilu = cspnext::ActMode::kG16U7;
 
 struct HeadOutRef {
     const float * cls_w;

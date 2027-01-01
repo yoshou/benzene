@@ -1147,10 +1147,10 @@ struct FfnQuantOf {
 };
 
 struct Ffn1SatOf {
-    static p8::SatConvArgs of(const LayerItem & a) {
+    static p8::Conv1x1Args of(const LayerItem & a) {
         const auto & lin = a.c->root->layers[a.l].ffn_fc1;
         const size_t plane_b = static_cast<size_t>(a.c->ffn_tiles) * kTileB;
-        return {{lin.weights, lin.out_blocks, lin.aux, nullptr}, a.c->ffn_tiles, plane_b, plane_b, 0, 0, 0, 0, 0, 0};
+        return {{lin.weights, lin.out_blocks, lin.aux, nullptr}, a.c->ffn_tiles, plane_b, plane_b};
     }
 };
 
@@ -1262,7 +1262,7 @@ using DecoderSequence = schedule::Sequence<
                     schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>,
                                     CrossOutOf>,
                     schedule::Bound<FfnQuantPipe, FfnQuantOf>,
-                    schedule::Bound<p8::SatConv1x1Pipe<8, 32>, Ffn1SatOf, FfnInU8, FfnHU8>,
+                    schedule::Bound<p8::Conv1x1Pipe<8, 32>, Ffn1SatOf, FfnInU8, FfnHU8>,
                     schedule::Bound<w8a8::StaticI32LinearPipe<1024, 256, w8a8::StaticI32Out::kFp16AddLn>, Ffn2I32Of>,
                     schedule::Bound<w8a8::W8A8LinearPipe<256, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16Relu>,
                                     DecBbox0Of>,

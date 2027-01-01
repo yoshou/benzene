@@ -156,9 +156,9 @@ The library is structured into six composable layers from instruction wrappers u
 
 ### 2.5 Lookup Tables, Transcendentals, Quantization, Reductions, and Transposes
 
-- **`vlut32` table compositions** ([`vector/lut.h`](../benzene/dsp/vector/lut.h)):
+- **`vlut32` table compositions & native-quad arithmetic** ([`vector/lut.h`](../benzene/dsp/vector/lut.h)):
   - Tables passed to `vlut32` must be pre-shuffled via `interleave_halves(load(raw_128b_table))`.
-  - `lookup_u7_table` (banks `0..3`, 128-entry table), `lookup_u8_table` (banks `0..7` across `table_lo` and `table_hi`, full 256-entry `uint8` table), affine quantized adders (`combine_u8_native*`), and `[[gnu::noinline]]` channel-block SiLU kernels (`apply_silu_pc_lut_cb`, `apply_silu_g32_u8_cb`, `apply_silu_g16_u7_cb`).
+  - `lookup_u7_table` (banks `0..3`, 128-entry table), `lookup_u8_table` (banks `0..7` across `table_lo` and `table_hi`, full 256-entry `uint8` table), native-quad quantized arithmetic (`combine_u8_native*`, `affine_u8_native`, `multiply_u8_native`), and `[[gnu::noinline]]` channel-block activation kernels (`apply_silu_pc_lut_cb`, `apply_lut_g32_u8_cb`, `apply_lut_g16_u7_cb`).
 - **Vectorized transcendentals & VTCM GELU table** ([`vector/math.h`](../benzene/dsp/vector/math.h), [`vector/gelu_table.h`](../benzene/dsp/vector/gelu_table.h)):
   - `exp2_softmax`, `exp2`, `exp2_batch<Count>`, `reciprocal`, `reciprocal_batch<Count>`, `log1p_unit`, `exponential`, `sigmoid`, `gelu_tanh`, `gelu_erf`, `gelu_erf_batch<Count>`, `precise_reciprocal_square_root`, `precise_reciprocal_square_root_batch<Count>`, `l2_normalization_scale`. The `*_batch<Count>` variants unroll software-pipelined Newton-Raphson / polynomial stages across `Count` vectors to hide VLIW instruction latency.
   - `place_gelu_table(vtcm_dst, GeluForm::kErf | kTanh)` populates a 64 KiB (`32,768 × _Float16`) VTCM table indexed by 15-bit FP16 magnitude bits storing $\text{GELU}(-|x|)$, evaluated via `gelu_from_table` as $\text{GELU}(-|x|) + \max(x, 0)$ to avoid FP16 overflow for positive inputs.
@@ -481,6 +481,7 @@ using Uses = schedule::Placed<
 
 - **Compile-time VTCM column-block splitting (`Runs<L>`)**: When a convolution's full weights plus `kRing` activation/sum buffers exceed VTCM, [`kernels/convolution_w8a8.h`](../benzene/dsp/kernels/convolution_w8a8.h) (`Runs<L>::kRunBlocks` within a `6800 KiB` budget) and [`kernels/convolution_fp16.h`](../benzene/dsp/kernels/convolution_fp16.h) (`7 MiB` budget) compute the maximal even number of column blocks per pass at compile time and expose `kRuns<L>` and `run_arguments<L>(a, run)`.
 - **Chunked weight streaming (`StreamSchedule`)**: For multi-megabyte LLM and ViT projections, [`kernels/gemm_w8a8.h`](../benzene/dsp/kernels/gemm_w8a8.h) pairs double-buffered `SliceStream` (`Streamed<W>`) with VTCM-held `ChunkTiles<L>` (`HeldIn<R>`) so normalized activation chunks stay in VTCM while weight slices stream through two VTCM slots.
+- **Layout-partitioned static INT8 CNN families**: Static-INT8 2D CNN schedules separate by layout and execution model across [`kernels/convolution_int8.h`](../benzene/dsp/kernels/convolution_int8.h) (DDR HWC `im2col` `Pipeline`s), [`kernels/cnn_int8.h`](../benzene/dsp/kernels/cnn_int8.h) (multi-rate `Dataflow` streaming graphs over VTCM tiles), and [`kernels/planar_int8.h`](../benzene/dsp/kernels/planar_int8.h) (whole-stage `Pipeline`s over blocked-planar maps covering dense/grouped/dilated/depthwise convolutions, RGB stems, pooling, 2× resize/rearrange, and fused `ActMode` LUT / elementwise stages).
 
 ### 6.3 Graph Operator Adapters and Partial-Write Edges (`operators/`)
 

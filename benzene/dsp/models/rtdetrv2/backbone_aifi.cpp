@@ -217,62 +217,92 @@ struct ChunkScope {
 };
 
 struct LoadC3Of {
-    static p8::StridedBatchDmaArgs of(const ChunkItem & c) {
+    static p8::DmaPlanesArgs of(const ChunkItem & c) {
         return {static_cast<size_t>(c.b0) * kC3ImgBytes,
-                32,
                 c.cur_b,
-                kT4 * kTileBytes,
+                32,
                 kT4 * kTileBytes,
                 0,
-                kC3ImgBytes,
-                0};
+                0,
+                kT4 * kTileBytes,
+                0,
+                kC3ImgBytes};
     }
 };
 
 struct StoreP4TmpOf {
-    static p8::StridedBatchDmaArgs of(const ChunkItem & c) {
-        return {
-            static_cast<size_t>(c.b0) * kL4ImgBytes, 8, c.cur_b, kT4 * kTileBytes, kT4 * kTileBytes, 0, kL4ImgBytes, 0};
+    static p8::DmaPlanesArgs of(const ChunkItem & c) {
+        return {static_cast<size_t>(c.b0) * kL4ImgBytes,
+                c.cur_b,
+                8,
+                kT4 * kTileBytes,
+                0,
+                0,
+                kT4 * kTileBytes,
+                0,
+                kL4ImgBytes};
     }
 };
 
 struct LoadP4ToCat40Of {
-    static p8::StridedBatchDmaArgs of(const ChunkItem & c) {
-        return {
-            static_cast<size_t>(c.b0) * kL4ImgBytes,    8, c.cur_b, kT4 * kTileBytes, kT4 * kTileBytes, 0, kL4ImgBytes,
-            static_cast<size_t>(8 * c.t4b) * kTileBytes};
+    static p8::DmaPlanesArgs of(const ChunkItem & c) {
+        return {static_cast<size_t>(c.b0) * kL4ImgBytes,     c.cur_b,          8, kT4 * kTileBytes, 0,
+                static_cast<size_t>(8 * c.t4b) * kTileBytes, kT4 * kTileBytes, 0, kL4ImgBytes};
     }
 };
 
 struct StoreL5Of {
-    static p8::StridedBatchDmaArgs of(const ChunkItem & c) {
-        return {
-            static_cast<size_t>(c.b0) * kL5ImgBytes, 8, c.cur_b, kT5 * kTileBytes, kT5 * kTileBytes, 0, kL5ImgBytes, 0};
+    static p8::DmaPlanesArgs of(const ChunkItem & c) {
+        return {static_cast<size_t>(c.b0) * kL5ImgBytes,
+                c.cur_b,
+                8,
+                kT5 * kTileBytes,
+                0,
+                0,
+                kT5 * kTileBytes,
+                0,
+                kL5ImgBytes};
     }
 };
 
 struct StoreL4Of {
-    static p8::StridedBatchDmaArgs of(const ChunkItem & c) {
-        return {
-            static_cast<size_t>(c.b0) * kL4ImgBytes, 8, c.cur_b, kT4 * kTileBytes, kT4 * kTileBytes, 0, kL4ImgBytes, 0};
+    static p8::DmaPlanesArgs of(const ChunkItem & c) {
+        return {static_cast<size_t>(c.b0) * kL4ImgBytes,
+                c.cur_b,
+                8,
+                kT4 * kTileBytes,
+                0,
+                0,
+                kT4 * kTileBytes,
+                0,
+                kL4ImgBytes};
     }
 };
 
 template <int kConvIdx, int kSrcPerImg, int kDstPerImg>
-struct ConvOf {
-    static p8::SatConvArgs of(const ChunkItem & c) {
+struct Conv1x1Of {
+    static p8::Conv1x1Args of(const ChunkItem & c) {
+        const int src_t = c.cur_b * kSrcPerImg;
+        const int dst_t = c.cur_b * kDstPerImg;
+        return {c.root->convs[kConvIdx], dst_t, static_cast<size_t>(src_t) * kTileBytes,
+                static_cast<size_t>(dst_t) * kTileBytes};
+    }
+};
+
+template <int kConvIdx, int kInH, int kOutH, int kSrcPerImg, int kDstPerImg>
+struct Conv3x3Of {
+    static p8::Conv3x3Args of(const ChunkItem & c) {
         const int src_t = c.cur_b * kSrcPerImg;
         const int dst_t = c.cur_b * kDstPerImg;
         return {c.root->convs[kConvIdx],
-                dst_t,
+                c.cur_b,
+                kOutH,
+                0,
+                kInH,
                 static_cast<size_t>(src_t) * kTileBytes,
                 static_cast<size_t>(dst_t) * kTileBytes,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0};
+                static_cast<size_t>(kSrcPerImg) * kTileBytes,
+                static_cast<size_t>(kDstPerImg) * kTileBytes};
     }
 };
 
@@ -293,26 +323,26 @@ struct AvgL4Of {
 };
 
 struct UpL5Of {
-    static p8::UpsampleArgs of(const ChunkItem & c) {
+    static p8::Upsample2xArgs of(const ChunkItem & c) {
         return {c.cur_b,
-                kH5,
-                kRq5,
-                static_cast<size_t>(c.t5b) * kVecsPerTile,
-                static_cast<size_t>(kT5) * kVecsPerTile,
-                static_cast<size_t>(c.t4b) * kVecsPerTile,
-                static_cast<size_t>(kT4) * kVecsPerTile};
+                static_cast<size_t>(c.t5b) * kTileBytes,
+                static_cast<size_t>(kT5) * kTileBytes,
+                static_cast<size_t>(c.t4b) * kTileBytes,
+                static_cast<size_t>(kT4) * kTileBytes,
+                0,
+                0};
     }
 };
 
 struct Fpn0AddOf {
-    static p8::SignedAddArgs of(const ChunkItem & c) {
-        return {c.root->convs[64].aux + 2048, c.t4b, static_cast<size_t>(c.t4b) * kTileBytes};
+    static p8::AddArgs of(const ChunkItem & c) {
+        return {{c.root->convs[64].aux + 2048}, c.t4b, static_cast<size_t>(c.t4b) * kTileBytes};
     }
 };
 
 template <int kConvIdx>
 struct Silu40Of {
-    static p8::SiluInplaceArgs of(const ChunkItem & c) {
+    static p8::LutInplaceArgs of(const ChunkItem & c) {
         return {c.root->convs[kConvIdx].aux, c.t4b * kVecsPerTile, static_cast<size_t>(c.t4b) * kTileBytes, 0, 0};
     }
 };
@@ -419,34 +449,34 @@ struct AifiFc2Of {
 
 template <int kBase>
 using L3BlockSeq =
-    schedule::Sequence<schedule::Bound<p8::SatConv1x1Pipe<32, 8>, ConvOf<kBase + 0, kT4, kT4>, C3Buf, Mid8A>,
-                       schedule::Bound<p8::SatConv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, false>,
-                                       ConvOf<kBase + 1, kT4, kT4>, Mid8A, Mid8B>,
-                       schedule::Bound<p8::SatConv1x1AddPipe<8, 32, 25>, ConvOf<kBase + 2, kT4, kT4>, Mid8B, C3Buf>>;
+    schedule::Sequence<schedule::Bound<p8::Conv1x1Pipe<32, 8>, Conv1x1Of<kBase + 0, kT4, kT4>, C3Buf, Mid8A>,
+                       schedule::Bound<p8::Conv3x3Pipe<kH4, 1, 8, 8, 0, 1, p8::ActMode::kNone, p8::PadMode::kNone>,
+                                       Conv3x3Of<kBase + 1, kH4, kH4, kT4, kT4>, Mid8A, Mid8B>,
+                       schedule::Bound<p8::Conv1x1AddPipe<8, 32, 25>, Conv1x1Of<kBase + 2, kT4, kT4>, Mid8B, C3Buf>>;
 
 template <int kBase>
 using L4BlockSeq = schedule::Sequence<
-    schedule::Bound<p8::SatConv1x1Pipe<64, 16>, ConvOf<kBase + 0, kT5, kT5>, C4Buf, Mid16_20A>,
-    schedule::Bound<p8::SatConv3x3Pipe<16, 16, kH5, kRq5, kT5, kH5, kRq5, kT5, 1, false>, ConvOf<kBase + 1, kT5, kT5>,
-                    Mid16_20A, Mid16_20B>,
-    schedule::Bound<p8::SatConv1x1AddPipe<16, 64, 14>, ConvOf<kBase + 2, kT5, kT5>, Mid16_20B, C4Buf>>;
+    schedule::Bound<p8::Conv1x1Pipe<64, 16>, Conv1x1Of<kBase + 0, kT5, kT5>, C4Buf, Mid16_20A>,
+    schedule::Bound<p8::Conv3x3Pipe<kH5, 1, 16, 16, 0, 1, p8::ActMode::kNone, p8::PadMode::kNone>,
+                    Conv3x3Of<kBase + 1, kH5, kH5, kT5, kT5>, Mid16_20A, Mid16_20B>,
+    schedule::Bound<p8::Conv1x1AddPipe<16, 64, 14>, Conv1x1Of<kBase + 2, kT5, kT5>, Mid16_20B, C4Buf>>;
 
 using AifiSequence = schedule::Sequence<schedule::Repeat<
     ChunkCount,
     schedule::With<
-        ChunkScope, schedule::Bound<p8::StridedLoadPipe<runtime::DmaBypass::kBoth>, LoadC3Of, C3Ddr, C3Buf>,
+        ChunkScope, schedule::Bound<p8::DmaLoadPlanesPipe<runtime::DmaBypass::kBoth>, LoadC3Of, C3Ddr, C3Buf>,
         L3BlockSeq<30>, L3BlockSeq<33>, L3BlockSeq<36>, L3BlockSeq<39>, L3BlockSeq<42>,
-        schedule::Bound<p8::SatConv1x1Pipe<32, 8>, ConvOf<56, kT4, kT4>, C3Buf, P4Tmp>,
-        schedule::Bound<p8::StridedStorePipe<runtime::DmaBypass::kBoth>, StoreP4TmpOf, P4Tmp, L4Ddr>,
-        schedule::Bound<p8::AvgPoolPipe, AvgL4Of, C3Buf, Sub3>,
-        schedule::Bound<p8::SatConv1x1Pipe<32, 16>, ConvOf<45, kT4, kT4>, C3Buf, Mid16_40>,
-        schedule::Bound<p8::SatConv3x3Pipe<16, 8, kH4, kRq4, kT4, kH5, kRq5, kT5, 2, false, 0>, ConvOf<46, kT4, kT5>,
-                        Mid16_40, Mid16_20A>,
-        schedule::Bound<p8::SatConv3x3UpdPipe<16, 8, kH4, kRq4, kT4, kH5, kRq5, kT5, 2, false, 8>, ConvOf<46, kT4, kT5>,
-                        Mid16_40, Mid16_20A>,
-        schedule::Bound<p8::SatConv1x1Pipe<32, 64>, ConvOf<48, kT5, kT5>, Sub3, C4Buf>,
-        schedule::Bound<p8::SatConv1x1AddPipe<16, 64, 14>, ConvOf<47, kT5, kT5>, Mid16_20A, C4Buf>, L4BlockSeq<49>,
-        L4BlockSeq<52>, schedule::Bound<p8::SatConv1x1Pipe<64, 8>, ConvOf<57, kT5, kT5>, C4Buf, P5In>,
+        schedule::Bound<p8::Conv1x1Pipe<32, 8>, Conv1x1Of<56, kT4, kT4>, C3Buf, P4Tmp>,
+        schedule::Bound<p8::DmaStorePlanesPipe<runtime::DmaBypass::kBoth>, StoreP4TmpOf, P4Tmp, L4Ddr>,
+        schedule::Bound<p8::AvgPool2x2S2Pipe<>, AvgL4Of, C3Buf, Sub3>,
+        schedule::Bound<p8::Conv1x1Pipe<32, 16>, Conv1x1Of<45, kT4, kT4>, C3Buf, Mid16_40>,
+        schedule::Bound<p8::Conv3x3Pipe<kH4, 2, 16, 8, 0, 1, p8::ActMode::kNone, p8::PadMode::kNone>,
+                        Conv3x3Of<46, kH4, kH5, kT4, kT5>, Mid16_40, Mid16_20A>,
+        schedule::Bound<p8::Conv3x3Pipe<kH4, 2, 16, 8, 8, 1, p8::ActMode::kNone, p8::PadMode::kNone, 1, 1, true>,
+                        Conv3x3Of<46, kH4, kH5, kT4, kT5>, Mid16_40, Mid16_20A>,
+        schedule::Bound<p8::Conv1x1Pipe<32, 64>, Conv1x1Of<48, kT5, kT5>, Sub3, C4Buf>,
+        schedule::Bound<p8::Conv1x1AddPipe<16, 64, 14>, Conv1x1Of<47, kT5, kT5>, Mid16_20A, C4Buf>, L4BlockSeq<49>,
+        L4BlockSeq<52>, schedule::Bound<p8::Conv1x1Pipe<64, 8>, Conv1x1Of<57, kT5, kT5>, C4Buf, P5In>,
         schedule::Serial<p8::DeclareTensors<ChunkItem, P5Enc>>,
         schedule::Repeat<
             AifiLoopCount,
@@ -465,24 +495,24 @@ using AifiSequence = schedule::Sequence<schedule::Repeat<
                 schedule::Bound<w8a8::W8A8LinearPipe<1024, 256, w8a8::InMode::kFp16, w8a8::OutMode::kFp16AddLn>,
                                 AifiFc2Of>,
                 schedule::Bound<AifiPackPipe, AifiPackOf, AifiY2, P5Enc>>>,
-        schedule::Bound<p8::SatConv1x1SiluPipe<8, 8>, ConvOf<58, kT5, kT5>, P5Enc, L5Buf>,
-        schedule::Bound<p8::StridedStorePipe<runtime::DmaBypass::kBoth>, StoreL5Of, L5Buf, L5Ddr>,
-        schedule::Bound<p8::UpsamplePipe, UpL5Of, L5Buf, Cat40>,
-        schedule::Bound<p8::StridedLoadUpdPipe<runtime::DmaBypass::kBoth>, LoadP4ToCat40Of, L4Ddr, Cat40>,
-        schedule::Bound<p8::SatConv1x1SiluPipe<16, 8>, ConvOf<64, kT4, kT4>, Cat40, X2_40>,
-        schedule::Bound<p8::SatConv1x1SiluPipe<16, 8>, ConvOf<60, kT4, kT4>, Cat40, X1_40A>,
-        schedule::Bound<p8::SatConv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, true>, ConvOf<61, kT4, kT4>, X1_40A,
-                        X1_40B>,
-        schedule::Bound<p8::SiluInplacePipe<8, 0, p8::SiluMode::kG32U8>, Silu40Of<61>, X1_40B>,
-        schedule::Bound<p8::SatConv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, true>, ConvOf<62, kT4, kT4>, X1_40B,
-                        X1_40A>,
-        schedule::Bound<p8::SiluInplacePipe<8, 0, p8::SiluMode::kG32U8>, Silu40Of<62>, X1_40A>,
-        schedule::Bound<p8::SatConv3x3Pipe<8, 8, kH4, kRq4, kT4, kH4, kRq4, kT4, 1, true>, ConvOf<63, kT4, kT4>, X1_40A,
-                        X1_40B>,
-        schedule::Bound<p8::SiluInplacePipe<8, 0, p8::SiluMode::kG32U8>, Silu40Of<63>, X1_40B>,
-        schedule::Bound<p8::SignedAddPipe, Fpn0AddOf, X1_40B, X2_40, F4Buf>,
-        schedule::Bound<p8::SatConv1x1SiluPipe<8, 8>, ConvOf<59, kT4, kT4>, F4Buf, L4Buf>,
-        schedule::Bound<p8::StridedStorePipe<runtime::DmaBypass::kBoth>, StoreL4Of, L4Buf, L4Ddr>>>>;
+        schedule::Bound<p8::Conv1x1Pipe<8, 8, p8::ActMode::kG32U8>, Conv1x1Of<58, kT5, kT5>, P5Enc, L5Buf>,
+        schedule::Bound<p8::DmaStorePlanesPipe<runtime::DmaBypass::kBoth>, StoreL5Of, L5Buf, L5Ddr>,
+        schedule::Bound<p8::Upsample2xPipe<kH5, kH5, 8>, UpL5Of, L5Buf, Cat40>,
+        schedule::Bound<p8::DmaLoadPlanesPipe<runtime::DmaBypass::kBoth, true>, LoadP4ToCat40Of, L4Ddr, Cat40>,
+        schedule::Bound<p8::Conv1x1Pipe<16, 8, p8::ActMode::kG32U8>, Conv1x1Of<64, kT4, kT4>, Cat40, X2_40>,
+        schedule::Bound<p8::Conv1x1Pipe<16, 8, p8::ActMode::kG32U8>, Conv1x1Of<60, kT4, kT4>, Cat40, X1_40A>,
+        schedule::Bound<p8::Conv3x3Pipe<kH4, 1, 8, 8, 0, 1, p8::ActMode::kNone, p8::PadMode::kRaw32>,
+                        Conv3x3Of<61, kH4, kH4, kT4, kT4>, X1_40A, X1_40B>,
+        schedule::Bound<p8::LutInplacePipe<8, 0, p8::ActMode::kG32U8>, Silu40Of<61>, X1_40B>,
+        schedule::Bound<p8::Conv3x3Pipe<kH4, 1, 8, 8, 0, 1, p8::ActMode::kNone, p8::PadMode::kRaw32>,
+                        Conv3x3Of<62, kH4, kH4, kT4, kT4>, X1_40B, X1_40A>,
+        schedule::Bound<p8::LutInplacePipe<8, 0, p8::ActMode::kG32U8>, Silu40Of<62>, X1_40A>,
+        schedule::Bound<p8::Conv3x3Pipe<kH4, 1, 8, 8, 0, 1, p8::ActMode::kNone, p8::PadMode::kRaw32>,
+                        Conv3x3Of<63, kH4, kH4, kT4, kT4>, X1_40A, X1_40B>,
+        schedule::Bound<p8::LutInplacePipe<8, 0, p8::ActMode::kG32U8>, Silu40Of<63>, X1_40B>,
+        schedule::Bound<p8::AddPipe<8, false, true>, Fpn0AddOf, X1_40B, X2_40, F4Buf>,
+        schedule::Bound<p8::Conv1x1Pipe<8, 8, p8::ActMode::kG32U8>, Conv1x1Of<59, kT4, kT4>, F4Buf, L4Buf>,
+        schedule::Bound<p8::DmaStorePlanesPipe<runtime::DmaBypass::kBoth>, StoreL4Of, L4Buf, L4Ddr>>>>;
 
 using AifiGraph = schedule::Graph<AifiValues, AifiLayout, AifiSequence>;
 

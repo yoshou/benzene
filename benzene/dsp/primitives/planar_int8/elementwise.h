@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
-#include "dsp/primitives/planar_int8/depthwise5x5.h"
 #include "dsp/primitives/planar_int8/layout.h"
 #include "dsp/scalar/round.h"
 #include "dsp/schedule/lane.h"
@@ -19,7 +19,7 @@
 
 namespace benzene::primitives::planar_int8 {
 
-struct SiluInplaceArgs {
+struct LutInplaceArgs {
     const uint8_t * aux = nullptr;
     int total_vecs = 0;
     size_t dst_cb_bytes = 0;
@@ -27,18 +27,18 @@ struct SiluInplaceArgs {
     size_t dst_vec_off = 0;
 };
 
-using SiluInplaceUses = schedule::Placed<SiluInplaceArgs, Updates<DstPort>>;
+using LutInplaceUses = schedule::Placed<LutInplaceArgs, Updates<DstPort>>;
 
-struct OneSiluUnit {
-    static int units(const SiluInplaceArgs &) { return 1; }
+struct OneLutUnit {
+    static int units(const LutInplaceArgs &) { return 1; }
 };
 
-template <int kOutCb, int kCbStart = 0, SiluMode kMode = SiluMode::kPc>
-struct SiluInplaceStage {
+template <int kOutCb, int kCbStart = 0, ActMode kAct = ActMode::kG32U8>
+struct LutInplaceStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const SiluInplaceUses & a, schedule::Part<kParts> part) {
+    static void run(const LutInplaceUses & a, schedule::Part<kParts> part) {
         const int grand = kOutCb * a.total_vecs;
         const int w0 = grand * part.index / kParts;
         const int w1 = grand * (part.index + 1) / kParts;
@@ -50,153 +50,196 @@ struct SiluInplaceStage {
             const int hi = std::min(w1, (c + 1) * a.total_vecs) - c * a.total_vecs;
             if (lo >= hi) continue;
             const int gcb = kCbStart + c;
-            apply_silu_cb<kMode>(a.aux, base + static_cast<size_t>(gcb) * plane_vecs, gcb, lo, hi);
+            apply_act_cb<kAct>(a.aux, base + static_cast<size_t>(gcb) * plane_vecs, gcb, lo, hi);
         }
     }
 };
 
-struct DmaRgbStripArgs {
-    const uint8_t * img_ddr = nullptr;
-    int y_lo = 0;
-    int rows = 0;
-    size_t row_bytes = 0;
-};
-
-using DmaRgbStripUses = schedule::Placed<DmaRgbStripArgs, Writes<DstPort>>;
-
-struct OneRgbDmaUnit {
-    static int units(const DmaRgbStripArgs &) { return 1; }
-};
-
-struct DmaRgbStripStage {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    static void run(const DmaRgbStripUses & a, schedule::Local<schedule::LaneRing> ring_l) {
-        runtime::DmaRing & ring = *ring_l.data;
-        ring.initialize_with_scalar_stores(runtime::DmaBypass::kBoth);
-        const uint32_t bytes = static_cast<uint32_t>(static_cast<size_t>(a.rows) * a.row_bytes);
-        ring.push(a.write<DstPort>(), a.img_ddr + static_cast<size_t>(a.y_lo) * a.row_bytes, bytes, 1, bytes, bytes);
-        ring.drain();
-    }
-};
-
-struct ResAddArgs {
+struct AddArgs {
     AddRef add{};
     int tiles = 0;
     size_t cb_bytes = 0;
+    size_t src_cb_off = 0;
+    size_t src_b_cb_off = 0;
+    size_t dst_cb_off = 0;
 };
 
-using ResAddUses = schedule::Placed<ResAddArgs, Reads<SrcPort>, Updates<DstPort>>;
+template <bool kInplace, bool kUpdate = kInplace>
+using AddPlaced = std::conditional_t<kInplace, UnaryUses<AddArgs, true>, BinaryUses<AddArgs, kUpdate>>;
 
-struct OneResAddUnit {
-    static int units(const ResAddArgs &) { return 1; }
+struct OneAddUnit {
+    static int units(const AddArgs &) { return 1; }
 };
 
-template <int kCb>
-struct ResAddStage {
+template <class Uses, int kCb, bool kInplace = true, bool kSigned = true>
+struct AddStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const ResAddUses & a, schedule::Part<kParts> part) {
+    static void run(const Uses & a, schedule::Part<kParts> part) {
         const int n_vecs = a.tiles * kVecsPerTile;
         const int grand = kCb * n_vecs;
         const int w0 = grand * part.index / kParts;
         const int w1 = grand * (part.index + 1) / kParts;
         if (w0 >= w1) return;
+        constexpr size_t kStride = kSigned ? kSignedAddParamBytes : kAddParamBytes;
         for (int cb = 0; cb < kCb; cb++) {
             const int lo = std::max(w0, cb * n_vecs) - cb * n_vecs;
             const int hi = std::min(w1, (cb + 1) * n_vecs) - cb * n_vecs;
             if (lo >= hi) continue;
-            const uint8_t * pp = a.add.params + static_cast<size_t>(cb) * kSignedAddParamBytes;
+            const uint8_t * pp = a.add.params + static_cast<size_t>(cb) * kStride;
             const Vector<uint8_t> ma = vector::load_unaligned(pp + 0);
             const Vector<uint8_t> mb = vector::load_unaligned(pp + 128);
-            const Vector<uint16_t> bpos = vector::load_unaligned(reinterpret_cast<const uint16_t *>(pp + 256));
-            const Vector<uint16_t> bneg = vector::load_unaligned(reinterpret_cast<const uint16_t *>(pp + 384));
-            const Vector<uint8_t> shift = vector::load_unaligned(pp + 512);
             const Vector<uint8_t> * __restrict pa =
-                vector::vectors(a.read<SrcPort>() + static_cast<size_t>(cb) * a.cb_bytes);
+                vector::vectors(a.template read<SrcPort>() + a.src_cb_off + static_cast<size_t>(cb) * a.cb_bytes);
             Vector<uint8_t> * __restrict pd =
-                vector::vectors(a.write<DstPort>() + static_cast<size_t>(cb) * a.cb_bytes);
-            int v = lo;
-            for (; v + 3 < hi; v += 4) {
-                pd[v + 0] = vector::combine_u8_native_signed(pa[v + 0], pd[v + 0], ma, mb, bpos, bneg, shift);
-                pd[v + 1] = vector::combine_u8_native_signed(pa[v + 1], pd[v + 1], ma, mb, bpos, bneg, shift);
-                pd[v + 2] = vector::combine_u8_native_signed(pa[v + 2], pd[v + 2], ma, mb, bpos, bneg, shift);
-                pd[v + 3] = vector::combine_u8_native_signed(pa[v + 3], pd[v + 3], ma, mb, bpos, bneg, shift);
+                vector::vectors(a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.cb_bytes);
+            const Vector<uint8_t> * __restrict pb = nullptr;
+            if constexpr (kInplace) {
+                pb = pd;
+            } else {
+                pb = vector::vectors(a.template read<SrcBPort>() + a.src_b_cb_off +
+                                     static_cast<size_t>(cb) * a.cb_bytes);
             }
-            for (; v < hi; v++) pd[v] = vector::combine_u8_native_signed(pa[v], pd[v], ma, mb, bpos, bneg, shift);
+            if constexpr (kSigned) {
+                const Vector<uint16_t> bpos = vector::load_unaligned(reinterpret_cast<const uint16_t *>(pp + 256));
+                const Vector<uint16_t> bneg = vector::load_unaligned(reinterpret_cast<const uint16_t *>(pp + 384));
+                const Vector<uint8_t> shift = vector::load_unaligned(pp + 512);
+                int v = lo;
+                for (; v + 3 < hi; v += 4) {
+                    pd[v + 0] = vector::combine_u8_native_signed(pa[v + 0], pb[v + 0], ma, mb, bpos, bneg, shift);
+                    pd[v + 1] = vector::combine_u8_native_signed(pa[v + 1], pb[v + 1], ma, mb, bpos, bneg, shift);
+                    pd[v + 2] = vector::combine_u8_native_signed(pa[v + 2], pb[v + 2], ma, mb, bpos, bneg, shift);
+                    pd[v + 3] = vector::combine_u8_native_signed(pa[v + 3], pb[v + 3], ma, mb, bpos, bneg, shift);
+                }
+                for (; v < hi; v++) pd[v] = vector::combine_u8_native_signed(pa[v], pb[v], ma, mb, bpos, bneg, shift);
+            } else {
+                const Vector<uint16_t> bneg = vector::load_unaligned(reinterpret_cast<const uint16_t *>(pp + 256));
+                const Vector<uint8_t> shift = vector::load_unaligned(pp + 384);
+                int v = lo;
+                for (; v + 3 < hi; v += 4) {
+                    pd[v + 0] = vector::combine_u8_native(pa[v + 0], pb[v + 0], ma, mb, bneg, shift);
+                    pd[v + 1] = vector::combine_u8_native(pa[v + 1], pb[v + 1], ma, mb, bneg, shift);
+                    pd[v + 2] = vector::combine_u8_native(pa[v + 2], pb[v + 2], ma, mb, bneg, shift);
+                    pd[v + 3] = vector::combine_u8_native(pa[v + 3], pb[v + 3], ma, mb, bneg, shift);
+                }
+                for (; v < hi; v++) pd[v] = vector::combine_u8_native(pa[v], pb[v], ma, mb, bneg, shift);
+            }
         }
     }
 };
 
-struct SppPoolArgs {
+struct MulArgs {
+    MulRef mul{};
     int batch = 1;
+    int tiles_per_img = 0;
     size_t cb_bytes = 0;
     size_t img_bytes = 0;
+    size_t src_cb_off = 0;
+    size_t src_b_cb_bytes = 0;
+    size_t src_b_img_bytes = 0;
+    size_t src_b_cb_off = 0;
+    size_t dst_cb_off = 0;
 };
 
-using SppPoolUses = schedule::Placed<SppPoolArgs, Reads<SrcPort>, Writes<DstPort>>;
+template <bool kUpdate = false>
+using MulPlaced = BinaryUses<MulArgs, kUpdate>;
 
-struct OneSppUnit {
-    static int units(const SppPoolArgs &) { return 1; }
+struct OneMulUnit {
+    static int units(const MulArgs &) { return 1; }
 };
 
-template <int kH, int kW, int kCb>
-struct SppMaxPoolStage {
+template <class Uses, int kCb>
+struct MulStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static constexpr int kRq = quads_per_row(kW);
-    static constexpr int kTiles = tiles_for_hw(kH, kW);
 
-    static void maxpool5x5_one(const Vector<uint8_t> * __restrict src, Vector<uint8_t> * __restrict dst) {
-        const Vector<uint8_t> zero = Vector<uint8_t>::zero();
-        for (int y = 0; y < kH; y++) {
-            const int y_lo = std::max(0, y - 2);
-            const int y_hi = std::min(kH - 1, y + 2);
-            auto vmax_col = [&](int xq) __attribute__((always_inline)) -> Vector<uint8_t> {
-                if (xq < 0 || xq >= kRq) return zero;
-                Vector<uint8_t> m = src[y_lo * kRq + xq];
-                for (int iy = y_lo + 1; iy <= y_hi; iy++) m = vector::max(m, src[iy * kRq + xq]);
-                if constexpr ((kW & 3) != 0) {
-                    if (xq == kRq - 1) m = vector::select(cnn::row_tail_valid_mask<kW>(), m, zero);
-                }
-                return m;
-            };
-            Vector<uint8_t> prev = zero;
-            Vector<uint8_t> cur = vmax_col(0);
-            Vector<uint8_t> * dr = dst + y * kRq;
-            for (int xq = 0; xq < kRq; xq++) {
-                const Vector<uint8_t> nxt = vmax_col(xq + 1);
-                const Vector<uint8_t> tm2 = shift_merge_bytes(prev, 16, cur, 16);
-                const Vector<uint8_t> tm1 = shift_merge_bytes(prev, 24, cur, 8);
-                const Vector<uint8_t> tp1 = shift_merge_bytes(cur, 8, nxt, 24);
-                const Vector<uint8_t> tp2 = shift_merge_bytes(cur, 16, nxt, 16);
-                dr[xq] = vector::max(vector::max(tm2, tm1), vector::max(cur, vector::max(tp1, tp2)));
-                prev = cur;
-                cur = nxt;
+    template <int kParts>
+    static void run(const Uses & a, schedule::Part<kParts> part) {
+        const int n_vecs = a.batch * a.tiles_per_img * kVecsPerTile;
+        const int grand = kCb * n_vecs;
+        const int w0 = grand * part.index / kParts;
+        const int w1 = grand * (part.index + 1) / kParts;
+        if (w0 >= w1) return;
+        const size_t sb_cb = (a.src_b_cb_bytes != 0) ? a.src_b_cb_bytes : a.cb_bytes;
+        for (int cb = 0; cb < kCb; cb++) {
+            const int lo = std::max(w0, cb * n_vecs) - cb * n_vecs;
+            const int hi = std::min(w1, (cb + 1) * n_vecs) - cb * n_vecs;
+            if (lo >= hi) continue;
+            const uint8_t * pp = a.mul.params + static_cast<size_t>(cb) * kMulParamBytes;
+            const Vector<_Float16> alpha_lo = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 0));
+            const Vector<_Float16> alpha_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 128));
+            const Vector<_Float16> ba_lo = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 256));
+            const Vector<_Float16> ba_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 384));
+            const Vector<_Float16> bb_lo = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 512));
+            const Vector<_Float16> bb_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 640));
+            const Vector<_Float16> zo_lo = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 768));
+            const Vector<_Float16> zo_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 896));
+            const Vector<uint8_t> * __restrict pa =
+                vector::vectors(a.template read<SrcPort>() + a.src_cb_off + static_cast<size_t>(cb) * a.cb_bytes);
+            const Vector<uint8_t> * __restrict pb =
+                vector::vectors(a.template read<SrcBPort>() + a.src_b_cb_off + static_cast<size_t>(cb) * sb_cb);
+            Vector<uint8_t> * __restrict pd =
+                vector::vectors(a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.cb_bytes);
+            for (int v = lo; v < hi; v++) {
+                pd[v] = vector::multiply_u8_native(pa[v], pb[v], alpha_lo, alpha_hi, ba_lo, ba_hi, bb_lo, bb_hi, zo_lo,
+                                                   zo_hi);
             }
         }
     }
+};
+
+template <class Uses, int kCb>
+struct MulChannelStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const SppPoolUses & a, schedule::Part<kParts> part) {
+    static void run(const Uses & a, schedule::Part<kParts> part) {
         const int total = a.batch * kCb;
         const int u0 = total * part.index / kParts;
         const int u1 = total * (part.index + 1) / kParts;
         if (u0 >= u1) return;
+        const int n_vecs = a.tiles_per_img * kVecsPerTile;
+        const size_t img_b = (a.img_bytes != 0) ? a.img_bytes : (static_cast<size_t>(a.tiles_per_img) * kTileBytes);
+        const size_t sb_img = (a.src_b_img_bytes != 0) ? a.src_b_img_bytes : kTileBytes;
+        const size_t sb_cb = (a.src_b_cb_bytes != 0) ? a.src_b_cb_bytes : (static_cast<size_t>(a.batch) * sb_img);
+
         for (int u = u0; u < u1; u++) {
             const int bi = scalar::fast_div<kCb>(u);
             const int cb = u - bi * kCb;
-            const Vector<uint8_t> * s0 = vector::vectors(a.read<SrcPort>() + static_cast<size_t>(bi) * a.img_bytes +
-                                                         static_cast<size_t>(cb) * a.cb_bytes);
-            uint8_t * d_base = a.write<DstPort>() + static_cast<size_t>(bi) * a.img_bytes;
-            Vector<uint8_t> * d0 = vector::vectors(d_base + static_cast<size_t>(0 * kCb + cb) * a.cb_bytes);
-            Vector<uint8_t> * d1 = vector::vectors(d_base + static_cast<size_t>(1 * kCb + cb) * a.cb_bytes);
-            Vector<uint8_t> * d2 = vector::vectors(d_base + static_cast<size_t>(2 * kCb + cb) * a.cb_bytes);
-            Vector<uint8_t> * d3 = vector::vectors(d_base + static_cast<size_t>(3 * kCb + cb) * a.cb_bytes);
-            for (int v = 0; v < kTiles * kVecsPerTile; v++) d0[v] = s0[v];
-            maxpool5x5_one(d0, d1);
-            maxpool5x5_one(d1, d2);
-            maxpool5x5_one(d2, d3);
+            const uint8_t * pp = a.mul.params + static_cast<size_t>(cb) * kMulParamBytes;
+            const Vector<_Float16> alpha_lo = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 0));
+            const Vector<_Float16> alpha_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 128));
+            const Vector<_Float16> ba_lo = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 256));
+            const Vector<_Float16> ba_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 384));
+            const Vector<_Float16> bb_lo = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 512));
+            const Vector<_Float16> bb_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 640));
+            const Vector<_Float16> zo_lo = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 768));
+            const Vector<_Float16> zo_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 896));
+
+            const Vector<uint8_t> qb = vector::load(a.template read<SrcBPort>() + a.src_b_cb_off +
+                                                    static_cast<size_t>(cb) * sb_cb + static_cast<size_t>(bi) * sb_img);
+            const VectorPair<uint16_t> wb = vector::widen(qb);
+            const Vector<_Float16> ub_lo =
+                vector::to_float16(vector::reinterpret<int16_t>(wb.low())) * alpha_lo + bb_lo;
+            const Vector<_Float16> ub_hi =
+                vector::to_float16(vector::reinterpret<int16_t>(wb.high())) * alpha_hi + bb_hi;
+            const Vector<_Float16> eff_a_lo = alpha_lo * ub_lo;
+            const Vector<_Float16> eff_a_hi = alpha_hi * ub_hi;
+            const Vector<_Float16> eff_b_lo = ba_lo * ub_lo + zo_lo;
+            const Vector<_Float16> eff_b_hi = ba_hi * ub_hi + zo_hi;
+
+            const Vector<uint8_t> * __restrict pa =
+                vector::vectors(a.template read<SrcPort>() + a.src_cb_off + static_cast<size_t>(cb) * a.cb_bytes +
+                                static_cast<size_t>(bi) * img_b);
+            Vector<uint8_t> * __restrict pd =
+                vector::vectors(a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.cb_bytes +
+                                static_cast<size_t>(bi) * img_b);
+            int v = 0;
+            for (; v + 1 < n_vecs; v += 2) {
+                pd[v + 0] = vector::affine_u8_native(pa[v + 0], eff_a_lo, eff_a_hi, eff_b_lo, eff_b_hi);
+                pd[v + 1] = vector::affine_u8_native(pa[v + 1], eff_a_lo, eff_a_hi, eff_b_lo, eff_b_hi);
+            }
+            if (v < n_vecs) pd[v] = vector::affine_u8_native(pa[v], eff_a_lo, eff_a_hi, eff_b_lo, eff_b_hi);
         }
     }
 };
@@ -401,91 +444,11 @@ struct CaScaleStage {
                 Vector<uint8_t> * __restrict dst = vector::vectors(d_ptr);
                 int v = 0;
                 for (; v + 1 < n_vecs; v += 2) {
-                    const VectorPair<uint16_t> w0 = vector::widen(src[v]);
-                    const VectorPair<uint16_t> w1 = vector::widen(src[v + 1]);
-                    const Vector<_Float16> y0_lo =
-                        vector::to_float16(vector::reinterpret<int16_t>(w0.low())) * va_lo + vb_lo;
-                    const Vector<_Float16> y0_hi =
-                        vector::to_float16(vector::reinterpret<int16_t>(w0.high())) * va_hi + vb_hi;
-                    const Vector<_Float16> y1_lo =
-                        vector::to_float16(vector::reinterpret<int16_t>(w1.low())) * va_lo + vb_lo;
-                    const Vector<_Float16> y1_hi =
-                        vector::to_float16(vector::reinterpret<int16_t>(w1.high())) * va_hi + vb_hi;
-                    dst[v] =
-                        vector::pack_to_uint8_saturating(vector::round_to_int16(y0_hi), vector::round_to_int16(y0_lo));
-                    dst[v + 1] =
-                        vector::pack_to_uint8_saturating(vector::round_to_int16(y1_hi), vector::round_to_int16(y1_lo));
+                    dst[v + 0] = vector::affine_u8_native(src[v + 0], va_lo, va_hi, vb_lo, vb_hi);
+                    dst[v + 1] = vector::affine_u8_native(src[v + 1], va_lo, va_hi, vb_lo, vb_hi);
                 }
-                if (v < n_vecs) {
-                    const VectorPair<uint16_t> w0 = vector::widen(src[v]);
-                    const Vector<_Float16> y0_lo =
-                        vector::to_float16(vector::reinterpret<int16_t>(w0.low())) * va_lo + vb_lo;
-                    const Vector<_Float16> y0_hi =
-                        vector::to_float16(vector::reinterpret<int16_t>(w0.high())) * va_hi + vb_hi;
-                    dst[v] =
-                        vector::pack_to_uint8_saturating(vector::round_to_int16(y0_hi), vector::round_to_int16(y0_lo));
-                }
+                if (v < n_vecs) dst[v] = vector::affine_u8_native(src[v], va_lo, va_hi, vb_lo, vb_hi);
             }
-        }
-    }
-};
-
-struct Upsample2xArgs {
-    int batch = 1;
-    size_t src_cb_bytes = 0;
-    size_t src_img_bytes = 0;
-    size_t dst_cb_bytes = 0;
-    size_t dst_img_bytes = 0;
-    size_t dst_cb_off = 0;
-};
-
-using Upsample2xUses = schedule::Placed<Upsample2xArgs, Reads<SrcPort>, Writes<DstPort>>;
-
-struct OneUpsampleUnit {
-    static int units(const Upsample2xArgs &) { return 1; }
-};
-
-template <int kInH, int kInW, int kCb>
-struct Upsample2xStage {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    static constexpr int kInRq = quads_per_row(kInW);
-    static constexpr int kOutRq = 2 * kInRq;
-
-    template <int kParts>
-    static void run(const Upsample2xUses & a, schedule::Part<kParts> part) {
-        const int total_rows = a.batch * kCb * kInH;
-        const int r0 = total_rows * part.index / kParts;
-        const int r1 = total_rows * (part.index + 1) / kParts;
-        if (r0 >= r1) return;
-        int r = r0;
-        while (r < r1) {
-            const int slice = scalar::fast_div<kInH>(r);
-            const int y_start = r - slice * kInH;
-            const int bi = scalar::fast_div<kCb>(slice);
-            const int cb = slice - bi * kCb;
-            const int y_end = std::min(kInH, y_start + (r1 - r));
-            const Vector<uint8_t> * src = vector::vectors(a.read<SrcPort>() + static_cast<size_t>(cb) * a.src_cb_bytes +
-                                                          static_cast<size_t>(bi) * a.src_img_bytes);
-            Vector<uint8_t> * dst =
-                vector::vectors(a.write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.dst_cb_bytes +
-                                static_cast<size_t>(bi) * a.dst_img_bytes);
-            for (int y = y_start; y < y_end; y++) {
-                const Vector<uint8_t> * sr = src + y * kInRq;
-                Vector<uint8_t> * dr0 = dst + (2 * y) * kOutRq;
-                Vector<uint8_t> * dr1 = dst + (2 * y + 1) * kOutRq;
-                for (int q = 0; q < kInRq; q++) {
-                    const VectorPair<uint8_t> dup = vector::interleave(sr[q], sr[q]);
-                    const VectorPair<uint32_t> w_ev_od = vector::deinterleave(vector::reinterpret<uint32_t>(dup.high()),
-                                                                              vector::reinterpret<uint32_t>(dup.low()));
-                    const Vector<uint8_t> q_lo = vector::reinterpret<uint8_t>(w_ev_od.low());
-                    const Vector<uint8_t> q_hi = vector::reinterpret<uint8_t>(w_ev_od.high());
-                    dr0[2 * q + 0] = q_lo;
-                    dr0[2 * q + 1] = q_hi;
-                    dr1[2 * q + 0] = q_lo;
-                    dr1[2 * q + 1] = q_hi;
-                }
-            }
-            r += (y_end - y_start);
         }
     }
 };
@@ -498,17 +461,20 @@ struct CopyPlanesArgs {
     size_t dst_cb_off = 0;
 };
 
-using CopyPlanesUses = schedule::Placed<CopyPlanesArgs, Reads<SrcPort>, Updates<DstPort>>;
+template <bool kUpdate = true>
+using CopyPlanesPlaced = UnaryUses<CopyPlanesArgs, kUpdate>;
+using CopyPlanesUses = CopyPlanesPlaced<true>;
 
 struct OneCopyUnit {
     static int units(const CopyPlanesArgs &) { return 1; }
 };
 
-template <int kCb>
+template <class Uses, int kCb>
 struct CopyPlanesStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
     template <int kParts>
-    static void run(const CopyPlanesUses & a, schedule::Part<kParts> part) {
+    static void run(const Uses & a, schedule::Part<kParts> part) {
         const int n_vecs = a.tiles * kVecsPerTile;
         const int grand = kCb * n_vecs;
         const int w0 = grand * part.index / kParts;
@@ -519,11 +485,64 @@ struct CopyPlanesStage {
             const int hi = std::min(w1, (cb + 1) * n_vecs) - cb * n_vecs;
             if (lo >= hi) continue;
             const Vector<uint8_t> * s =
-                vector::vectors(a.read<SrcPort>() + a.src_cb_off + static_cast<size_t>(cb) * a.src_cb_bytes);
+                vector::vectors(a.template read<SrcPort>() + a.src_cb_off + static_cast<size_t>(cb) * a.src_cb_bytes);
             Vector<uint8_t> * d =
-                vector::vectors(a.write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.dst_cb_bytes);
+                vector::vectors(a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.dst_cb_bytes);
             for (int v = lo; v < hi; v++) d[v] = s[v];
         }
+    }
+};
+
+struct DmaRgbStripArgs {
+    const uint8_t * img_ddr = nullptr;
+    int y_lo = 0;
+    int rows = 0;
+    size_t row_bytes = 0;
+};
+
+using DmaRgbStripUses = schedule::Placed<DmaRgbStripArgs, Writes<DstPort>>;
+
+struct OneRgbDmaUnit {
+    static int units(const DmaRgbStripArgs &) { return 1; }
+};
+
+struct DmaRgbStripStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const DmaRgbStripUses & a, schedule::Local<schedule::LaneRing> ring_l) {
+        runtime::DmaRing & ring = *ring_l.data;
+        ring.initialize_with_scalar_stores(runtime::DmaBypass::kBoth);
+        const uint32_t bytes = static_cast<uint32_t>(static_cast<size_t>(a.rows) * a.row_bytes);
+        ring.push(a.write<DstPort>(), a.img_ddr + static_cast<size_t>(a.y_lo) * a.row_bytes, bytes, 1, bytes, bytes);
+        ring.drain();
+    }
+};
+
+struct ContiguousDmaArgs {
+    size_t ddr_off = 0;
+    size_t num_bytes = 0;
+    size_t vtcm_byte_off = 0;
+};
+
+struct OneContiguousUnit {
+    static int units(const ContiguousDmaArgs &) { return 1; }
+};
+
+template <class Uses, bool kToVtcm, runtime::DmaBypass kBypass>
+struct ContiguousDmaStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const Uses & a, schedule::Local<schedule::LaneRing> lane_ring) {
+        lane_ring.data->initialize_with_scalar_stores(kBypass);
+        if constexpr (kToVtcm) {
+            lane_ring.data->push_contiguous(a.template write<DstPort>() + a.vtcm_byte_off,
+                                            a.template read<DdrPort>() + a.ddr_off, static_cast<uint32_t>(a.num_bytes));
+        } else {
+            lane_ring.data->push_contiguous(a.template write<DdrPort>() + a.ddr_off,
+                                            a.template read<SrcPort>() + a.vtcm_byte_off,
+                                            static_cast<uint32_t>(a.num_bytes));
+        }
+        lane_ring.data->drain();
     }
 };
 
@@ -534,12 +553,10 @@ struct DmaPlanesArgs {
     size_t img_cb_bytes = 0;
     size_t vtcm_cb_bytes = 0;
     size_t vtcm_cb_off = 0;
+    size_t ddr_cb_stride = 0;
+    size_t ddr_tile_off = 0;
+    size_t ddr_img_bytes = 0;
 };
-
-using DmaLoadUses = schedule::Placed<DmaPlanesArgs, Reads<DdrPort>, Writes<DstPort>>;
-using DmaLoadUpdUses = schedule::Placed<DmaPlanesArgs, Reads<DdrPort>, Updates<DstPort>>;
-using DmaStoreUses = schedule::Placed<DmaPlanesArgs, Reads<SrcPort>, Writes<DdrPort>>;
-using DmaStoreUpdUses = schedule::Placed<DmaPlanesArgs, Reads<SrcPort>, Updates<DdrPort>>;
 
 struct OneDmaUnit {
     static int units(const DmaPlanesArgs &) { return 1; }
@@ -554,16 +571,20 @@ struct DmaPlanesStage {
         runtime::DmaRing & ring = *ring_l.data;
         ring.initialize_with_scalar_stores(kBypass);
         const uint32_t row_b = static_cast<uint32_t>(a.img_cb_bytes);
-        const uint32_t vtcm_stride = static_cast<uint32_t>(a.vtcm_cb_bytes);
-        const uint32_t ddr_stride = static_cast<uint32_t>(a.img_cb_bytes);
-        const size_t ddr_img_bytes = static_cast<size_t>(a.cb_count) * a.img_cb_bytes;
+        const uint32_t vtcm_stride = static_cast<uint32_t>(
+            (a.vtcm_cb_bytes != 0) ? a.vtcm_cb_bytes : (static_cast<size_t>(a.batch) * a.img_cb_bytes));
+        const uint32_t ddr_stride = static_cast<uint32_t>((a.ddr_cb_stride != 0) ? a.ddr_cb_stride : a.img_cb_bytes);
+        const size_t ddr_img_b =
+            (a.ddr_img_bytes != 0) ? a.ddr_img_bytes : (static_cast<size_t>(a.cb_count) * a.img_cb_bytes);
         for (int bi = 0; bi < a.batch; bi++) {
             if constexpr (kToVtcm) {
-                const uint8_t * dp = a.template read<DdrPort>() + a.ddr_off + static_cast<size_t>(bi) * ddr_img_bytes;
+                const uint8_t * dp =
+                    a.template read<DdrPort>() + a.ddr_off + static_cast<size_t>(bi) * ddr_img_b + a.ddr_tile_off;
                 uint8_t * vp = a.template write<DstPort>() + a.vtcm_cb_off + static_cast<size_t>(bi) * a.img_cb_bytes;
                 ring.push(vp, dp, row_b, static_cast<uint32_t>(a.cb_count), vtcm_stride, ddr_stride);
             } else {
-                uint8_t * dp = a.template write<DdrPort>() + a.ddr_off + static_cast<size_t>(bi) * ddr_img_bytes;
+                uint8_t * dp =
+                    a.template write<DdrPort>() + a.ddr_off + static_cast<size_t>(bi) * ddr_img_b + a.ddr_tile_off;
                 const uint8_t * vp =
                     a.template read<SrcPort>() + a.vtcm_cb_off + static_cast<size_t>(bi) * a.img_cb_bytes;
                 ring.push(dp, vp, row_b, static_cast<uint32_t>(a.cb_count), ddr_stride, vtcm_stride);

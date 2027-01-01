@@ -32,13 +32,13 @@ using schedule::Writes;
 using vector::Mask;
 using vector::Vector;
 
-inline constexpr auto kStemLayout = p8::make_aux_stream_layout<3>({{
+inline constexpr auto kStemLayout = p8::make_stream_layout<3>({{
     {0, 1 * cnn::packed_weight_column_bytes<1>(), 1 * kBiasBytes, 0},
     {1, 1 * cnn::packed_weight_column_bytes<9>(), 1 * kBiasBytes, 0},
     {2, 2 * cnn::packed_weight_column_bytes<9>(), 2 * kBiasBytes, 0},
 }});
 
-inline constexpr auto kL1Layout = p8::make_aux_stream_layout<12>({{
+inline constexpr auto kL1Layout = p8::make_stream_layout<12>({{
     {3, 2 * cnn::packed_weight_column_bytes<2>(), 2 * kBiasBytes, 0},
     {4, 2 * cnn::packed_weight_column_bytes<18>(), 2 * kBiasBytes, 0},
     {5, 8 * cnn::packed_weight_column_bytes<2>(), 8 * kBiasBytes, 8 * kAddParamBytes},
@@ -53,8 +53,8 @@ inline constexpr auto kL1Layout = p8::make_aux_stream_layout<12>({{
     {14, 4 * cnn::packed_weight_column_bytes<36>(), 4 * kBiasBytes, 0},
 }});
 
-struct P1StemWeightsStream : p8::ResidentAuxConvStream<EarlyValues, 3, kStemLayout> {};
-struct P1L1WeightsStream : p8::ResidentAuxConvStream<EarlyValues, 12, kL1Layout> {};
+struct P1StemWeightsStream : p8::ResidentConvStream<EarlyValues, 3, kStemLayout> {};
+struct P1L1WeightsStream : p8::ResidentConvStream<EarlyValues, 12, kL1Layout> {};
 
 struct P3Ddr : schedule::Tensor<uint8_t, schedule::Memory::kDdr> {
     static uint8_t * address(const EarlyValues & a) { return a.p3_ddr; }
@@ -272,184 +272,22 @@ using Stem2Pipe = schedule::Pipeline<
                     schedule::Stage<Stem2Hmx, schedule::OnDriver<0>>>,
     Stem2Units>;
 
-using StemPoolUses = schedule::Placed<StemStripArgs, Reads<SrcPort>, Updates<DstPort>>;
-
-struct StemPoolStage {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    template <int kParts>
-    static void run(const StemPoolUses & a, schedule::Unit unit, schedule::Part<kParts> part) {
-        const int cb = unit.index;
-        const int py_base = 20 * a.s;
-        const int ry0 = part.index * 5;
-        const int ry1 = ry0 + 5;
-        constexpr size_t kInPlaneVecs = 48 * 5 * kVecsPerTile;
-        constexpr size_t kOutPlaneVecs = static_cast<size_t>(kT2) * kVecsPerTile;
-        const Vector<uint8_t> * s_cb = vector::vectors(a.read<SrcPort>()) + static_cast<size_t>(cb) * kInPlaneVecs;
-        Vector<uint8_t> * d_cb = vector::vectors(a.write<DstPort>()) + static_cast<size_t>(cb) * kOutPlaneVecs;
-        const Vector<uint8_t> zero = Vector<uint8_t>::zero();
-        const Mask mask0 = cnn::byte0_mask();
-
-        for (int py_loc = ry0; py_loc < ry1; py_loc++) {
-            const int global_py = py_base + py_loc;
-            const int iy0 = 2 * global_py - 1;
-            const int iy1 = 2 * global_py;
-            const int iy2 = 2 * global_py + 1;
-            const Vector<uint8_t> * r0 = (iy0 >= 0) ? (s_cb + static_cast<size_t>(iy0 - a.y3_lo) * kRq1) : nullptr;
-            const Vector<uint8_t> * r1 = s_cb + static_cast<size_t>(iy1 - a.y3_lo) * kRq1;
-            const Vector<uint8_t> * r2 = (iy2 < kH1) ? (s_cb + static_cast<size_t>(iy2 - a.y3_lo) * kRq1) : nullptr;
-            Vector<uint8_t> * dst = d_cb + static_cast<size_t>(global_py) * kRq2;
-
-            auto vmax_q = [&](int q) __attribute__((always_inline)) -> Vector<uint8_t> {
-                Vector<uint8_t> v = r1[q];
-                if (r0 != nullptr) v = max(v, r0[q]);
-                if (r2 != nullptr) v = max(v, r2[q]);
-                return v;
-            };
-
-            Vector<uint8_t> prev_q1 = zero;
-            for (int oq = 0; oq < kRq2; oq++) {
-                const Vector<uint8_t> q0 = vmax_q(2 * oq);
-                const Vector<uint8_t> q1 = vmax_q(2 * oq + 1);
-                const Vector<uint8_t> ev_p =
-                    vector::pack_low_halves(vector::reinterpret<uint16_t>(q1), vector::reinterpret<uint16_t>(q0));
-                const Vector<uint8_t> od_p =
-                    vector::pack_high_halves(vector::reinterpret<uint16_t>(q1), vector::reinterpret<uint16_t>(q0));
-                const Vector<uint8_t> center =
-                    vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(ev_p)));
-                const Vector<uint8_t> right =
-                    vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(od_p)));
-                const Vector<uint8_t> left = vector::select(mask0, vector::rotate_right_bytes(prev_q1, 3),
-                                                            vector::rotate_right_bytes(right, 127));
-                prev_q1 = q1;
-                dst[oq] = max(max(left, center), right);
-            }
-        }
+struct StemPoolOf {
+    static p8::MaxPoolArgs of(const StemStripArgs & a) {
+        return {1,
+                a.y3_lo,
+                20 * a.s,
+                20,
+                kH1,
+                size_t{48 * 5} * kTileBytes,
+                size_t{48 * 5} * kTileBytes,
+                static_cast<size_t>(kT2) * kTileBytes,
+                static_cast<size_t>(kT2) * kTileBytes,
+                0,
+                0,
+                nullptr};
     }
 };
-
-struct TwoCbUnits {
-    static int units(const StemStripArgs &) { return 2; }
-};
-
-using StemPoolPipe =
-    schedule::Pipeline<StemPoolUses,
-                       schedule::Chain<schedule::Stage<StemPoolStage, schedule::OnWorkers<0>, schedule::Split<4>>>,
-                       TwoCbUnits>;
-
-struct L20StripArgs {
-    int s;
-    int p_lo;
-    int y2_0;
-};
-using L20StripUses = schedule::Placed<L20StripArgs, Reads<SrcPort>, Updates<DstPort>>;
-
-struct L20StripPack {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-
-    template <int kParts>
-    static void run(const L20StripUses & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::Out<p8::SatPacked3x3Slot<4>> slot) {
-        const int cb = part.index;
-        const Vector<uint8_t> * src_all = vector::vectors(a.read<SrcPort>());
-        Vector<uint8_t> * dst = slot.data;
-        const Vector<uint8_t> zero = Vector<uint8_t>::zero();
-        const Mask mask0 = cnn::byte0_mask();
-        constexpr size_t kInPlaneVecs = 100 * kVecsPerTile;
-
-        const int q_start = 16 * unit.index;
-        int run_y[4], run_xq[4], run_off[4], run_len[4];
-        int n_runs = 0;
-        {
-            int rem = 16, cur_q = q_start, off = 0;
-            while (rem > 0) {
-                const int y = scalar::fast_div<kRq3>(cur_q);
-                const int xq = cur_q - y * kRq3;
-                const int len = (kRq3 - xq < rem) ? (kRq3 - xq) : rem;
-                run_y[n_runs] = y;
-                run_xq[n_runs] = xq;
-                run_off[n_runs] = off;
-                run_len[n_runs] = len;
-                n_runs++;
-                cur_q += len;
-                off += len;
-                rem -= len;
-            }
-        }
-        const Vector<uint8_t> * s_cb = src_all + static_cast<size_t>(cb) * kInPlaneVecs;
-        for (int dy = 0; dy < 3; dy++) {
-            Vector<uint8_t> * ol = dst + static_cast<size_t>((3 * dy + 0) * 4 + cb) * kVecsPerTile;
-            Vector<uint8_t> * oc = dst + static_cast<size_t>((3 * dy + 1) * 4 + cb) * kVecsPerTile;
-            Vector<uint8_t> * or_ = dst + static_cast<size_t>((3 * dy + 2) * 4 + cb) * kVecsPerTile;
-            for (int r = 0; r < n_runs; r++) {
-                const int global_iy = 2 * (a.y2_0 + run_y[r]) + dy - 1;
-                const int off = run_off[r];
-                const int len = run_len[r];
-                if (global_iy < 0 || global_iy >= kH2) {
-                    for (int i = 0; i < len; i++) {
-                        ol[off + i] = zero;
-                        oc[off + i] = zero;
-                        or_[off + i] = zero;
-                    }
-                } else {
-                    const Vector<uint8_t> * row = s_cb + static_cast<size_t>(global_iy - a.p_lo) * kRq2;
-                    const int xq0 = run_xq[r];
-                    Vector<uint8_t> prev_q1 = (xq0 > 0) ? row[2 * xq0 - 1] : zero;
-                    for (int i = 0; i < len; i++) {
-                        const int oq = xq0 + i;
-                        const Vector<uint8_t> q0 = row[2 * oq];
-                        const Vector<uint8_t> q1 = row[2 * oq + 1];
-                        const Vector<uint8_t> ev_p = vector::pack_low_halves(vector::reinterpret<uint16_t>(q1),
-                                                                             vector::reinterpret<uint16_t>(q0));
-                        const Vector<uint8_t> od_p = vector::pack_high_halves(vector::reinterpret<uint16_t>(q1),
-                                                                              vector::reinterpret<uint16_t>(q0));
-                        const Vector<uint8_t> center = vector::reinterpret<uint8_t>(
-                            vector::interleave_halves(vector::reinterpret<uint16_t>(ev_p)));
-                        const Vector<uint8_t> right = vector::reinterpret<uint8_t>(
-                            vector::interleave_halves(vector::reinterpret<uint16_t>(od_p)));
-                        const Vector<uint8_t> left = vector::select(mask0, vector::rotate_right_bytes(prev_q1, 3),
-                                                                    vector::rotate_right_bytes(right, 127));
-                        prev_q1 = q1;
-                        ol[off + i] = left;
-                        oc[off + i] = center;
-                        or_[off + i] = right;
-                    }
-                }
-            }
-        }
-    }
-};
-
-struct L20StripHmx {
-    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-    static constexpr size_t kColB = cnn::packed_weight_column_bytes<36>();
-
-    static void run(const L20StripUses & a, schedule::Unit unit, schedule::In<p8::SatPacked3x3Slot<4>> slot,
-                    schedule::Streamed<P1L1WeightsStream> w) {
-        constexpr size_t kDstPlaneB = static_cast<size_t>(kT3) * kTileBytes;
-        const uint8_t * w_base = w.data + kL1Layout.off[11].w_off;
-        const uint8_t * b_base = w.data + kL1Layout.off[11].bias_off;
-        uint8_t * dst = a.write<DstPort>() + static_cast<size_t>(20 * a.s + unit.index) * kTileBytes;
-        cnn::clear_both_integer_accumulators();
-        for (int cb = 0; cb < 4; cb += 2) {
-            cnn::multiply_strided_column_pair_saturated<36>(
-                reinterpret_cast<const uint8_t *>(slot.data), kTileBytes, w_base + static_cast<size_t>(cb) * kColB,
-                w_base + static_cast<size_t>(cb + 1) * kColB, b_base + static_cast<size_t>(cb) * kBiasBytes,
-                b_base + static_cast<size_t>(cb + 1) * kBiasBytes, dst + static_cast<size_t>(cb) * kDstPlaneB,
-                dst + static_cast<size_t>(cb + 1) * kDstPlaneB, 1);
-        }
-    }
-};
-
-struct TwentyTiles {
-    static int units(const L20StripArgs &) { return 20; }
-};
-
-using L20StripPipe = schedule::Pipeline<
-    L20StripUses,
-    schedule::Chain<schedule::Stage<L20StripPack, schedule::OnWorkers<0>, schedule::Split<4>, schedule::Ring<4>>,
-                    schedule::Stage<L20StripHmx, schedule::OnDriver<0>>>,
-    TwentyTiles>;
 
 struct StemStripCount {
     static constexpr int count(const BatchItem &) { return 8; }
@@ -495,20 +333,43 @@ struct L1StripScope {
     }
 };
 
-template <int kConvIdx, bool kFromPool, bool kIs3x3 = false>
-struct L1ConvOf {
+template <int kConvIdx, bool kFromPool>
+struct L1Conv1x1Of {
     static constexpr int kSlot = kConvIdx - 3;
-    static p8::SatConvArgs of(const L1StripValues & v) {
+    static p8::Conv1x1Args of(const L1StripValues & v) {
         return {v.root->convs[kConvIdx],
                 v.t_strip,
                 (kFromPool ? static_cast<size_t>(kT2) : size_t{100}) * kTileBytes,
                 size_t{100} * kTileBytes,
+                0,
+                0,
                 kFromPool ? v.pool_tile_off : size_t{0},
                 0,
-                kIs3x3 ? v.h_strip : 0,
                 kL1Layout.off[kSlot].w_off,
                 kL1Layout.off[kSlot].bias_off,
-                kL1Layout.off[kSlot].add_off};
+                kL1Layout.off[kSlot].aux_off};
+    }
+};
+
+template <int kConvIdx>
+struct L1Conv3x3Of {
+    static constexpr int kSlot = kConvIdx - 3;
+    static p8::Conv3x3Args of(const L1StripValues & v) {
+        return {v.root->convs[kConvIdx],
+                1,
+                v.h_strip,
+                0,
+                v.h_strip,
+                size_t{100} * kTileBytes,
+                size_t{100} * kTileBytes,
+                size_t{100} * kTileBytes,
+                size_t{100} * kTileBytes,
+                0,
+                0,
+                0,
+                kL1Layout.off[kSlot].w_off,
+                kL1Layout.off[kSlot].bias_off,
+                0};
     }
 };
 
@@ -528,23 +389,46 @@ struct L1AvgPoolOf {
     }
 };
 
-struct L20StripOf {
-    static L20StripArgs of(const L1StripValues & v) { return {v.s, v.p_lo, v.y2_0}; }
+struct L20StripConvOf {
+    static p8::Conv3x3Args of(const L1StripValues & v) {
+        return {v.root->convs[14],
+                1,
+                16,
+                2 * v.y2_0 - v.p_lo,
+                v.h_strip,
+                size_t{100} * kTileBytes,
+                static_cast<size_t>(kT3) * kTileBytes,
+                size_t{100} * kTileBytes,
+                static_cast<size_t>(kT3) * kTileBytes,
+                0,
+                0,
+                static_cast<size_t>(20 * v.s),
+                kL1Layout.off[11].w_off,
+                kL1Layout.off[11].bias_off,
+                0};
+    }
 };
 
 template <int kConvIdx, int kSrcTiles, int kDstTiles>
-struct P1ConvOf {
-    static p8::SatConvArgs of(const BatchItem & a) {
+struct P1Conv1x1Of {
+    static p8::Conv1x1Args of(const BatchItem & a) {
+        return {a.root->convs[kConvIdx], kDstTiles, static_cast<size_t>(kSrcTiles) * kTileBytes,
+                static_cast<size_t>(kDstTiles) * kTileBytes};
+    }
+};
+
+template <int kConvIdx, int kInH, int kOutH, int kSrcTiles, int kDstTiles>
+struct P1Conv3x3Of {
+    static p8::Conv3x3Args of(const BatchItem & a) {
         return {a.root->convs[kConvIdx],
-                kDstTiles,
+                1,
+                kOutH,
+                0,
+                kInH,
                 static_cast<size_t>(kSrcTiles) * kTileBytes,
                 static_cast<size_t>(kDstTiles) * kTileBytes,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0};
+                static_cast<size_t>(kSrcTiles) * kTileBytes,
+                static_cast<size_t>(kDstTiles) * kTileBytes};
     }
 };
 
@@ -578,10 +462,10 @@ struct P1AvgL3Of {
 
 template <int kBase>
 using L2ResBlockSeq = schedule::Sequence<
-    schedule::Bound<p8::SatConv1x1Pipe<16, 4>, P1ConvOf<kBase + 0, kT3, kT3>, P1C2Buf, P1Mid4A>,
-    schedule::Bound<p8::SatConv3x3Pipe<4, 4, kH3, kRq3, kT3, kH3, kRq3, kT3, 1, false>, P1ConvOf<kBase + 1, kT3, kT3>,
-                    P1Mid4A, P1Mid4B>,
-    schedule::Bound<p8::SatConv1x1AddPipe<4, 16, 25>, P1ConvOf<kBase + 2, kT3, kT3>, P1Mid4B, P1C2Buf>>;
+    schedule::Bound<p8::Conv1x1Pipe<16, 4>, P1Conv1x1Of<kBase + 0, kT3, kT3>, P1C2Buf, P1Mid4A>,
+    schedule::Bound<p8::Conv3x3Pipe<kH3, 1, 4, 4, 0, 1, p8::ActMode::kNone, p8::PadMode::kNone, 1, 1, false, 4>,
+                    P1Conv3x3Of<kBase + 1, kH3, kH3, kT3, kT3>, P1Mid4A, P1Mid4B>,
+    schedule::Bound<p8::Conv1x1AddPipe<4, 16, 25>, P1Conv1x1Of<kBase + 2, kT3, kT3>, P1Mid4B, P1C2Buf>>;
 
 using EarlySequence = schedule::Sequence<schedule::Repeat<
     BatchCount,
@@ -593,48 +477,53 @@ using EarlySequence = schedule::Sequence<schedule::Repeat<
             schedule::With<StemStripScope, schedule::Bound<Stem0Pipe, schedule::Value<StemStripArgs>, P1StemA>,
                            schedule::Bound<Stem1Pipe, schedule::Value<StemStripArgs>, P1StemA, P1StemB>,
                            schedule::Bound<Stem2Pipe, schedule::Value<StemStripArgs>, P1StemB, P1StemC>,
-                           schedule::Bound<StemPoolPipe, schedule::Value<StemStripArgs>, P1StemC, P1Pool>>>,
+                           schedule::Bound<p8::MaxPool3x3S2Pipe<kH1, kH1, 2, p8::PadMode::kNone, true>, StemPoolOf,
+                                           P1StemC, P1Pool>>>,
         schedule::Serial<p8::DeclareTensors<BatchItem, P1Sub1, P1Mid2B>>,
-        schedule::Repeat<L1StripCount,
-                         schedule::With<L1StripScope,
-                                        schedule::Bound<p8::StreamedSatConv1x1Pipe<2, 8, P1L1WeightsStream>,
-                                                        L1ConvOf<6, true>, P1Pool, P1C1Strip>,
-                                        schedule::Bound<p8::StreamedSatConv1x1Pipe<2, 2, P1L1WeightsStream>,
-                                                        L1ConvOf<3, true>, P1Pool, P1MidStrip>,
-                                        schedule::Bound<p8::StreamedSatConv3x3Pipe<2, 2, 40, kRq2, 100, 40, kRq2, 100,
-                                                                                   1, false, P1L1WeightsStream>,
-                                                        L1ConvOf<4, false, true>, P1MidStrip, P1MidStripB>,
-                                        schedule::Bound<p8::StreamedSatConv1x1AddPipe<2, 8, 25, P1L1WeightsStream>,
-                                                        L1ConvOf<5, false>, P1MidStripB, P1C1Strip>,
-                                        schedule::Bound<p8::StreamedSatConv1x1Pipe<8, 2, P1L1WeightsStream>,
-                                                        L1ConvOf<7, false>, P1C1Strip, P1MidStrip>,
-                                        schedule::Bound<p8::StreamedSatConv3x3Pipe<2, 2, 40, kRq2, 100, 40, kRq2, 100,
-                                                                                   1, false, P1L1WeightsStream>,
-                                                        L1ConvOf<8, false, true>, P1MidStrip, P1MidStripB>,
-                                        schedule::Bound<p8::StreamedSatConv1x1AddPipe<2, 8, 25, P1L1WeightsStream>,
-                                                        L1ConvOf<9, false>, P1MidStripB, P1C1Strip>,
-                                        schedule::Bound<p8::StreamedSatConv1x1Pipe<8, 2, P1L1WeightsStream>,
-                                                        L1ConvOf<10, false>, P1C1Strip, P1MidStrip>,
-                                        schedule::Bound<p8::StreamedSatConv3x3Pipe<2, 2, 40, kRq2, 100, 40, kRq2, 100,
-                                                                                   1, false, P1L1WeightsStream>,
-                                                        L1ConvOf<11, false, true>, P1MidStrip, P1MidStripB>,
-                                        schedule::Bound<p8::StreamedSatConv1x1AddPipe<2, 8, 25, P1L1WeightsStream>,
-                                                        L1ConvOf<12, false>, P1MidStripB, P1C1Strip>,
-                                        schedule::Bound<p8::AvgPoolUpdPipe, L1AvgPoolOf, P1C1Strip, P1Sub1>,
-                                        schedule::Bound<p8::StreamedSatConv1x1Pipe<8, 4, P1L1WeightsStream>,
-                                                        L1ConvOf<13, false>, P1C1Strip, P1MidStrip>,
-                                        schedule::Bound<L20StripPipe, L20StripOf, P1MidStrip, P1Mid2B>>>,
-        schedule::Bound<p8::SatConv1x1Pipe<8, 16>, P1ConvOf<16, kT3, kT3>, P1Sub1, P1C2Buf>,
-        schedule::Bound<p8::SatConv1x1AddPipe<4, 16, 25>, P1ConvOf<15, kT3, kT3>, P1Mid2B, P1C2Buf>, L2ResBlockSeq<17>,
+        schedule::Repeat<
+            L1StripCount,
+            schedule::With<
+                L1StripScope,
+                schedule::Bound<p8::StreamedConv1x1Pipe<2, 8, P1L1WeightsStream>, L1Conv1x1Of<6, true>, P1Pool,
+                                P1C1Strip>,
+                schedule::Bound<p8::StreamedConv1x1Pipe<2, 2, P1L1WeightsStream>, L1Conv1x1Of<3, true>, P1Pool,
+                                P1MidStrip>,
+                schedule::Bound<p8::StreamedConv3x3Pipe<kH2, 1, 2, 2, P1L1WeightsStream, 0, 1, p8::ActMode::kNone,
+                                                        p8::PadMode::kNone, 1, 1, false, 4>,
+                                L1Conv3x3Of<4>, P1MidStrip, P1MidStripB>,
+                schedule::Bound<p8::StreamedConv1x1AddPipe<2, 8, 25, P1L1WeightsStream>, L1Conv1x1Of<5, false>,
+                                P1MidStripB, P1C1Strip>,
+                schedule::Bound<p8::StreamedConv1x1Pipe<8, 2, P1L1WeightsStream>, L1Conv1x1Of<7, false>, P1C1Strip,
+                                P1MidStrip>,
+                schedule::Bound<p8::StreamedConv3x3Pipe<kH2, 1, 2, 2, P1L1WeightsStream, 0, 1, p8::ActMode::kNone,
+                                                        p8::PadMode::kNone, 1, 1, false, 4>,
+                                L1Conv3x3Of<8>, P1MidStrip, P1MidStripB>,
+                schedule::Bound<p8::StreamedConv1x1AddPipe<2, 8, 25, P1L1WeightsStream>, L1Conv1x1Of<9, false>,
+                                P1MidStripB, P1C1Strip>,
+                schedule::Bound<p8::StreamedConv1x1Pipe<8, 2, P1L1WeightsStream>, L1Conv1x1Of<10, false>, P1C1Strip,
+                                P1MidStrip>,
+                schedule::Bound<p8::StreamedConv3x3Pipe<kH2, 1, 2, 2, P1L1WeightsStream, 0, 1, p8::ActMode::kNone,
+                                                        p8::PadMode::kNone, 1, 1, false, 4>,
+                                L1Conv3x3Of<11>, P1MidStrip, P1MidStripB>,
+                schedule::Bound<p8::StreamedConv1x1AddPipe<2, 8, 25, P1L1WeightsStream>, L1Conv1x1Of<12, false>,
+                                P1MidStripB, P1C1Strip>,
+                schedule::Bound<p8::AvgPool2x2S2Pipe<true>, L1AvgPoolOf, P1C1Strip, P1Sub1>,
+                schedule::Bound<p8::StreamedConv1x1Pipe<8, 4, P1L1WeightsStream>, L1Conv1x1Of<13, false>, P1C1Strip,
+                                P1MidStrip>,
+                schedule::Bound<p8::StreamedConv3x3Pipe<kH2, 2, 4, 4, P1L1WeightsStream, 0, 1, p8::ActMode::kNone,
+                                                        p8::PadMode::kNone, 1, 1, true, 4>,
+                                L20StripConvOf, P1MidStrip, P1Mid2B>>>,
+        schedule::Bound<p8::Conv1x1Pipe<8, 16>, P1Conv1x1Of<16, kT3, kT3>, P1Sub1, P1C2Buf>,
+        schedule::Bound<p8::Conv1x1AddPipe<4, 16, 25>, P1Conv1x1Of<15, kT3, kT3>, P1Mid2B, P1C2Buf>, L2ResBlockSeq<17>,
         L2ResBlockSeq<20>, L2ResBlockSeq<23>,
-        schedule::Bound<p8::SatConv1x1Pipe<16, 8>, P1ConvOf<55, kT3, kT3>, P1C2Buf, P1P3Tmp>,
+        schedule::Bound<p8::Conv1x1Pipe<16, 8>, P1Conv1x1Of<55, kT3, kT3>, P1C2Buf, P1P3Tmp>,
         schedule::Bound<p8::ContiguousStorePipe<runtime::DmaBypass::kBoth>, P1P3StoreOf, P1P3Tmp, P3Ddr>,
-        schedule::Bound<p8::SatConv1x1Pipe<16, 8>, P1ConvOf<26, kT3, kT3>, P1C2Buf, P1Mid8_80>,
-        schedule::Bound<p8::SatConv3x3Pipe<8, 8, kH3, kRq3, kT3, kH4, kRq4, kT4, 2, false>, P1ConvOf<27, kT3, kT4>,
-                        P1Mid8_80, P1Mid8_40>,
-        schedule::Bound<p8::AvgPoolPipe, P1AvgL3Of, P1C2Buf, P1Sub2>,
-        schedule::Bound<p8::SatConv1x1Pipe<16, 32>, P1ConvOf<29, kT4, kT4>, P1Sub2, P1C3Buf>,
-        schedule::Bound<p8::SatConv1x1AddPipe<8, 32, 25>, P1ConvOf<28, kT4, kT4>, P1Mid8_40, P1C3Buf>,
+        schedule::Bound<p8::Conv1x1Pipe<16, 8>, P1Conv1x1Of<26, kT3, kT3>, P1C2Buf, P1Mid8_80>,
+        schedule::Bound<p8::Conv3x3Pipe<kH3, 2, 8, 8, 0, 1, p8::ActMode::kNone, p8::PadMode::kNone>,
+                        P1Conv3x3Of<27, kH3, kH4, kT3, kT4>, P1Mid8_80, P1Mid8_40>,
+        schedule::Bound<p8::AvgPool2x2S2Pipe<>, P1AvgL3Of, P1C2Buf, P1Sub2>,
+        schedule::Bound<p8::Conv1x1Pipe<16, 32>, P1Conv1x1Of<29, kT4, kT4>, P1Sub2, P1C3Buf>,
+        schedule::Bound<p8::Conv1x1AddPipe<8, 32, 25>, P1Conv1x1Of<28, kT4, kT4>, P1Mid8_40, P1C3Buf>,
         schedule::Bound<p8::ContiguousStorePipe<runtime::DmaBypass::kBoth>, P1C3StoreOf, P1C3Buf, C3Ddr>>>>;
 
 using EarlyGraph = schedule::Graph<EarlyValues, EarlyLayout, EarlySequence>;

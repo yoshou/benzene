@@ -217,19 +217,19 @@ struct P1StoreS2InOf {
 };
 
 struct P1Stem0SiluOf {
-    static SiluInplaceArgs of(const P1StripScope & v) {
+    static LutInplaceArgs of(const P1StripScope & v) {
         return {v.img->convs[0].aux, v.h0 * quads_per_row(kW1), 360 * kTileBytes, 0, 0};
     }
 };
 
 struct P1Stem1SiluOf {
-    static SiluInplaceArgs of(const P1StripScope & v) {
+    static LutInplaceArgs of(const P1StripScope & v) {
         return {v.img->convs[1].aux, v.h1 * quads_per_row(kW1), 340 * kTileBytes, 0, 0};
     }
 };
 
 struct P1Stem2SiluOf {
-    static SiluInplaceArgs of(const P1StripScope & v) {
+    static LutInplaceArgs of(const P1StripScope & v) {
         return {v.img->convs[2].aux, v.h2 * quads_per_row(kW1), 340 * kTileBytes, 0, 0};
     }
 };
@@ -241,27 +241,28 @@ using P1ImgSeq = schedule::Sequence<
         schedule::With<
             P1StripOf, schedule::Bound<DmaRgbStripPipe, P1RgbDmaOf, P1RgbStrip>,
             schedule::Bound<RowStem0Pipe<kH0, kW0, 1, 4, 20, P1StemStream>, P1Stem0Of, P1RgbStrip, P1Stem0Buf>,
-            schedule::Bound<SiluInplacePipe<1, 0, kFastSilu>, P1Stem0SiluOf, P1Stem0Buf>,
+            schedule::Bound<LutInplacePipe<1, 0, kFastSilu>, P1Stem0SiluOf, P1Stem0Buf>,
             schedule::Bound<RowStemMidPipe<kW1, 1, 4, 20, P1StemStream>, P1Stem1Of, P1Stem0Buf, P1Stem1Buf>,
-            schedule::Bound<SiluInplacePipe<1, 0, kFastSilu>, P1Stem1SiluOf, P1Stem1Buf>,
+            schedule::Bound<LutInplacePipe<1, 0, kFastSilu>, P1Stem1SiluOf, P1Stem1Buf>,
             schedule::Bound<RowStemMidPipe<kW1, 2, 4, 20, P1StemStream>, P1Stem2Of, P1Stem1Buf, P1Stem2Buf>,
-            schedule::Bound<SiluInplacePipe<2, 0, kFastSilu>, P1Stem2SiluOf, P1Stem2Buf>,
-            schedule::Bound<StreamedConv3x3SiluUpdPipe<kW1, 2, 2, 3, P1StemStream, 0, kConv3x3TU<2>, kFastSilu>,
+            schedule::Bound<LutInplacePipe<2, 0, kFastSilu>, P1Stem2SiluOf, P1Stem2Buf>,
+            schedule::Bound<StreamedConv3x3Pipe<kW1, 2, 2, 3, P1StemStream, 0, kConv3x3TU<2>, kFastSilu,
+                                                PadMode::kQuad128, 1, 1, true>,
                             P1Stage10Of, P1Stem2Buf, P1S1Buf>>>,
     typename CspLayerBuilder<P1ImgScope, kH2, kW2, 3, 2, 3, 2, true, true, 1, 4, 0, 0, 0, P1S1Buf, P1S1Short, P1S1Main,
                              P1S1TmpA, P1S1TmpB, P1S1Cat, P1S1CaTmp, P1S1Out, kFastSilu>::Seq,
     Conv3x3SiluSeq<P1ImgScope, 11, kH2, kW2, 2, 3, 6, P1S1Out, P1S2In, kConv3x3TU<3>, kFastSilu>,
-    schedule::Bound<DmaStorePlanesUpdPipe<>, P1StoreS2InOf, P1S2In, S2InDdr>>;
+    schedule::Bound<DmaStorePlanesPipe<runtime::DmaBypass::kSource, true>, P1StoreS2InOf, P1S2In, S2InDdr>>;
 
 using S2Scope = BatchChunkScope<BackboneValues>;
 using S34Scope = BatchChunkScope<BackboneValues>;
 
-using Stage40Seq =
-    schedule::Sequence<schedule::Serial<DeclareTensors<S34Scope, S4In>>,
-                       schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 12, 12, 0, kConv3x3TU<12>, SiluMode::kPc>,
-                                       Conv3x3Of<S34Scope, 35, kH4, kW4, 2>, C4Buf, S4In>,
-                       schedule::Bound<Conv3x3SiluUpdPipe<kW4, 2, 12, 12, 12, kConv3x3TU<12>, SiluMode::kPc>,
-                                       Conv3x3Of<S34Scope, 35, kH4, kW4, 2>, C4Buf, S4In>>;
+using Stage40Seq = schedule::Sequence<
+    schedule::Serial<DeclareTensors<S34Scope, S4In>>,
+    schedule::Bound<Conv3x3Pipe<kW4, 2, 12, 12, 0, kConv3x3TU<12>, ActMode::kPc, PadMode::kQuad128, 1, 1, true>,
+                    Conv3x3Of<S34Scope, 35, kH4, kW4, 2>, C4Buf, S4In>,
+    schedule::Bound<Conv3x3Pipe<kW4, 2, 12, 12, 12, kConv3x3TU<12>, ActMode::kPc, PadMode::kQuad128, 1, 1, true>,
+                    Conv3x3Of<S34Scope, 35, kH4, kW4, 2>, C4Buf, S4In>>;
 
 using BackboneSequence = schedule::Sequence<
     schedule::Start<P1StemStream, P1StemFeed>, schedule::Serial<DeclareTensors<BackboneValues, S2InDdr>>,
@@ -276,7 +277,8 @@ using BackboneSequence = schedule::Sequence<
                                      S2Main, S2TmpA, S2TmpB, S2Cat, S2CaTmp, C3Buf, kFastSilu>::Seq,
             schedule::Bound<DmaStorePlanesPipe<runtime::DmaBypass::kBoth>, ChunkDmaOf<S2Scope, 6, kT3>, C3Buf, C3Ddr>,
             Conv3x3SiluSeq<S2Scope, 23, kH3, kW3, 2, 6, 12, C3Buf, S3In, 1, kFastSilu>,
-            schedule::Bound<DmaStorePlanesUpdPipe<>, ChunkDmaOf<S2Scope, 12, kT4>, S3In, S3InDdr>>>,
+            schedule::Bound<DmaStorePlanesPipe<runtime::DmaBypass::kSource, true>, ChunkDmaOf<S2Scope, 12, kT4>, S3In,
+                            S3InDdr>>>,
     schedule::Repeat<
         BatchChunkCount<BackboneValues, kS34MaxB>,
         schedule::With<
@@ -287,9 +289,9 @@ using BackboneSequence = schedule::Sequence<
             schedule::Bound<DmaStorePlanesPipe<runtime::DmaBypass::kBoth>, ChunkDmaOf<S34Scope, 12, kT4>, C4Buf, C4Ddr>,
             Stage40Seq,
             typename SppBottleneckBuilder<S34Scope, kH5, kW5, 24, 36, S4In, SppMid, SppCat, S4SppOut,
-                                          SiluMode::kPc>::Seq,
+                                          ActMode::kPc>::Seq,
             typename CspLayerBuilder<S34Scope, kH5, kW5, 24, 12, 24, 2, false, true, kS34MaxB, 38, 10, 0, 3, S4SppOut,
-                                     S4Short, S4Main, S4TmpA, S4TmpB, S4Cat, S4CaTmp, C5Buf, SiluMode::kPc>::Seq,
+                                     S4Short, S4Main, S4TmpA, S4TmpB, S4Cat, S4CaTmp, C5Buf, ActMode::kPc>::Seq,
             schedule::Bound<DmaStorePlanesPipe<runtime::DmaBypass::kBoth>, ChunkDmaOf<S34Scope, 24, kT5>, C5Buf,
                             C5Ddr>>>>;
 
