@@ -427,16 +427,16 @@ def pack_unary_vlut(
     active_mask: torch.Tensor,
     act: str | Callable[[np.ndarray], np.ndarray] = "silu",
 ) -> bytes:
-    """Pack group-32 (256-entry u8->u8) or group-16 (128-entry u7->u8 x2) vlut32 tables (256 B / 32 ch)."""
+    """Pack group-32 (256-entry u8->u8 or 128-entry u7->u8) or group-16 (128-entry u7->u8 x2) vlut32 tables."""
     fn = resolve_unary_activation(act)
     c_p = len(s_pre_d)
-    assert c_p % 32 == 0 and act_mode in ("g32_u8", "g16_u7")
+    assert c_p % 32 == 0 and act_mode in ("g32_u8", "g16_u7", "g32_u7")
     sp_np = s_pre_d.double().cpu().numpy()
     zp_np = z_pre_d.double().cpu().numpy()
     so_np = s_post_d.double().cpu().numpy()
     zo_np = z_post_d.double().cpu().numpy()
     act_m = active_mask.bool().cpu().numpy()
-    gs = 32 if act_mode == "g32_u8" else 16
+    gs = 16 if act_mode == "g16_u7" else 32
     n_entries = 256 if act_mode == "g32_u8" else 128
     q_grid = np.arange(n_entries, dtype=np.float64)
 
@@ -458,7 +458,8 @@ def pack_unary_vlut(
         lut = np.clip(np.round(y / max(so, DEAD_SCALE) + zo), 0.0, 255.0).astype(np.uint8)
         chunks.append(lut.tobytes())
     out = b"".join(chunks)
-    assert len(out) == (c_p // 32) * 256
+    expect = (c_p // 32) * (128 if act_mode == "g32_u7" else 256)
+    assert len(out) == expect
     return out
 
 
@@ -1066,6 +1067,87 @@ def pack_grouped_sat_conv(
         w_parts.append(pack_compact_int8_weights(base, taps * ci_g_pad, co_g))
     pad_bytes = pack_pad_codes_quad(z_in.astype(np.uint8)) if (z_in.size % 32 == 0) else b""
     return b"".join(w_parts), b"".join(b_parts), pad_bytes
+
+
+def pack_dw_hmx_weights(
+    codes_raw: np.ndarray,
+    s_w_raw: np.ndarray,
+    bias_raw: np.ndarray,
+    z_in_raw: np.ndarray,
+    s_out: np.ndarray,
+    z_out: np.ndarray,
+) -> tuple[bytes, bytes, bytes]:
+    """Pack depthwise [C, 1, K, K] (C % 32 == 0) as block-diagonal groups=C/32 HMX sat.ub streams."""
+    w = np.asarray(codes_raw, dtype=np.int8)
+    c, one, kh, kw = w.shape
+    assert one == 1 and c % 32 == 0
+    diag = np.zeros((c, 32, kh, kw), dtype=np.int8)
+    idx = np.arange(c)
+    diag[idx, idx % 32, :, :] = w[:, 0, :, :]
+    return pack_grouped_sat_conv(diag, s_w_raw, bias_raw, z_in_raw, s_out, z_out, groups=c // 32)
+
+
+def pack_dw7x7_toeplitz_hmx(
+    codes_raw: np.ndarray,
+    s_w_raw: np.ndarray,
+    bias_raw: np.ndarray,
+    z_in_raw: np.ndarray,
+    s_out: np.ndarray,
+    z_out: np.ndarray,
+) -> tuple[bytes, bytes, bytes]:
+    """Pack 7x7 depthwise [C, 1, 7, 7] (C % 32 == 0, 32x32 spatial) as Toeplitz HMX templates + sat.ub bias blocks."""
+    w = np.asarray(codes_raw, dtype=np.int8)
+    c, one, kh, kw = w.shape
+    assert one == 1 and kh == 7 and kw == 7 and c % 32 == 0
+    z_in = np.clip(np.round(np.asarray(z_in_raw, dtype=np.float64)), 0, 255).astype(np.int64)
+    s_w = np.asarray(s_w_raw, dtype=np.float64)
+    bias = np.asarray(bias_raw, dtype=np.float64)
+    so = np.maximum(np.asarray(s_out, dtype=np.float64), DEAD_SCALE)
+    zo = np.clip(np.round(np.asarray(z_out, dtype=np.float64)), 0, 255)
+
+    templates = np.zeros((c, 7, 64), dtype=np.int8)
+    b_parts: list[bytes] = []
+    for ch in range(c):
+        w7 = np.zeros((32, 7, 32), dtype=np.int8)
+        for dy in range(7):
+            row_w = w[ch, 0, dy]
+            for j in range(10):
+                for lane in range(4):
+                    idx = 6 - j + lane
+                    if 0 <= idx < 7:
+                        templates[ch, dy, 4 * j + lane] = row_w[idx]
+            for x_out in range(32):
+                for dx in range(7):
+                    x_in = x_out + dx - 3
+                    if 0 <= x_in < 32:
+                        w7[x_out, dy, x_in] = row_w[dx]
+        w_flat = np.ascontiguousarray(w7.reshape(32, 224))
+        m = np.full(32, float(s_w[ch] / so[ch]), dtype=np.float32)
+        b = np.full(32, float(bias[ch] / so[ch] + zo[ch] + 0.5), dtype=np.float32)
+        zp_vec = np.full(224, int(z_in[ch]), dtype=np.int64)
+        base = convolution_int8_stream(w_flat, u8=(m, b), zero_point=zp_vec)
+        b_parts.append(cnn_output_blocks(base, 224, 32))
+
+    pad_bytes = pack_pad_codes_quad(z_in.astype(np.uint8))
+    return templates.tobytes(), b"".join(b_parts), pad_bytes
+
+
+def pack_fast_add_params(z_a: np.ndarray | torch.Tensor) -> bytes:
+    """Pack matched-scale residual add zero points z_a [C] (128 B / 32 ch)."""
+    za = np.clip(np.round(np.asarray(z_a, dtype=np.float64)), 0, 255).astype(np.uint8)
+    return pack_pad_codes_quad(za)
+
+
+def pack_fast_add_two_zp_params(z_a: np.ndarray | torch.Tensor, z_r: np.ndarray | torch.Tensor) -> bytes:
+    """Pack matched-scale ReLU residual add zero points (z_a, z_r) [C] (256 B / 32 ch)."""
+    za = np.clip(np.round(np.asarray(z_a, dtype=np.float64)), 0, 255).astype(np.uint8)
+    zr = np.clip(np.round(np.asarray(z_r, dtype=np.float64)), 0, 255).astype(np.uint8)
+    assert za.size == zr.size and za.size % 32 == 0
+    chunks: list[bytes] = []
+    for cb in range(0, za.size, 32):
+        chunks.append(pack_pad_codes_quad(za[cb : cb + 32]))
+        chunks.append(pack_pad_codes_quad(zr[cb : cb + 32]))
+    return b"".join(chunks)
 
 
 def conv_transpose_2x2_s2_to_conv1x1(weight: torch.Tensor, bias: torch.Tensor | None = None) -> nn.Conv2d:

@@ -38,6 +38,8 @@ constexpr size_t kDwParamsLutCbBytes = 4 * vector::kVectorBytes;
 constexpr size_t kDwParamsPcCbBytes = 5 * vector::kVectorBytes;
 constexpr size_t kAddParamBytes = 512;
 constexpr size_t kSignedAddParamBytes = 640;
+constexpr size_t kFastAddParamBytes = 128;
+constexpr size_t kFastAddTwoZpParamBytes = 256;
 constexpr size_t kMulParamBytes = vector::kMulParamBytes;
 
 enum class ActMode : uint8_t {
@@ -45,6 +47,7 @@ enum class ActMode : uint8_t {
     kG32U8 = 1,
     kG16U7 = 2,
     kNone = 3,
+    kG32U7 = 4,
 };
 
 enum class PadMode : uint8_t {
@@ -184,8 +187,9 @@ consteval StreamLayoutInfo<kN> make_stream_layout(const std::array<ConvStreamEnt
     return info;
 }
 
-template <class Values, int kN, const StreamLayoutInfo<kN> & kInfo>
-struct ResidentConvStream : schedule::Stream<runtime::DmaBypass::kBoth> {
+template <class Values, int kN, const StreamLayoutInfo<kN> & kInfo,
+          runtime::DmaBypass kBypass = runtime::DmaBypass::kBoth>
+struct ResidentConvStream : schedule::Stream<kBypass> {
     using Source = const Values *;
     static constexpr bool kAnchor = false;
     static constexpr int kSlots = 1;
@@ -245,6 +249,8 @@ template <ActMode kAct>
         vector::apply_lut_g32_u8_cb(param_base, dst, cb, v0, v1);
     } else if constexpr (kAct == ActMode::kG16U7) {
         vector::apply_lut_g16_u7_cb(param_base, dst, cb, v0, v1);
+    } else if constexpr (kAct == ActMode::kG32U7) {
+        vector::apply_lut_g32_u7_cb(param_base, dst, cb, v0, v1);
     } else if constexpr (kAct == ActMode::kPc) {
         vector::apply_silu_pc_lut_cb(param_base, dst, cb, v0, v1);
     }

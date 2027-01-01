@@ -47,6 +47,8 @@ using ops::kDw7x7WeightsCbBytes;
 using ops::kDwParamsLinearCbBytes;
 using ops::kDwParamsLutCbBytes;
 using ops::kDwParamsPcCbBytes;
+using ops::kFastAddParamBytes;
+using ops::kFastAddTwoZpParamBytes;
 using ops::kMulParamBytes;
 using ops::kPack2x2Parts;
 using ops::kPack3x3Parts;
@@ -77,23 +79,26 @@ using ops::tiles_for_hw;
 using ops::TmpPort;
 using ops::Upsample2xArgs;
 
-template <int kInCb, int kOutCb, ActMode kAct = ActMode::kNone, int kGroups = 1, bool kUpdate = false>
+template <int kInCb, int kOutCb, ActMode kAct = ActMode::kNone, int kGroups = 1, bool kUpdate = false,
+          int kPairBatch = 1>
 using Conv1x1Pipe = std::conditional_t<
     kAct == ActMode::kNone,
+    schedule::Pipeline<ops::Conv1x1Placed<kUpdate>,
+                       schedule::Chain<schedule::Stage<
+                           ops::Conv1x1PlainHmx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb, kGroups, kPairBatch>,
+                           schedule::OnDriver<0>>>,
+                       ops::ColPairUnits<kOutCb, kGroups, kPairBatch>>,
     schedule::Pipeline<
         ops::Conv1x1Placed<kUpdate>,
-        schedule::Chain<schedule::Stage<ops::Conv1x1PlainHmx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb, kGroups>,
-                                        schedule::OnDriver<0>>>,
-        ops::ColPairUnits<kOutCb, kGroups>>,
-    schedule::Pipeline<
-        ops::Conv1x1Placed<kUpdate>,
-        schedule::Chain<schedule::Stage<ops::Conv1x1ActHmx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb, kGroups>,
-                                        schedule::OnDriver<0>, schedule::Ring<4>>,
-                        schedule::Stage<ops::Conv1x1ActHvx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb, kAct, kGroups>,
-                                        schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-        ops::ColPairUnits<kOutCb, kGroups>>>;
+        schedule::Chain<
+            schedule::Stage<ops::Conv1x1ActHmx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb, kGroups, kPairBatch>,
+                            schedule::OnDriver<0>, schedule::Ring<4>>,
+            schedule::Stage<ops::Conv1x1ActHvx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb, kAct, kGroups, kPairBatch>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+        ops::ColPairUnits<kOutCb, kGroups, kPairBatch>>>;
 
-template <int kInCb, int kOutCb, class WStream, ActMode kAct = ActMode::kNone, int kGroups = 1, bool kUpdate = false>
+template <int kInCb, int kOutCb, class WStream, ActMode kAct = ActMode::kNone, int kGroups = 1, bool kUpdate = false,
+          int kPairBatch = 1>
 using StreamedConv1x1Pipe = std::conditional_t<
     kAct == ActMode::kNone,
     schedule::Pipeline<ops::Conv1x1Placed<kUpdate>,
@@ -101,31 +106,67 @@ using StreamedConv1x1Pipe = std::conditional_t<
                            ops::StreamedConv1x1PlainHmx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb, WStream, kGroups>,
                            schedule::OnDriver<0>>>,
                        ops::OneConv1x1Unit>,
-    schedule::Pipeline<
-        ops::Conv1x1Placed<kUpdate>,
-        schedule::Chain<
-            schedule::Stage<ops::StreamedConv1x1ActHmx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb, WStream, kGroups>,
-                            schedule::OnDriver<0>, schedule::Ring<4>>,
-            schedule::Stage<ops::Conv1x1ActHvx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb, kAct, kGroups>,
-                            schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-        ops::ColPairUnits<kOutCb, kGroups>>>;
-
-template <int kInCb, int kOutCb, int kTileChunk = 25, bool kSigned = false>
-using Conv1x1AddPipe = schedule::Pipeline<
-    ops::Conv1x1UpdUses,
-    schedule::Chain<
-        schedule::Stage<ops::Conv1x1AddHmx<kInCb, kOutCb, kTileChunk>, schedule::OnDriver<0>, schedule::Ring<2>>,
-        schedule::Stage<ops::Conv1x1AddHvx<kTileChunk, kSigned>, schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-    ops::AddChunkUnits<kOutCb, kTileChunk>>;
-
-template <int kInCb, int kOutCb, int kTileChunk, class WStream, bool kSigned = false>
-using StreamedConv1x1AddPipe =
-    schedule::Pipeline<ops::Conv1x1UpdUses,
-                       schedule::Chain<schedule::Stage<ops::StreamedConv1x1AddHmx<kInCb, kOutCb, kTileChunk, WStream>,
-                                                       schedule::OnDriver<0>, schedule::Ring<2>>,
-                                       schedule::Stage<ops::StreamedConv1x1AddHvx<kTileChunk, kSigned>,
+    schedule::Pipeline<ops::Conv1x1Placed<kUpdate>,
+                       schedule::Chain<schedule::Stage<ops::StreamedConv1x1ActHmx<ops::Conv1x1Placed<kUpdate>, kInCb,
+                                                                                  kOutCb, WStream, kGroups, kPairBatch>,
+                                                       schedule::OnDriver<0>, schedule::Ring<4>>,
+                                       schedule::Stage<ops::Conv1x1ActHvx<ops::Conv1x1Placed<kUpdate>, kInCb, kOutCb,
+                                                                          kAct, kGroups, kPairBatch>,
                                                        schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-                       ops::AddChunkUnits<kOutCb, kTileChunk>>;
+                       ops::ColPairUnits<kOutCb, kGroups, kPairBatch>>>;
+
+template <int kInCb, int kOutCb, int kTileChunk = 25, bool kSigned = false, int kPairBatch = 1>
+using Conv1x1AddPipe =
+    schedule::Pipeline<ops::Conv1x1UpdUses,
+                       schedule::Chain<schedule::Stage<ops::Conv1x1AddHmx<kInCb, kOutCb, kTileChunk, kPairBatch>,
+                                                       schedule::OnDriver<0>, schedule::Ring<2>>,
+                                       schedule::Stage<ops::Conv1x1AddHvx<kTileChunk, kSigned, kPairBatch>,
+                                                       schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+                       ops::AddChunkUnits<kOutCb, kTileChunk, kPairBatch>>;
+
+template <int kInCb, int kOutCb, int kTileChunk, class WStream, bool kSigned = false, int kPairBatch = 1>
+using StreamedConv1x1AddPipe = schedule::Pipeline<
+    ops::Conv1x1UpdUses,
+    schedule::Chain<schedule::Stage<ops::StreamedConv1x1AddHmx<kInCb, kOutCb, kTileChunk, WStream, kPairBatch>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<ops::StreamedConv1x1AddHvx<kTileChunk, kSigned, kPairBatch>, schedule::OnWorkers<0>,
+                                    schedule::Split<kWorkers>>>,
+    ops::AddChunkUnits<kOutCb, kTileChunk, kPairBatch>>;
+
+template <int kInCb, int kOutCb, int kTileChunk, class WStream, bool kSigned = false, int kPairBatch = 1,
+          runtime::DmaBypass kBypass = runtime::DmaBypass::kSource>
+using StreamedConv1x1AddStorePipe = schedule::Pipeline<
+    ops::Conv1x1AddStoreUses,
+    schedule::Chain<
+        schedule::Stage<
+            ops::StreamedConv1x1AddHmx<kInCb, kOutCb, kTileChunk, WStream, kPairBatch, ops::Conv1x1AddStoreUses>,
+            schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<ops::StreamedConv1x1AddStoreHvx<kTileChunk, kSigned, kPairBatch>, schedule::OnWorkers<0>,
+                        schedule::Split<kWorkers>, schedule::Ring<2>>,
+        schedule::Stage<ops::DmaStoreAddChunkStage<kTileChunk, kPairBatch, kBypass>, schedule::OnWorkers<1>>>,
+    ops::AddChunkUnits<kOutCb, kTileChunk, kPairBatch>>;
+
+template <int kInCb, int kOutCb, int kTileChunk, class WStream, bool kTwoZp = false, int kPairBatch = 1>
+using StreamedConv1x1FastAddPipe = schedule::Pipeline<
+    ops::Conv1x1UpdUses,
+    schedule::Chain<schedule::Stage<ops::StreamedConv1x1AddHmx<kInCb, kOutCb, kTileChunk, WStream, kPairBatch>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<ops::StreamedConv1x1FastAddHvx<kTileChunk, kTwoZp, kPairBatch>,
+                                    schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    ops::AddChunkUnits<kOutCb, kTileChunk, kPairBatch>>;
+
+template <int kInCb, int kOutCb, int kTileChunk, class WStream, bool kTwoZp = false, int kPairBatch = 1,
+          runtime::DmaBypass kBypass = runtime::DmaBypass::kSource>
+using StreamedConv1x1FastAddStorePipe = schedule::Pipeline<
+    ops::Conv1x1AddStoreUses,
+    schedule::Chain<
+        schedule::Stage<
+            ops::StreamedConv1x1AddHmx<kInCb, kOutCb, kTileChunk, WStream, kPairBatch, ops::Conv1x1AddStoreUses>,
+            schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<ops::StreamedConv1x1FastAddStoreHvx<kTileChunk, kTwoZp, kPairBatch>, schedule::OnWorkers<0>,
+                        schedule::Split<kWorkers>, schedule::Ring<2>>,
+        schedule::Stage<ops::DmaStoreAddChunkStage<kTileChunk, kPairBatch, kBypass>, schedule::OnWorkers<1>>>,
+    ops::AddChunkUnits<kOutCb, kTileChunk, kPairBatch>>;
 
 template <int kInW, int kStride, int kInCb, int kOutCb, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>,
           ActMode kAct = ActMode::kNone, PadMode kPad = PadMode::kQuad128, int kDil = 1, int kGroups = 1,
@@ -191,8 +232,81 @@ template <int kInW, int kStride, int kInCb, int kOutCb, int kGroups, ActMode kAc
 using Conv3x3GroupedPipe =
     Conv3x3Pipe<kInW, kStride, kInCb, kOutCb, 0, kConv3x3TU<kInCb>, kAct, kPad, 1, kGroups, kUpdate>;
 
-template <int kInW, int kInCb, int kOutCb, ActMode kAct = ActMode::kNone, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>,
+template <int kH, int kW, int kCb, int kKernel, ActMode kAct = ActMode::kNone, PadMode kPad = PadMode::kQuad128,
           bool kUpdate = false>
+using GroupedHmx2dPipe = std::conditional_t<
+    kAct == ActMode::kNone,
+    schedule::Pipeline<
+        ops::Conv3x3Placed<kUpdate>,
+        schedule::Chain<
+            schedule::Stage<ops::PackGrouped2dStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kKernel, kPad>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+            schedule::Stage<ops::HmxGrouped2dPlainStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kKernel>,
+                            schedule::OnDriver<0>>>,
+        ops::Grouped2dUnits<kCb>>,
+    schedule::Pipeline<
+        ops::Conv3x3Placed<kUpdate>,
+        schedule::Chain<
+            schedule::Stage<ops::PackGrouped2dStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kKernel, kPad>,
+                            schedule::OnWorkers<1>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+            schedule::Stage<ops::HmxGrouped2dActStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kKernel>,
+                            schedule::OnDriver<0>, schedule::Ring<2>>,
+            schedule::Stage<ops::ActGrouped2dStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kAct>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+        ops::Grouped2dUnits<kCb>>>;
+
+template <int kH, int kW, int kCb, int kKernel, class WStream, ActMode kAct = ActMode::kNone,
+          PadMode kPad = PadMode::kQuad128, bool kUpdate = false>
+using StreamedGroupedHmx2dPipe = std::conditional_t<
+    kAct == ActMode::kNone,
+    schedule::Pipeline<
+        ops::Conv3x3Placed<kUpdate>,
+        schedule::Chain<
+            schedule::Stage<ops::PackGrouped2dStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kKernel, kPad>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+            schedule::Stage<
+                ops::StreamedHmxGrouped2dPlainStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kKernel, WStream>,
+                schedule::OnDriver<0>>>,
+        ops::Grouped2dUnits<kCb>>,
+    schedule::Pipeline<
+        ops::Conv3x3Placed<kUpdate>,
+        schedule::Chain<
+            schedule::Stage<ops::PackGrouped2dStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kKernel, kPad>,
+                            schedule::OnWorkers<1>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+            schedule::Stage<
+                ops::StreamedHmxGrouped2dActStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kKernel, WStream>,
+                schedule::OnDriver<0>, schedule::Ring<2>>,
+            schedule::Stage<ops::ActGrouped2dStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kAct>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+        ops::Grouped2dUnits<kCb>>>;
+
+template <int kH, int kW, int kInCb, int kOutCb, class WStream, ActMode kAct = ActMode::kNone,
+          PadMode kPad = PadMode::kQuad128, bool kUpdate = false, int kBandH = kH>
+using StreamedConv3x3SinglePipe = std::conditional_t<
+    kAct == ActMode::kNone,
+    schedule::Pipeline<
+        ops::Conv3x3Placed<kUpdate>,
+        schedule::Chain<
+            schedule::Stage<ops::PackDense3x3SingleStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kInCb, kPad, kBandH>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>, schedule::Ring<(kBandH < kH) ? 2 : 1>>,
+            schedule::Stage<ops::StreamedHmxDense3x3SinglePlainStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kInCb, kOutCb,
+                                                                     WStream, kBandH>,
+                            schedule::OnDriver<0>>>,
+        ops::BatchDense3x3SingleUnits<kH, kBandH>>,
+    schedule::Pipeline<
+        ops::Conv3x3Placed<kUpdate>,
+        schedule::Chain<
+            schedule::Stage<ops::PackDense3x3SingleStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kInCb, kPad, kBandH>,
+                            schedule::OnWorkers<1>, schedule::Split<kWorkers>, schedule::Ring<(kBandH < kH) ? 2 : 1>>,
+            schedule::Stage<ops::StreamedHmxDense3x3SingleActStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kInCb, kOutCb,
+                                                                   WStream, kBandH>,
+                            schedule::OnDriver<0>, schedule::Ring<(kBandH < kH) ? 2 : 1>>,
+            schedule::Stage<ops::ActDense3x3SingleStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kOutCb, kAct, kBandH>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+        ops::BatchDense3x3SingleUnits<kH, kBandH>>>;
+
+template <int kInW, int kInCb, int kOutCb, ActMode kAct = ActMode::kNone, int kCbStart = 0, int kTU = kConv3x3TU<kInCb>,
+          bool kUpdate = false, runtime::DmaBypass kBypass = runtime::DmaBypass::kBoth>
 using Conv2x2S2Pipe = std::conditional_t<
     kAct == ActMode::kNone,
     schedule::Pipeline<
@@ -200,16 +314,18 @@ using Conv2x2S2Pipe = std::conditional_t<
         schedule::Chain<
             schedule::Stage<ops::Pack2x2S2Stage<ops::Conv3x3Placed<kUpdate>, kInW, kInCb, kTU>, schedule::OnWorkers<0>,
                             schedule::Split<kPack2x2Parts<kInCb>>, schedule::Ring<2>>,
-            schedule::Stage<ops::Hmx2x2S2PlainStage<ops::Conv3x3Placed<kUpdate>, kInW, kInCb, kOutCb, kCbStart, kTU>,
-                            schedule::OnDriver<0>>>,
+            schedule::Stage<
+                ops::Hmx2x2S2PlainStage<ops::Conv3x3Placed<kUpdate>, kInW, kInCb, kOutCb, kCbStart, kTU, kBypass>,
+                schedule::OnDriver<0>>>,
         ops::TileBatchUnits<kInW, 2, kTU>>,
     schedule::Pipeline<
         ops::Conv3x3Placed<kUpdate>,
         schedule::Chain<
             schedule::Stage<ops::Pack2x2S2Stage<ops::Conv3x3Placed<kUpdate>, kInW, kInCb, kTU>, schedule::OnWorkers<1>,
                             schedule::Split<kPack2x2Parts<kInCb>>, schedule::Ring<2>>,
-            schedule::Stage<ops::Hmx2x2S2ActStage<ops::Conv3x3Placed<kUpdate>, kInW, kInCb, kOutCb, kCbStart, kTU>,
-                            schedule::OnDriver<0>, schedule::Ring<2>>,
+            schedule::Stage<
+                ops::Hmx2x2S2ActStage<ops::Conv3x3Placed<kUpdate>, kInW, kInCb, kOutCb, kCbStart, kTU, kBypass>,
+                schedule::OnDriver<0>, schedule::Ring<2>>,
             schedule::Stage<ops::Act3x3Stage<ops::Conv3x3Placed<kUpdate>, kInW, 2, kOutCb, kCbStart, kTU, kAct>,
                             schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
         ops::TileBatchUnits<kInW, 2, kTU>>>;
@@ -259,27 +375,63 @@ using RowStem4x4S4Pipe = std::conditional_t<
                                         schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
         ops::RgbStemUnits<kInW / 4, kTU>>>;
 
-template <int kInH, int kInW, int kOutCb, ActMode kAct = ActMode::kNone, int kTU = 2, bool kUpdate = false>
+template <int kInH, int kInW, int kOutCb, ActMode kAct = ActMode::kNone, int kOutRowsPerUnit = 32, bool kUpdate = false>
 using RowStem7x7S2Pipe = std::conditional_t<
     kAct == ActMode::kNone,
     schedule::Pipeline<
         ops::RgbStemPlaced<kUpdate>,
-        schedule::Chain<schedule::Stage<ops::PackStem7x7S2Stage<ops::RgbStemPlaced<kUpdate>, kInH, kInW, kTU>,
-                                        schedule::OnWorkers<0>, schedule::Split<kWorkers>, schedule::Ring<2>>,
-                        schedule::Stage<ops::RgbStemHmxPlainStage<ops::RgbStemPlaced<kUpdate>, kInW / 2, 5, kOutCb, kTU,
-                                                                  ops::Stem7x7Slot>,
-                                        schedule::OnDriver<0>>>,
-        ops::RgbStemUnits<kInW / 2, kTU>>,
+        schedule::Chain<
+            schedule::Stage<ops::PackStem7x7S2RowStage<ops::RgbStemPlaced<kUpdate>, kInH, kInW, kOutRowsPerUnit>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+            schedule::Stage<ops::HmxStem7x7RowPlainStage<ops::RgbStemPlaced<kUpdate>, kInW, kOutCb, kOutRowsPerUnit>,
+                            schedule::OnDriver<0>>>,
+        ops::Stem7x7RowUnits<kOutRowsPerUnit>>,
     schedule::Pipeline<
         ops::RgbStemPlaced<kUpdate>,
-        schedule::Chain<schedule::Stage<ops::PackStem7x7S2Stage<ops::RgbStemPlaced<kUpdate>, kInH, kInW, kTU>,
-                                        schedule::OnWorkers<1>, schedule::Split<kWorkers>, schedule::Ring<2>>,
-                        schedule::Stage<ops::RgbStemHmxActStage<ops::RgbStemPlaced<kUpdate>, kInW / 2, 5, kOutCb, kTU,
-                                                                ops::Stem7x7Slot>,
-                                        schedule::OnDriver<0>, schedule::Ring<2>>,
-                        schedule::Stage<ops::RgbStemActStage<ops::RgbStemPlaced<kUpdate>, kInW / 2, kOutCb, kTU, kAct>,
-                                        schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
-        ops::RgbStemUnits<kInW / 2, kTU>>>;
+        schedule::Chain<
+            schedule::Stage<ops::PackStem7x7S2RowStage<ops::RgbStemPlaced<kUpdate>, kInH, kInW, kOutRowsPerUnit>,
+                            schedule::OnWorkers<1>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+            schedule::Stage<ops::HmxStem7x7RowActStage<ops::RgbStemPlaced<kUpdate>, kInW, kOutCb, kOutRowsPerUnit>,
+                            schedule::OnDriver<0>, schedule::Ring<2>>,
+            schedule::Stage<ops::ActStem7x7RowStage<ops::RgbStemPlaced<kUpdate>, kInW, kOutCb, kOutRowsPerUnit, kAct>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+        ops::Stem7x7RowUnits<kOutRowsPerUnit>>>;
+
+template <int kInH, int kInW, int kOutCb, class WStream, ActMode kAct = ActMode::kNone, int kOutRowsPerUnit = 32,
+          bool kUpdate = false>
+using StreamedRowStem7x7S2Pipe = std::conditional_t<
+    kAct == ActMode::kNone,
+    schedule::Pipeline<
+        ops::RgbStemPlaced<kUpdate>,
+        schedule::Chain<
+            schedule::Stage<ops::PackStem7x7S2RowStage<ops::RgbStemPlaced<kUpdate>, kInH, kInW, kOutRowsPerUnit>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+            schedule::Stage<ops::StreamedHmxStem7x7RowPlainStage<ops::RgbStemPlaced<kUpdate>, kInW, kOutCb,
+                                                                 kOutRowsPerUnit, WStream>,
+                            schedule::OnDriver<0>>>,
+        ops::Stem7x7RowUnits<kOutRowsPerUnit>>,
+    schedule::Pipeline<
+        ops::RgbStemPlaced<kUpdate>,
+        schedule::Chain<
+            schedule::Stage<ops::PackStem7x7S2RowStage<ops::RgbStemPlaced<kUpdate>, kInH, kInW, kOutRowsPerUnit>,
+                            schedule::OnWorkers<1>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+            schedule::Stage<
+                ops::StreamedHmxStem7x7RowActStage<ops::RgbStemPlaced<kUpdate>, kInW, kOutCb, kOutRowsPerUnit, WStream>,
+                schedule::OnDriver<0>, schedule::Ring<2>>,
+            schedule::Stage<ops::ActStem7x7RowStage<ops::RgbStemPlaced<kUpdate>, kInW, kOutCb, kOutRowsPerUnit, kAct>,
+                            schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+        ops::Stem7x7RowUnits<kOutRowsPerUnit>>>;
+
+template <int kInH, int kInW, int kOutCb, class WStream, class RgbStream, int kOutRowsPerUnit = 16>
+using StreamedRowStem7x7S2FromStreamPipe = schedule::Pipeline<
+    ops::RgbStemStreamUses,
+    schedule::Chain<schedule::Stage<ops::TakeRgbStripStage<RgbStream>, schedule::OnDriver<1>, schedule::Ring<2>>,
+                    schedule::Stage<ops::PackStem7x7S2StreamStage<kInH, kInW, kOutRowsPerUnit>, schedule::OnWorkers<0>,
+                                    schedule::Split<kWorkers>, schedule::Ring<2>>,
+                    schedule::Stage<ops::StreamedHmxStem7x7RowFromStreamPlainStage<kInW, kOutCb, kOutRowsPerUnit,
+                                                                                   WStream, RgbStream>,
+                                    schedule::OnDriver<0>>>,
+    ops::Stem7x7RowUnits<kOutRowsPerUnit>>;
 
 template <int kH, int kW, int kCb, int kStride = 1, ActMode kAct = ActMode::kNone, PadMode kPad = PadMode::kQuad128,
           bool kUpdate = false>
@@ -304,6 +456,33 @@ using Dw7x7Pipe =
                        schedule::Chain<schedule::Stage<ops::Dw7x7Stage<ops::DwPlaced<kUpdate>, kH, kW, kCb, kAct, kPad>,
                                                        schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
                        ops::OneDwUnit>;
+
+template <int kH, int kW, int kCb, class WStream, ActMode kAct = ActMode::kNone, PadMode kPad = PadMode::kQuad128,
+          bool kUpdate = false>
+using StreamedDw7x7ToeplitzHmxPipe = schedule::Pipeline<
+    ops::Conv3x3Placed<kUpdate>,
+    schedule::Chain<schedule::Stage<ops::TakeConvWPtrStage<ops::Conv3x3Placed<kUpdate>, WStream>, schedule::OnDriver<1>,
+                                    schedule::Ring<2>>,
+                    schedule::Stage<ops::PackDw7x7ToeplitzStage<ops::Conv3x3Placed<kUpdate>, kH, kW, kCb, kPad>,
+                                    schedule::OnWorkers<1>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+                    schedule::Stage<ops::StreamedHmxDw7x7ToeplitzStage<ops::Conv3x3Placed<kUpdate>, kCb, WStream>,
+                                    schedule::OnDriver<0>, schedule::Ring<2>>,
+                    schedule::Stage<ops::UnpackDw7x7ToeplitzStage<ops::Conv3x3Placed<kUpdate>, kCb, kAct>,
+                                    schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    ops::Grouped2dUnits<kCb>>;
+
+template <int kH, int kW, int kCb, class WStream, ActMode kAct = ActMode::kNone, PadMode kPad = PadMode::kQuad128,
+          bool kUpdate = false>
+using StreamedDw7x7ToeplitzPreExpPipe = schedule::Pipeline<
+    ops::Dw7x7PreExpPlaced<kUpdate>,
+    schedule::Chain<
+        schedule::Stage<ops::PackDw7x7ToeplitzActStage<ops::Dw7x7PreExpPlaced<kUpdate>, kH, kW, kCb, kPad>,
+                        schedule::OnWorkers<1>, schedule::Split<kWorkers>, schedule::Ring<2>>,
+        schedule::Stage<ops::StreamedHmxDw7x7ToeplitzPreExpStage<ops::Dw7x7PreExpPlaced<kUpdate>, kCb, WStream>,
+                        schedule::OnDriver<0>, schedule::Ring<2>>,
+        schedule::Stage<ops::UnpackDw7x7ToeplitzStage<ops::Dw7x7PreExpPlaced<kUpdate>, kCb, kAct>,
+                        schedule::OnWorkers<0>, schedule::Split<kWorkers>>>,
+    ops::Grouped2dUnits<kCb>>;
 
 template <int kInH, int kInW, int kCb, bool kUpdate = false>
 using MaxPool2x2S2Pipe = schedule::Pipeline<

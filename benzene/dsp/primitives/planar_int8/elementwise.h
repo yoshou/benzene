@@ -192,6 +192,45 @@ template <class Uses, int kCb>
 struct MulChannelStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
+    [[gnu::always_inline]] static bool mask_any(Mask m) {
+        const Vector<uint32_t> v = vector::pattern_where<uint32_t>(m, 0x01010101u);
+        Vector<uint32_t> r = v | vector::rotate_right_bytes(v, 64);
+        r = r | vector::rotate_right_bytes(r, 32);
+        r = r | vector::rotate_right_bytes(r, 16);
+        r = r | vector::rotate_right_bytes(r, 8);
+        r = r | vector::rotate_right_bytes(r, 4);
+        return vector::extract_word(r, 0) != 0;
+    }
+
+    [[gnu::always_inline]] static void run_affine_q(const Vector<uint8_t> * __restrict pa,
+                                                    Vector<uint8_t> * __restrict pd, int n_vecs,
+                                                    Vector<_Float16> eff_a_lo, Vector<_Float16> eff_a_hi,
+                                                    Vector<_Float16> eff_b_lo, Vector<_Float16> eff_b_hi,
+                                                    _Float16 scale_hf, uint8_t shift_u8) {
+        const Vector<_Float16> zero_hf = Vector<_Float16>::zero();
+        const Vector<_Float16> sc_hf = Vector<_Float16>::splat(scale_hf);
+        const Vector<uint8_t> ma =
+            vector::pack_to_uint8_saturating(vector::round_to_int16(vector::max(eff_a_hi, zero_hf) * sc_hf),
+                                             vector::round_to_int16(vector::max(eff_a_lo, zero_hf) * sc_hf));
+        const Vector<int16_t> bp_lo = vector::round_to_int16(vector::max(eff_b_lo, zero_hf) * sc_hf);
+        const Vector<int16_t> bp_hi = vector::round_to_int16(vector::max(eff_b_hi, zero_hf) * sc_hf);
+        const Vector<int16_t> bn_lo = vector::round_to_int16(vector::max(zero_hf - eff_b_lo, zero_hf) * sc_hf);
+        const Vector<int16_t> bn_hi = vector::round_to_int16(vector::max(zero_hf - eff_b_hi, zero_hf) * sc_hf);
+        const Vector<uint16_t> bpos =
+            vector::pack_low_halves(vector::reinterpret<uint32_t>(bp_hi), vector::reinterpret<uint32_t>(bp_lo));
+        const Vector<uint16_t> bneg =
+            vector::pack_low_halves(vector::reinterpret<uint32_t>(bn_hi), vector::reinterpret<uint32_t>(bn_lo));
+        const Vector<uint8_t> sh = Vector<uint8_t>::splat(shift_u8);
+        int v = 0;
+        for (; v + 3 < n_vecs; v += 4) {
+            pd[v + 0] = vector::combine_u8_affine_signed(pa[v + 0], ma, bpos, bneg, sh);
+            pd[v + 1] = vector::combine_u8_affine_signed(pa[v + 1], ma, bpos, bneg, sh);
+            pd[v + 2] = vector::combine_u8_affine_signed(pa[v + 2], ma, bpos, bneg, sh);
+            pd[v + 3] = vector::combine_u8_affine_signed(pa[v + 3], ma, bpos, bneg, sh);
+        }
+        for (; v < n_vecs; v++) pd[v] = vector::combine_u8_affine_signed(pa[v], ma, bpos, bneg, sh);
+    }
+
     template <int kParts>
     static void run(const Uses & a, schedule::Part<kParts> part) {
         const int total = a.batch * kCb;
@@ -202,6 +241,13 @@ struct MulChannelStage {
         const size_t img_b = (a.img_bytes != 0) ? a.img_bytes : (static_cast<size_t>(a.tiles_per_img) * kTileBytes);
         const size_t sb_img = (a.src_b_img_bytes != 0) ? a.src_b_img_bytes : kTileBytes;
         const size_t sb_cb = (a.src_b_cb_bytes != 0) ? a.src_b_cb_bytes : (static_cast<size_t>(a.batch) * sb_img);
+        const Vector<_Float16> neg_eps = Vector<_Float16>::splat(static_cast<_Float16>(-0.001f));
+        const Vector<_Float16> q6_max_a = Vector<_Float16>::splat(static_cast<_Float16>(3.0f));
+        const Vector<_Float16> q6_max_b = Vector<_Float16>::splat(static_cast<_Float16>(256.0f));
+        const Vector<_Float16> q6_min_b = Vector<_Float16>::splat(static_cast<_Float16>(-500.0f));
+        const Vector<_Float16> q5_max_a = Vector<_Float16>::splat(static_cast<_Float16>(6.0f));
+        const Vector<_Float16> q5_max_b = Vector<_Float16>::splat(static_cast<_Float16>(512.0f));
+        const Vector<_Float16> q5_min_b = Vector<_Float16>::splat(static_cast<_Float16>(-512.0f));
 
         for (int u = u0; u < u1; u++) {
             const int bi = scalar::fast_div<kCb>(u);
@@ -215,7 +261,6 @@ struct MulChannelStage {
             const Vector<_Float16> bb_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 640));
             const Vector<_Float16> zo_lo = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 768));
             const Vector<_Float16> zo_hi = vector::load_unaligned(reinterpret_cast<const _Float16 *>(pp + 896));
-
             const Vector<uint8_t> qb = vector::load(a.template read<SrcBPort>() + a.src_b_cb_off +
                                                     static_cast<size_t>(cb) * sb_cb + static_cast<size_t>(bi) * sb_img);
             const VectorPair<uint16_t> wb = vector::widen(qb);
@@ -227,13 +272,31 @@ struct MulChannelStage {
             const Vector<_Float16> eff_a_hi = alpha_hi * ub_hi;
             const Vector<_Float16> eff_b_lo = ba_lo * ub_lo + zo_lo;
             const Vector<_Float16> eff_b_hi = ba_hi * ub_hi + zo_hi;
-
             const Vector<uint8_t> * __restrict pa =
                 vector::vectors(a.template read<SrcPort>() + a.src_cb_off + static_cast<size_t>(cb) * a.cb_bytes +
                                 static_cast<size_t>(bi) * img_b);
             Vector<uint8_t> * __restrict pd =
                 vector::vectors(a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.cb_bytes +
                                 static_cast<size_t>(bi) * img_b);
+
+            if (n_vecs >= 16) {
+                const Mask neg_a = (neg_eps > eff_a_lo) | (neg_eps > eff_a_hi);
+                const Mask bad_q6 = neg_a | (eff_a_lo > q6_max_a) | (eff_a_hi > q6_max_a) | (eff_b_lo > q6_max_b) |
+                                    (eff_b_hi > q6_max_b) | (q6_min_b > eff_b_lo) | (q6_min_b > eff_b_hi);
+                if (!mask_any(bad_q6)) {
+                    run_affine_q(pa, pd, n_vecs, eff_a_lo, eff_a_hi, eff_b_lo, eff_b_hi, static_cast<_Float16>(64.0f),
+                                 6);
+                    continue;
+                }
+                const Mask bad_q5 = neg_a | (eff_a_lo > q5_max_a) | (eff_a_hi > q5_max_a) | (eff_b_lo > q5_max_b) |
+                                    (eff_b_hi > q5_max_b) | (q5_min_b > eff_b_lo) | (q5_min_b > eff_b_hi);
+                if (!mask_any(bad_q5)) {
+                    run_affine_q(pa, pd, n_vecs, eff_a_lo, eff_a_hi, eff_b_lo, eff_b_hi, static_cast<_Float16>(32.0f),
+                                 5);
+                    continue;
+                }
+            }
+
             int v = 0;
             for (; v + 1 < n_vecs; v += 2) {
                 pd[v + 0] = vector::affine_u8_native(pa[v + 0], eff_a_lo, eff_a_hi, eff_b_lo, eff_b_hi);
@@ -511,7 +574,7 @@ struct DmaRgbStripStage {
 
     static void run(const DmaRgbStripUses & a, schedule::Local<schedule::LaneRing> ring_l) {
         runtime::DmaRing & ring = *ring_l.data;
-        ring.initialize_with_scalar_stores(runtime::DmaBypass::kBoth);
+        ring.initialize_single(runtime::DmaBypass::kBoth);
         const uint32_t bytes = static_cast<uint32_t>(static_cast<size_t>(a.rows) * a.row_bytes);
         ring.push(a.write<DstPort>(), a.img_ddr + static_cast<size_t>(a.y_lo) * a.row_bytes, bytes, 1, bytes, bytes);
         ring.drain();
@@ -533,7 +596,7 @@ struct ContiguousDmaStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     static void run(const Uses & a, schedule::Local<schedule::LaneRing> lane_ring) {
-        lane_ring.data->initialize_with_scalar_stores(kBypass);
+        lane_ring.data->initialize_single(kBypass);
         if constexpr (kToVtcm) {
             lane_ring.data->push_contiguous(a.template write<DstPort>() + a.vtcm_byte_off,
                                             a.template read<DdrPort>() + a.ddr_off, static_cast<uint32_t>(a.num_bytes));
@@ -569,7 +632,7 @@ struct DmaPlanesStage {
 
     static void run(const Uses & a, schedule::Local<schedule::LaneRing> ring_l) {
         runtime::DmaRing & ring = *ring_l.data;
-        ring.initialize_with_scalar_stores(kBypass);
+        ring.initialize_single(kBypass);
         const uint32_t row_b = static_cast<uint32_t>(a.img_cb_bytes);
         const uint32_t vtcm_stride = static_cast<uint32_t>(
             (a.vtcm_cb_bytes != 0) ? a.vtcm_cb_bytes : (static_cast<size_t>(a.batch) * a.img_cb_bytes));

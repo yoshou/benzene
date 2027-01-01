@@ -352,6 +352,12 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> max(Vector<uint8_t> a, Vector<uint8_t> b
 BENZENE_VECTOR_FUNCTION Vector<uint8_t> min(Vector<uint8_t> a, Vector<uint8_t> b) {
     return {Q6_Vub_vmin_VubVub(a.bits, b.bits)};
 }
+BENZENE_VECTOR_FUNCTION Vector<uint8_t> add_saturate(Vector<uint8_t> a, Vector<uint8_t> b) {
+    return {Q6_Vub_vadd_VubVub_sat(a.bits, b.bits)};
+}
+BENZENE_VECTOR_FUNCTION Vector<uint8_t> subtract_saturate(Vector<uint8_t> a, Vector<uint8_t> b) {
+    return {Q6_Vub_vsub_VubVub_sat(a.bits, b.bits)};
+}
 BENZENE_VECTOR_FUNCTION Mask operator>(Vector<uint8_t> a, Vector<uint8_t> b) {
     return {Q6_Q_vcmp_gt_VubVub(a.bits, b.bits)};
 }
@@ -361,6 +367,13 @@ BENZENE_VECTOR_FUNCTION VectorPair<uint16_t> multiply_widening(Vector<uint8_t> a
 BENZENE_VECTOR_FUNCTION VectorPair<uint16_t> multiply_accumulate_widening(VectorPair<uint16_t> accumulator,
                                                                           Vector<uint8_t> a, Vector<uint8_t> b) {
     return {Q6_Wuh_vmpyacc_WuhVubVub(accumulator.bits, a.bits, b.bits)};
+}
+BENZENE_VECTOR_FUNCTION VectorPair<uint16_t> add_widening(Vector<uint8_t> a, Vector<uint8_t> b) {
+    return {Q6_Wh_vadd_VubVub(a.bits, b.bits)};
+}
+BENZENE_VECTOR_FUNCTION VectorPair<uint16_t> add_accumulate_widening(VectorPair<uint16_t> accumulator,
+                                                                     Vector<uint8_t> a, Vector<uint8_t> b) {
+    return {Q6_Wh_vaddacc_WhVubVub(accumulator.bits, a.bits, b.bits)};
 }
 BENZENE_VECTOR_FUNCTION Vector<uint8_t> operator>>(Vector<uint8_t> v, int bits) {
     return {Q6_Vub_vlsr_VubR(v.bits, bits)};

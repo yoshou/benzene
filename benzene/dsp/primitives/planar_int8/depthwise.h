@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "dsp/primitives/planar_int8/conv1x1.h"
+#include "dsp/primitives/planar_int8/conv3x3.h"
 #include "dsp/primitives/planar_int8/layout.h"
 #include "dsp/scalar/round.h"
 #include "dsp/schedule/primitive.h"
@@ -1010,6 +1012,266 @@ struct Dw7x7Stage {
             }
             r += (y_end - y_start);
         }
+    }
+};
+
+struct Dw7x7ToeplitzSlot : i8::Buffer<176> {};
+struct Dw7x7ToeplitzActSlot : i8::Buffer<64> {};
+struct Dw7x7ToeplitzOutSlot : i8::Buffer<32> {};
+struct Dw7x7UnpackScratch : schedule::Staging<Vector<uint8_t>, 32> {};
+
+template <bool kUpdate = false>
+using Dw7x7PreExpPlaced = BinaryUses<Conv3x3Args, kUpdate>;
+
+template <class Uses, class WStream>
+struct TakeConvWPtrStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+
+    static void run(const Uses & a, schedule::Streamed<WStream> w, schedule::Out<AddPtrSlot> ptr) {
+        ptr.data[0] = w.data + a.stream_w_off;
+    }
+};
+
+[[gnu::always_inline]] inline VectorPair<uint8_t> dw7x7_row_transpose_8ch(const Vector<uint8_t> * __restrict sr,
+                                                                          int half, int qtr) {
+    const VectorPair<uint8_t> a01 = vector::interleave_chunks<4>(sr[1], sr[0]);
+    const VectorPair<uint8_t> a23 = vector::interleave_chunks<4>(sr[3], sr[2]);
+    const VectorPair<uint8_t> a45 = vector::interleave_chunks<4>(sr[5], sr[4]);
+    const VectorPair<uint8_t> a67 = vector::interleave_chunks<4>(sr[7], sr[6]);
+    const Vector<uint8_t> h01 = half ? a01.high() : a01.low();
+    const Vector<uint8_t> h23 = half ? a23.high() : a23.low();
+    const Vector<uint8_t> h45 = half ? a45.high() : a45.low();
+    const Vector<uint8_t> h67 = half ? a67.high() : a67.low();
+    const VectorPair<uint8_t> b0 = vector::interleave_chunks<8>(h23, h01);
+    const VectorPair<uint8_t> b1 = vector::interleave_chunks<8>(h67, h45);
+    const Vector<uint8_t> q0 = qtr ? b0.high() : b0.low();
+    const Vector<uint8_t> q1 = qtr ? b1.high() : b1.low();
+    return vector::interleave_chunks<16>(q1, q0);
+}
+
+[[gnu::always_inline]] inline void dw7x7_store_interleaved_4ch(Vector<uint8_t> r0, Vector<uint8_t> r1,
+                                                               Vector<uint8_t> r2, Vector<uint8_t> r3,
+                                                               Vector<uint8_t> * __restrict dst_ch0, int vec_idx) {
+    Vector<uint8_t> out[4];
+    vector::interleave_four(r0, r1, r2, r3, out);
+    dst_ch0[0 * 32 + vec_idx] = out[0];
+    dst_ch0[1 * 32 + vec_idx] = out[1];
+    dst_ch0[2 * 32 + vec_idx] = out[2];
+    dst_ch0[3 * 32 + vec_idx] = out[3];
+}
+
+[[gnu::noinline]] inline void pack_dw7x7_toeplitz_act_8ch(const Vector<uint8_t> * __restrict src, Vector<uint8_t> pad,
+                                                          int part_idx, Vector<uint8_t> * __restrict act_slot) {
+    const int half = part_idx >> 1;
+    const int qtr = part_idx & 1;
+    const VectorPair<uint8_t> pa = vector::interleave_chunks<4>(pad, pad);
+    const Vector<uint8_t> ph = half ? pa.high() : pa.low();
+    const VectorPair<uint8_t> pb = vector::interleave_chunks<8>(ph, ph);
+    const Vector<uint8_t> pq = qtr ? pb.high() : pb.low();
+    const VectorPair<uint8_t> pad_p = vector::interleave_chunks<16>(pq, pq);
+    const Vector<uint8_t> pad_lo = pad_p.low();
+    const Vector<uint8_t> pad_hi = pad_p.high();
+
+    Vector<uint8_t> * __restrict ev_lo = act_slot + static_cast<size_t>(part_idx * 8) * 32;
+    Vector<uint8_t> * __restrict od_lo = ev_lo + 16;
+    Vector<uint8_t> * __restrict ev_hi = ev_lo + 4 * 32;
+    Vector<uint8_t> * __restrict od_hi = ev_hi + 16;
+
+    const VectorPair<uint8_t> p0 = dw7x7_row_transpose_8ch(src + 0 * 8, half, qtr);
+    const VectorPair<uint8_t> p1 = dw7x7_row_transpose_8ch(src + 1 * 8, half, qtr);
+    dw7x7_store_interleaved_4ch(pad_lo, pad_lo, pad_lo, p0.low(), ev_lo, 0);
+    dw7x7_store_interleaved_4ch(pad_hi, pad_hi, pad_hi, p0.high(), ev_hi, 0);
+    dw7x7_store_interleaved_4ch(pad_lo, pad_lo, p0.low(), p1.low(), od_lo, 0);
+    dw7x7_store_interleaved_4ch(pad_hi, pad_hi, p0.high(), p1.high(), od_hi, 0);
+
+    Vector<uint8_t> r0_lo = p1.low();
+    Vector<uint8_t> r0_hi = p1.high();
+    for (int k = 1; k <= 7; k++) {
+        const int y = 4 * k - 2;
+        const VectorPair<uint8_t> q1 = dw7x7_row_transpose_8ch(src + static_cast<size_t>(y + 0) * 8, half, qtr);
+        const VectorPair<uint8_t> q2 = dw7x7_row_transpose_8ch(src + static_cast<size_t>(y + 1) * 8, half, qtr);
+        const VectorPair<uint8_t> q3 = dw7x7_row_transpose_8ch(src + static_cast<size_t>(y + 2) * 8, half, qtr);
+        dw7x7_store_interleaved_4ch(r0_lo, q1.low(), q2.low(), q3.low(), ev_lo, k);
+        dw7x7_store_interleaved_4ch(r0_hi, q1.high(), q2.high(), q3.high(), ev_hi, k);
+        const VectorPair<uint8_t> q4 = dw7x7_row_transpose_8ch(src + static_cast<size_t>(y + 3) * 8, half, qtr);
+        dw7x7_store_interleaved_4ch(q1.low(), q2.low(), q3.low(), q4.low(), od_lo, k);
+        dw7x7_store_interleaved_4ch(q1.high(), q2.high(), q3.high(), q4.high(), od_hi, k);
+        r0_lo = q4.low();
+        r0_hi = q4.high();
+    }
+
+    const VectorPair<uint8_t> t30 = dw7x7_row_transpose_8ch(src + 30 * 8, half, qtr);
+    const VectorPair<uint8_t> t31 = dw7x7_row_transpose_8ch(src + 31 * 8, half, qtr);
+    dw7x7_store_interleaved_4ch(r0_lo, t30.low(), t31.low(), pad_lo, ev_lo, 8);
+    dw7x7_store_interleaved_4ch(r0_hi, t30.high(), t31.high(), pad_hi, ev_hi, 8);
+    dw7x7_store_interleaved_4ch(t30.low(), t31.low(), pad_lo, pad_lo, od_lo, 8);
+    dw7x7_store_interleaved_4ch(t30.high(), t31.high(), pad_hi, pad_hi, od_hi, 8);
+    dw7x7_store_interleaved_4ch(pad_lo, pad_lo, pad_lo, pad_lo, ev_lo, 9);
+    dw7x7_store_interleaved_4ch(pad_hi, pad_hi, pad_hi, pad_hi, ev_hi, 9);
+}
+
+[[gnu::noinline]] inline void expand_dw7x7_toeplitz_w_8ch(const Vector<uint8_t> * __restrict tpl_src,
+                                                          Vector<uint8_t> * __restrict dst_w) {
+    const Vector<uint8_t> zero = Vector<uint8_t>::zero();
+    const Mask m64 = Mask::first_bytes(64);
+    for (int i = 0; i < 28; i++) {
+        const Vector<uint8_t> pair = tpl_src[i];
+        const Vector<uint8_t> t0 = vector::select(m64, pair, zero);
+        Vector<uint8_t> * __restrict o0 = dst_w + static_cast<size_t>(2 * i) * 8;
+        o0[0] = vector::slide_down(zero, t0, 12);
+        o0[1] = vector::slide_up_immediate<4>(t0, zero);
+        o0[2] = vector::slide_up(t0, zero, 20);
+        o0[3] = vector::slide_up(t0, zero, 36);
+        o0[4] = vector::slide_up(t0, zero, 52);
+        o0[5] = vector::slide_up(t0, zero, 68);
+        o0[6] = vector::slide_up(t0, zero, 84);
+        o0[7] = vector::slide_up(t0, zero, 100);
+
+        const Vector<uint8_t> t1 = vector::slide_down(zero, pair, 64);
+        Vector<uint8_t> * __restrict o1 = o0 + 8;
+        o1[0] = vector::slide_down(zero, t1, 12);
+        o1[1] = vector::slide_up_immediate<4>(t1, zero);
+        o1[2] = vector::slide_up(t1, zero, 20);
+        o1[3] = vector::slide_up(t1, zero, 36);
+        o1[4] = vector::slide_up(t1, zero, 52);
+        o1[5] = vector::slide_up(t1, zero, 68);
+        o1[6] = vector::slide_up(t1, zero, 84);
+        o1[7] = vector::slide_up(t1, zero, 100);
+    }
+}
+
+[[gnu::noinline]] inline void unpack_dw7x7_toeplitz_4rows(const Vector<uint8_t> * __restrict out_slot, int yq,
+                                                          Vector<uint8_t> * __restrict scratch,
+                                                          Vector<uint8_t> * __restrict dst_4rows) {
+    for (int g = 0; g < 8; g++) {
+        const Vector<uint8_t> * base = out_slot + static_cast<size_t>(4 * g) * 16 + yq;
+        Vector<uint8_t> r[4];
+        vector::deinterleave_four(base[0 * 16], base[1 * 16], base[2 * 16], base[3 * 16], r);
+        scratch[0 * 8 + g] = r[0];
+        scratch[1 * 8 + g] = r[1];
+        scratch[2 * 8 + g] = r[2];
+        scratch[3 * 8 + g] = r[3];
+    }
+    for (int ly = 0; ly < 4; ly++) {
+        const Vector<uint8_t> * u = scratch + ly * 8;
+        const VectorPair<uint8_t> p0 = vector::deinterleave_chunks<16>(u[1], u[0]);
+        const VectorPair<uint8_t> p1 = vector::deinterleave_chunks<16>(u[3], u[2]);
+        const VectorPair<uint8_t> p2 = vector::deinterleave_chunks<16>(u[5], u[4]);
+        const VectorPair<uint8_t> p3 = vector::deinterleave_chunks<16>(u[7], u[6]);
+        const VectorPair<uint8_t> q0 = vector::deinterleave_chunks<8>(p1.low(), p0.low());
+        const VectorPair<uint8_t> q1 = vector::deinterleave_chunks<8>(p1.high(), p0.high());
+        const VectorPair<uint8_t> q2 = vector::deinterleave_chunks<8>(p3.low(), p2.low());
+        const VectorPair<uint8_t> q3 = vector::deinterleave_chunks<8>(p3.high(), p2.high());
+        const VectorPair<uint8_t> r0 = vector::deinterleave_chunks<4>(q2.low(), q0.low());
+        const VectorPair<uint8_t> r1 = vector::deinterleave_chunks<4>(q2.high(), q0.high());
+        const VectorPair<uint8_t> r2 = vector::deinterleave_chunks<4>(q3.low(), q1.low());
+        const VectorPair<uint8_t> r3 = vector::deinterleave_chunks<4>(q3.high(), q1.high());
+        Vector<uint8_t> * __restrict dr = dst_4rows + ly * 8;
+        dr[0] = r0.low();
+        dr[1] = r0.high();
+        dr[2] = r1.low();
+        dr[3] = r1.high();
+        dr[4] = r2.low();
+        dr[5] = r2.high();
+        dr[6] = r3.low();
+        dr[7] = r3.high();
+    }
+}
+
+template <class Uses, int kH, int kW, int kCb, PadMode kPad = PadMode::kQuad128>
+struct PackDw7x7ToeplitzStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static_assert(kH == 32 && kW == 32);
+
+    template <int kParts>
+    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part, schedule::In<AddPtrSlot> w_ptr,
+                    schedule::Out<Dw7x7ToeplitzSlot> slot) {
+        static_assert(kParts == 4);
+        const int bi = (a.batch == 1) ? 0 : (unit.index / kCb);
+        const int cb = unit.index - bi * kCb;
+        const Vector<uint8_t> pad = load_pad_vector<kPad>(a.conv.pad_codes, cb);
+        const Vector<uint8_t> * src =
+            vector::vectors(a.template read<SrcPort>() + a.src_cb_off + static_cast<size_t>(bi) * a.src_img_bytes +
+                            static_cast<size_t>(cb) * a.src_cb_bytes);
+        pack_dw7x7_toeplitz_act_8ch(src, pad, part.index, slot.data);
+        const Vector<uint8_t> * tpl =
+            vector::vectors(w_ptr.data[0]) + static_cast<size_t>(cb) * 112 + static_cast<size_t>(part.index) * 28;
+        Vector<uint8_t> * w_dst = slot.data + 64 * kVecsPerTile + static_cast<size_t>(part.index) * 56 * 8;
+        expand_dw7x7_toeplitz_w_8ch(tpl, w_dst);
+    }
+};
+
+template <class Uses, int kCb, class WStream>
+struct StreamedHmxDw7x7ToeplitzStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+
+    static void run(const Uses & a, schedule::Unit unit, schedule::In<Dw7x7ToeplitzSlot> slot,
+                    schedule::Streamed<WStream> w, schedule::Out<Dw7x7ToeplitzOutSlot> out_slot) {
+        if (unit.index == 0) cnn::clear_both_integer_accumulators();
+        const int bi = (a.batch == 1) ? 0 : (unit.index / kCb);
+        const int cb = unit.index - bi * kCb;
+        const auto * slot_u8 = reinterpret_cast<const uint8_t *>(slot.data);
+        const uint8_t * bias_base = w.data + a.stream_b_off + static_cast<size_t>(cb) * 32 * kBiasBytes;
+        cnn::multiply_dw7x7_toeplitz_pair_saturated(slot_u8, slot_u8 + 64 * kTileBytes, bias_base,
+                                                    reinterpret_cast<uint8_t *>(out_slot.data), 16);
+    }
+};
+
+template <class Uses, int kCb, ActMode kAct = ActMode::kNone>
+struct UnpackDw7x7ToeplitzStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    template <int kParts>
+    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::In<Dw7x7ToeplitzOutSlot> out_slot, schedule::Local<Dw7x7UnpackScratch> scratch) {
+        static_assert(kParts == 4);
+        const int bi = (a.batch == 1) ? 0 : (unit.index / kCb);
+        const int cb = unit.index - bi * kCb;
+        Vector<uint8_t> * dst_cb =
+            vector::vectors(a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(bi) * a.dst_img_bytes +
+                            static_cast<size_t>(cb) * a.dst_cb_bytes);
+        const int yq0 = 2 * part.index;
+        unpack_dw7x7_toeplitz_4rows(out_slot.data, yq0 + 0, scratch.data, dst_cb + static_cast<size_t>(yq0 + 0) * 32);
+        unpack_dw7x7_toeplitz_4rows(out_slot.data, yq0 + 1, scratch.data, dst_cb + static_cast<size_t>(yq0 + 1) * 32);
+        if constexpr (kAct != ActMode::kNone) {
+            apply_act_cb<kAct>(a.conv.aux, dst_cb, cb, yq0 * 32, (yq0 + 2) * 32);
+        }
+    }
+};
+
+template <class Uses, int kH, int kW, int kCb, PadMode kPad = PadMode::kQuad128>
+struct PackDw7x7ToeplitzActStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    static_assert(kH == 32 && kW == 32);
+
+    template <int kParts>
+    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::Out<Dw7x7ToeplitzActSlot> slot) {
+        static_assert(kParts == 4);
+        const int bi = (a.batch == 1) ? 0 : (unit.index / kCb);
+        const int cb = unit.index - bi * kCb;
+        const Vector<uint8_t> pad = load_pad_vector<kPad>(a.conv.pad_codes, cb);
+        const Vector<uint8_t> * src =
+            vector::vectors(a.template read<SrcPort>() + a.src_cb_off + static_cast<size_t>(bi) * a.src_img_bytes +
+                            static_cast<size_t>(cb) * a.src_cb_bytes);
+        pack_dw7x7_toeplitz_act_8ch(src, pad, part.index, slot.data);
+    }
+};
+
+template <class Uses, int kCb, class WStream>
+struct StreamedHmxDw7x7ToeplitzPreExpStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+
+    static void run(const Uses & a, schedule::Unit unit, schedule::In<Dw7x7ToeplitzActSlot> slot,
+                    schedule::Streamed<WStream> w, schedule::Out<Dw7x7ToeplitzOutSlot> out_slot) {
+        if (unit.index == 0) cnn::clear_both_integer_accumulators();
+        const int bi = (a.batch == 1) ? 0 : (unit.index / kCb);
+        const int cb = unit.index - bi * kCb;
+        const auto * act_u8 = reinterpret_cast<const uint8_t *>(slot.data);
+        const uint8_t * w_base = a.template read<SrcBPort>() + static_cast<size_t>(cb) * 112 * kTileBytes;
+        const uint8_t * bias_base = w.data + a.stream_b_off + static_cast<size_t>(cb) * 32 * kBiasBytes;
+        cnn::multiply_dw7x7_toeplitz_pair_saturated(act_u8, w_base, bias_base,
+                                                    reinterpret_cast<uint8_t *>(out_slot.data), 16);
     }
 };
 

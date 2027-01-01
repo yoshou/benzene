@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 #include "dsp/runtime/dma_ring.h"
 #include "dsp/tile/accumulator.h"
@@ -2865,8 +2866,57 @@ template <int kKTiles>
         multiply_strided_single_column_saturated<1>(act_base, k_step, w_col0, bias0, dst_col0, tiles);
         multiply_strided_single_column_saturated<1>(act_base, k_step, w_col1, bias1, dst_col1, tiles);
         return;
+    } else if constexpr (kKTiles == 2) {
+        const uint32_t act_range = kTileBytes - 1;
+        const uint32_t w_range = kWeightTileBytes - 1;
+        const uint32_t zero = 0;
+        const uint8_t * tb = act_base;
+        uint8_t * d0 = dst_col0;
+        uint8_t * d1 = dst_col1;
+        const uint8_t * a1;
+        const uint8_t * w0_1 = w_col0 + kWeightTileBytes;
+        const uint8_t * w1_1 = w_col1 + kWeightTileBytes;
+        asm volatile(
+            "loop0(0f, %[tiles])\n"
+            "0:\n"
+            "{\n"
+            " activation.ub = mxmem(%[tb], %[ar]):deep\n"
+            " weight.b = mxmem(%[w0], %[wr])\n"
+            " %[a1] = add(%[tb], %[kstep])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[tb], %[ar]):deep\n"
+            " weight.b = mxmem(%[w1], %[wr])\n"
+            " %[tb] = add(%[tb], #2048)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+            " weight.b = mxmem(%[w0_1], %[wr])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+            " weight.b = mxmem(%[w1_1], %[wr])\n"
+            "}\n"
+            "mxswapacc\n"
+            "bias = mxmem2(%[b0])\n"
+            "{\n"
+            " mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            " %[d0] = add(%[d0], #2048)\n"
+            "}\n"
+            "bias = mxmem2(%[b1])\n"
+            "{\n"
+            " mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+            " %[d1] = add(%[d1], #2048)\n"
+            "}:endloop0\n"
+            : [tb] "+&r"(tb), [d0] "+&r"(d0), [d1] "+&r"(d1), [a1] "=&r"(a1)
+            : [w0] "r"(w_col0), [w1] "r"(w_col1), [w0_1] "r"(w0_1), [w1_1] "r"(w1_1), [b0] "r"(bias0), [b1] "r"(bias1),
+              [kstep] "r"(k_step), [ar] "r"(act_range), [wr] "r"(w_range), [z] "r"(zero), [tiles] "r"(tiles)
+            : "lc0", "sa0", "memory");
     } else {
-        static_assert(kKTiles >= 2 && kKTiles <= 1023);
+        static_assert(kKTiles >= 3 && kKTiles <= 1023);
         const uint32_t act_range = kTileBytes - 1;
         const uint32_t w_range = kWeightTileBytes - 1;
         const uint32_t zero = 0;
@@ -2921,6 +2971,554 @@ template <int kKTiles>
     }
 }
 
+template <int kRowTiles>
+[[gnu::always_inline]] inline void multiply_stem7x7_rows_column_pair_saturated(
+    const uint8_t * slot_base, const uint8_t * w_col0, const uint8_t * w_col1, const uint8_t * bias0,
+    const uint8_t * bias1, uint8_t * dst0, uint8_t * dst1, int rows) {
+    static_assert(kRowTiles >= 1);
+    constexpr size_t kRowBytes = static_cast<size_t>(kRowTiles) * kTileBytes;
+    if constexpr (kRowTiles == 2) {
+        if (rows <= 0) return;
+        const uint32_t ar = kTileBytes - 1;
+        const uint32_t wr = kWeightTileBytes - 1;
+        const uint32_t zero = 0;
+        const uint8_t * rb = slot_base;
+        uint8_t * d0 = dst0;
+        uint8_t * d1 = dst1;
+        const uint8_t * a;
+        const uint8_t * w0;
+        const uint8_t * w1;
+        asm volatile(
+            "loop1(0f, %[rows])\n"
+            "0:\n"
+            "{\n"
+            " %[a] = %[rb]\n"
+            " %[w0] = %[w0b]\n"
+            " %[w1] = %[w1b]\n"
+            " loop0(1f, #7)\n"
+            "}\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w0], %[wr])\n"
+            " %[w0] = add(%[w0], #1024)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w1], %[wr])\n"
+            " %[w1] = add(%[w1], #1024)\n"
+            " %[a] = add(%[a], #4096)\n"
+            "}\n"
+            "{\n"
+            " mxswapacc\n"
+            "}:endloop0\n"
+            "{\n"
+            " bias = mxmem2(%[b0])\n"
+            " %[a] = add(%[rb], #2048)\n"
+            " %[w0] = %[w0b]\n"
+            " %[w1] = %[w1b]\n"
+            "}\n"
+            "{\n"
+            " mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            " %[d0] = add(%[d0], #2048)\n"
+            "}\n"
+            "{\n"
+            " bias = mxmem2(%[b1])\n"
+            " loop0(2f, #7)\n"
+            "}\n"
+            "{\n"
+            " mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+            " %[d1] = add(%[d1], #2048)\n"
+            "}\n"
+            "2:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w0], %[wr])\n"
+            " %[w0] = add(%[w0], #1024)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w1], %[wr])\n"
+            " %[w1] = add(%[w1], #1024)\n"
+            " %[a] = add(%[a], #4096)\n"
+            "}\n"
+            "{\n"
+            " mxswapacc\n"
+            "}:endloop0\n"
+            "{\n"
+            " bias = mxmem2(%[b0])\n"
+            " %[rb] = add(%[rb], #8192)\n"
+            "}\n"
+            "{\n"
+            " mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            " %[d0] = add(%[d0], #2048)\n"
+            "}\n"
+            "bias = mxmem2(%[b1])\n"
+            "{\n"
+            " mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+            " %[d1] = add(%[d1], #2048)\n"
+            "}:endloop1\n"
+            : [rb] "+&r"(rb), [d0] "+&r"(d0), [d1] "+&r"(d1), [a] "=&r"(a), [w0] "=&r"(w0), [w1] "=&r"(w1)
+            : [w0b] "r"(w_col0), [w1b] "r"(w_col1), [b0] "r"(bias0), [b1] "r"(bias1), [ar] "r"(ar), [wr] "r"(wr),
+              [z] "r"(zero), [rows] "r"(rows)
+            : "lc0", "sa0", "lc1", "sa1", "memory");
+    } else {
+        for (int r = 0; r < rows; r++) {
+            multiply_strided_column_pair_saturated<7>(
+                slot_base + static_cast<size_t>(2 * r) * kRowBytes, kRowBytes, w_col0, w_col1, bias0, bias1,
+                dst0 + static_cast<size_t>(r) * kRowBytes, dst1 + static_cast<size_t>(r) * kRowBytes, kRowTiles);
+        }
+    }
+}
+
+template <int kKernel, bool kSingle>
+[[gnu::always_inline]] inline void accumulate_grouped_2d_dual_row(const uint8_t * a0, const uint8_t * a1,
+                                                                  const uint8_t *& w, size_t dx_step) {
+    const uint32_t wr = kWeightTileBytes - 1;
+    if constexpr (kSingle) {
+        const uint32_t ar = 0x0c7cu;
+        asm volatile(
+            "loop0(1f, #%[k])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a0], %[ar]):single\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a0] = add(%[a0], %[dx])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a1], %[ar]):single\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a1] = add(%[a1], %[dx])\n"
+            " %[w] = add(%[w], #1024)\n"
+            "}\n"
+            "{\n"
+            " mxswapacc\n"
+            "}:endloop0\n"
+            : [a0] "+&r"(a0), [a1] "+&r"(a1), [w] "+&r"(w)
+            : [dx] "r"(dx_step), [ar] "r"(ar), [wr] "r"(wr), [k] "i"(kKernel)
+            : "lc0", "sa0", "memory");
+    } else {
+        const uint32_t ar = kTileBytes - 1;
+        asm volatile(
+            "loop0(1f, #%[k])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a0], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a0] = add(%[a0], %[dx])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a1] = add(%[a1], %[dx])\n"
+            " %[w] = add(%[w], #1024)\n"
+            "}\n"
+            "{\n"
+            " mxswapacc\n"
+            "}:endloop0\n"
+            : [a0] "+&r"(a0), [a1] "+&r"(a1), [w] "+&r"(w)
+            : [dx] "r"(dx_step), [ar] "r"(ar), [wr] "r"(wr), [k] "i"(kKernel)
+            : "lc0", "sa0", "memory");
+    }
+}
+
+template <int kKernel, bool kSingle>
+[[gnu::always_inline]] inline void accumulate_grouped_2d_single_row(const uint8_t * a0, const uint8_t *& w,
+                                                                    size_t dx_step) {
+    const uint32_t wr = kWeightTileBytes - 1;
+    if constexpr (kSingle) {
+        const uint32_t ar = 0x0c7cu;
+        asm volatile(
+            "loop0(1f, #%[k])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a0], %[ar]):single\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a0] = add(%[a0], %[dx])\n"
+            " %[w] = add(%[w], #1024)\n"
+            "}:endloop0\n"
+            : [a0] "+&r"(a0), [w] "+&r"(w)
+            : [dx] "r"(dx_step), [ar] "r"(ar), [wr] "r"(wr), [k] "i"(kKernel)
+            : "lc0", "sa0", "memory");
+    } else {
+        const uint32_t ar = kTileBytes - 1;
+        asm volatile(
+            "loop0(1f, #%[k])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a0], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a0] = add(%[a0], %[dx])\n"
+            " %[w] = add(%[w], #1024)\n"
+            "}:endloop0\n"
+            : [a0] "+&r"(a0), [w] "+&r"(w)
+            : [dx] "r"(dx_step), [ar] "r"(ar), [wr] "r"(wr), [k] "i"(kKernel)
+            : "lc0", "sa0", "memory");
+    }
+}
+
+template <int kKernel, bool kHalfRow, int... kDy>
+[[gnu::always_inline]] inline void accumulate_grouped_2d_dual_rows(const uint8_t * const * row_bases, size_t t_off,
+                                                                   size_t dx_step, const uint8_t *& w,
+                                                                   std::integer_sequence<int, kDy...>) {
+    (accumulate_grouped_2d_dual_row < kKernel,
+     kHalfRow &&
+         (((kDy - kKernel / 2) & 1) != 0) > (row_bases[kDy] + t_off, row_bases[kDy] + t_off + kTileBytes, w, dx_step),
+     ...);
+}
+
+template <int kKernel, bool kHalfRow, int... kDy>
+[[gnu::always_inline]] inline void accumulate_grouped_2d_single_rows(const uint8_t * const * row_bases, size_t t_off,
+                                                                     size_t dx_step, const uint8_t *& w,
+                                                                     std::integer_sequence<int, kDy...>) {
+    (accumulate_grouped_2d_single_row < kKernel,
+     kHalfRow && (((kDy - kKernel / 2) & 1) != 0) > (row_bases[kDy] + t_off, w, dx_step), ...);
+}
+
+template <int kKernel, bool kHalfRow = false>
+[[gnu::always_inline]] inline void multiply_2d_grouped_dual_tile_saturated(const uint8_t * const * row_bases,
+                                                                           size_t dx_step, const uint8_t * w_col,
+                                                                           const uint8_t * bias, uint8_t * dst,
+                                                                           int tiles) {
+    static_assert(kKernel >= 2 && kKernel <= 9);
+    const uint32_t zero = 0;
+    tile::load_output_block(bias);
+    int t = 0;
+    for (; t + 1 < tiles; t += 2) {
+        const size_t t_off = static_cast<size_t>(t) * kTileBytes;
+        const uint8_t * w = w_col;
+        accumulate_grouped_2d_dual_rows<kKernel, kHalfRow>(row_bases, t_off, dx_step, w,
+                                                           std::make_integer_sequence<int, kKernel>{});
+        uint8_t * d0 = dst + t_off;
+        uint8_t * d1 = d0 + kTileBytes;
+        asm volatile(
+            "mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            "mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+            :
+            : [d0] "r"(d0), [d1] "r"(d1), [z] "r"(zero)
+            : "memory");
+    }
+    if (t < tiles) {
+        const size_t t_off = static_cast<size_t>(t) * kTileBytes;
+        const uint8_t * w = w_col;
+        accumulate_grouped_2d_single_rows<kKernel, kHalfRow>(row_bases, t_off, dx_step, w,
+                                                             std::make_integer_sequence<int, kKernel>{});
+        uint8_t * d0 = dst + t_off;
+        asm volatile("mxmem(%[d0], %[z]):after:sat.ub = acc\n" : : [d0] "r"(d0), [z] "r"(zero) : "memory");
+    }
+}
+
+template <int kKernel>
+[[gnu::always_inline]] inline void multiply_2d_grouped_contiguous_saturated(const uint8_t * slot_base,
+                                                                            const uint8_t * w_col, const uint8_t * bias,
+                                                                            uint8_t * dst, int tiles) {
+    constexpr int kKT = kKernel * kKernel;
+    static_assert(kKT >= 2 && kKT <= 32);
+    const uint32_t ar = static_cast<uint32_t>(kKT) * kTileBytes - 1;
+    const uint32_t wr = static_cast<uint32_t>(kKT) * kWeightTileBytes - 1;
+    const uint32_t zero = 0;
+    const size_t a_step = static_cast<size_t>(kKernel) * kTileBytes;
+    const uint8_t * a = slot_base;
+    uint8_t * d = dst;
+    asm volatile(
+        "bias = mxmem2(%[b])\n"
+        "loop0(1f, %[tiles])\n"
+        "1:\n"
+        "{\n"
+        " activation.ub = mxmem(%[a], %[ar]):deep\n"
+        " weight.b = mxmem(%[w], %[wr])\n"
+        " %[a] = add(%[a], %[astep])\n"
+        "}\n"
+        "{\n"
+        " mxmem(%[d], %[z]):after:sat.ub = acc\n"
+        " %[d] = add(%[d], #2048)\n"
+        "}:endloop0\n"
+        : [a] "+&r"(a), [d] "+&r"(d)
+        : [w] "r"(w_col), [b] "r"(bias), [astep] "r"(a_step), [ar] "r"(ar), [wr] "r"(wr), [z] "r"(zero),
+          [tiles] "r"(tiles)
+        : "lc0", "sa0", "memory");
+}
+
+template <int kRowKT, int kQRem>
+[[gnu::always_inline]] inline void accumulate_dense_3x3_row_pair(const uint8_t * a, size_t plane_bytes,
+                                                                 const uint8_t *& w0, const uint8_t *& w1) {
+    static_assert(kRowKT >= 2 && kQRem >= 0 && kQRem < 16);
+    const uint32_t wr = kWeightTileBytes - 1;
+    if constexpr (kQRem == 0) {
+        const uint32_t ar = kTileBytes - 1;
+        asm volatile(
+            "loop0(1f, #%[kt])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w0], %[wr])\n"
+            " %[w0] = add(%[w0], #1024)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w1], %[wr])\n"
+            " %[w1] = add(%[w1], #1024)\n"
+            " %[a] = add(%[a], %[pstep])\n"
+            "}\n"
+            "{\n"
+            " mxswapacc\n"
+            "}:endloop0\n"
+            : [a] "+&r"(a), [w0] "+&r"(w0), [w1] "+&r"(w1)
+            : [pstep] "r"(plane_bytes), [ar] "r"(ar), [wr] "r"(wr), [kt] "i"(kRowKT)
+            : "lc0", "sa0", "memory");
+    } else {
+        const uint32_t ar = 0x0ffcu;
+        asm volatile(
+            "loop0(1f, #%[kt])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):single\n"
+            " weight.b = mxmem(%[w0], %[wr])\n"
+            " %[w0] = add(%[w0], #1024)\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):single\n"
+            " weight.b = mxmem(%[w1], %[wr])\n"
+            " %[w1] = add(%[w1], #1024)\n"
+            " %[a] = add(%[a], %[pstep])\n"
+            "}\n"
+            "{\n"
+            " mxswapacc\n"
+            "}:endloop0\n"
+            : [a] "+&r"(a), [w0] "+&r"(w0), [w1] "+&r"(w1)
+            : [pstep] "r"(plane_bytes), [ar] "r"(ar), [wr] "r"(wr), [kt] "i"(kRowKT)
+            : "lc0", "sa0", "memory");
+    }
+}
+
+template <int kRowKT, int kQRem>
+[[gnu::always_inline]] inline void accumulate_dense_3x3_row_single(const uint8_t * a, size_t plane_bytes,
+                                                                   const uint8_t *& w) {
+    static_assert(kRowKT >= 2 && kQRem >= 0 && kQRem < 16);
+    const uint32_t wr = kWeightTileBytes - 1;
+    if constexpr (kQRem == 0) {
+        const uint32_t ar = kTileBytes - 1;
+        asm volatile(
+            "loop0(1f, #%[kt])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a] = add(%[a], %[pstep])\n"
+            " %[w] = add(%[w], #1024)\n"
+            "}:endloop0\n"
+            : [a] "+&r"(a), [w] "+&r"(w)
+            : [pstep] "r"(plane_bytes), [ar] "r"(ar), [wr] "r"(wr), [kt] "i"(kRowKT)
+            : "lc0", "sa0", "memory");
+    } else {
+        const uint32_t ar = 0x0ffcu;
+        asm volatile(
+            "loop0(1f, #%[kt])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a], %[ar]):single\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a] = add(%[a], %[pstep])\n"
+            " %[w] = add(%[w], #1024)\n"
+            "}:endloop0\n"
+            : [a] "+&r"(a), [w] "+&r"(w)
+            : [pstep] "r"(plane_bytes), [ar] "r"(ar), [wr] "r"(wr), [kt] "i"(kRowKT)
+            : "lc0", "sa0", "memory");
+    }
+}
+
+template <int kInCb, int kTopQRem, int kBotQRem>
+[[gnu::always_inline]] inline void multiply_dense_3x3_single_column_pair_saturated(
+    const uint8_t * const row_bases[3], size_t plane_bytes, const uint8_t * w_col0, const uint8_t * w_col1,
+    const uint8_t * bias0, const uint8_t * bias1, uint8_t * dst0, uint8_t * dst1, int tiles) {
+    constexpr int kRowKT = 3 * kInCb;
+    const uint32_t zero = 0;
+    for (int t = 0; t < tiles; t++) {
+        const size_t t_off = static_cast<size_t>(t) * kTileBytes;
+        const uint8_t * w0 = w_col0;
+        const uint8_t * w1 = w_col1;
+        accumulate_dense_3x3_row_pair<kRowKT, kTopQRem>(row_bases[0] + t_off, plane_bytes, w0, w1);
+        accumulate_dense_3x3_row_pair<kRowKT, 0>(row_bases[1] + t_off, plane_bytes, w0, w1);
+        accumulate_dense_3x3_row_pair<kRowKT, kBotQRem>(row_bases[2] + t_off, plane_bytes, w0, w1);
+        uint8_t * d0 = dst0 + t_off;
+        uint8_t * d1 = dst1 + t_off;
+        asm volatile(
+            "bias = mxmem2(%[b0])\n"
+            "mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            "bias = mxmem2(%[b1])\n"
+            "mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+            :
+            : [b0] "r"(bias0), [b1] "r"(bias1), [d0] "r"(d0), [d1] "r"(d1), [z] "r"(zero)
+            : "memory");
+    }
+}
+
+template <int kInCb, int kTopQRem, int kBotQRem>
+[[gnu::always_inline]] inline void multiply_dense_3x3_single_column_saturated(const uint8_t * const row_bases[3],
+                                                                              size_t plane_bytes, const uint8_t * w_col,
+                                                                              const uint8_t * bias, uint8_t * dst,
+                                                                              int tiles) {
+    constexpr int kRowKT = 3 * kInCb;
+    const uint32_t zero = 0;
+    tile::load_output_block(bias);
+    for (int t = 0; t < tiles; t++) {
+        const size_t t_off = static_cast<size_t>(t) * kTileBytes;
+        const uint8_t * w = w_col;
+        accumulate_dense_3x3_row_single<kRowKT, kTopQRem>(row_bases[0] + t_off, plane_bytes, w);
+        accumulate_dense_3x3_row_single<kRowKT, 0>(row_bases[1] + t_off, plane_bytes, w);
+        accumulate_dense_3x3_row_single<kRowKT, kBotQRem>(row_bases[2] + t_off, plane_bytes, w);
+        uint8_t * d = dst + t_off;
+        asm volatile("mxmem(%[d], %[z]):after:sat.ub = acc\n" : : [d] "r"(d), [z] "r"(zero) : "memory");
+    }
+}
+
+[[gnu::always_inline]] inline void multiply_dw7x7_toeplitz_pair_saturated(const uint8_t * act_base,
+                                                                          const uint8_t * w_base,
+                                                                          const uint8_t * bias_base, uint8_t * dst_base,
+                                                                          int pairs) {
+    if (pairs <= 0) return;
+    const uint32_t ar = 0x07feu;
+    const uint32_t wr = kWeightTileBytes - 1;
+    const uint32_t zero = 0;
+    const uint8_t * a0_ev = act_base;
+    const uint8_t * a0_od = act_base + kTileBytes;
+    const uint8_t * a1_ev = act_base + 2 * kTileBytes;
+    const uint8_t * a1_od = act_base + 3 * kTileBytes;
+    const uint8_t * w0 = w_base;
+    const uint8_t * w1 = w_base + 7 * kWeightTileBytes;
+    const uint8_t * b0 = bias_base;
+    const uint8_t * b1 = bias_base + kBiasBlockBytes;
+    uint8_t * d0 = dst_base;
+    uint8_t * d1 = dst_base + kTileBytes;
+    asm volatile(
+        "loop0(1f, %[pairs])\n"
+        "1:\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0e], %[ar]):single\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[a0e] = add(%[a0e], #2)\n"
+        " %[w0] = add(%[w0], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1e], %[ar]):single\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[a1e] = add(%[a1e], #2)\n"
+        " %[w1] = add(%[w1], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0o], %[ar]):single\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[a0o] = add(%[a0o], #2)\n"
+        " %[w0] = add(%[w0], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1o], %[ar]):single\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[a1o] = add(%[a1o], #2)\n"
+        " %[w1] = add(%[w1], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0e], %[ar]):single\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[a0e] = add(%[a0e], #126)\n"
+        " %[w0] = add(%[w0], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1e], %[ar]):single\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[a1e] = add(%[a1e], #126)\n"
+        " %[w1] = add(%[w1], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0o], %[ar]):single\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[a0o] = add(%[a0o], #126)\n"
+        " %[w0] = add(%[w0], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1o], %[ar]):single\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[a1o] = add(%[a1o], #126)\n"
+        " %[w1] = add(%[w1], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0e], %[ar]):single\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[a0e] = add(%[a0e], #2)\n"
+        " %[w0] = add(%[w0], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1e], %[ar]):single\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[a1e] = add(%[a1e], #2)\n"
+        " %[w1] = add(%[w1], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0o], %[ar]):single\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[a0o] = add(%[a0o], #8064)\n"
+        " %[w0] = add(%[w0], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1o], %[ar]):single\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[a1o] = add(%[a1o], #8064)\n"
+        " %[w1] = add(%[w1], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a0e], %[ar]):single\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[a0e] = add(%[a0e], #8062)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a1e], %[ar]):single\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[a1e] = add(%[a1e], #8062)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " bias = mxmem2(%[b0])\n"
+        " %[w0] = add(%[w0], #8192)\n"
+        " %[b0] = add(%[b0], #512)\n"
+        "}\n"
+        "{\n"
+        " mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+        " %[w1] = add(%[w1], #8192)\n"
+        " %[d0] = add(%[d0], #4096)\n"
+        "}\n"
+        "{\n"
+        " bias = mxmem2(%[b1])\n"
+        " %[b1] = add(%[b1], #512)\n"
+        "}\n"
+        "{\n"
+        " mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+        " %[d1] = add(%[d1], #4096)\n"
+        "}:endloop0\n"
+        : [a0e] "+&r"(a0_ev), [a0o] "+&r"(a0_od), [a1e] "+&r"(a1_ev), [a1o] "+&r"(a1_od), [w0] "+&r"(w0),
+          [w1] "+&r"(w1), [b0] "+&r"(b0), [b1] "+&r"(b1), [d0] "+&r"(d0), [d1] "+&r"(d1)
+        : [ar] "r"(ar), [wr] "r"(wr), [z] "r"(zero), [pairs] "r"(pairs)
+        : "lc0", "sa0", "memory");
+}
+
 template <int kW>
 [[gnu::always_inline]] inline Mask row_tail_valid_mask() {
     constexpr int kRem = kW & 3;
@@ -2950,8 +3548,21 @@ template <int kRq>
                                                        Vector<uint8_t> * __restrict out_r) {
     const Vector<uint8_t> lb = (xq0 > 0) ? src_row[xq0 - 1] : pad;
     const Vector<uint8_t> rb = (xq0 + run_q < kRq) ? src_row[xq0 + run_q] : pad;
-    if (run_q >= 4 && (run_q & 1) == 0) {
-        shift_quads_all_taps_even(src_row + xq0, lb, rb, pattern0, zero, out_l, out_c, out_r, run_q);
+    if (run_q >= 4) {
+        if ((run_q & 1) == 0) {
+            shift_quads_all_taps_even(src_row + xq0, lb, rb, pattern0, zero, out_l, out_c, out_r, run_q);
+            return;
+        }
+        const int even_q = run_q - 1;
+        const Vector<uint8_t> last_v = src_row[xq0 + even_q];
+        const Vector<uint8_t> prev_v = src_row[xq0 + even_q - 1];
+        shift_quads_all_taps_even(src_row + xq0, lb, last_v, pattern0, zero, out_l, out_c, out_r, even_q);
+        out_l[even_q] =
+            vector::select(mask0, vector::rotate_right_bytes(prev_v, 3), vector::rotate_right_bytes(last_v, 127));
+        out_c[even_q] = last_v;
+        out_r[even_q] = vector::reinterpret<uint8_t>(
+            vector::add_shifted_left(vector::reinterpret<int32_t>(vector::reinterpret<uint32_t>(last_v) >> 8),
+                                     vector::reinterpret<int32_t>(rb), 24));
         return;
     }
     Vector<uint8_t> prev = lb;

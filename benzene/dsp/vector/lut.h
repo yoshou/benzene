@@ -68,6 +68,15 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> combine_u8_native_signed(Vector<uint8_t>
     return pack_shift_right_round_saturate(make_pair(hi, lo), shift);
 }
 
+BENZENE_VECTOR_FUNCTION Vector<uint8_t> combine_u8_affine_signed(Vector<uint8_t> qa, Vector<uint8_t> ma,
+                                                                 Vector<uint16_t> bpos, Vector<uint16_t> bneg,
+                                                                 Vector<uint8_t> shift) {
+    const VectorPair<uint16_t> p = multiply_widening(qa, ma);
+    const Vector<uint16_t> lo = subtract_saturate(add_saturate(p.low(), bpos), bneg);
+    const Vector<uint16_t> hi = subtract_saturate(add_saturate(p.high(), bpos), bneg);
+    return pack_shift_right_round_saturate(make_pair(hi, lo), shift);
+}
+
 BENZENE_VECTOR_FUNCTION Vector<uint8_t> affine_u8_native(Vector<uint8_t> q, Vector<_Float16> alpha_lo,
                                                          Vector<_Float16> alpha_hi, Vector<_Float16> beta_lo,
                                                          Vector<_Float16> beta_hi) {
@@ -127,10 +136,12 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> multiply_u8_native(Vector<uint8_t> qa, V
     const uint8_t * lp = param_base + static_cast<size_t>(cb) * kLutParamBytes;
     const Vector<uint8_t> t0 = interleave_halves(load_unaligned(lp));
     const Vector<uint8_t> t1 = interleave_halves(load_unaligned(lp + 128));
-    int v = v0;
-    for (; v + 1 < v1; v += 2) {
-        const Vector<uint8_t> x0 = dst[v];
-        const Vector<uint8_t> x1 = dst[v + 1];
+    const int n = v1 - v0;
+    const int pairs = n >> 1;
+    Vector<uint8_t> * __restrict p = dst + v0;
+    for (int i = 0; i < pairs; i++) {
+        const Vector<uint8_t> x0 = p[2 * i + 0];
+        const Vector<uint8_t> x1 = p[2 * i + 1];
         Vector<uint8_t> r0 = lookup_table32<0>(x0, t0);
         Vector<uint8_t> r1 = lookup_table32<0>(x1, t0);
         r0 = lookup_table32_or<1>(r0, x0, t0);
@@ -147,11 +158,11 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> multiply_u8_native(Vector<uint8_t> qa, V
         r1 = lookup_table32_or<6>(r1, x1, t1);
         r0 = lookup_table32_or<7>(r0, x0, t1);
         r1 = lookup_table32_or<7>(r1, x1, t1);
-        dst[v] = r0;
-        dst[v + 1] = r1;
+        p[2 * i + 0] = r0;
+        p[2 * i + 1] = r1;
     }
-    if (v < v1) {
-        dst[v] = lookup_u8_table(dst[v], t0, t1);
+    if (n & 1) {
+        p[n - 1] = lookup_u8_table(p[n - 1], t0, t1);
     }
 }
 
@@ -162,10 +173,12 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> multiply_u8_native(Vector<uint8_t> qa, V
     const Vector<uint8_t> t_hi = interleave_halves(load_unaligned(lp + 128));
     const Vector<uint8_t> v127 = Vector<uint8_t>::splat(127);
     const Mask m64 = Mask::first_bytes(64);
-    int v = v0;
-    for (; v + 1 < v1; v += 2) {
-        const Vector<uint8_t> x0 = min(dst[v], v127);
-        const Vector<uint8_t> x1 = min(dst[v + 1], v127);
+    const int n = v1 - v0;
+    const int pairs = n >> 1;
+    Vector<uint8_t> * __restrict p = dst + v0;
+    for (int i = 0; i < pairs; i++) {
+        const Vector<uint8_t> x0 = min(p[2 * i + 0], v127);
+        const Vector<uint8_t> x1 = min(p[2 * i + 1], v127);
         Vector<uint8_t> l0 = lookup_table32<0>(x0, t_lo);
         Vector<uint8_t> l1 = lookup_table32<0>(x1, t_lo);
         l0 = lookup_table32_or<1>(l0, x0, t_lo);
@@ -182,12 +195,38 @@ BENZENE_VECTOR_FUNCTION Vector<uint8_t> multiply_u8_native(Vector<uint8_t> qa, V
         h1 = lookup_table32_or<2>(h1, x1, t_hi);
         h0 = lookup_table32_or<3>(h0, x0, t_hi);
         h1 = lookup_table32_or<3>(h1, x1, t_hi);
-        dst[v] = select(m64, l0, h0);
-        dst[v + 1] = select(m64, l1, h1);
+        p[2 * i + 0] = select(m64, l0, h0);
+        p[2 * i + 1] = select(m64, l1, h1);
     }
-    if (v < v1) {
-        const Vector<uint8_t> x0 = min(dst[v], v127);
-        dst[v] = select(m64, lookup_u7_table(x0, t_lo), lookup_u7_table(x0, t_hi));
+    if (n & 1) {
+        const Vector<uint8_t> x0 = min(p[n - 1], v127);
+        p[n - 1] = select(m64, lookup_u7_table(x0, t_lo), lookup_u7_table(x0, t_hi));
+    }
+}
+
+[[gnu::noinline]] inline void apply_lut_g32_u7_cb(const uint8_t * param_base, Vector<uint8_t> * __restrict dst, int cb,
+                                                  int v0, int v1) {
+    const Vector<uint8_t> t0 = interleave_halves(load_unaligned(param_base + static_cast<size_t>(cb) * kVectorBytes));
+    const Vector<uint8_t> v127 = Vector<uint8_t>::splat(127);
+    const int n = v1 - v0;
+    const int pairs = n >> 1;
+    Vector<uint8_t> * __restrict p = dst + v0;
+    for (int i = 0; i < pairs; i++) {
+        const Vector<uint8_t> x0 = min(p[2 * i + 0], v127);
+        const Vector<uint8_t> x1 = min(p[2 * i + 1], v127);
+        Vector<uint8_t> r0 = lookup_table32<0>(x0, t0);
+        Vector<uint8_t> r1 = lookup_table32<0>(x1, t0);
+        r0 = lookup_table32_or<1>(r0, x0, t0);
+        r1 = lookup_table32_or<1>(r1, x1, t0);
+        r0 = lookup_table32_or<2>(r0, x0, t0);
+        r1 = lookup_table32_or<2>(r1, x1, t0);
+        r0 = lookup_table32_or<3>(r0, x0, t0);
+        r1 = lookup_table32_or<3>(r1, x1, t0);
+        p[2 * i + 0] = r0;
+        p[2 * i + 1] = r1;
+    }
+    if (n & 1) {
+        p[n - 1] = lookup_u7_clamped(p[n - 1], t0, v127);
     }
 }
 

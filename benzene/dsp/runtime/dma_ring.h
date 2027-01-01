@@ -50,6 +50,16 @@ class alignas(64) DmaRing {
         bypass_ = static_cast<uint32_t>(bypass);
     }
 
+    void initialize_single(DmaBypass bypass) {
+        tail_ = &descriptors_[kCapacity - 1];
+        volatile uint32_t * words = reinterpret_cast<volatile uint32_t *>(tail_);
+#pragma clang loop vectorize(disable)
+        for (size_t i = 0; i < sizeof(DmaDescriptor) / 4; i++) words[i] = 0;
+        pushed_ = 0;
+        popped_ = 0;
+        bypass_ = static_cast<uint32_t>(bypass);
+    }
+
     void set_bypass(DmaBypass bypass) { bypass_ = static_cast<uint32_t>(bypass); }
 
     uint32_t depth() const { return pushed_ - popped_; }

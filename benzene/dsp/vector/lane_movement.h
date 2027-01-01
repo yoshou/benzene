@@ -35,6 +35,12 @@ BENZENE_VECTOR_FUNCTION Vector<Lane> slide_up(Vector<Lane> high, Vector<Lane> lo
     return {Q6_V_vlalign_VVR(high.bits, low.bits, bytes)};
 }
 
+template <int kBytes, class Lane>
+BENZENE_VECTOR_FUNCTION Vector<Lane> slide_up_immediate(Vector<Lane> high, Vector<Lane> low) {
+    static_assert(kBytes >= 0 && kBytes <= 7);
+    return {Q6_V_vlalign_VVI(high.bits, low.bits, kBytes)};
+}
+
 template <int ChunkBytes, class Lane>
 BENZENE_VECTOR_FUNCTION VectorPair<Lane> interleave_chunks(Vector<Lane> high, Vector<Lane> low) {
     static_assert(ChunkBytes >= 1 && ChunkBytes <= 64 && (ChunkBytes & (ChunkBytes - 1)) == 0);
@@ -105,6 +111,19 @@ inline void interleave_four(Vector<Lane> v0, Vector<Lane> v1, Vector<Lane> v2, V
     out[1] = low.high();
     out[2] = high.low();
     out[3] = high.high();
+}
+
+template <class Lane>
+inline void deinterleave_four(Vector<Lane> a0, Vector<Lane> a1, Vector<Lane> a2, Vector<Lane> a3, Vector<Lane> * out) {
+    constexpr int kPairBytes = 2 * static_cast<int>(sizeof(Lane));
+    const VectorPair<Lane> q01 = deinterleave_chunks<kPairBytes>(a1, a0);
+    const VectorPair<Lane> q23 = deinterleave_chunks<kPairBytes>(a3, a2);
+    const VectorPair<Lane> r01 = deinterleave(q23.low(), q01.low());
+    const VectorPair<Lane> r23 = deinterleave(q23.high(), q01.high());
+    out[0] = r01.low();
+    out[1] = r01.high();
+    out[2] = r23.low();
+    out[3] = r23.high();
 }
 
 BENZENE_VECTOR_FUNCTION Vector<int16_t> pack_to_int16_saturating(Vector<int32_t> high, Vector<int32_t> low) {

@@ -25,17 +25,9 @@ namespace benzene::primitives::planar_int8 {
         vector::pack_low_halves(vector::reinterpret<uint16_t>(b1), vector::reinterpret<uint16_t>(b0));
     const Vector<uint8_t> bo =
         vector::pack_high_halves(vector::reinterpret<uint16_t>(b1), vector::reinterpret<uint16_t>(b0));
-    const VectorPair<uint16_t> wte = vector::widen(te);
-    const VectorPair<uint16_t> wto = vector::widen(to);
-    const VectorPair<uint16_t> wbe = vector::widen(be);
-    const VectorPair<uint16_t> wbo = vector::widen(bo);
-    const Vector<int16_t> lo = (vector::reinterpret<int16_t>(wte.low()) + vector::reinterpret<int16_t>(wto.low())) +
-                               (vector::reinterpret<int16_t>(wbe.low()) + vector::reinterpret<int16_t>(wbo.low()));
-    const Vector<int16_t> hi = (vector::reinterpret<int16_t>(wte.high()) + vector::reinterpret<int16_t>(wto.high())) +
-                               (vector::reinterpret<int16_t>(wbe.high()) + vector::reinterpret<int16_t>(wbo.high()));
-    const Vector<int16_t> lo_s = (lo + Vector<int16_t>::splat(2)) >> 2;
-    const Vector<int16_t> hi_s = (hi + Vector<int16_t>::splat(2)) >> 2;
-    const Vector<uint8_t> packed = vector::pack_to_uint8_saturating(hi_s, lo_s);
+    VectorPair<uint16_t> sum = vector::add_widening(te, to);
+    sum = vector::add_accumulate_widening(sum, be, bo);
+    const Vector<uint8_t> packed = vector::pack_shift_right_round_saturate(sum, Vector<uint8_t>::splat(2));
     return vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(packed)));
 }
 
@@ -63,31 +55,39 @@ struct AvgPoolStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
 
     template <int kParts>
-    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part) {
-        const int cb = unit.index / a.batch;
-        const int cam = unit.index - cb * a.batch;
-        const int rows_per_part = (a.out_h + kWorkers - 1) / kWorkers;
-        const int ry0 = part.index * rows_per_part;
-        const int ry1 = (ry0 + rows_per_part < a.out_h) ? (ry0 + rows_per_part) : a.out_h;
-        const Vector<uint8_t> * s_cam = vector::vectors(a.template read<SrcPort>()) +
-                                        static_cast<size_t>(cb) * a.in_plane_vecs +
-                                        static_cast<size_t>(cam) * a.in_cam_vecs;
-        Vector<uint8_t> * d_cam = vector::vectors(a.template write<DstPort>()) +
-                                  static_cast<size_t>(cb) * a.out_plane_vecs +
-                                  static_cast<size_t>(cam) * a.out_cam_vecs;
-        for (int ry = ry0; ry < ry1; ry++) {
-            const Vector<uint8_t> * rt = s_cam + static_cast<size_t>(a.in_y0 + 2 * ry) * a.in_rq;
-            const Vector<uint8_t> * rb = s_cam + static_cast<size_t>(a.in_y0 + 2 * ry + 1) * a.in_rq;
-            Vector<uint8_t> * dst = d_cam + static_cast<size_t>(a.out_y0 + ry) * a.out_rq;
-            for (int oq = 0; oq < a.out_rq; oq++) {
-                dst[oq] = avgpool2x_quad(rt[2 * oq], rt[2 * oq + 1], rb[2 * oq], rb[2 * oq + 1]);
+    static void run(const Uses & a, schedule::Part<kParts> part) {
+        const int total_rows = a.blocks * a.batch * a.out_h;
+        const int r0 = total_rows * part.index / kParts;
+        const int r1 = total_rows * (part.index + 1) / kParts;
+        if (r0 >= r1) return;
+        int r = r0;
+        while (r < r1) {
+            const int slice = r / a.out_h;
+            const int ry0 = r - slice * a.out_h;
+            const int cb = slice / a.batch;
+            const int cam = slice - cb * a.batch;
+            const int ry1 = std::min(a.out_h, ry0 + (r1 - r));
+            const Vector<uint8_t> * s_cam = vector::vectors(a.template read<SrcPort>()) +
+                                            static_cast<size_t>(cb) * a.in_plane_vecs +
+                                            static_cast<size_t>(cam) * a.in_cam_vecs;
+            Vector<uint8_t> * d_cam = vector::vectors(a.template write<DstPort>()) +
+                                      static_cast<size_t>(cb) * a.out_plane_vecs +
+                                      static_cast<size_t>(cam) * a.out_cam_vecs;
+            for (int ry = ry0; ry < ry1; ry++) {
+                const Vector<uint8_t> * rt = s_cam + static_cast<size_t>(a.in_y0 + 2 * ry) * a.in_rq;
+                const Vector<uint8_t> * rb = s_cam + static_cast<size_t>(a.in_y0 + 2 * ry + 1) * a.in_rq;
+                Vector<uint8_t> * dst = d_cam + static_cast<size_t>(a.out_y0 + ry) * a.out_rq;
+                for (int oq = 0; oq < a.out_rq; oq++) {
+                    dst[oq] = avgpool2x_quad(rt[2 * oq], rt[2 * oq + 1], rb[2 * oq], rb[2 * oq + 1]);
+                }
             }
+            r += (ry1 - ry0);
         }
     }
 };
 
 struct AvgPoolUnits {
-    static int units(const AvgPoolArgs & a) { return a.blocks * a.batch; }
+    static int units(const AvgPoolArgs &) { return 1; }
 };
 
 struct MaxPoolArgs {
@@ -158,6 +158,112 @@ struct MaxPool2x2S2Stage {
     }
 };
 
+template <int kInW>
+[[gnu::noinline]] inline void maxpool3x3_s2_border_row(const Vector<uint8_t> * r0p, const Vector<uint8_t> * r1p,
+                                                       const Vector<uint8_t> * r2p, Vector<uint8_t> pad,
+                                                       Vector<uint8_t> * __restrict out) {
+    constexpr int kOutW = (kInW + 1) / 2;
+    constexpr int kOutRq = quads_per_row(kOutW);
+    const Mask mask0 = cnn::byte0_mask();
+    auto vmax_q = [&](int q) __attribute__((always_inline)) -> Vector<uint8_t> {
+        Vector<uint8_t> v = (r1p != nullptr) ? cnn::load_quad_clamped<kInW>(r1p, q, pad) : pad;
+        if (r0p != nullptr) v = vector::max(v, cnn::load_quad_clamped<kInW>(r0p, q, pad));
+        if (r2p != nullptr) v = vector::max(v, cnn::load_quad_clamped<kInW>(r2p, q, pad));
+        return v;
+    };
+    Vector<uint8_t> prev_q1 = pad;
+    for (int oq = 0; oq < kOutRq; oq++) {
+        const Vector<uint8_t> q0 = vmax_q(2 * oq);
+        const Vector<uint8_t> q1 = vmax_q(2 * oq + 1);
+        const Vector<uint8_t> ev_p =
+            vector::pack_low_halves(vector::reinterpret<uint16_t>(q1), vector::reinterpret<uint16_t>(q0));
+        const Vector<uint8_t> od_p =
+            vector::pack_high_halves(vector::reinterpret<uint16_t>(q1), vector::reinterpret<uint16_t>(q0));
+        const Vector<uint8_t> center =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(ev_p)));
+        const Vector<uint8_t> right =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(od_p)));
+        const Vector<uint8_t> left = vector::select(mask0, vector::slide_down_immediate<3>(prev_q1, prev_q1),
+                                                    vector::slide_up_immediate<1>(right, right));
+        prev_q1 = q1;
+        out[oq] = vector::max(vector::max(left, center), right);
+    }
+}
+
+template <int kOutRq>
+[[gnu::noinline]] inline void maxpool3x3_s2_interior_single(const Vector<uint8_t> * __restrict r0p,
+                                                            const Vector<uint8_t> * __restrict r1p,
+                                                            const Vector<uint8_t> * __restrict r2p, Vector<uint8_t> pad,
+                                                            Vector<uint8_t> * __restrict out) {
+    const Mask mask0 = cnn::byte0_mask();
+    Vector<uint8_t> prev_q1 = pad;
+    for (int oq = 0; oq < kOutRq; oq++) {
+        const int q = 2 * oq;
+        const Vector<uint8_t> q0 = vector::max(vector::max(r0p[q], r1p[q]), r2p[q]);
+        const Vector<uint8_t> q1 = vector::max(vector::max(r0p[q + 1], r1p[q + 1]), r2p[q + 1]);
+        const Vector<uint8_t> ev_p =
+            vector::pack_low_halves(vector::reinterpret<uint16_t>(q1), vector::reinterpret<uint16_t>(q0));
+        const Vector<uint8_t> od_p =
+            vector::pack_high_halves(vector::reinterpret<uint16_t>(q1), vector::reinterpret<uint16_t>(q0));
+        const Vector<uint8_t> center =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(ev_p)));
+        const Vector<uint8_t> right =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(od_p)));
+        const Vector<uint8_t> left = vector::select(mask0, vector::slide_down_immediate<3>(prev_q1, prev_q1),
+                                                    vector::slide_up_immediate<1>(right, right));
+        prev_q1 = q1;
+        out[oq] = vector::max(vector::max(left, center), right);
+    }
+}
+
+template <int kOutRq>
+[[gnu::noinline]] inline void maxpool3x3_s2_interior_pair(const Vector<uint8_t> * __restrict r0p,
+                                                          const Vector<uint8_t> * __restrict r1p,
+                                                          const Vector<uint8_t> * __restrict r2p,
+                                                          const Vector<uint8_t> * __restrict r3p,
+                                                          const Vector<uint8_t> * __restrict r4p, Vector<uint8_t> pad,
+                                                          Vector<uint8_t> * __restrict out0,
+                                                          Vector<uint8_t> * __restrict out1) {
+    const Mask mask0 = cnn::byte0_mask();
+    Vector<uint8_t> prev0 = pad;
+    Vector<uint8_t> prev1 = pad;
+    for (int oq = 0; oq < kOutRq; oq++) {
+        const int q = 2 * oq;
+        const Vector<uint8_t> s0 = r2p[q];
+        const Vector<uint8_t> s1 = r2p[q + 1];
+
+        const Vector<uint8_t> a0 = vector::max(vector::max(r0p[q], r1p[q]), s0);
+        const Vector<uint8_t> a1 = vector::max(vector::max(r0p[q + 1], r1p[q + 1]), s1);
+        const Vector<uint8_t> aev =
+            vector::pack_low_halves(vector::reinterpret<uint16_t>(a1), vector::reinterpret<uint16_t>(a0));
+        const Vector<uint8_t> aod =
+            vector::pack_high_halves(vector::reinterpret<uint16_t>(a1), vector::reinterpret<uint16_t>(a0));
+        const Vector<uint8_t> ac =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(aev)));
+        const Vector<uint8_t> ar =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(aod)));
+        const Vector<uint8_t> al =
+            vector::select(mask0, vector::slide_down_immediate<3>(prev0, prev0), vector::slide_up_immediate<1>(ar, ar));
+        prev0 = a1;
+        out0[oq] = vector::max(vector::max(al, ac), ar);
+
+        const Vector<uint8_t> b0 = vector::max(vector::max(s0, r3p[q]), r4p[q]);
+        const Vector<uint8_t> b1 = vector::max(vector::max(s1, r3p[q + 1]), r4p[q + 1]);
+        const Vector<uint8_t> bev =
+            vector::pack_low_halves(vector::reinterpret<uint16_t>(b1), vector::reinterpret<uint16_t>(b0));
+        const Vector<uint8_t> bod =
+            vector::pack_high_halves(vector::reinterpret<uint16_t>(b1), vector::reinterpret<uint16_t>(b0));
+        const Vector<uint8_t> bc =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(bev)));
+        const Vector<uint8_t> br =
+            vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(bod)));
+        const Vector<uint8_t> bl =
+            vector::select(mask0, vector::slide_down_immediate<3>(prev1, prev1), vector::slide_up_immediate<1>(br, br));
+        prev1 = b1;
+        out1[oq] = vector::max(vector::max(bl, bc), br);
+    }
+}
+
 template <class Uses, int kInH, int kInW, int kCb, PadMode kPad = PadMode::kNone>
 struct MaxPool3x3S2Stage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -174,7 +280,6 @@ struct MaxPool3x3S2Stage {
         const int r0 = total_rows * part.index / kParts;
         const int r1 = total_rows * (part.index + 1) / kParts;
         if (r0 >= r1) return;
-        const Mask mask0 = cnn::byte0_mask();
 
         int prev_cb = -1;
         Vector<uint8_t> pad = Vector<uint8_t>::zero();
@@ -196,43 +301,38 @@ struct MaxPool3x3S2Stage {
                 vector::vectors(a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.dst_cb_bytes +
                                 static_cast<size_t>(bi) * a.dst_img_bytes);
 
-            for (int ry = y_start; ry < y_end; ry++) {
+            int ry = y_start;
+            while (ry < y_end) {
                 const int global_py = a.out_y0 + ry;
                 const int iy0 = 2 * global_py - 1;
                 const int iy1 = 2 * global_py;
                 const int iy2 = 2 * global_py + 1;
+                if constexpr ((kInW & 7) == 0) {
+                    if (ry + 1 < y_end && iy0 >= 0 && iy2 + 2 < in_h_total) {
+                        const Vector<uint8_t> * base = src + static_cast<size_t>(iy0 - a.in_y0) * kInRq;
+                        maxpool3x3_s2_interior_pair<kOutRq>(base, base + kInRq, base + 2 * kInRq, base + 3 * kInRq,
+                                                            base + 4 * kInRq, pad,
+                                                            dst + static_cast<size_t>(global_py) * kOutRq,
+                                                            dst + static_cast<size_t>(global_py + 1) * kOutRq);
+                        ry += 2;
+                        continue;
+                    }
+                    if (iy0 >= 0 && iy2 < in_h_total) {
+                        const Vector<uint8_t> * base = src + static_cast<size_t>(iy0 - a.in_y0) * kInRq;
+                        maxpool3x3_s2_interior_single<kOutRq>(base, base + kInRq, base + 2 * kInRq, pad,
+                                                              dst + static_cast<size_t>(global_py) * kOutRq);
+                        ry++;
+                        continue;
+                    }
+                }
                 const Vector<uint8_t> * r0p =
                     (iy0 >= 0 && iy0 < in_h_total) ? (src + static_cast<size_t>(iy0 - a.in_y0) * kInRq) : nullptr;
                 const Vector<uint8_t> * r1p =
                     (iy1 >= 0 && iy1 < in_h_total) ? (src + static_cast<size_t>(iy1 - a.in_y0) * kInRq) : nullptr;
                 const Vector<uint8_t> * r2p =
                     (iy2 >= 0 && iy2 < in_h_total) ? (src + static_cast<size_t>(iy2 - a.in_y0) * kInRq) : nullptr;
-                Vector<uint8_t> * out = dst + static_cast<size_t>(global_py) * kOutRq;
-
-                auto vmax_q = [&](int q) __attribute__((always_inline)) -> Vector<uint8_t> {
-                    Vector<uint8_t> v = (r1p != nullptr) ? cnn::load_quad_clamped<kInW>(r1p, q, pad) : pad;
-                    if (r0p != nullptr) v = vector::max(v, cnn::load_quad_clamped<kInW>(r0p, q, pad));
-                    if (r2p != nullptr) v = vector::max(v, cnn::load_quad_clamped<kInW>(r2p, q, pad));
-                    return v;
-                };
-
-                Vector<uint8_t> prev_q1 = pad;
-                for (int oq = 0; oq < kOutRq; oq++) {
-                    const Vector<uint8_t> q0 = vmax_q(2 * oq);
-                    const Vector<uint8_t> q1 = vmax_q(2 * oq + 1);
-                    const Vector<uint8_t> ev_p =
-                        vector::pack_low_halves(vector::reinterpret<uint16_t>(q1), vector::reinterpret<uint16_t>(q0));
-                    const Vector<uint8_t> od_p =
-                        vector::pack_high_halves(vector::reinterpret<uint16_t>(q1), vector::reinterpret<uint16_t>(q0));
-                    const Vector<uint8_t> center =
-                        vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(ev_p)));
-                    const Vector<uint8_t> right =
-                        vector::reinterpret<uint8_t>(vector::interleave_halves(vector::reinterpret<uint16_t>(od_p)));
-                    const Vector<uint8_t> left = vector::select(mask0, vector::rotate_right_bytes(prev_q1, 3),
-                                                                vector::rotate_right_bytes(right, 127));
-                    prev_q1 = q1;
-                    out[oq] = vector::max(vector::max(left, center), right);
-                }
+                maxpool3x3_s2_border_row<kInW>(r0p, r1p, r2p, pad, dst + static_cast<size_t>(global_py) * kOutRq);
+                ry++;
             }
             r += (y_end - y_start);
         }

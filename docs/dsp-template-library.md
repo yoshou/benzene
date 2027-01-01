@@ -141,7 +141,7 @@ The library is structured into six composable layers from instruction wrappers u
 ### 2.4 Arithmetic, Conversions, Dot Products, and Lane Movement
 
 - **Elementwise arithmetic & conversions** ([`vector/vector.h`](../benzene/dsp/vector/vector.h)):
-  - Overloaded `+`, `-`, `*`, `&`, `|`, `^`, `<<`, `>>`, `>`, `==`, `min`, `max`, `absolute`, `add_saturate`, `subtract_saturate`, `multiply_widening`, `multiply_accumulate_widening`, `average`, plus vector–scalar overloads using `std::type_identity_t<Lane>` (compiled with `-mhvx-ieee-fp` so IEEE `Vsf` / `Vhf` instructions are selected).
+  - Overloaded `+`, `-`, `*`, `&`, `|`, `^`, `<<`, `>>`, `>`, `==`, `min`, `max`, `absolute`, `add_saturate`, `subtract_saturate` (including `uint8_t`), `multiply_widening`, `multiply_accumulate_widening`, `average`, plus vector–scalar overloads using `std::type_identity_t<Lane>` (compiled with `-mhvx-ieee-fp` so IEEE `Vsf` / `Vhf` instructions are selected).
   - Layout-aware FP32 $\leftrightarrow$ FP16 conversions:
     - `to_float16_interleaved(even_f32, odd_f32)` / `to_float32_deinterleaved(f16)` wrap raw `Q6_Vhf_vcvt_VsfVsf` / `Q6_Wsf_vcvt_Vhf` (which interleave/deinterleave even and odd 32-bit lanes).
     - `to_float16(first_half_f32, second_half_f32)` and `to_float32(f16)` add `vdeal`/`vshuff` (`-4`) so lanes `0..31` and `32..63` remain in contiguous linear order.
@@ -149,8 +149,8 @@ The library is structured into six composable layers from instruction wrappers u
 - **Dot products** ([`vector/dot_products.h`](../benzene/dsp/vector/dot_products.h)):
   - 4-way byte/halfword reductions into 32-bit lanes: `dot_product_accumulate` (`uint8×int8 -> int32`, `int8×int8 -> int32`, `uint8×uint8 -> uint32`, `_Float16×_Float16 -> float`), `dot_product_accumulate_scalar` / `dot_product_scalar` (`vrmpyacc_VwVubRb` for HVX GEMV), and 16-bit widening `multiply_accumulate_widening`.
 - **Shuffles, packs, and `vlut32`** ([`vector/lane_movement.h`](../benzene/dsp/vector/lane_movement.h)):
-  - Byte shifts/rotates: `rotate_right_bytes` (`vror`), `slide_down` (`valign`), `slide_down_immediate<0..7>`, `slide_up` (`vlalign`).
-  - Shuffles/deals: `interleave_chunks<ChunkBytes>` (`vshuff`), `interleave`, `deinterleave_chunks<ChunkBytes>` (`vdeal`), `deinterleave`, `interleave_even_lanes` (`vshuffe`), `interleave_odd_lanes` (`vshuffo`), `interleave_halves`, `deinterleave_halves`, `interleave_four`.
+  - Byte shifts/rotates: `rotate_right_bytes` (`vror`), `slide_down` (`valign`), `slide_down_immediate<0..7>`, `slide_up` (`vlalign`), `slide_up_immediate<0..7>`.
+  - Shuffles/deals: `interleave_chunks<ChunkBytes>` (`vshuff`), `interleave`, `deinterleave_chunks<ChunkBytes>` (`vdeal`), `deinterleave`, `interleave_even_lanes` (`vshuffe`), `interleave_odd_lanes` (`vshuffo`), `interleave_halves`, `deinterleave_halves`, `interleave_four`, `deinterleave_four`.
   - Narrowing/widening: `pack_to_int16_saturating`, `pack_to_uint8_saturating`, `pack_to_uint8_interleaved`, `pack_low_halves`, `pack_high_halves`, `pack_shift_right_round_saturate`, `widen`.
   - Hardware 32-byte bank lookup: `lookup_table32<kBank>(indices, table)` and `lookup_table32_or<kBank>(acc, indices, table)` (`kBank` in `0..7`).
 
@@ -158,7 +158,7 @@ The library is structured into six composable layers from instruction wrappers u
 
 - **`vlut32` table compositions & native-quad arithmetic** ([`vector/lut.h`](../benzene/dsp/vector/lut.h)):
   - Tables passed to `vlut32` must be pre-shuffled via `interleave_halves(load(raw_128b_table))`.
-  - `lookup_u7_table` (banks `0..3`, 128-entry table), `lookup_u8_table` (banks `0..7` across `table_lo` and `table_hi`, full 256-entry `uint8` table), native-quad quantized arithmetic (`combine_u8_native*`, `affine_u8_native`, `multiply_u8_native`), and `[[gnu::noinline]]` channel-block activation kernels (`apply_silu_pc_lut_cb`, `apply_lut_g32_u8_cb`, `apply_lut_g16_u7_cb`).
+  - `lookup_u7_table` (banks `0..3`, 128-entry table), `lookup_u8_table` (banks `0..7` across `table_lo` and `table_hi`, full 256-entry `uint8` table), native-quad quantized arithmetic (`combine_u8_native*`, `affine_u8_native`, `multiply_u8_native`), and `[[gnu::noinline]]` channel-block activation kernels (`apply_silu_pc_lut_cb`, `apply_lut_g32_u8_cb`, `apply_lut_g16_u7_cb`, `apply_lut_g32_u7_cb`).
 - **Vectorized transcendentals & VTCM GELU table** ([`vector/math.h`](../benzene/dsp/vector/math.h), [`vector/gelu_table.h`](../benzene/dsp/vector/gelu_table.h)):
   - `exp2_softmax`, `exp2`, `exp2_batch<Count>`, `reciprocal`, `reciprocal_batch<Count>`, `log1p_unit`, `exponential`, `sigmoid`, `gelu_tanh`, `gelu_erf`, `gelu_erf_batch<Count>`, `precise_reciprocal_square_root`, `precise_reciprocal_square_root_batch<Count>`, `l2_normalization_scale`. The `*_batch<Count>` variants unroll software-pipelined Newton-Raphson / polynomial stages across `Count` vectors to hide VLIW instruction latency.
   - `place_gelu_table(vtcm_dst, GeluForm::kErf | kTanh)` populates a 64 KiB (`32,768 × _Float16`) VTCM table indexed by 15-bit FP16 magnitude bits storing $\text{GELU}(-|x|)$, evaluated via `gelu_from_table` as $\text{GELU}(-|x|) + \max(x, 0)$ to avoid FP16 overflow for positive inputs.
@@ -226,7 +226,7 @@ HMX integer matrix multiplication ([`tile/int8.h`](../benzene/dsp/tile/int8.h)) 
   - `native_map_bytes(H, W, C)` adds `+ kTileBytes` (`2048 B`) slack so `align_tile_pointer(ptr)` always yields a 2 KiB-aligned HMX tile base regardless of outer 128 B arena alignment.
 - **2D DMA weight compaction**: Offline `.hexmodel` blobs store 1024 B weight tiles at 2048 B stride; `push_packed_weights_only<kKTiles, kColBlocks>` and `push_packed_weights_with_output<kKTiles, kColBlocks>` use 2D UDMA (`row_bytes = 1024`, `dst_stride = 1024`, `src_stride = 2048`) to compact weight columns densely in VTCM.
 - **Dual-accumulator hardware loops & spatial tap shifting**:
-  - `multiply_packed_pair_saturated_tile`, `multiply_packed_saturated_tile`, `multiply_single_tile_stream`, and `convolve_3row_segments` interleave `mxswapacc` inside zero-overhead `loop0` hardware loops to share activation loads across pairs of output column blocks (or weight loads across pairs of spatial tiles).
+  - `multiply_packed_pair_saturated_tile`, `multiply_packed_saturated_tile`, `multiply_single_tile_stream`, `multiply_dense_3x3_single_column*`, `multiply_2d_grouped_*`, `multiply_stem7x7_rows_column_pair_saturated`, `multiply_dw7x7_toeplitz_pair_saturated`, and `convolve_3row_segments` interleave `mxswapacc` inside zero-overhead `loop0` hardware loops (combining `:deep` and `:single` activation loads) to share activations across output column-block pairs or weights across spatial tiles.
   - Horizontal `-1 / 0 / +1` 3×3 filter taps are generated directly on packed 4-pixel quads via byte rotations within 32-bit channel words (`shift_row_in_place`, `pack_native_h3_s1_row`, `pack_native_h3_s2_row`), and 2×2 stride-2 max-pooling executes directly in native quad format (`pool_native_quad`, `pool_native_segment`).
   - When activation scales are determined dynamically per image (e.g., XFeat), `encode_saturated_output_blocks<kBlocks>` synthesizes 256 B HMX `mxmem2` requantization descriptors on HVX at runtime.
 
@@ -279,7 +279,7 @@ Status status_of_code(int code);
   - `rows` is a **16-bit unsigned field** (`rows_low` + `rows_high`, `<= 65,535`).
 - **Cache-allocation bypass (`DmaBypass`)**: `kSource = 1`, `kDestination = 2`, `kBoth = 3` control L2 cache-allocation bypass on the source and destination sides (`kBoth` is standard for DDR $\rightarrow$ VTCM weight streaming).
 - **Initialization & synchronization**:
-  - Use `initialize(bypass)` for DDR-resident rings (`Resources::driver_ring`, `LaneRing`); use `initialize_with_scalar_stores(bypass)` if a ring structure itself resides in VTCM.
+  - Use `initialize(bypass)` for DDR-resident rings (`Resources::driver_ring`, `LaneRing`), `initialize_single(bypass)` when only one descriptor will be pushed without resetting the whole ring, and `initialize_with_scalar_stores(bypass)` if a ring structure itself resides in VTCM.
   - Callers must ensure `ring.depth() < DmaRing::kCapacity - 1` before `push` (used by `schedule::push_transfer`, which calls `ring.pop()` when full).
   - `pop()`, `drain()`, and `wait_through(sequence)` block via `dmpoll`; `try_wait_through(sequence)` polls once without blocking and returns `false` if `sequence` has not yet completed.
 
@@ -481,7 +481,7 @@ using Uses = schedule::Placed<
 
 - **Compile-time VTCM column-block splitting (`Runs<L>`)**: When a convolution's full weights plus `kRing` activation/sum buffers exceed VTCM, [`kernels/convolution_w8a8.h`](../benzene/dsp/kernels/convolution_w8a8.h) (`Runs<L>::kRunBlocks` within a `6800 KiB` budget) and [`kernels/convolution_fp16.h`](../benzene/dsp/kernels/convolution_fp16.h) (`7 MiB` budget) compute the maximal even number of column blocks per pass at compile time and expose `kRuns<L>` and `run_arguments<L>(a, run)`.
 - **Chunked weight streaming (`StreamSchedule`)**: For multi-megabyte LLM and ViT projections, [`kernels/gemm_w8a8.h`](../benzene/dsp/kernels/gemm_w8a8.h) pairs double-buffered `SliceStream` (`Streamed<W>`) with VTCM-held `ChunkTiles<L>` (`HeldIn<R>`) so normalized activation chunks stay in VTCM while weight slices stream through two VTCM slots.
-- **Layout-partitioned static INT8 CNN families**: Static-INT8 2D CNN schedules separate by layout and execution model across [`kernels/convolution_int8.h`](../benzene/dsp/kernels/convolution_int8.h) (DDR HWC `im2col` `Pipeline`s), [`kernels/cnn_int8.h`](../benzene/dsp/kernels/cnn_int8.h) (multi-rate `Dataflow` streaming graphs over VTCM tiles), and [`kernels/planar_int8.h`](../benzene/dsp/kernels/planar_int8.h) (whole-stage `Pipeline`s over blocked-planar maps covering dense/grouped/dilated/depthwise convolutions, RGB stems, pooling, 2× resize/rearrange, and fused `ActMode` LUT / elementwise stages).
+- **Layout-partitioned static INT8 CNN families**: Static-INT8 2D CNN schedules separate by layout and execution model across [`kernels/convolution_int8.h`](../benzene/dsp/kernels/convolution_int8.h) (DDR HWC `im2col` `Pipeline`s), [`kernels/cnn_int8.h`](../benzene/dsp/kernels/cnn_int8.h) (multi-rate `Dataflow` streaming graphs over VTCM tiles), and [`kernels/planar_int8.h`](../benzene/dsp/kernels/planar_int8.h) (whole-stage `Pipeline`s over blocked-planar maps covering resident weight streams, streamed/fused `Conv1x1` with matched-scale saturating residual add and overlapped DMA store, `Conv3x3Single`, grouped 2D, Toeplitz 7×7 depthwise with optional pre-expanded weights, row-streamed RGB 7×7 stems, pooling, 2× resize/rearrange, and fused `ActMode` LUT / elementwise stages).
 
 ### 6.3 Graph Operator Adapters and Partial-Write Edges (`operators/`)
 
