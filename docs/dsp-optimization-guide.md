@@ -106,8 +106,8 @@ Table 2.1 summarizes the architectural peaks and empirically calibrated sustaine
 
 | Engine / Subsystem | Operation / Mode | Granularity | Architectural Peak | Sustained Production Rate (`benzene`) |
 |---|---|---|---|---|
-| **HMX (INT8)** | `uint8 × int8 -> int32` `:deep` | `64×32 × 32×32` (`65,536` MACs) | **`8` pcycles/tile** (`8,192` MACs/cyc, `24.54` TOPS) | `8.0` cyc/mul + `6–8` cyc/output-tile `:after:sat.ub` (`18–22` TOPS sustained) |
-| **HMX (INT8)** | `uint8 × int8 -> int32` `:single` | `32×32 × 32×32` (`32,768` MACs) | **`4` pcycles/crouton** (`8,192` MACs/cyc paired) | `4.0–4.5` cyc/crouton when dual-acc pipelined via `mxswapacc` |
+| **HMX (INT8)** | `uint8 × int8 -> int32` `:deep` | `64×32 × 32×32` (`65,536` MACs) | **`4` pcycles/tile** (`16,384` MACs/cyc, `49.07` TOPS) | `4.3–5.2` cyc/mul (dual-acc `mxswapacc`; `~5.0–5.2` under 4-worker HVX SMT) + `6–10` cyc/output-tile `:after:sat.ub` (`35–42` TOPS sustained) |
+| **HMX (INT8)** | `uint8 × int8 -> int32` `:single` | `64×32 × 32×32` strided (`65,536` MACs) / `32×32 × 32×32` crouton (`32,768` MACs) | **`4` pcycles/tile** (`16,384` / `8,192` useful MACs/cyc) | `4.3–5.3` cyc/tile when dual-acc pipelined via `mxswapacc` |
 | **HMX (INT8)** | Exact `int32` byte-slice store | `4 × 2048 B` (`64×32` `int32`) | `24–32` pcycles/output tile | `~28` cyc/output tile (`:after:retain.ub` ×3 + `:after.ub`) |
 | **HMX (FP16)** | `_Float16 × _Float16 -> _Float16` | `32×32 × 32×32` (`32,768` MACs) | **`16` pcycles/tile** (`2,048` MACs/cyc, `6.13` TFLOPS) | `16.0` cyc/mul + `8` cyc/output-tile scale+store (`4.8–5.6` TFLOPS) |
 | **HVX (4 workers)** | `vrmpy` INT8 dot product | `128 B` (`512` MACs / instr) | `1,024` MACs/cyc (`2` instr/cyc, `3.07` TOPS) | `650–850` MACs/cyc in zero-spill `loop0` (`2.0–2.5` TOPS) |
@@ -129,8 +129,8 @@ Two dimensionless ratios determine which engine governs latency:
 1. **Matrix-to-DDR Operational Intensity ($I_{\text{HMX}}$)**:
    $$I_{\text{HMX}} = \frac{\text{MACs}_{\text{HMX}}}{B_{\text{DDR}}} \quad [\text{MACs / byte}]$$
    Comparing peak HMX rate against sustained DDR bandwidth yields the **compute–memory ridge points**:
-   - **INT8 (`uint8 × int8`)**: $I_{\text{ridge,INT8}} = \frac{8192\text{ MACs/cyc}}{26\text{–}31\text{ B/cyc}} \approx \mathbf{265\text{–}315\text{ MACs/B}}$ (`530–630 OPs/B`).
-     - Single-batch `1×1` pointwise layers on small feature maps (e.g., $20 \times 20 = 400\text{ px} < 315$ when activations are VTCM-resident and weights stream once from DDR!) fall *below* the ridge point unless weights are small enough to prefetch while an adjacent `3×3` layer runs on HMX.
+   - **INT8 (`uint8 × int8`)**: $I_{\text{ridge,INT8}} = \frac{16384\text{ MACs/cyc}}{26\text{–}31\text{ B/cyc}} \approx \mathbf{530\text{–}630\text{ MACs/B}}$ (`1,060–1,260 OPs/B`; `~420–530 MACs/B` against sustained HMX).
+     - Single-batch `1×1` pointwise layers on small feature maps (e.g., $20 \times 20 = 400\text{ px} < 530\text{–}630$ when activations are VTCM-resident and weights stream once from DDR) fall *below* the ridge point unless weights are prefetched while an adjacent `3×3` layer runs on HMX.
      - Multi-image batches ($B \ge 2$) or spatial resolutions $\ge 32 \times 32$ ($1024\text{ px}$) sit cleanly in the compute-bound regime once weights stream via `Start<WStream>`.
    - **FP16 (`_Float16 × _Float16`)**: $I_{\text{ridge,FP16}} = \frac{2048\text{ MACs/cyc}}{30\text{ B/cyc}} \approx \mathbf{68\text{ MACs/B}}$ (`136 FLOPs/B`, or `~136` tokens per FP16 weight matrix).
 2. **Matrix-to-Vector Balance Ratio ($R_{\text{HMX/HVX}}$)**:
@@ -141,20 +141,20 @@ Two dimensionless ratios determine which engine governs latency:
 
 ### 2.3 HMX Tile-Occupancy Crossover Law ($\rho_{\min}$)
 
-HMX INT8 peak throughput (`8,192 MACs/pcycle`) exceeds 4-thread HVX `vrmpy` sustained throughput (`~750 MACs/pcycle`) by **$\approx 10.9\times$**. Suppose a non-standard spatial or channel-sparse operator can be embedded into `32 × 32` HMX weight tiles with fraction $\rho \in (0, 1]$ of non-zero weight entries, incurring HVX pack/unpack overhead $c_{\text{pack}}$ cycles per tile. Mapping the operator onto HMX beats a direct 4-thread HVX implementation whenever:
+HMX INT8 peak throughput (`16,384 MACs/pcycle`) exceeds 4-thread HVX `vrmpy` sustained throughput (`~750 MACs/pcycle`) by **$\approx 21.8\times$**. Suppose a non-standard spatial or channel-sparse operator can be embedded into `32 × 32` HMX weight tiles with fraction $\rho \in (0, 1]$ of non-zero weight entries, incurring HVX pack/unpack overhead $c_{\text{pack}}$ cycles per tile. Mapping the operator onto HMX beats a direct 4-thread HVX implementation whenever its useful HMX rate exceeds the **operator class's actual sustained HVX throughput** $R_{\text{HVX,op}}$ (not merely theoretical `vrmpy` peak) and its packing overhead stays below the HVX alternative:
 
-$$\frac{\text{MACs}_{\text{useful}}}{T_{\text{HMX}}(\rho)} > R_{\text{HVX,sustained}} \quad \Longleftrightarrow \quad \rho \;>\; \rho_{\min} \approx \frac{750}{8192} \approx \mathbf{9.2\%\text{–}12.5\%}$$
+$$\frac{\text{MACs}_{\text{useful}}}{T_{\text{HMX}}(\rho)} > R_{\text{HVX,op}} \quad \Longleftrightarrow \quad \rho \;>\; \rho_{\min} = \frac{R_{\text{HVX,op}}}{R_{\text{HMX}}}$$
 
-(and even lower when HVX is already the graph bottleneck and HMX would otherwise sit idle). Table 2.2 illustrates how this crossover law predicts the winning engine across CNN operators:
+Against `vrmpy`-amenable dense reductions ($R_{\text{HVX,op}} \approx 750\text{ MACs/cyc}$), $\rho_{\min} \approx \mathbf{4.6\%\text{–}6.2\%}$. Against layout-constrained spatial operators (such as blocked-planar depthwise convolutions dominated by shifts, widening multiplies, requantization, and LUT epilogues, where $R_{\text{HVX,op}}$ is often an order of magnitude below `vrmpy` peak), $\rho_{\min}$ drops to **$\sim 1\%\text{–}2\%$**—provided the HMX embedding avoids heavy `im2col` expansion overhead (and even lower when HVX is already the graph bottleneck and HMX would otherwise sit idle). Table 2.2 illustrates how this crossover law predicts the winning engine across CNN operators:
 
 | Operator Pattern | HMX Embedding Strategy | Tile Occupancy $\rho$ | Effective HMX Rate | Winning Engine & Measured Outcome |
 |---|---|---|---|---|
-| Grouped Conv (`C/G >= 32`) | Dense per-group `32×32` weight blocks (`StreamedGroupedHmx2dPipe`) | **`100%`** (`32/32`) | `~7,500` MACs/cyc | **HMX** (`8–10×` faster than HVX) |
-| RGB `7×7` Stride-2 Stem | Pack `3 ch × 7 dx = 21` taps per row into one 32-lane K-tile (`7` K-tiles total) | **`65.6%`** (`21/32`) | `~5,000` MACs/cyc | **HMX** (`StreamedRowStem7x7S2FromStreamPipe`, `~18 µs` for `256×256×3 -> 128×128×64`) |
-| `ConvTranspose` `4×4` s2 (`Ci -> Co`) | Algebraic fold into dense `3×3` s1 (`Ci -> 4·Co`) + `DepthToSpace2x` | **`100%`** (`4/4` active taps per phase) | `~7,500` MACs/cyc | **HMX** (`Conv3x3Single` + 1-pass HVX `DepthToSpace2x`) |
+| Grouped Conv (`C/G >= 32`) | Dense per-group `32×32` weight blocks (`StreamedGroupedHmx2dPipe`) | **`100%`** (`32/32`) | `~12,500–14,500` MACs/cyc | **HMX** (`>15×` faster than HVX) |
+| RGB `7×7` Stride-2 Stem | Pack `3 ch × 7 dx = 21` taps per row into one 32-lane K-tile (`7` K-tiles total) | **`65.6%`** (`21/32`) | `~8,000–9,500` MACs/cyc | **HMX** (`StreamedRowStem7x7S2FromStreamPipe`, `~18 µs` for `256×256×3 -> 128×128×64`) |
+| `ConvTranspose` `4×4` s2 (`Ci -> Co`) | Algebraic fold into dense `3×3` s1 (`Ci -> 4·Co`) + `DepthToSpace2x` | **`100%`** (`4/4` active taps per phase) | `~12,500–14,500` MACs/cyc | **HMX** (`Conv3x3Single` + 1-pass HVX `DepthToSpace2x`) |
 | `7×7` Depthwise @ `32×32` | Per-channel `[32 y, 32 x_in] × [32 x_in, 32 x_out]` Toeplitz `:single` (`7` row taps) | **`21.9%`** (`7/32`) | `~1,790` MACs/cyc | **HMX** (`StreamedDw7x7ToeplitzPreExpPipe`: `11.0 µs` vs. `44.8 µs` HVX = **`4.1×` speedup**) |
-| `5×5` Depthwise (`32×32`, `384 ch`) | Block-diagonal `G = C/32` (`25` K-tiles) vs. HVX `Dw5x5Stage` | `3.1%` (`1/32`) | `~256` MACs/cyc | **Context-dependent**: HVX `Dw5x5Stage` wins standalone on large $H \times W$; HMX `StreamedGroupedHmx2dPipe` wins in inverted-residual + SE blocks where HVX is `VPERM`-saturated and HMX has idle capacity |
-| `3×3` Depthwise (`H×W >= 64×64`) | Direct 4-thread HVX `Dw3x3Stage` (`9` taps) | `3.1%` if HMX (`1/32`) | `~256` MACs/cyc | **HVX** (`Dw3x3Pipe` avoids `9×` `im2col` amplification) |
+| `5×5` Depthwise (`32×32`, `384 ch`) | Block-diagonal `G = C/32` (`25` K-tiles) vs. HVX `Dw5x5Stage` | `3.1%` (`1/32`) | `~400–512` MACs/cyc | **Context-dependent**: HVX `Dw5x5Stage` avoids `25×` `im2col` amplification on large $H \times W$; HMX `StreamedGroupedHmx2dPipe` wins when `im2col` fits cheaply or HVX is `VPERM`-saturated |
+| `3×3` Depthwise (`C % 32 == 0`) | Block-diagonal `G = C/32` with direct shifted-plane `:single` reads (`StreamedGrouped3x3SinglePipe`) vs. HVX `Dw3x3Stage` | `3.1%` (`1/32`) | `~400–512` MACs/cyc | **HMX** when direct shifted-plane reads avoid `9×` `im2col` expansion (`3–4×` faster than 4-thread HVX); **HVX** when channels cannot fill 32-ch blocks or weight expansion is disallowed |
 
 ---
 
@@ -168,13 +168,15 @@ Given spatial dimensions $(H_{\text{out}}, W_{\text{out}})$, batch size $B$, inp
    $$R_q = \left\lceil \frac{W_{\text{out}}}{4} \right\rceil, \qquad T_{\text{spatial}} = B \cdot \left\lceil \frac{H_{\text{out}} \cdot R_q}{16} \right\rceil, \qquad C_{b,\text{out}} = \left\lceil \frac{C_{\text{out}}}{32} \right\rceil, \qquad K_t = \left\lceil \frac{(C_{\text{in}} / G) \cdot K_h K_w}{32} \right\rceil$$
 
 2. **HMX cycle lower bound ($C_{\text{HMX}}$)**:
-   - **Static INT8 saturated-output Conv / GEMM (`:deep` tiles)**:
+   - **Static INT8 saturated-output Conv / GEMM (`64×32 × 32×32` `:deep` or strided `:single` tiles)**:
      $$N_{\text{deep}} = T_{\text{spatial}} \cdot C_{b,\text{out}} \cdot K_t, \qquad N_{\text{out}} = T_{\text{spatial}} \cdot C_{b,\text{out}}$$
-     $$C_{\text{HMX,INT8}} = 8 \, N_{\text{deep}} + 6 \, N_{\text{out}} \quad [\text{pcycles}]$$
+     $$C_{\text{HMX,INT8}} = 4 \, N_{\text{deep}} + 6 \, N_{\text{out}} \quad [\text{pcycles}]$$
+     *(Architectural floor; dual-acc `mxswapacc` production loops sustain `~4.3–4.6` pcycles/mul when HVX workers are idle and `~5.0–5.2` pcycles/mul under concurrent 4-worker HVX SMT load, plus `~6–10` pcycles/output-tile.)*
    - **Toeplitz `7×7` Depthwise @ `32×32` (`:single` croutons, `2` croutons $\times$ `7` taps per channel)**:
      $$N_{\text{single}} = 14 \, B \, C_{\text{out}}, \qquad N_{\text{out}} = B \, C_{\text{out}}, \qquad C_{\text{HMX,DW7}} = 4 \, N_{\text{single}} + 6 \, N_{\text{out}} = 62 \, B \, C_{\text{out}} \quad [\text{pcycles}]$$
    - **Dynamic W8A8 Conv / GEMM (`int32` 4-slice readout)**:
-     $$C_{\text{HMX,W8A8}} = 8 \, N_{\text{deep}} + 28 \, N_{\text{out}} \quad [\text{pcycles}]$$
+     $$C_{\text{HMX,W8A8}} = 4 \, N_{\text{deep}} + 28 \, N_{\text{out}} \quad [\text{pcycles}]$$
+     *(Architectural floor; single-accumulator loops without `mxswapacc` sustain lower effective throughput than dual-accumulator schedules.)*
    - **FP16 Conv / GEMM / FlashAttention ($Q K^T$ or $P V$)**:
      With $T_{32} = \lceil M / 32 \rceil$, $N_{b} = \lceil N / 32 \rceil$, $K_{b} = \lceil K / 32 \rceil$:
      $$C_{\text{HMX,FP16}} = 16 \, (T_{32} \cdot N_{b} \cdot K_{b}) + 8 \, (T_{32} \cdot N_{b}) \quad [\text{pcycles}]$$
@@ -220,32 +222,30 @@ For a multi-layer `schedule::Graph` whose intermediate feature maps fit inside t
      $$T_{\text{DMA,boundary}} = \frac{B_{\text{DMA,boundary}}}{BW_{\text{UDMA}}}, \qquad T_{\text{DMA,interior}} = \frac{B_{\text{DMA,interior}}}{BW_{\text{UDMA}}}$$
 
 2. **Compute the Hardware Roofline Floor ($T_{\text{floor}}$)**:
-   Sum $T_{\text{HMX}} = \sum_i C_{\text{HMX},i} / 1497.6$ and $T_{\text{HVX}} = \sum_i C_{\text{HVX},i} / 1497.6$ across all stages:
-   $$T_{\text{floor}} \;=\; T_{\text{DMA,boundary}} \;+\; \max\!\left(\,T_{\text{HMX}},\;\; T_{\text{HVX}},\;\; T_{\text{DMA,interior}}\,\right) \quad [\text{µs}]$$
-   *(If a subgraph contains strictly sequential driverless HVX barriers that cannot overlap with any adjacent HMX stage, add only their unoverlappable tail $\Delta T_{\text{HVX,serial}}$ outside the $\max$, or evaluate stage-by-stage $\sum_s T_{\text{floor},s}$ and compare against the global-overlap $T_{\text{floor}}$ to see how much cross-stage HVX$\parallel$HMX fusion can recover.)*
+   Evaluate both the **global-overlap bound** (summing $T_{\text{HMX}} = \sum_i C_{\text{HMX},i} / 1497.6$ and $T_{\text{HVX}} = \sum_i C_{\text{HVX},i} / 1497.6$ across all stages) and the **stage-serialized bound** across `Bound<Pipeline>` synchronization barriers:
+   $$T_{\text{floor,global}} \;=\; T_{\text{DMA,boundary}} \;+\; \max\!\left(\,T_{\text{HMX}},\;\; T_{\text{HVX}},\;\; T_{\text{DMA,interior}}\,\right) \quad [\text{µs}]$$
+   $$T_{\text{floor,stage}} \;=\; T_{\text{DMA,boundary}} \;+\; \sum_{s} \max\!\left(\,T_{\text{HMX},s},\;\; T_{\text{HVX},s},\;\; T_{\text{DMA},s}\,\right) \quad [\text{µs}]$$
+   - $T_{\text{floor,stage}}$ is the realistic lower bound for an unfused sequence of synchronized pipelines (especially when driverless pure-HVX stages sit between HMX stages), while $T_{\text{floor,stage}} - T_{\text{floor,global}}$ quantifies how much latency cross-stage HVX$\parallel$HMX fusion can recover.
+   - **Model sanity invariant**: If any isolated stage beats its predicted $T_{\text{floor}}$ on hardware, treat that as a calibration fault in the analytical ceiling or operation count—recalibrate against hardware PMU before trusting downstream triage.
 
 3. **Compute the Practical Production Target ($T_{\text{target}}$)**:
-   Each synchronized `Bound<Pipeline>` boundary incurs a pipeline fill/drain and thread-claim tail of $\tau_{\text{sync}} \approx 0.55\text{–}0.75\text{ µs}$ (`~800–1,100 pcycles` when dispatch helpers inline cleanly):
-   $$T_{\text{target}} \;=\; T_{\text{floor}} \;+\; 0.60\text{ µs} \times N_{\text{sync}}$$
+   Each synchronized `Bound<Pipeline>` boundary incurs a pipeline fill/drain and thread-claim tail of $\tau_{\text{sync}} \approx 0.55\text{–}0.75\text{ µs}$ (`~800–1,100 pcycles` when dispatch helpers inline cleanly); for HMX-bound INT8 stages running concurrently with 4 active HVX workers, use the SMT-sustained HMX rate (`~5.0` pcycles/mul) in $T_{\text{target}}$:
+   $$T_{\text{target}} \;=\; T_{\text{floor,sustained}} \;+\; 0.60\text{ µs} \times N_{\text{sync}}$$
    - **Interpretation**:
      - $T_{\text{measured}} > 1.25 \, T_{\text{target}}$: Major structural bottleneck present (wrong engine assignment, missing fusion, register spills, unoverlapped weight DMA, or cold out-of-line helpers).
-     - $T_{\text{floor}} < T_{\text{measured}} \le T_{\text{target}}$: **Production-optimal regime** (`88%–98%` of the ideal hardware floor).
+     - $T_{\text{floor}} < T_{\text{measured}} \le T_{\text{target}}$: **Production-optimal regime** (`85%–98%` of the sustained hardware floor).
 
 ### 3.4 Empirical Validation Across CNN, ViT, and LLM Workloads
 
-Table 3.2 compares the closed-form equations in Sections 3.1–3.3 directly against measured steady-state cDSP latencies on VENTUNO Q across five representative CNN stage topologies (all verified at `Cos > 0.999` vs. FP32) plus production ViT and LLM workloads.
+Table 3.2 compares the closed-form equations in Sections 3.1–3.3 directly against measured steady-state cDSP latencies on VENTUNO Q across representative HMX-bound CNN, HVX-bound ViT, and DDR-BW-bound LLM workloads.
 
-| Workload & Dominant Regime | $T_{\text{HMX}}$ | $T_{\text{HVX}}$ | $T_{\text{DMA}}$ | $T_{\text{floor}}$ (Hardware Floor) | $T_{\text{target}}$ (Production Target) | Measured `benzene` Latency | Roofline Efficiency $\eta = T_{\text{floor}} / T_{\text{meas}}$ |
+| Workload & Dominant Regime | $T_{\text{HMX}}$ (Peak Floor) | $T_{\text{HVX}}$ | $T_{\text{DMA}}$ | $T_{\text{floor}}$ (Hardware Floor) | $T_{\text{target}}$ (Sustained Target) | Measured `benzene` Latency | Efficiency vs. $T_{\text{floor}}$ |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **ResNet-D 4-Block Stage** (`256@40² -> 512@20²`, AvgPool+1×1 sc, 16 convs) — *HMX-bound* | `60.5 µs` | `34.7 µs` | `43.8 µs` | `71.2 µs` | `80.2 µs` | **`77.1 µs`** (`76.3` min) | **`92.3%`** |
-| **ASPP + UNet Decoder** (dilation `1/2/4`, Concat, Bilinear2×, ConvTranspose4×4 s2) — *HMX-bound* | `103.9 µs` | `56.8 µs` | `42.1 µs` | `117.0 µs` | `123.6 µs` | **`120.3 µs`** (`118.0` min) | **`97.2%`** |
-| **ResNeXt RGB Stem + Grouped Stage** (`3@256² -> 64@64²`, 7×7 s2, MaxPool3×3 s2, `G=4`) — *HMX-bound* | `82.3 µs` | `58.8 µs` | `16.5 µs` | `83.5 µs` | `88.3 µs` | **`90.1 µs`** (`88.7` min) | **`92.6%`** |
-| **ConvNeXt 4-Block Stage** (`96@64² -> 192@32²`, Down2×2, 4× [DW7×7 + PW1+GELU + PW2+Add]) — *Balanced HMX∥HVX* | `144.5 µs` | `123.5 µs` | `60.8 µs` | `154.3 µs` | `162.7 µs` | **`155.9 µs`** (`152.6` min) | **`98.9%`** |
-| **MBConv + SE 4-Block Stage** (`64@64² -> 128@32²`, DW3×3/5×5, GAP+SE, 12× HardSwish/Sigmoid) — *HVX-bound* | `121.4 µs` | `170.3 µs` | `53.3 µs` | `176.8 µs` | `191.2 µs` | **`192.6 µs`** (`189.6` min) | **`91.8%`** |
-| **VGGT-1B ViT Global `qkv` Dispatch** (`8448` tok, `1024 -> 3072` W8A8 + LayerNorm + QK-Norm + 2D RoPE) — *HVX-epilogue-bound* | `2.40 ms` | `7.08 ms` | `2.00 ms` | `7.15 ms` | `7.75 ms` | **`7.65 ms`** (`11.45M` cyc) | **`93.5%`** |
+| **Dense INT8 `1×1` Conv** (`256 -> 1024`, `150` VTCM tiles, `5` strips, pure HMX) — *HMX-bound* | `121.8 µs` | `~0 µs` | `0 µs` | `121.8 µs` | `144.0 µs` | **`138.8 µs`** (`36.3` TOPS) | **`87.8%`** |
+| **Dense INT8 `3×3` Conv + `g32_u7` SiLU** (`256 -> 256` @ `160²`, `5` strips, `Single3x3`) — *HMX-bound (SMT∥HVX)* | `628.2 µs` | `~400 µs` | `0 µs` | `628.2 µs` | `789.3 µs` | **`805.8 µs`** (`37.5` TOPS) | **`78.0%`** (`98%` SMT ceiling) |
+| **VGGT-1B ViT Global `qkv` Dispatch** (`8448` tok, `1024 -> 3072` W8A8 + LayerNorm + QK-Norm + 2D RoPE) — *HVX-epilogue-bound* | `1.32 ms` | `7.08 ms` | `2.00 ms` | `7.15 ms` | `7.75 ms` | **`7.65 ms`** (`11.45M` cyc) | **`93.5%`** |
 | **Cosmos3-Edge 28-Layer LLM Decode (8-bit)** (`M=1`, `~2.20 GB` DDR weights) — *DDR-BW-bound* | — | `~18 ms` | `46.8 ms` | `46.8 ms` | `49.5 ms` | **`47.8 ms/tok`** | **`97.9%`** |
 | **Cosmos3-Edge 28-Layer LLM Decode (4-bit)** (`M=1`, `~1.18 GB` DDR weights+scales) — *DDR-BW-bound* | — | `~14 ms` | `25.1 ms` | `25.1 ms` | `27.5 ms` | **`25.8 ms/tok`** | **`97.3%`** |
-| **Cosmos3-Edge 28-Layer LLM Prefill** (`1024` tokens, W8A8 + FlashAttention) — *HMX+HVX-coupled* | `~218 ms` | `~165 ms` | `~49 ms` | `238 ms` | `275 ms` | **`273 ms`** | **`87.2%`** |
 
 ---
 
@@ -299,7 +299,7 @@ Before writing custom C++ primitives or low-level vector code, exhaust four high
    - **Eliminate structural copies and redundant expansion buffers**: Rewrite structured transposed convolutions into dense convolution + spatial rearrange; eliminate `Concat` copies by writing parallel branches directly into disjoint channel offsets via `DeclareTensors` + `Updates<T>` ([dsp-template-library.md §6.3](dsp-template-library.md#63-graph-operator-adapters-and-partial-write-edges-operators)); and prefer direct blocked-planar HMX reads over explicit `im2col` buffers on stride-1 spatial convolutions.
 
 2. **VTCM Residency, Per-Stage Chunking, and Graph Partitioning**:
-   - **Prioritize irregular-access residency**: Keep active feature maps in VTCM (`Memory::kVtcm` or `kAnchor = true`), giving highest VTCM priority to compressed feature tables consumed by data-dependent or indirect access patterns (gather, interpolation, sparse attention) over strictly sequential streaming tensors.
+   - **Prioritize irregular-access residency and anchor long-lived tensors**: Keep active feature maps in VTCM (`Memory::kVtcm` or `kAnchor = true`), giving highest VTCM priority to compressed feature tables consumed by data-dependent or indirect access patterns (gather, interpolation, sparse attention) over strictly sequential streaming tensors. Because the static arena stacks each stage's transient scratch above the highest live buffer offset rather than inside dead interior holes, anchor tensors that outlive larger predecessors (`kAnchor = true`) while leaving short-lived streams unanchored to minimize peak VTCM extent.
    - **Decouple batch chunk size by stage working set**: Because spatial activation volume shrinks monotonically while weight-to-activation ratio rises with depth, partition multi-item batches into per-stage maximal balanced chunks inside `schedule::Repeat` so working sets stay within 8 MiB VTCM while amortizing weight DMA across the largest feasible chunk at every depth.
    - **Respect static planner limits and tighten DDR arena liveness**: Partition graphs cleanly when placed tensor counts approach `arena::kMaximumTensors` (`64`), reserving `Given` tensors strictly for cross-graph boundaries, and anchor `DeclareTensors` scopes immediately before the first writer to maximize `GraphMemory` DDR arena reuse.
    - **Enforce hardware alignment**: Preserve `2048 B` (`kTileBytes`) alignment on HMX buffers and `128 B` (never `4096 B` page) alignment on DDR tensors ([dsp-performance-notes.md §3.3.1](dsp-performance-notes.md#331-weight-dma-slowdown-under-4096-b-ddr-page-alignment)).
@@ -343,7 +343,7 @@ hexagon-readelf --dyn-syms -W build/benzene/pkg/lib/libbenzene_skel.so | c++filt
 
 Every hot kernel and modified module must pass six static checks:
 
-1. **Zero HVX stack spills**: Search the function body for `vmem(r29+#...)`. Because worker stacks live in DDR, every spilled vector per loop iteration adds DDR-backed `HVXST_L2` / `HVXLD_L2` traffic. Fix spills by hoisting struct bounds/strides into local scalars, adding `__restrict`, reducing register-live unroll factors, or marking the hot loop helper `[[gnu::noinline]]` so `worker_main` scaffolding registers do not collide with the 32 architectural HVX registers.
+1. **Zero HVX stack spills**: Search the function body for `vmem(r29+#...)` and corroborate with dynamic `HVXLD_L2` (`0x118`) counts in Gate 3 to weigh spills by loop trip count. Because worker stacks live in DDR and HVX has no callee-saved vector registers, every spilled vector per loop iteration—including compiler-hoisted loop-invariant constants or live caller vectors across a `[[gnu::noinline]]` call—adds DDR-backed `HVXST_L2` / `HVXLD_L2` traffic. Fix spills by hoisting struct bounds/strides into local scalars, adding `__restrict`, reducing register-live unroll factors, avoiding live vector state across non-inlined call boundaries, or isolating the hot loop body in a self-contained `[[gnu::noinline]]` helper so `worker_main` scaffolding registers do not collide with the 32 architectural HVX registers.
 2. **Hardware `loop0` / `loop1` generation**: Confirm counted inner loops emit `loop0(label, rN)` and `:endloop0` rather than scalar compare-and-branch packets (`if (p0) jump:nt`). Write counted trip loops explicitly (`const int pairs = n >> 1; for (int i = 0; i < pairs; i++)`) rather than pointer/index inequality loops (`for (; v + 1 < v1; v += 2)`), which frequently block LLVM from proving trip count and emit mispredicted branches on every iteration.
 3. **Zero unintended software divisions**: Confirm no calls to `__hexagon_divsi3`, `__hexagon_udivsi3`, or `__hexagon_modsi3` appear in worker/driver stages. Replace constant divisors with `scalar::fast_div<kDiv>(x)` ([`scalar/round.h`](../benzene/dsp/scalar/round.h)) and guard single-chunk fast paths (`if (a.tiles <= kTileChunk)`) so unit-to-tile index decomposition uses shifts or constants.
 4. **Inlined dispatch `of()` builders and zero PLT `memcpy`/`memset`**: Confirm `ValueProvider::of` helpers do not appear as out-of-line functions (keep LLVM inline cost `< 87` by computing derived strides inside the primitive; [dsp-performance-notes.md §5.3.1](dsp-performance-notes.md#531-callsite-inlining-thresholds-on-dispatch-helpers)) and no `memcpy@plt` / `memset@plt` calls appear on inter-dispatch paths.
@@ -366,7 +366,7 @@ Run correctness checks from fastest/cheapest to full on-board validation; abort 
 Once Gate 1 and Gate 2 pass, measure true causal speedup following the attribution protocol in [dsp-performance-notes.md §2.4](dsp-performance-notes.md#24-causal-attribution-protocol-and-noise-floor):
 
 1. **Suppress 32-byte fetch-alignment noise**: Compile A/B stage comparisons with `-falign-functions=64` (`0.2%–2.6%` swings regularly occur from function start address `mod 32` alone even when machine instructions are identical).
-2. **Run ABBA interleaved trials and track both clock domains**: Measure `A -> B -> B -> A` (e.g., 3 rounds = 6 warm runs each, `>= 20–50` internal iterations per run after warmup) on an otherwise idle board (no concurrent `scp`/`rsync` transfers, which inflate `SYSTEM_BUSY` `0xef`), reporting both host FastRPC wall time and on-DSP QTimer/`pcycles` so host/RPC regressions are never masked.
+2. **Run ABBA interleaved trials and track both clock domains**: Measure `A -> B -> B -> A` (e.g., 3 rounds = 6 warm runs each, `>= 20–50` internal iterations per run after warmup, using sample counts divisible by the batch size so partial tail batches do not skew per-item PMU averages) on an otherwise idle board (no concurrent `scp`/`rsync` transfers, which inflate `SYSTEM_BUSY` `0xef`), reporting both host FastRPC wall time and on-DSP QTimer/`pcycles` so host/RPC regressions are never masked.
 3. **Judge vector codegen by `HVX_PKT` (`0x111`), not total VLIW packets (`0x3`)**: Because 4 worker threads share the HVX pipes, an edit that lowers `COMMITTED_PKT_ANY` (`0x3`) while raising `HVX_PKT` (`0x111`) increases `COPROC_BUSY` (`0xed`) and slows execution ([dsp-performance-notes.md §4.3](dsp-performance-notes.md#43-hvx-unit-sharing-and-packet-contention)).
 4. **Offline per-unit packet check (optional)**: Strip `-fPIC` on a standalone LTO harness and run `hexagon-sim -mv75 --timing` (where available in the toolchain) at $N$ vs. $0$ units to read exact noise-free per-unit `HVX_PKT` and `HVXLD_L2` deltas.
 
@@ -384,7 +384,7 @@ Combine your analytical bounds $(T_{\text{HMX}}, T_{\text{HVX}}, T_{\text{DMA}})
 | Regime | Analytical & PMU Signature | Primary Optimization Target |
 |---|---|---|
 | **1. HMX Compute-Bound** | $T_{\text{meas}} \approx T_{\text{HMX}} > \max(T_{\text{HVX}}, T_{\text{DMA}})$; dual accumulators active in `loop0` | Reduce `K_tiles` / padding waste; pair output columns with `mxswapacc`; hide adjacent HVX stages concurrently on workers |
-| **2. HVX Pipe-Bound (`COPROC_BUSY`)** | $T_{\text{HVX}} > T_{\text{HMX}}$; high `HVX_PKT` (`0x111`) & `COPROC_BUSY` (`0xed`); low L2 miss rate | Cut `HVX_PKT`/vec (`g32_u8 -> g32_u7`, widening add `->` 4-op `FastAdd`, `Conv3x3Single` to skip `im2col`, or map onto HMX if $\rho > 10\%$) |
+| **2. HVX Pipe-Bound (`COPROC_BUSY`)** | $T_{\text{HVX}} > T_{\text{HMX}}$; high `HVX_PKT` (`0x111`) & `COPROC_BUSY` (`0xed`); low L2 miss rate | Cut `HVX_PKT`/vec (`g32_u8 -> g32_u7`, widening add `->` 4-op `FastAdd`, `Conv3x3Single` to skip `im2col`, or offload onto HMX whenever $\rho > R_{\text{HVX,op}} / R_{\text{HMX}}$ without excessive pack expansion) |
 | **3. HVX Spill / L2 Traffic-Bound** | `HVXLD_L2` (`0x118`) / `HVXST_L2` (`0x123`) exceeds tensor vectors by $k \times \text{iters}$, or high `HVXLD_L2_MISS` | Eliminate `r29` stack spills; pin high-reuse tensor in VTCM; apply zero-bloat K/V head striping if stride aliases `128 KiB` L2 period |
 | **4. UDMA / DDR Bandwidth-Bound** | `UDMA_ACTIVE_CYCLES` (`0x240`) or `AXI_READ_REQUEST` (`0x40`) spans stage; HMX/HVX idle on ring waits | Split layer-0 weights from multi-layer streams; launch `Start<WStream>` earlier; verify `128 B` (not `4096 B`) DDR alignment; use `DmaRing::initialize_single`; quantize weights (`8-bit -> 4-bit` for `M=1` GEMV) |
 | **5. Control / Sync / Fetch-Bound** | High `CYCLES_1` (`0x3b`), `IU_NO_PKT` (`0xe8`), or `T_wall >> pcycles / 1497.6` | Inline `of()` builders (`cost < 87`); remove inter-dispatch `memcpy`/`memset`; merge tiny sequential pipelines or use `kDriverless` `WorkerPipeline`; check `GraphMemory` arena reuse |
