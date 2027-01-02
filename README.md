@@ -25,6 +25,7 @@ Measured on physical VENTUNO Q hardware (Hexagon v75 @ `1498 MHz`, 4× 128 B HVX
 | **SAM 2.1 Hiera-S** (`fp16`) | `sam2` | `1024×1024` (30 videos) | Encoder 155 ms/frame; 200 ms/obj·frame | Mask IoU 0.999; J&F 0.895 / 0.848 *(fp32: 0.895 / 0.848)* |
 | **RT-DETRv2-R50** (`static_int8+w8a8`) | `rtdetrv2` | `640×640` (`b=1..6`) | 14.2 ms/img (`b=1`), 13.0 ms (`b=2`), 12.5 ms (`b=6`) | COCO 500 imgs: AP 55.58, AP50 73.75 *(fp32: 55.94, 74.28)* |
 | **RTMDet-m** (`static_int8`) | `rtmdet` | `640×640` (`b=1..8`) | 9.08 ms/img (`b=1`), 7.80 ms (`b=5`), 7.63 ms (`b=8`) | COCO-Person 500 imgs: AP 64.01, AP50 85.26 *(fp32: 64.37)* |
+| **YOLO11-m-seg** (`static_int8+w8a8`) | `yolo11m_seg` | `640×640` (`b=1..8`) | 6.68 ms/img (`b=1`), 5.99 ms (`b=2`), 5.47 ms (`b=4`) | COCO 500 imgs: Box 52.52, Mask 43.89 *(fp32: 53.02, 44.01)* |
 | **RTMPose-l** (`static_int8+w8a8`) | `rtmpose` | `384×288` (`b=1..16`, 133 kpts) | 4.53 ms/crop (`b=1`), 3.16 ms (`b=5`), 2.82 ms (`b=16`) | WholeBody 500 crops: AP 63.65, Body 72.66 *(fp32: 64.44)* |
 | **Cosmos3-Edge** (`w8a8_sq05s_gptq`) | `cosmos3_edge` | 8 imgs / 1024-tok prefill | Vision 1.24 s (1 img 0.19 s); prefill 273 ms; decode 47.8 ms/tok (4-bit 25.8–32.8 ms) | Vision/prefill RMS 6.4% / 7.1%; decode vs. BF16 KL 0.0057, top-1 100% (4-bit KL 0.041) |
 
@@ -67,9 +68,10 @@ $PY -m benzene.models.horizonstream.checks.end_to_end w8a8_tfc --samples 0-9
 $PY -m benzene.models.abot_recon.checks.end_to_end w8a8_th --samples 0-9
 $PY -m benzene.models.sam2.checks.end_to_end --samples 0-29
 
-# Object Detection, Whole-Body Pose & Vision-Language
+# Object Detection, Instance Segmentation, Whole-Body Pose & Vision-Language
 $PY -m benzene.models.rtdetrv2.checks.end_to_end --limit 500 --batch 2
 $PY -m benzene.models.rtmdet.checks.end_to_end --limit 500 --batch 5
+$PY -m benzene.models.yolo11m_seg.checks.end_to_end --limit 500 --batch 4
 $PY -m benzene.models.rtmpose.checks.end_to_end --limit 500 --batch 5
 $PY -m benzene.models.cosmos3_edge.checks.generate device w8a8_sq05s_gptq --samples 0-7  # add --dec4 dev_w8a8_q4hs
 ```
