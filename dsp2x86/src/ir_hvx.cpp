@@ -641,6 +641,64 @@ bool IrLifter::lift_hvx(llvm::IRBuilder<> * builder,
         }
         return true;
     }
+    if (opcode == "V6_vaddubh" || opcode == "V6_vaddubh_acc" || opcode == "V6_vsububh" ||
+        opcode == "V6_vaddhw" || opcode == "V6_vaddhw_acc" || opcode == "V6_vsubhw" ||
+        opcode == "V6_vadduhw" || opcode == "V6_vadduhw_acc" || opcode == "V6_vsubuhw") {
+        const bool is_accumulate = ends_with(opcode, "_acc");
+        const bool is_sub = starts_with(opcode, "V6_vsub");
+        const bool is_byte_to_half = contains(opcode, "ubh");
+        const bool is_unsigned = is_byte_to_half || contains(opcode, "uhw");
+        const unsigned offset = is_accumulate ? 1 : 0;
+        const int wd = decode_reg_w(operand_register(instruction, 0));
+        llvm::Value * vu = read_v(builder, state, decode_reg_v(operand_register(instruction, 1 + offset)));
+        llvm::Value * vv = read_v(builder, state, decode_reg_v(operand_register(instruction, 2 + offset)));
+        if (is_byte_to_half) {
+            std::vector<int> even_mask(64);
+            std::vector<int> odd_mask(64);
+            for (int i = 0; i < 64; ++i) {
+                even_mask[i] = 2 * i;
+                odd_mask[i] = 2 * i + 1;
+            }
+            auto widen_half = [&](const std::vector<int> & mask, int half) {
+                llvm::Value * a = builder->CreateZExt(builder->CreateShuffleVector(vu, vu, mask), vec64_i16_type_);
+                llvm::Value * b = builder->CreateZExt(builder->CreateShuffleVector(vv, vv, mask), vec64_i16_type_);
+                llvm::Value * result = is_sub ? builder->CreateSub(a, b) : builder->CreateAdd(a, b);
+                if (is_accumulate) {
+                    result = builder->CreateAdd(
+                        as_i16(read_v(builder, state, decode_reg_w(operand_register(instruction, 1)) + half)), result);
+                }
+                return as_i8(result);
+            };
+            write_v(state, wd, widen_half(even_mask, 0));
+            write_v(state, wd + 1, widen_half(odd_mask, 1));
+        } else {
+            llvm::Value * vu16 = as_i16(vu);
+            llvm::Value * vv16 = as_i16(vv);
+            std::vector<int> even_mask(32);
+            std::vector<int> odd_mask(32);
+            for (int i = 0; i < 32; ++i) {
+                even_mask[i] = 2 * i;
+                odd_mask[i] = 2 * i + 1;
+            }
+            auto widen_half = [&](const std::vector<int> & mask, int half) {
+                llvm::Value * ea = builder->CreateShuffleVector(vu16, vu16, mask);
+                llvm::Value * eb = builder->CreateShuffleVector(vv16, vv16, mask);
+                llvm::Value * a = is_unsigned ? builder->CreateZExt(ea, vec32_i32_type_)
+                                              : builder->CreateSExt(ea, vec32_i32_type_);
+                llvm::Value * b = is_unsigned ? builder->CreateZExt(eb, vec32_i32_type_)
+                                              : builder->CreateSExt(eb, vec32_i32_type_);
+                llvm::Value * result = is_sub ? builder->CreateSub(a, b) : builder->CreateAdd(a, b);
+                if (is_accumulate) {
+                    result = builder->CreateAdd(
+                        as_i32(read_v(builder, state, decode_reg_w(operand_register(instruction, 1)) + half)), result);
+                }
+                return as_i8(result);
+            };
+            write_v(state, wd, widen_half(even_mask, 0));
+            write_v(state, wd + 1, widen_half(odd_mask, 1));
+        }
+        return true;
+    }
     if (opcode == "V6_vaddubsat" || opcode == "V6_vsububsat" || opcode == "V6_vaddbsat" || opcode == "V6_vsubbsat" ||
         opcode == "V6_vaddhsat" || opcode == "V6_vsubhsat" || opcode == "V6_vadduhsat" || opcode == "V6_vsubuhsat" ||
         opcode == "V6_vaddwsat" || opcode == "V6_vsubwsat") {
@@ -950,6 +1008,47 @@ bool IrLifter::lift_hvx(llvm::IRBuilder<> * builder,
         };
         llvm::Value * low = shift_one(vv);
         llvm::Value * high = shift_one(vu);
+        std::vector<int> interleave(128);
+        for (int i = 0; i < 64; ++i) {
+            interleave[2 * i] = i;
+            interleave[2 * i + 1] = 64 + i;
+        }
+        write_v(state, decode_reg_v(operand_register(instruction, 0)),
+                builder->CreateShuffleVector(low, high, interleave));
+        return true;
+    }
+    if (opcode == "V6_vasrvuhubsat" || opcode == "V6_vasrvuhubrndsat") {
+        const int wu = decode_reg_w(operand_register(instruction, 1));
+        llvm::Value * v_low = as_i16(read_v(builder, state, wu));
+        llvm::Value * v_high = as_i16(read_v(builder, state, wu + 1));
+        llvm::Value * shifts = read_v(builder, state, decode_reg_v(operand_register(instruction, 2)));
+        const bool round = (opcode == "V6_vasrvuhubrndsat");
+        std::vector<int> even_mask(64);
+        std::vector<int> odd_mask(64);
+        for (int i = 0; i < 64; ++i) {
+            even_mask[i] = 2 * i;
+            odd_mask[i] = 2 * i + 1;
+        }
+        auto * v64i32 = llvm::FixedVectorType::get(int32_type_, 64);
+        auto * seven_vec = llvm::ConstantVector::getSplat(llvm::ElementCount::getFixed(64), builder->getInt32(7));
+        auto * zero_vec = llvm::Constant::getNullValue(v64i32);
+        auto * one_vec = llvm::ConstantVector::getSplat(llvm::ElementCount::getFixed(64), builder->getInt32(1));
+        auto shift_half = [&](llvm::Value * half_u16, const std::vector<int> & shift_mask) -> llvm::Value * {
+            llvm::Value * sh_bytes = builder->CreateShuffleVector(shifts, shifts, shift_mask);
+            llvm::Value * sh32 = builder->CreateAnd(builder->CreateZExt(sh_bytes, v64i32), seven_vec);
+            llvm::Value * v32 = builder->CreateZExt(half_u16, v64i32);
+            if (round) {
+                llvm::Value * has_shift = builder->CreateICmpNE(sh32, zero_vec);
+                llvm::Value * safe_sub = builder->CreateSelect(has_shift, builder->CreateSub(sh32, one_vec), zero_vec);
+                llvm::Value * half = builder->CreateSelect(has_shift, builder->CreateShl(one_vec, safe_sub), zero_vec);
+                v32 = builder->CreateAdd(v32, half);
+            }
+            llvm::Value * shifted = builder->CreateLShr(v32, sh32);
+            shifted = saturate_vector_unsigned(builder, shifted, 8);
+            return builder->CreateTrunc(shifted, llvm::FixedVectorType::get(int8_type_, 64));
+        };
+        llvm::Value * low = shift_half(v_low, even_mask);
+        llvm::Value * high = shift_half(v_high, odd_mask);
         std::vector<int> interleave(128);
         for (int i = 0; i < 64; ++i) {
             interleave[2 * i] = i;
@@ -1280,6 +1379,43 @@ bool IrLifter::lift_hvx(llvm::IRBuilder<> * builder,
         auto helper = (opcode == "V6_vdelta") ? runtime_hvx_vdelta_ : runtime_hvx_vrdelta_;
         write_v(state, decode_reg_v(operand_register(instruction, 0)),
                 hvx_call_binary(builder, helper, source, control));
+        return true;
+    }
+    if (opcode == "V6_vlutvvbi" || opcode == "V6_vlutvvb_oracci" ||
+        opcode == "V6_vlutvvb" || opcode == "V6_vlutvvb_oracc") {
+        const bool is_oracc = contains(opcode, "_oracc");
+        const bool is_imm = ends_with(opcode, "i");
+        const unsigned offset = is_oracc ? 1 : 0;
+        llvm::Value * indices = read_v(builder, state, decode_reg_v(operand_register(instruction, 1 + offset)));
+        llvm::Value * table = read_v(builder, state, decode_reg_v(operand_register(instruction, 2 + offset)));
+        llvm::Value * selector =
+            is_imm ? builder->getInt32(static_cast<uint32_t>(operand_immediate(instruction, 3 + offset)))
+                   : read_r(builder, state, decode_reg_r(operand_register(instruction, 3 + offset)));
+        auto * destination = get_scratch_vector(0);
+        auto * source_indices = get_scratch_vector(1);
+        auto * source_table = get_scratch_vector(2);
+        builder->CreateAlignedStore(indices, source_indices, llvm::Align(64));
+        builder->CreateAlignedStore(table, source_table, llvm::Align(64));
+        builder->CreateCall(runtime_hvx_vlutvvb_, {destination, source_indices, source_table, selector});
+        llvm::Value * result = builder->CreateAlignedLoad(vec128_i8_type_, destination, llvm::Align(64));
+        if (is_oracc) {
+            result = builder->CreateOr(read_v(builder, state, decode_reg_v(operand_register(instruction, 1))), result);
+        }
+        write_v(state, decode_reg_v(operand_register(instruction, 0)), result);
+        return true;
+    }
+
+    if (opcode == "V6_vmpyih" || opcode == "V6_vmpyih_acc") {
+        const bool is_accumulate = (opcode == "V6_vmpyih_acc");
+        const unsigned offset = is_accumulate ? 1 : 0;
+        llvm::Value * vu = as_i16(read_v(builder, state, decode_reg_v(operand_register(instruction, 1 + offset))));
+        llvm::Value * vv = as_i16(read_v(builder, state, decode_reg_v(operand_register(instruction, 2 + offset))));
+        llvm::Value * result = builder->CreateMul(vu, vv);
+        if (is_accumulate) {
+            result = builder->CreateAdd(
+                as_i16(read_v(builder, state, decode_reg_v(operand_register(instruction, 1)))), result);
+        }
+        write_v(state, decode_reg_v(operand_register(instruction, 0)), as_i8(result));
         return true;
     }
 

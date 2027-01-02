@@ -81,16 +81,17 @@ struct HmxUnit {
     Fp16ActivationPairState fp16_activation_pairs[16];
     uint32_t fp16_batch_generation = 0;
 
-    alignas(64) int32_t int32_accumulators[64][32] = {};
+    alignas(64) int32_t int32_accumulators[2][64][32] = {};
     alignas(64) int16_t u8s8_weight_pairs[kMaxInt8BatchTiles][16][4][16];
     U8S8WeightTileState u8s8_weight_tiles[kMaxInt8BatchTiles];
     uint32_t u8s8_batch_generation = 0;
 
     uint32_t bias_address = 0;
+    uint32_t int32_active = 0;
     bool fp16_dirty = false;
     bool fp16_accumulators_zeroed = true;
-    bool int32_dirty = false;
-    bool int32_accumulators_zeroed = true;
+    bool int32_dirty[2] = {false, false};
+    bool int32_accumulators_zeroed[2] = {true, true};
 
     bool has_pending_fp16_activation = false;
     bool has_pending_fp16_weight = false;
@@ -99,6 +100,7 @@ struct HmxUnit {
     uint32_t pending_fp16_range = 0;
 
     bool has_pending_u8_activation = false;
+    bool has_pending_u8_single = false;
     bool has_pending_s8_weight = false;
     uint32_t pending_u8_activation_address = 0;
     uint32_t pending_s8_weight_address = 0;
@@ -109,6 +111,7 @@ struct HmxUnit {
 
     void clear_fp16();
     void clear_int32();
+    void swap_acc();
 };
 
 }

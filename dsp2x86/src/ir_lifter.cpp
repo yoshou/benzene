@@ -130,21 +130,27 @@ void IrLifter::init_runtime_declarations(llvm::Module * module) {
 
     runtime_hmx_clear_fp16_ = declare("dsp_hmx_clear_fp16", void_type_, {pointer_type_});
     runtime_hmx_clear_int32_ = declare("dsp_hmx_clear_int32", void_type_, {pointer_type_});
+    runtime_hmx_swap_acc_ = declare("dsp_hmx_swap_acc", void_type_, {pointer_type_});
     runtime_hmx_load_bias_ = declare("dsp_hmx_load_bias", void_type_, {pointer_type_, int32_type_});
     runtime_hmx_mul_fp16_ = declare("dsp_hmx_mul_fp16", void_type_,
                                     {pointer_type_, int32_type_, int32_type_, int32_type_});
     runtime_hmx_mul_u8s8_ = declare("dsp_hmx_mul_u8s8", void_type_,
                                     {pointer_type_, int32_type_, int32_type_, int32_type_, int32_type_});
+    runtime_hmx_mul_u8s8_single_ = declare("dsp_hmx_mul_u8s8_single", void_type_,
+                                           {pointer_type_, int32_type_, int32_type_, int32_type_, int32_type_});
     runtime_hmx_stage_activation_fp16_ = declare("dsp_hmx_stage_activation_fp16", void_type_,
                                                  {pointer_type_, int32_type_, int32_type_});
     runtime_hmx_stage_weight_fp16_ = declare("dsp_hmx_stage_weight_fp16", void_type_,
                                              {pointer_type_, int32_type_, int32_type_});
     runtime_hmx_stage_activation_u8_ = declare("dsp_hmx_stage_activation_u8", void_type_,
                                                {pointer_type_, int32_type_, int32_type_});
+    runtime_hmx_stage_activation_u8_single_ = declare("dsp_hmx_stage_activation_u8_single", void_type_,
+                                                      {pointer_type_, int32_type_, int32_type_});
     runtime_hmx_stage_weight_s8_ = declare("dsp_hmx_stage_weight_s8", void_type_,
                                            {pointer_type_, int32_type_, int32_type_, int32_type_});
     runtime_hmx_store_fp16_ = declare("dsp_hmx_store_fp16", void_type_, {pointer_type_, int32_type_});
     runtime_hmx_store_u8_ = declare("dsp_hmx_store_u8", void_type_, {pointer_type_, int32_type_, int32_type_});
+    runtime_hmx_store_u8_sat_ = declare("dsp_hmx_store_u8_sat", void_type_, {pointer_type_, int32_type_});
 
     runtime_sfrecipa_ = declare("dsp_sfrecipa", int32_type_, {int32_type_, int32_type_, pointer_type_});
     runtime_sffixupn_ = declare("dsp_sffixupn", int32_type_, {int32_type_, int32_type_});
@@ -179,6 +185,8 @@ void IrLifter::init_runtime_declarations(llvm::Module * module) {
                                            {pointer_type_, pointer_type_, pointer_type_});
     runtime_hvx_vdelta_ = declare("dsp_hvx_vdelta", void_type_, {pointer_type_, pointer_type_, pointer_type_});
     runtime_hvx_vrdelta_ = declare("dsp_hvx_vrdelta", void_type_, {pointer_type_, pointer_type_, pointer_type_});
+    runtime_hvx_vlutvvb_ = declare("dsp_hvx_vlutvvb", void_type_,
+                                   {pointer_type_, pointer_type_, pointer_type_, int32_type_});
     runtime_hvx_vgathermh_ = declare("dsp_hvx_vgathermh", void_type_,
                                      {pointer_type_, pointer_type_, pointer_type_, int32_type_, int32_type_,
                                       pointer_type_});
@@ -189,6 +197,7 @@ void IrLifter::init_runtime_declarations(llvm::Module * module) {
     mark_argmem(runtime_hvx_vdmpy_sf_hf_acc_);
     mark_argmem(runtime_hvx_vdelta_);
     mark_argmem(runtime_hvx_vrdelta_);
+    mark_argmem(runtime_hvx_vlutvvb_);
 }
 
 llvm::GlobalVariable * IrLifter::intern_string(const std::string & text) {
@@ -1351,6 +1360,7 @@ void IrLifter::lift_hmx_operations(llvm::IRBuilder<> * builder,
     const HmxOperation * activation_fp16 = nullptr;
     const HmxOperation * weight_fp16 = nullptr;
     const HmxOperation * activation_u8 = nullptr;
+    bool activation_u8_single = false;
     const HmxOperation * weight_s8 = nullptr;
     bool weight_s8_deep = false;
 
@@ -1361,6 +1371,9 @@ void IrLifter::lift_hmx_operations(llvm::IRBuilder<> * builder,
                 break;
             case HmxOperationKind::kClearInt32:
                 builder->CreateCall(runtime_hmx_clear_int32_, {cpu_argument_});
+                break;
+            case HmxOperationKind::kSwapAcc:
+                builder->CreateCall(runtime_hmx_swap_acc_, {cpu_argument_});
                 break;
             case HmxOperationKind::kLoadBias:
                 builder->CreateCall(runtime_hmx_load_bias_, {cpu_argument_, read_r(builder, state, operation.rs)});
@@ -1373,6 +1386,11 @@ void IrLifter::lift_hmx_operations(llvm::IRBuilder<> * builder,
                 break;
             case HmxOperationKind::kActivationU8:
                 activation_u8 = &operation;
+                activation_u8_single = false;
+                break;
+            case HmxOperationKind::kActivationU8Single:
+                activation_u8 = &operation;
+                activation_u8_single = true;
                 break;
             case HmxOperationKind::kWeightS8:
                 weight_s8 = &operation;
@@ -1392,6 +1410,9 @@ void IrLifter::lift_hmx_operations(llvm::IRBuilder<> * builder,
             case HmxOperationKind::kStoreU8:
                 builder->CreateCall(runtime_hmx_store_u8_,
                                     {cpu_argument_, read_r(builder, state, operation.rs), builder->getInt32(0)});
+                break;
+            case HmxOperationKind::kStoreU8Sat:
+                builder->CreateCall(runtime_hmx_store_u8_sat_, {cpu_argument_, read_r(builder, state, operation.rs)});
                 break;
             case HmxOperationKind::kNone:
                 break;
@@ -1419,19 +1440,37 @@ void IrLifter::lift_hmx_operations(llvm::IRBuilder<> * builder,
         });
     }
     if (activation_u8 != nullptr && weight_s8 != nullptr) {
-        builder->CreateCall(runtime_hmx_mul_u8s8_, {
-            cpu_argument_,
-            read_r(builder, state, activation_u8->rs),
-            read_r(builder, state, weight_s8->rs),
-            read_r(builder, state, activation_u8->rt),
-            builder->getInt32(weight_s8_deep ? 1 : 0)
-        });
+        if (activation_u8_single) {
+            builder->CreateCall(runtime_hmx_mul_u8s8_single_, {
+                cpu_argument_,
+                read_r(builder, state, activation_u8->rs),
+                read_r(builder, state, activation_u8->rt),
+                read_r(builder, state, weight_s8->rs),
+                builder->getInt32(weight_s8_deep ? 1 : 0)
+            });
+        } else {
+            builder->CreateCall(runtime_hmx_mul_u8s8_, {
+                cpu_argument_,
+                read_r(builder, state, activation_u8->rs),
+                read_r(builder, state, weight_s8->rs),
+                read_r(builder, state, activation_u8->rt),
+                builder->getInt32(weight_s8_deep ? 1 : 0)
+            });
+        }
     } else if (activation_u8 != nullptr) {
-        builder->CreateCall(runtime_hmx_stage_activation_u8_, {
-            cpu_argument_,
-            read_r(builder, state, activation_u8->rs),
-            read_r(builder, state, activation_u8->rt)
-        });
+        if (activation_u8_single) {
+            builder->CreateCall(runtime_hmx_stage_activation_u8_single_, {
+                cpu_argument_,
+                read_r(builder, state, activation_u8->rs),
+                read_r(builder, state, activation_u8->rt)
+            });
+        } else {
+            builder->CreateCall(runtime_hmx_stage_activation_u8_, {
+                cpu_argument_,
+                read_r(builder, state, activation_u8->rs),
+                read_r(builder, state, activation_u8->rt)
+            });
+        }
     } else if (weight_s8 != nullptr) {
         builder->CreateCall(runtime_hmx_stage_weight_s8_, {
             cpu_argument_,

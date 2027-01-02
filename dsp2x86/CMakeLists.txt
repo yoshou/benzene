@@ -86,10 +86,14 @@ if(BENZENE_ROOT AND BENZENE_BUILD_DIR)
         ${BENZENE_ROOT}/host/measurement.cpp
         ${BENZENE_ROOT}/host/model_file.cpp
         ${BENZENE_ROOT}/host/romav2_commands.cpp
+        ${BENZENE_ROOT}/host/rtdetrv2_commands.cpp
+        ${BENZENE_ROOT}/host/rtmdet_commands.cpp
+        ${BENZENE_ROOT}/host/rtmpose_commands.cpp
         ${BENZENE_ROOT}/host/sam2_commands.cpp
         ${BENZENE_ROOT}/host/timing.cpp
         ${BENZENE_ROOT}/host/vggt_commands.cpp
         ${BENZENE_ROOT}/host/vggt_network.cpp
+        ${BENZENE_ROOT}/host/yolo11m_seg_commands.cpp
         ${BENZENE_BUILD_DIR}/benzene_stub.c
         ${CMAKE_CURRENT_SOURCE_DIR}/host_compat/dma_buf_compat.c
     )

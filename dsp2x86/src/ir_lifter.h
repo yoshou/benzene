@@ -168,15 +168,19 @@ class IrLifter {
 
     llvm::FunctionCallee runtime_hmx_clear_fp16_;
     llvm::FunctionCallee runtime_hmx_clear_int32_;
+    llvm::FunctionCallee runtime_hmx_swap_acc_;
     llvm::FunctionCallee runtime_hmx_load_bias_;
     llvm::FunctionCallee runtime_hmx_mul_fp16_;
     llvm::FunctionCallee runtime_hmx_mul_u8s8_;
+    llvm::FunctionCallee runtime_hmx_mul_u8s8_single_;
     llvm::FunctionCallee runtime_hmx_stage_activation_fp16_;
     llvm::FunctionCallee runtime_hmx_stage_weight_fp16_;
     llvm::FunctionCallee runtime_hmx_stage_activation_u8_;
+    llvm::FunctionCallee runtime_hmx_stage_activation_u8_single_;
     llvm::FunctionCallee runtime_hmx_stage_weight_s8_;
     llvm::FunctionCallee runtime_hmx_store_fp16_;
     llvm::FunctionCallee runtime_hmx_store_u8_;
+    llvm::FunctionCallee runtime_hmx_store_u8_sat_;
 
     llvm::FunctionCallee runtime_sfrecipa_;
     llvm::FunctionCallee runtime_sffixupn_;
@@ -197,6 +201,7 @@ class IrLifter {
     llvm::FunctionCallee runtime_hvx_vdmpy_sf_hf_acc_;
     llvm::FunctionCallee runtime_hvx_vdelta_;
     llvm::FunctionCallee runtime_hvx_vrdelta_;
+    llvm::FunctionCallee runtime_hvx_vlutvvb_;
     llvm::FunctionCallee runtime_hvx_vgathermh_;
 
     void init_types();

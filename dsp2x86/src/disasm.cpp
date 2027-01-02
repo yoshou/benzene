@@ -24,15 +24,18 @@ bool try_decode_hmx(uint32_t word, HmxOperation * operation) {
     switch (pattern) {
         case 0xa6e00013u: *operation = {HmxOperationKind::kClearFp16, word, 0, 0}; return true;
         case 0xa6e00011u: *operation = {HmxOperationKind::kClearInt32, word, 0, 0}; return true;
+        case 0xa6e00014u: *operation = {HmxOperationKind::kSwapAcc, word, 0, 0}; return true;
         case 0x920000feu: *operation = {HmxOperationKind::kLoadBias, word, rs, 0}; return true;
         case 0x920000e2u: *operation = {HmxOperationKind::kActivationFp16, word, rs, rt}; return true;
         case 0x920020efu: *operation = {HmxOperationKind::kWeightFp16, word, rs, rt}; return true;
         case 0xa6e02004u: *operation = {HmxOperationKind::kStoreFp16, word, rs, rt}; return true;
         case 0x920000e0u: *operation = {HmxOperationKind::kActivationU8, word, rs, rt}; return true;
+        case 0x920000f0u: *operation = {HmxOperationKind::kActivationU8Single, word, rs, rt}; return true;
         case 0x920020e8u: *operation = {HmxOperationKind::kWeightS8Deep, word, rs, rt}; return true;
         case 0x920020e0u: *operation = {HmxOperationKind::kWeightS8, word, rs, rt}; return true;
         case 0xa6e0000eu: *operation = {HmxOperationKind::kStoreU8Retain, word, rs, rt}; return true;
         case 0xa6e00006u: *operation = {HmxOperationKind::kStoreU8, word, rs, rt}; return true;
+        case 0xa6e00004u: *operation = {HmxOperationKind::kStoreU8Sat, word, rs, rt}; return true;
         default: return false;
     }
 }

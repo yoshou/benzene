@@ -1103,6 +1103,23 @@ void dsp_hvx_vrdelta(uint8_t * __restrict destination,
     std::memcpy(__builtin_assume_aligned(destination, 64), &current, 128);
 }
 
+void dsp_hvx_vlutvvb(uint8_t * __restrict destination,
+                     const uint8_t * __restrict indices,
+                     const uint8_t * __restrict table,
+                     uint32_t selector) {
+    const uint8_t match = static_cast<uint8_t>((selector & 7u) << 5);
+    const uint32_t base = ((selector & 1u) << 6) | ((selector >> 1) & 1u);
+    auto * __restrict out = static_cast<uint8_t *>(__builtin_assume_aligned(destination, 64));
+    const auto * __restrict idx_ptr = static_cast<const uint8_t *>(__builtin_assume_aligned(indices, 64));
+    const auto * __restrict tbl_ptr = static_cast<const uint8_t *>(__builtin_assume_aligned(table, 64));
+    alignas(32) uint8_t lut[32];
+    for (int k = 0; k < 32; ++k) lut[k] = tbl_ptr[base + 2 * k];
+    for (int i = 0; i < 128; ++i) {
+        const uint8_t idx = idx_ptr[i];
+        out[i] = ((idx & 0xe0u) == match) ? lut[idx & 31u] : 0u;
+    }
+}
+
 void dsp_hvx_vgathermh(dsp2x86::CpuState * cpu, uint8_t * destination, uint8_t * mask_destination,
                        uint32_t base_address, uint32_t region_size, const uint8_t * offsets) {
     const auto * offset_halves = reinterpret_cast<const uint16_t *>(offsets);

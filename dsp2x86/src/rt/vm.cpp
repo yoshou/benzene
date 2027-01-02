@@ -692,6 +692,13 @@ void dsp_call_external(dsp2x86::CpuState * cpu, const char * symbol_name) {
         }
         return;
     }
+    if (std::strcmp(symbol_name, "memcmp") == 0) {
+        cpu->r[0] = (cpu->r[2] == 0)
+                        ? 0u
+                        : static_cast<uint32_t>(
+                              std::memcmp(cpu->memory_base + cpu->r[0], cpu->memory_base + cpu->r[1], cpu->r[2]));
+        return;
+    }
     if (std::strcmp(symbol_name, "memalign") == 0 || std::strcmp(symbol_name, "__wrap_memalign") == 0) {
         cpu->r[0] = cpu->virtual_machine->allocator.allocate(cpu->r[1], cpu->r[0]);
         return;

@@ -21,15 +21,18 @@ enum class HmxOperationKind : uint8_t {
     kNone = 0,
     kClearFp16,
     kClearInt32,
+    kSwapAcc,
     kLoadBias,
     kActivationFp16,
     kWeightFp16,
     kActivationU8,
+    kActivationU8Single,
     kWeightS8,
     kWeightS8Deep,
     kStoreFp16,
     kStoreU8Retain,
     kStoreU8,
+    kStoreU8Sat,
 };
 
 struct HmxOperation {

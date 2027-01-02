@@ -346,7 +346,7 @@ bool IrLifter::lift_scalar(llvm::IRBuilder<> * builder,
         opcode == "Y6_dmpause" || opcode == "Y6_dmcfgwr" || opcode == "A4_ext" || opcode == "R6_release_at_vi") {
         return true;
     }
-    if (opcode == "Y2_barrier" || opcode == "Y2_syncht" || opcode == "Y2_pause") {
+    if (opcode == "Y2_barrier" || opcode == "Y2_syncht" || opcode == "Y2_pause" || opcode == "J2_pause") {
         builder->CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
         return true;
     }
@@ -1016,20 +1016,29 @@ bool IrLifter::lift_scalar(llvm::IRBuilder<> * builder,
         write_r(state, rd, builder->CreateSelect(condition, result, old_value));
         return true;
     }
-    if (opcode == "A2_subh_l16_ll" || opcode == "A2_subh_h16_ll") {
-        llvm::Value * a = builder->CreateSExt(
-            builder->CreateTrunc(read_r(builder, state, decode_reg_r(operand_register(instruction, 1))), int16_type_),
-            int32_type_);
-        llvm::Value * b = builder->CreateSExt(
-            builder->CreateTrunc(read_r(builder, state, decode_reg_r(operand_register(instruction, 2))), int16_type_),
-            int32_type_);
-        llvm::Value * difference = builder->CreateSub(a, b);
-        if (opcode == "A2_subh_h16_ll") {
-            difference = builder->CreateShl(difference, 16);
-        } else {
-            difference = builder->CreateSExt(builder->CreateTrunc(difference, int16_type_), int32_type_);
+    if (starts_with(opcode, "A2_addh_") || starts_with(opcode, "A2_subh_")) {
+        const bool is_sub = starts_with(opcode, "A2_subh_");
+        const bool is_h16 = contains(opcode, "_h16_");
+        const bool is_sat = contains(opcode, "_sat_");
+        const bool a_high = is_h16 && (ends_with(opcode, "_hl") || ends_with(opcode, "_hh"));
+        const bool b_high = ends_with(opcode, "_lh") || ends_with(opcode, "_hh") ||
+                            (!is_h16 && ends_with(opcode, "_hl"));
+        llvm::Value * rt = read_r(builder, state, decode_reg_r(operand_register(instruction, 1)));
+        llvm::Value * rs = read_r(builder, state, decode_reg_r(operand_register(instruction, 2)));
+        llvm::Value * a = a_high ? builder->CreateAShr(rt, 16)
+                                 : builder->CreateSExt(builder->CreateTrunc(rt, int16_type_), int32_type_);
+        llvm::Value * b = b_high ? builder->CreateAShr(rs, 16)
+                                 : builder->CreateSExt(builder->CreateTrunc(rs, int16_type_), int32_type_);
+        llvm::Value * result = is_sub ? builder->CreateSub(a, b) : builder->CreateAdd(a, b);
+        if (is_sat) {
+            result = saturate_signed(builder, result, 16, state);
         }
-        write_r(state, decode_reg_r(operand_register(instruction, 0)), difference);
+        if (is_h16) {
+            result = builder->CreateShl(result, 16);
+        } else if (!is_sat) {
+            result = builder->CreateSExt(builder->CreateTrunc(result, int16_type_), int32_type_);
+        }
+        write_r(state, decode_reg_r(operand_register(instruction, 0)), result);
         return true;
     }
     if (opcode == "A4_bitspliti") {
@@ -1057,6 +1066,16 @@ bool IrLifter::lift_scalar(llvm::IRBuilder<> * builder,
                                    : builder->CreateOr(builder->CreateShl(rs, shift),
                                                        builder->CreateLShr(rs, 32u - shift));
         write_r(state, decode_reg_r(operand_register(instruction, 0)), result);
+        return true;
+    }
+    if (opcode == "S6_rol_i_p") {
+        llvm::Value * rss = read_d(builder, state, decode_reg_d(operand_register(instruction, 1)));
+        const uint32_t shift = static_cast<uint32_t>(operand_immediate(instruction, 2)) & 63u;
+        llvm::Value * result = (shift == 0)
+                                   ? rss
+                                   : builder->CreateOr(builder->CreateShl(rss, shift),
+                                                       builder->CreateLShr(rss, 64u - shift));
+        write_d(builder, state, decode_reg_d(operand_register(instruction, 0)), result);
         return true;
     }
     if (opcode == "S4_lsli") {
@@ -1380,7 +1399,8 @@ bool IrLifter::lift_scalar(llvm::IRBuilder<> * builder,
         llvm::Value * pt = read_p_i1(builder, state, decode_reg_p(operand_register(instruction, 2)));
         llvm::Value * pu = read_p_i1(builder, state, decode_reg_p(operand_register(instruction, 3)));
         if (ends_with(opcode, "n")) pu = builder->CreateNot(pu);
-        llvm::Value * inner = contains(opcode, "_or") ? builder->CreateOr(pt, pu) : builder->CreateAnd(pt, pu);
+        const bool inner_or = ends_with(opcode, "_or") || ends_with(opcode, "_orn");
+        llvm::Value * inner = inner_or ? builder->CreateOr(pt, pu) : builder->CreateAnd(pt, pu);
         llvm::Value * result = starts_with(opcode, "C4_and") ? builder->CreateAnd(ps, inner)
                                                              : builder->CreateOr(ps, inner);
         write_p_i1(builder, state, decode_reg_p(operand_register(instruction, 0)), result);

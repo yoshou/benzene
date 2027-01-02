@@ -839,6 +839,7 @@ struct U8S8MultiplyContext {
     HmxUnit * hmx;
     const uint8_t * activations;
     const int8_t * weights;
+    uint32_t bank;
     uint32_t tile_count;
     uint32_t weight_stride;
     uint32_t batch_generation;
@@ -879,6 +880,7 @@ void unpack_u8s8_weight_tile(HmxUnit * hmx, uint32_t tile, const int8_t * weight
 }
 
 __attribute__((always_inline)) inline void accumulate_u8s8_row_pair(HmxUnit * hmx,
+                                                                    int32_t (*accumulators)[32],
                                                                     uint32_t row_pair,
                                                                     uint32_t tile_count,
                                                                     uint32_t batch_generation,
@@ -898,14 +900,14 @@ __attribute__((always_inline)) inline void accumulate_u8s8_row_pair(HmxUnit * hm
     Int32x8 accumulator1_group2{};
     Int32x8 accumulator1_group3{};
     if (!start_zeroed) {
-        std::memcpy(&accumulator0_group0, hmx->int32_accumulators[row0 + 0] + 0, 32);
-        std::memcpy(&accumulator0_group1, hmx->int32_accumulators[row0 + 0] + 8, 32);
-        std::memcpy(&accumulator0_group2, hmx->int32_accumulators[row0 + 0] + 16, 32);
-        std::memcpy(&accumulator0_group3, hmx->int32_accumulators[row0 + 0] + 24, 32);
-        std::memcpy(&accumulator1_group0, hmx->int32_accumulators[row0 + 1] + 0, 32);
-        std::memcpy(&accumulator1_group1, hmx->int32_accumulators[row0 + 1] + 8, 32);
-        std::memcpy(&accumulator1_group2, hmx->int32_accumulators[row0 + 1] + 16, 32);
-        std::memcpy(&accumulator1_group3, hmx->int32_accumulators[row0 + 1] + 24, 32);
+        std::memcpy(&accumulator0_group0, accumulators[row0 + 0] + 0, 32);
+        std::memcpy(&accumulator0_group1, accumulators[row0 + 0] + 8, 32);
+        std::memcpy(&accumulator0_group2, accumulators[row0 + 0] + 16, 32);
+        std::memcpy(&accumulator0_group3, accumulators[row0 + 0] + 24, 32);
+        std::memcpy(&accumulator1_group0, accumulators[row0 + 1] + 0, 32);
+        std::memcpy(&accumulator1_group1, accumulators[row0 + 1] + 8, 32);
+        std::memcpy(&accumulator1_group2, accumulators[row0 + 1] + 16, 32);
+        std::memcpy(&accumulator1_group3, accumulators[row0 + 1] + 24, 32);
     }
 
     const size_t activation_offset = static_cast<size_t>(row_block) * 128u + row_offset;
@@ -942,19 +944,20 @@ __attribute__((always_inline)) inline void accumulate_u8s8_row_pair(HmxUnit * hm
         }
     }
 
-    std::memcpy(hmx->int32_accumulators[row0 + 0] + 0, &accumulator0_group0, 32);
-    std::memcpy(hmx->int32_accumulators[row0 + 0] + 8, &accumulator0_group1, 32);
-    std::memcpy(hmx->int32_accumulators[row0 + 0] + 16, &accumulator0_group2, 32);
-    std::memcpy(hmx->int32_accumulators[row0 + 0] + 24, &accumulator0_group3, 32);
-    std::memcpy(hmx->int32_accumulators[row0 + 1] + 0, &accumulator1_group0, 32);
-    std::memcpy(hmx->int32_accumulators[row0 + 1] + 8, &accumulator1_group1, 32);
-    std::memcpy(hmx->int32_accumulators[row0 + 1] + 16, &accumulator1_group2, 32);
-    std::memcpy(hmx->int32_accumulators[row0 + 1] + 24, &accumulator1_group3, 32);
+    std::memcpy(accumulators[row0 + 0] + 0, &accumulator0_group0, 32);
+    std::memcpy(accumulators[row0 + 0] + 8, &accumulator0_group1, 32);
+    std::memcpy(accumulators[row0 + 0] + 16, &accumulator0_group2, 32);
+    std::memcpy(accumulators[row0 + 0] + 24, &accumulator0_group3, 32);
+    std::memcpy(accumulators[row0 + 1] + 0, &accumulator1_group0, 32);
+    std::memcpy(accumulators[row0 + 1] + 8, &accumulator1_group1, 32);
+    std::memcpy(accumulators[row0 + 1] + 16, &accumulator1_group2, 32);
+    std::memcpy(accumulators[row0 + 1] + 24, &accumulator1_group3, 32);
 }
 
 void u8s8_multiply_worker(void * raw, int worker_index, int worker_count) {
     auto * context = static_cast<U8S8MultiplyContext *>(raw);
     HmxUnit * hmx = context->hmx;
+    int32_t (*accumulators)[32] = hmx->int32_accumulators[context->bank];
     const uint32_t tile_count = context->tile_count;
     const uint32_t weight_stride = context->weight_stride;
     const uint32_t batch_generation = context->batch_generation;
@@ -968,9 +971,19 @@ void u8s8_multiply_worker(void * raw, int worker_index, int worker_count) {
     }
 
     for (uint32_t row_pair = index; row_pair < 32u; row_pair += stride) {
-        accumulate_u8s8_row_pair(hmx, row_pair, tile_count, batch_generation, true, start_zeroed,
+        accumulate_u8s8_row_pair(hmx, accumulators, row_pair, tile_count, batch_generation, true, start_zeroed,
                                  context->activations);
     }
+}
+
+inline uint8_t saturate_u8_value(int32_t acc, int32_t bias, int64_t mantissa, int shift, int64_t zero) {
+    const int64_t total = static_cast<int64_t>(acc) + static_cast<int64_t>(bias);
+    const int64_t steps =
+        (shift >= 0) ? (total >> shift) : static_cast<int64_t>(static_cast<uint64_t>(total) << (-shift));
+    const int64_t quantized = zero + ((steps * mantissa) >> 14);
+    if (quantized <= 0) return 0u;
+    if (quantized >= 255) return 255u;
+    return static_cast<uint8_t>(quantized);
 }
 
 }
@@ -1049,12 +1062,18 @@ void HmxUnit::clear_fp16() {
 }
 
 void HmxUnit::clear_int32() {
-    if (int32_dirty) {
-        int32_accumulators_zeroed = true;
-        int32_dirty = false;
+    const uint32_t bank = int32_active;
+    if (int32_dirty[bank]) {
+        int32_accumulators_zeroed[bank] = true;
+        int32_dirty[bank] = false;
     }
     has_pending_u8_activation = false;
+    has_pending_u8_single = false;
     has_pending_s8_weight = false;
+}
+
+void HmxUnit::swap_acc() {
+    int32_active ^= 1u;
 }
 
 }
@@ -1067,6 +1086,10 @@ void dsp_hmx_clear_fp16(dsp2x86::CpuState * cpu) {
 
 void dsp_hmx_clear_int32(dsp2x86::CpuState * cpu) {
     cpu->hmx->clear_int32();
+}
+
+void dsp_hmx_swap_acc(dsp2x86::CpuState * cpu) {
+    cpu->hmx->swap_acc();
 }
 
 void dsp_hmx_load_bias(dsp2x86::CpuState * cpu, uint32_t block_address) {
@@ -1109,11 +1132,30 @@ void dsp_hmx_stage_activation_u8(dsp2x86::CpuState * cpu, uint32_t activation_ad
         const uint32_t deep_weights = hmx->pending_s8_deep_weights;
         hmx->has_pending_s8_weight = false;
         hmx->has_pending_u8_activation = false;
+        hmx->has_pending_u8_single = false;
         dsp_hmx_mul_u8s8(cpu, activation_address, weight_address, range, deep_weights);
     } else {
         hmx->has_pending_u8_activation = true;
+        hmx->has_pending_u8_single = false;
         hmx->pending_u8_activation_address = activation_address;
         hmx->pending_u8_range = range;
+    }
+}
+
+void dsp_hmx_stage_activation_u8_single(dsp2x86::CpuState * cpu, uint32_t activation_rs, uint32_t activation_rt) {
+    dsp2x86::HmxUnit * hmx = cpu->hmx;
+    if (hmx->has_pending_s8_weight) {
+        const uint32_t weight_address = hmx->pending_s8_weight_address;
+        const uint32_t deep_weights = hmx->pending_s8_deep_weights;
+        hmx->has_pending_s8_weight = false;
+        hmx->has_pending_u8_activation = false;
+        hmx->has_pending_u8_single = false;
+        dsp_hmx_mul_u8s8_single(cpu, activation_rs, activation_rt, weight_address, deep_weights);
+    } else {
+        hmx->has_pending_u8_activation = true;
+        hmx->has_pending_u8_single = true;
+        hmx->pending_u8_activation_address = activation_rs;
+        hmx->pending_u8_range = activation_rt;
     }
 }
 
@@ -1122,9 +1164,15 @@ void dsp_hmx_stage_weight_s8(dsp2x86::CpuState * cpu, uint32_t weight_address, u
     if (hmx->has_pending_u8_activation) {
         const uint32_t activation_address = hmx->pending_u8_activation_address;
         const uint32_t effective_range = hmx->pending_u8_range;
+        const bool is_single = hmx->has_pending_u8_single;
         hmx->has_pending_u8_activation = false;
+        hmx->has_pending_u8_single = false;
         hmx->has_pending_s8_weight = false;
-        dsp_hmx_mul_u8s8(cpu, activation_address, weight_address, effective_range, deep_weights);
+        if (is_single) {
+            dsp_hmx_mul_u8s8_single(cpu, activation_address, effective_range, weight_address, deep_weights);
+        } else {
+            dsp_hmx_mul_u8s8(cpu, activation_address, weight_address, effective_range, deep_weights);
+        }
     } else {
         hmx->has_pending_s8_weight = true;
         hmx->pending_s8_weight_address = weight_address;
@@ -1217,7 +1265,9 @@ void dsp_hmx_mul_u8s8(dsp2x86::CpuState * cpu, uint32_t activation_address, uint
     const uint8_t * activation_base = cpu->memory_base + activation_address;
     const int8_t * weight_base = reinterpret_cast<const int8_t *>(cpu->memory_base + weight_address);
     dsp2x86::HmxUnit * hmx = cpu->hmx;
-    hmx->int32_dirty = true;
+    const uint32_t bank = hmx->int32_active;
+    int32_t (*accumulators)[32] = hmx->int32_accumulators[bank];
+    hmx->int32_dirty[bank] = true;
 
     constexpr uint32_t kParallelMinTiles = 4u;
     const int worker_threads = std::min(16, dsp2x86::default_hmx_thread_count());
@@ -1226,14 +1276,15 @@ void dsp_hmx_mul_u8s8(dsp2x86::CpuState * cpu, uint32_t activation_address, uint
         const uint32_t batch = std::min<uint32_t>(dsp2x86::HmxUnit::kMaxInt8BatchTiles, tile_count - base_tile);
         const uint8_t * batch_activations = activation_base + static_cast<size_t>(base_tile) * 2048u;
         const int8_t * batch_weights = weight_base + static_cast<size_t>(base_tile) * weight_stride;
-        const bool start_zeroed = hmx->int32_accumulators_zeroed;
+        const bool start_zeroed = hmx->int32_accumulators_zeroed[bank];
 
         if (worker_threads <= 1 || batch < kParallelMinTiles) {
             for (uint32_t tile = 0; tile < batch; ++tile) {
                 dsp2x86::unpack_u8s8_weight_tile(hmx, tile, batch_weights + static_cast<size_t>(tile) * weight_stride);
             }
             for (uint32_t row_pair = 0; row_pair < 32u; ++row_pair) {
-                dsp2x86::accumulate_u8s8_row_pair(hmx, row_pair, batch, 0u, false, start_zeroed, batch_activations);
+                dsp2x86::accumulate_u8s8_row_pair(hmx, accumulators, row_pair, batch, 0u, false, start_zeroed,
+                                                  batch_activations);
             }
         } else {
             ++hmx->u8s8_batch_generation;
@@ -1247,20 +1298,145 @@ void dsp_hmx_mul_u8s8(dsp2x86::CpuState * cpu, uint32_t activation_address, uint
             context.hmx = hmx;
             context.activations = batch_activations;
             context.weights = batch_weights;
+            context.bank = bank;
             context.tile_count = batch;
             context.weight_stride = weight_stride;
             context.batch_generation = hmx->u8s8_batch_generation;
             context.start_zeroed = start_zeroed;
             hmx->worker_pool.run(worker_threads, dsp2x86::u8s8_multiply_worker, &context);
         }
-        hmx->int32_accumulators_zeroed = false;
+        hmx->int32_accumulators_zeroed[bank] = false;
     }
+}
+
+void dsp_hmx_mul_u8s8_single(dsp2x86::CpuState * cpu, uint32_t activation_rs, uint32_t activation_rt,
+                             uint32_t weight_address, uint32_t deep_weights) {
+    (void)deep_weights;
+    const uint32_t base0 = activation_rs & ~0x7ffu;
+    const int32_t dy = static_cast<int32_t>(activation_rt & ~0x7ffu);
+    const uint32_t base1 = static_cast<uint32_t>(static_cast<int64_t>(base0) + static_cast<int64_t>(dy));
+    const uint32_t spatial_offset = (((activation_rs >> 7) & 0xfu) << 1) | ((activation_rs >> 1) & 1u);
+    const uint32_t spatial_mask = (((activation_rt >> 7) & 0xfu) << 1) | ((activation_rt >> 1) & 1u);
+    const uint32_t channel_start = (activation_rs >> 2) & 0x1fu;
+    const uint32_t channel_stop = (activation_rt >> 2) & 0x1fu;
+
+    const uint8_t * crouton0 = cpu->memory_base + base0;
+    const uint8_t * crouton1 = cpu->memory_base + base1;
+    const int8_t * weight_tile = reinterpret_cast<const int8_t *>(cpu->memory_base + weight_address);
+    dsp2x86::HmxUnit * hmx = cpu->hmx;
+    const uint32_t bank = hmx->int32_active;
+    int32_t (*accumulators)[32] = hmx->int32_accumulators[bank];
+    hmx->int32_dirty[bank] = true;
+    const bool start_zeroed = hmx->int32_accumulators_zeroed[bank];
+
+    dsp2x86::unpack_u8s8_weight_tile(hmx, 0u, weight_tile);
+
+    uint32_t y_so = 0;
+    uint32_t y_bits = 0;
+    for (uint32_t bit = 0; bit < 5u; ++bit) {
+        if ((spatial_mask >> bit) & 1u) {
+            y_so |= ((spatial_offset >> bit) & 1u) << y_bits;
+            ++y_bits;
+        }
+    }
+    const uint32_t y_limit = 1u << y_bits;
+    const bool all_channels = (channel_start == 0u && channel_stop == 31u);
+    const bool any_channels = (channel_start <= channel_stop);
+
+    for (uint32_t row_pair = 0; row_pair < 32u; ++row_pair) {
+        const uint32_t row0 = row_pair * 2u;
+        dsp2x86::Int32x8 acc0_group0{};
+        dsp2x86::Int32x8 acc0_group1{};
+        dsp2x86::Int32x8 acc0_group2{};
+        dsp2x86::Int32x8 acc0_group3{};
+        dsp2x86::Int32x8 acc1_group0{};
+        dsp2x86::Int32x8 acc1_group1{};
+        dsp2x86::Int32x8 acc1_group2{};
+        dsp2x86::Int32x8 acc1_group3{};
+        if (!start_zeroed) {
+            std::memcpy(&acc0_group0, accumulators[row0 + 0] + 0, 32);
+            std::memcpy(&acc0_group1, accumulators[row0 + 0] + 8, 32);
+            std::memcpy(&acc0_group2, accumulators[row0 + 0] + 16, 32);
+            std::memcpy(&acc0_group3, accumulators[row0 + 0] + 24, 32);
+            std::memcpy(&acc1_group0, accumulators[row0 + 1] + 0, 32);
+            std::memcpy(&acc1_group1, accumulators[row0 + 1] + 8, 32);
+            std::memcpy(&acc1_group2, accumulators[row0 + 1] + 16, 32);
+            std::memcpy(&acc1_group3, accumulators[row0 + 1] + 24, 32);
+        }
+
+        if (any_channels) {
+            uint32_t y_p = 0;
+            uint32_t y_idx = 0;
+            for (uint32_t bit = 0; bit < 5u; ++bit) {
+                if ((spatial_mask >> bit) & 1u) {
+                    y_p |= ((row_pair >> bit) & 1u) << y_idx;
+                    ++y_idx;
+                }
+            }
+            const uint32_t y_sum = y_p + y_so;
+            const bool use_second = (y_sum >= y_limit);
+            const uint32_t y_wrapped = y_sum & (y_limit - 1u);
+            uint32_t src_pair = row_pair & ~spatial_mask;
+            y_idx = 0;
+            for (uint32_t bit = 0; bit < 5u; ++bit) {
+                if ((spatial_mask >> bit) & 1u) {
+                    src_pair |= ((y_wrapped >> y_idx) & 1u) << bit;
+                    ++y_idx;
+                }
+            }
+            const uint8_t * crouton = use_second ? crouton1 : crouton0;
+            const uint8_t * activation_source =
+                crouton + static_cast<size_t>(src_pair >> 1) * 128u + static_cast<size_t>((src_pair & 1u) * 2u);
+            for (int k_pair = 0; k_pair < 16; ++k_pair) {
+                const uint32_t k0 = static_cast<uint32_t>(k_pair * 2);
+                const uint32_t k1 = k0 + 1u;
+                const bool k0_valid = all_channels || (k0 >= channel_start && k0 <= channel_stop);
+                const bool k1_valid = all_channels || (k1 >= channel_start && k1 <= channel_stop);
+                if (!k0_valid && !k1_valid) continue;
+                const int pair_base = k_pair * 8;
+                const uint8_t a00 = k0_valid ? activation_source[pair_base + 0] : 0u;
+                const uint8_t a01 = k1_valid ? activation_source[pair_base + 4] : 0u;
+                const uint8_t a10 = k0_valid ? activation_source[pair_base + 1] : 0u;
+                const uint8_t a11 = k1_valid ? activation_source[pair_base + 5] : 0u;
+                const dsp2x86::Int16x16 activation0 = dsp2x86::broadcast_u8_pair_to_i16x16(a00, a01);
+                const dsp2x86::Int16x16 activation1 = dsp2x86::broadcast_u8_pair_to_i16x16(a10, a11);
+                dsp2x86::Int16x16 weight0;
+                dsp2x86::Int16x16 weight1;
+                dsp2x86::Int16x16 weight2;
+                dsp2x86::Int16x16 weight3;
+                std::memcpy(&weight0, hmx->u8s8_weight_pairs[0][k_pair][0], 32);
+                std::memcpy(&weight1, hmx->u8s8_weight_pairs[0][k_pair][1], 32);
+                std::memcpy(&weight2, hmx->u8s8_weight_pairs[0][k_pair][2], 32);
+                std::memcpy(&weight3, hmx->u8s8_weight_pairs[0][k_pair][3], 32);
+                acc0_group0 += dsp2x86::multiply_add_i16x16(activation0, weight0);
+                acc0_group1 += dsp2x86::multiply_add_i16x16(activation0, weight1);
+                acc0_group2 += dsp2x86::multiply_add_i16x16(activation0, weight2);
+                acc0_group3 += dsp2x86::multiply_add_i16x16(activation0, weight3);
+                acc1_group0 += dsp2x86::multiply_add_i16x16(activation1, weight0);
+                acc1_group1 += dsp2x86::multiply_add_i16x16(activation1, weight1);
+                acc1_group2 += dsp2x86::multiply_add_i16x16(activation1, weight2);
+                acc1_group3 += dsp2x86::multiply_add_i16x16(activation1, weight3);
+            }
+        }
+
+        std::memcpy(accumulators[row0 + 0] + 0, &acc0_group0, 32);
+        std::memcpy(accumulators[row0 + 0] + 8, &acc0_group1, 32);
+        std::memcpy(accumulators[row0 + 0] + 16, &acc0_group2, 32);
+        std::memcpy(accumulators[row0 + 0] + 24, &acc0_group3, 32);
+        std::memcpy(accumulators[row0 + 1] + 0, &acc1_group0, 32);
+        std::memcpy(accumulators[row0 + 1] + 8, &acc1_group1, 32);
+        std::memcpy(accumulators[row0 + 1] + 16, &acc1_group2, 32);
+        std::memcpy(accumulators[row0 + 1] + 24, &acc1_group3, 32);
+    }
+
+    hmx->int32_accumulators_zeroed[bank] = false;
 }
 
 void dsp_hmx_store_u8(dsp2x86::CpuState * cpu, uint32_t output_address, uint32_t retain) {
     const auto * __restrict block = reinterpret_cast<const uint32_t *>(cpu->memory_base + cpu->hmx->bias_address);
     uint8_t * __restrict output = cpu->memory_base + output_address;
     dsp2x86::HmxUnit * hmx = cpu->hmx;
+    const uint32_t bank = hmx->int32_active;
 
     alignas(32) int32_t biases[32];
     alignas(32) int32_t shifts[32];
@@ -1271,7 +1447,7 @@ void dsp_hmx_store_u8(dsp2x86::CpuState * cpu, uint32_t output_address, uint32_t
         shifts[column] = (exponent <= 24) ? (24 - exponent) : 0;
     }
 
-    if (hmx->int32_accumulators_zeroed) {
+    if (hmx->int32_accumulators_zeroed[bank]) {
         alignas(32) uint32_t zero_words[32];
         for (int column = 0; column < 32; ++column) {
             const uint32_t byte_value = static_cast<uint32_t>((biases[column] >> shifts[column]) & 0xff);
@@ -1280,7 +1456,10 @@ void dsp_hmx_store_u8(dsp2x86::CpuState * cpu, uint32_t output_address, uint32_t
         for (int row_block = 0; row_block < 16; ++row_block) {
             std::memcpy(output + row_block * 128, zero_words, 128);
         }
-        if (!retain) hmx->clear_int32();
+        if (!retain) {
+            hmx->clear_int32();
+            hmx->swap_acc();
+        }
         return;
     }
 
@@ -1291,7 +1470,7 @@ void dsp_hmx_store_u8(dsp2x86::CpuState * cpu, uint32_t output_address, uint32_t
         std::memcpy(&shift_vectors[group], shifts + group * 8, 32);
     }
 
-    const int32_t (* __restrict accumulators)[32] = hmx->int32_accumulators;
+    const int32_t (* __restrict accumulators)[32] = hmx->int32_accumulators[bank];
     const dsp2x86::Uint32x8 byte_mask = dsp2x86::Uint32x8{} + 0xffu;
     for (int row_block = 0; row_block < 16; ++row_block) {
         const int row0 = row_block * 4;
@@ -1316,7 +1495,68 @@ void dsp_hmx_store_u8(dsp2x86::CpuState * cpu, uint32_t output_address, uint32_t
             std::memcpy(output_block + group * 32, &packed, 32);
         }
     }
-    if (!retain) hmx->clear_int32();
+    if (!retain) {
+        hmx->clear_int32();
+        hmx->swap_acc();
+    }
+}
+
+void dsp_hmx_store_u8_sat(dsp2x86::CpuState * cpu, uint32_t output_address) {
+    const auto * __restrict block = reinterpret_cast<const uint32_t *>(cpu->memory_base + cpu->hmx->bias_address);
+    uint8_t * __restrict output = cpu->memory_base + output_address;
+    dsp2x86::HmxUnit * hmx = cpu->hmx;
+    const uint32_t bank = hmx->int32_active;
+
+    int32_t biases[32];
+    int64_t mantissas[32];
+    int shifts[32];
+    int64_t zeros[32];
+    for (int column = 0; column < 32; ++column) {
+        const uint32_t scale_word = block[column];
+        const int exponent = static_cast<int>((scale_word >> 10) & 0x1fu);
+        const int64_t fraction = static_cast<int64_t>(scale_word & 0x3ffu);
+        biases[column] = static_cast<int32_t>(block[32 + column]);
+        mantissas[column] = (exponent > 0) ? (1024 + fraction) : fraction;
+        shifts[column] = 20 - exponent;
+        zeros[column] = static_cast<int64_t>((scale_word >> 23) & 0xffu);
+    }
+
+    if (hmx->int32_accumulators_zeroed[bank]) {
+        alignas(32) uint32_t zero_words[32];
+        for (int column = 0; column < 32; ++column) {
+            const uint32_t byte_value =
+                dsp2x86::saturate_u8_value(0, biases[column], mantissas[column], shifts[column], zeros[column]);
+            zero_words[column] = byte_value * 0x01010101u;
+        }
+        for (int row_block = 0; row_block < 16; ++row_block) {
+            std::memcpy(output + row_block * 128, zero_words, 128);
+        }
+        hmx->clear_int32();
+        hmx->swap_acc();
+        return;
+    }
+
+    const int32_t (* __restrict accumulators)[32] = hmx->int32_accumulators[bank];
+    for (int row_block = 0; row_block < 16; ++row_block) {
+        const int row0 = row_block * 4;
+        uint8_t * __restrict output_block = output + row_block * 128;
+        for (int column = 0; column < 32; ++column) {
+            const int32_t bias = biases[column];
+            const int64_t mantissa = mantissas[column];
+            const int shift = shifts[column];
+            const int64_t zero = zeros[column];
+            output_block[column * 4 + 0] =
+                dsp2x86::saturate_u8_value(accumulators[row0 + 0][column], bias, mantissa, shift, zero);
+            output_block[column * 4 + 1] =
+                dsp2x86::saturate_u8_value(accumulators[row0 + 1][column], bias, mantissa, shift, zero);
+            output_block[column * 4 + 2] =
+                dsp2x86::saturate_u8_value(accumulators[row0 + 2][column], bias, mantissa, shift, zero);
+            output_block[column * 4 + 3] =
+                dsp2x86::saturate_u8_value(accumulators[row0 + 3][column], bias, mantissa, shift, zero);
+        }
+    }
+    hmx->clear_int32();
+    hmx->swap_acc();
 }
 
 }

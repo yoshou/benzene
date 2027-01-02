@@ -111,16 +111,21 @@ uint32_t dsp_udma_dmpoll(dsp2x86::CpuState * cpu);
 
 void dsp_hmx_clear_fp16(dsp2x86::CpuState * cpu);
 void dsp_hmx_clear_int32(dsp2x86::CpuState * cpu);
+void dsp_hmx_swap_acc(dsp2x86::CpuState * cpu);
 void dsp_hmx_load_bias(dsp2x86::CpuState * cpu, uint32_t block_address);
 void dsp_hmx_mul_fp16(dsp2x86::CpuState * cpu, uint32_t activation_address, uint32_t weight_address, uint32_t range);
 void dsp_hmx_mul_u8s8(dsp2x86::CpuState * cpu, uint32_t activation_address, uint32_t weight_address, uint32_t range,
                       uint32_t deep_weights);
+void dsp_hmx_mul_u8s8_single(dsp2x86::CpuState * cpu, uint32_t activation_rs, uint32_t activation_rt,
+                             uint32_t weight_address, uint32_t deep_weights);
 void dsp_hmx_stage_activation_fp16(dsp2x86::CpuState * cpu, uint32_t activation_address, uint32_t range);
 void dsp_hmx_stage_weight_fp16(dsp2x86::CpuState * cpu, uint32_t weight_address, uint32_t range);
 void dsp_hmx_stage_activation_u8(dsp2x86::CpuState * cpu, uint32_t activation_address, uint32_t range);
+void dsp_hmx_stage_activation_u8_single(dsp2x86::CpuState * cpu, uint32_t activation_rs, uint32_t activation_rt);
 void dsp_hmx_stage_weight_s8(dsp2x86::CpuState * cpu, uint32_t weight_address, uint32_t range, uint32_t deep_weights);
 void dsp_hmx_store_fp16(dsp2x86::CpuState * cpu, uint32_t output_address);
 void dsp_hmx_store_u8(dsp2x86::CpuState * cpu, uint32_t output_address, uint32_t retain);
+void dsp_hmx_store_u8_sat(dsp2x86::CpuState * cpu, uint32_t output_address);
 
 uint32_t dsp_sfrecipa(uint32_t numerator, uint32_t denominator, uint8_t * predicate_out);
 uint32_t dsp_sffixupn(uint32_t numerator, uint32_t denominator);
@@ -155,6 +160,7 @@ void dsp_hvx_vmin_hf(uint8_t * destination, const uint8_t * left, const uint8_t 
 void dsp_hvx_vgthf(uint8_t * predicate_destination, const uint8_t * left, const uint8_t * right);
 void dsp_hvx_vdelta(uint8_t * destination, const uint8_t * source, const uint8_t * control);
 void dsp_hvx_vrdelta(uint8_t * destination, const uint8_t * source, const uint8_t * control);
+void dsp_hvx_vlutvvb(uint8_t * destination, const uint8_t * indices, const uint8_t * table, uint32_t selector);
 void dsp_hvx_vgathermh(dsp2x86::CpuState * cpu, uint8_t * destination, uint8_t * mask_destination,
                        uint32_t base_address, uint32_t region_size, const uint8_t * offsets);
 
