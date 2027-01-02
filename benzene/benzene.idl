@@ -221,6 +221,14 @@ interface benzene : remote_handle64 {
     // RTMCCHead; outputs SimCC logits simcc_x [batch][133][576] and simcc_y [batch][133][768].
     AEEResult rtmpose(in sequence<int32> references, in sequence<uint8> images, in uint32 batch,
                       rout sequence<float> simcc_x, rout sequence<float> simcc_y);
+
+    // YOLO11-m-seg (COCO 80-class det + 32-proto seg): runs 1..kMaxBatch RGB uint8 images ([batch][640][640][3]);
+    // outputs reg_dists [batch][8400][4] fp32 (DFL ltrb in 640px), cls_logits [batch][8400][80] fp16,
+    // mask_coeffs [batch][8400][32] fp16, protos_u8 [batch][kProtoBytes] blocked-planar u8, and proto_q [64] fp32.
+    AEEResult yolo11m_seg(in sequence<int32> references, in sequence<uint8> images, in uint32 batch,
+                          rout sequence<float> reg_dists, rout sequence<uint16> cls_logits,
+                          rout sequence<uint16> mask_coeffs, rout sequence<uint8> protos_u8,
+                          rout sequence<float> proto_q);
 };
 
 #endif

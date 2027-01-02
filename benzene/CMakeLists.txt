@@ -33,6 +33,7 @@ add_executable(benzene
     host/timing.cpp
     host/vggt_commands.cpp
     host/vggt_network.cpp
+    host/yolo11m_seg_commands.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/benzene_stub.c)
 build_idl(benzene.idl benzene)
 set_target_properties(benzene PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)

@@ -73,7 +73,10 @@ set(MODEL_SOURCES
     models/vggt/aggregator.cpp
     models/vggt/camera_head.cpp
     models/vggt/dpt_head.cpp
-    models/xfeat/xfeat.cpp)
+    models/xfeat/xfeat.cpp
+    models/yolo11m_seg/backbone.cpp
+    models/yolo11m_seg/neck_head.cpp
+    models/yolo11m_seg/yolo11m_seg.cpp)
 set(RPC_SOURCES
     rpc/abot_recon_calls.cpp
     rpc/anysplat_calls.cpp
@@ -89,7 +92,8 @@ set(RPC_SOURCES
     rpc/rtmpose_calls.cpp
     rpc/sam2_calls.cpp
     rpc/session_calls.cpp
-    rpc/vggt_calls.cpp)
+    rpc/vggt_calls.cpp
+    rpc/yolo11m_seg_calls.cpp)
 
 set(SKEL benzene_skel)
 add_library(${SKEL} SHARED ${RUNTIME_SOURCES} ${SCALAR_SOURCES} ${VECTOR_SOURCES} ${MODEL_SOURCES} ${RPC_SOURCES}

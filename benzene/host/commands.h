@@ -10,6 +10,7 @@ int run_romav2(int argc, char ** argv);
 int run_rtdetrv2(int argc, char ** argv);
 int run_rtmdet(int argc, char ** argv);
 int run_rtmpose(int argc, char ** argv);
+int run_yolo11m_seg(int argc, char ** argv);
 int run_vggt(int argc, char ** argv);
 int run_anysplat(int argc, char ** argv);
 int run_horizonstream(int argc, char ** argv);

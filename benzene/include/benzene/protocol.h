@@ -1238,4 +1238,61 @@ constexpr int kReferences =
 
 }
 
+namespace yolo11m_seg {
+
+constexpr int kImageSize = 640;
+constexpr int kImageChannels = 3;
+constexpr int kImageBytes = kImageSize * kImageSize * kImageChannels;
+constexpr int kMaxBatch = 8;
+
+constexpr int kLevels = 3;
+constexpr int kNumAnchors = 8400;
+constexpr int kClasses = 80;
+constexpr int kClassesPad = 96;
+constexpr int kMasks = 32;
+constexpr int kProtoSize = 160;
+constexpr int kProtoBytes = kMasks * kProtoSize * kProtoSize;
+constexpr int kPsaTokens = 400;
+constexpr int kPsaHidden = 256;
+constexpr int kPsaHeads = 4;
+constexpr int kPsaKeyDim = 32;
+constexpr int kPsaValDim = 64;
+constexpr int kPsaFfnDim = 512;
+
+constexpr int kSatConvs = 111;
+constexpr int kFastAdds = 16;
+constexpr int kPsaLinears = 4;
+constexpr int kHeadI32 = 9;
+
+namespace sat_conv_part {
+enum : int { kWeights = 0, kOutputBlocks, kAux, kPadCodes, kCount };
+}
+
+namespace add_part {
+enum : int { kParams = 0, kCount };
+}
+
+namespace w8a8_linear_part {
+enum : int { kStream = 0, kScalesBias, kInvSmooth, kCount };
+}
+
+namespace psa_meta_part {
+enum : int { kInDq = 0, kOutQ, kPeWeights, kPeBias, kCount };
+}
+
+namespace i32_conv_part {
+enum : int { kStream = 0, kScalesBias, kCount };
+}
+
+namespace proto_meta_part {
+enum : int { kProtoQ = 0, kCount };
+}
+
+constexpr int kReferences =
+    kSatConvs * blob_references(sat_conv_part::kCount) + kFastAdds * blob_references(add_part::kCount) +
+    kPsaLinears * blob_references(w8a8_linear_part::kCount) + blob_references(psa_meta_part::kCount) +
+    kHeadI32 * blob_references(i32_conv_part::kCount) + blob_references(proto_meta_part::kCount);
+
+}
+
 }

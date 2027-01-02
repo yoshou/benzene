@@ -24,6 +24,7 @@ const Command kCommands[] = {
     {"rtdetrv2", run_rtdetrv2},
     {"rtmdet", run_rtmdet},
     {"rtmpose", run_rtmpose},
+    {"yolo11m_seg", run_yolo11m_seg},
     {"vggt", run_vggt},
     {"anysplat", run_anysplat},
     {"horizonstream", run_horizonstream},
