@@ -5,7 +5,7 @@ Workspace rules and operational quick-reference for `benzene` — a direct, comp
 ## Design Philosophy
 
 - **Compile-time static scheduling over runtime interpreters**: Resolve thread assignment (1 HMX driver + 4 HVX workers), ring depths, tensor liveness, bidirectional 8 MiB VTCM packing, and bounded DDR arena reuse at compile time via `schedule::{Primitive, Pipeline, Dataflow, Graph}`. Prefer `static_assert` and `consteval` verification over runtime branching or dynamic graph interpretation.
-- **Tri-engine & precision co-design**: Treat HMX, 4× HVX, and 2D UDMA as three concurrent engines feeding from VTCM. Co-design quantization recipes, offline weight/channel packing (e.g., zero-cost channel permutations, algebraic operator folds, `vlut32` LUTs, matched-scale saturating adds), and blocked-planar / 2 KiB tile layouts in Python so DSP inner loops remain branchless, division-free, and spill-free.
+- **Tri-engine & precision co-design**: Treat HMX, 4× HVX, and 2D UDMA as three concurrent engines feeding from VTCM. Co-design quantization recipes (static INT8, dynamic W8A8, 4-bit block formats, FP16), offline weight/channel packing (e.g., Hadamard rotation, SmoothQuant, zero-cost channel permutations, algebraic folds, `vlut32` LUTs), and native 2 KiB tile / blocked-planar layouts in Python so DSP inner loops remain branchless, division-free, and spill-free.
 - **Zero-cost layered abstractions**: Keep hardware wrappers (`scalar/`, `vector/`, `tile/`), schedulers (`schedule/`), concept-constrained stages (`primitives/`), reusable pipelines (`kernels/`), graph port adapters (`operators/`), and model graphs (`models/`) cleanly decoupled. Express structural contracts through C++20/23 concepts, directional edges (`Reads`, `Writes`, `Updates`), and `constexpr` geometry rather than runtime flags or virtual dispatch.
 - **Hardware-grounded, decoupled iteration**: Separate accuracy engineering (quantization recipes verified against PyTorch FP32/Q-sim on full evaluation sets) from kernel/schedule optimization (strictly bit-exact and batch-invariant). Drive every optimization from analytical roofline bounds, disassembly inspection, and controlled on-board ABBA + PMU measurements.
 
@@ -78,7 +78,7 @@ Consult these references on demand before designing kernels, changing schedules,
 ## Code Style & Repository Hygiene
 
 - Follow `benzene/.clang-format` (`IndentWidth: 4`, `ColumnLimit: 120`, `PointerAlignment: Middle`, `#pragma once`, preserved include blocks, no trailing namespace comments).
-- Match existing model structure (`benzene/dsp/models/rtmdet/`, `benzene/host/rtmdet_commands.cpp`, `benzene/python/benzene/models/rtmdet/`).
+- Match existing model layout across `benzene/dsp/models/<model>/`, `benzene/dsp/rpc/<model>_calls.cpp`, `benzene/host/<model>_commands.cpp`, and `benzene/python/benzene/models/<model>/`, referencing a peer model from the same architecture family (CNN, ViT/3D, FP16, or VLM/LLM).
 - Keep comments minimal and factual: reserve them for non-obvious hardware, layout, or compiler constraints. Avoid ASCII banner dividers, exclamation marks, narrative/history comments, and unused helpers, constants, or imports.
 - Choose concise, descriptive type names for `schedule::Graph` layouts, tensors, scopes, and value providers (`GraphNamesOf` exposes them directly in `--names` and `--measure`).
 - Clean up temporary files, backup directories, and scratch outputs on both the local workspace and the target board before finishing.
