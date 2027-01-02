@@ -18,6 +18,7 @@ from benzene.kernels.planar_int8 import (
     pack_fast_add_two_zp_params,
     pack_grouped_sat_conv,
     pack_planar_u8,
+    pack_sat_conv_silu,
     pack_silu_vlut,
     pack_u8_mul_params,
     pack_unary_vlut,
@@ -140,24 +141,23 @@ class PlanarInt8PackersTest(unittest.TestCase):
             s_pre = np.repeat(rng.uniform(0.01, 0.05, c // 32), 32)
             z_pre = np.repeat(rng.integers(50, 130, c // 32), 32)
 
-            for act_mode, expected_p_cb in (("none", 256), ("pc", 640), ("g32_u8", 512), ("g16_u7", 512)):
+            for act_mode, expected_p_cb in (
+                ("none", 256),
+                ("pc", 640),
+                ("g32_u8", 512),
+                ("g16_u7", 512),
+                ("g32_u7", 384),
+            ):
                 with self.subTest(k=k, act_mode=act_mode):
                     sp = s_pre if act_mode != "g16_u7" else np.repeat(rng.uniform(0.02, 0.05, c // 16), 16)
-                    zp = z_pre if act_mode != "g16_u7" else np.repeat(rng.integers(20, 60, c // 16), 16)
-                    so = (
-                        s_out
-                        if act_mode in ("none", "pc")
-                        else np.repeat(
-                            s_out[:: (32 if act_mode == "g32_u8" else 16)], 32 if act_mode == "g32_u8" else 16
-                        )
+                    zp = (
+                        np.repeat(rng.integers(20, 60, c // 32), 32)
+                        if act_mode == "g32_u7"
+                        else (z_pre if act_mode != "g16_u7" else np.repeat(rng.integers(20, 60, c // 16), 16))
                     )
-                    zo = (
-                        z_out
-                        if act_mode in ("none", "pc")
-                        else np.repeat(
-                            z_out[:: (32 if act_mode == "g32_u8" else 16)], 32 if act_mode == "g32_u8" else 16
-                        )
-                    )
+                    gs_m = 16 if act_mode == "g16_u7" else 32
+                    so = s_out if act_mode in ("none", "pc") else np.repeat(s_out[::gs_m], gs_m)
+                    zo = z_out if act_mode in ("none", "pc") else np.repeat(z_out[::gs_m], gs_m)
                     w_b, p_b, pad_b = pack_dw_weights_and_params(
                         codes,
                         s_w,
@@ -167,8 +167,8 @@ class PlanarInt8PackersTest(unittest.TestCase):
                         zo,
                         kernel_size=k,
                         act_mode=act_mode,
-                        s_pre=sp if act_mode in ("g32_u8", "g16_u7") else None,
-                        z_pre=zp if act_mode in ("g32_u8", "g16_u7") else None,
+                        s_pre=sp if act_mode in ("g32_u8", "g16_u7", "g32_u7") else None,
+                        z_pre=zp if act_mode in ("g32_u8", "g16_u7", "g32_u7") else None,
                         act="gelu",
                     )
                     self.assertEqual(len(w_b), (c // 32) * expected_w_cb)
@@ -192,9 +192,10 @@ class PlanarInt8PackersTest(unittest.TestCase):
         z_post = torch.full((64,), 110.0)
         s_pre = torch.full((64,), 0.025)
         z_pre = torch.full((64,), 120.0)
-        for mode, p_len in (("pc", 2 * 640), ("g32_u8", 2 * 512), ("g16_u7", 2 * 512)):
+        for mode, p_len in (("pc", 2 * 640), ("g32_u8", 2 * 512), ("g16_u7", 2 * 512), ("g32_u7", 2 * 384)):
+            zp_use = torch.full((64,), 60.0) if mode == "g32_u7" else z_pre
             w_b, p_b, pad_b = pack_dw5x5_silu(
-                "dw", mod, {}, s_in, z_in, s_post, z_post, Path("."), silu_mode=mode, s_pre=s_pre, z_pre=z_pre
+                "dw", mod, {}, s_in, z_in, s_post, z_post, Path("."), silu_mode=mode, s_pre=s_pre, z_pre=zp_use
             )
             self.assertEqual(len(w_b), 2 * 1280)
             self.assertEqual(len(p_b), p_len)
@@ -439,6 +440,42 @@ class PlanarInt8PackersTest(unittest.TestCase):
             (qa.astype(np.int32) - z_a.astype(np.int32)) + (qr.astype(np.int32) - z_r.astype(np.int32)), 0, 255
         ).astype(np.uint8)
         np.testing.assert_array_equal(got_2zp, ref_2zp)
+
+    def test_pack_sat_conv_silu_g32_u7(self):
+        import tempfile
+
+        torch.manual_seed(55)
+        mod = nn.Conv2d(32, 64, 1, bias=True)
+        H = torch.eye(32, dtype=torch.float32)
+        s_in = torch.full((32,), 0.02)
+        z_in = torch.full((32,), 100.0)
+        s_pre = torch.cat([torch.full((32,), 0.04), torch.full((32,), 0.06)])
+        z_pre = torch.cat([torch.full((32,), 50.0), torch.full((32,), 40.0)])
+        s_post = torch.cat([torch.full((32,), 0.02), torch.full((32,), 0.03)])
+        z_post = torch.cat([torch.full((32,), 14.0), torch.full((32,), 10.0)])
+
+        with tempfile.TemporaryDirectory() as td:
+            w_b, ob_b, aux_b, pad_b = pack_sat_conv_silu(
+                "test_g32_u7",
+                mod,
+                {"H": H},
+                s_in,
+                z_in,
+                s_pre,
+                z_pre,
+                s_post,
+                z_post,
+                device="cpu",
+                out_dir=Path(td),
+                silu_mode="g32_u7",
+            )
+            self.assertEqual(len(ob_b), 2 * 256)
+            self.assertEqual(len(aux_b), 2 * 128)
+            self.assertEqual(len(pad_b), 128)
+            expected_lut = pack_unary_vlut(
+                s_pre, z_pre, s_post, z_post, "g32_u7", torch.ones(64, dtype=torch.bool), act="silu"
+            )
+            self.assertEqual(aux_b, expected_lut)
 
 
 if __name__ == "__main__":

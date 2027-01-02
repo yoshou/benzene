@@ -46,6 +46,30 @@ BENZENE_VECTOR_FUNCTION Vector<float> exp2_softmax(Vector<float> y) {
     return add_to_exponent(power, integer_part);
 }
 
+template <int Count>
+BENZENE_VECTOR_FUNCTION void exp2_softmax_batch(Vector<float> * values) {
+    Vector<int32_t> integer_part[Count];
+    Vector<float> fraction[Count];
+    Vector<float> power[Count];
+
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) values[k] = max(values[k], -26.0f);
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) integer_part[k] = truncate_to_int32(values[k]);
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) fraction[k] = values[k] - to_float(integer_part[k]);
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) {
+        power[k] = fraction[k] * math_constants::kExp2Softmax[0] + math_constants::kExp2Softmax[1];
+    }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) power[k] = power[k] * fraction[k] + math_constants::kExp2Softmax[2];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) power[k] = power[k] * fraction[k] + math_constants::kExp2Softmax[3];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) values[k] = add_to_exponent(power[k], integer_part[k]);
+}
+
 BENZENE_VECTOR_FUNCTION Vector<float> exp2(Vector<float> y) {
     constexpr float kTaylorCoefficients[8] = {1.0f,      1.0f,       0.5f,       1.0f / 6,
                                               1.0f / 24, 1.0f / 120, 1.0f / 720, 1.0f / 5040};
@@ -123,15 +147,30 @@ BENZENE_VECTOR_FUNCTION Vector<float> sigmoid(Vector<float> x) {
     return select(sign_bit_set(x), t * r, r);
 }
 
-template <int Count>
+template <int Count, int kNrSteps = 3>
 BENZENE_VECTOR_FUNCTION void reciprocal_batch(const Vector<float> * x, Vector<float> * result) {
 #pragma clang loop unroll(full)
     for (int k = 0; k < Count; k++) result[k] = reinterpret<float>(0x7EF311C3 - reinterpret<int32_t>(x[k]));
 #pragma clang loop unroll(full)
-    for (int step = 0; step < 3; step++) {
+    for (int step = 0; step < kNrSteps; step++) {
 #pragma clang loop unroll(full)
         for (int k = 0; k < Count; k++) result[k] = result[k] * (2.0f - x[k] * result[k]);
     }
+}
+
+template <int Count, int kNrSteps = 3>
+BENZENE_VECTOR_FUNCTION void silu_batch(Vector<float> * x) {
+    Vector<float> t[Count];
+    Vector<float> denom[Count];
+    Vector<float> r[Count];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) t[k] = minus_absolute(x[k]) * math_constants::kLog2E;
+    exp2_softmax_batch<Count>(t);
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) denom[k] = t[k] + 1.0f;
+    reciprocal_batch<Count, kNrSteps>(denom, r);
+#pragma clang loop unroll(full)
+    for (int k = 0; k < Count; k++) x[k] = x[k] * select(sign_bit_set(x[k]), t[k] * r[k], r[k]);
 }
 
 BENZENE_VECTOR_FUNCTION Vector<float> gelu_tanh(Vector<float> x) {

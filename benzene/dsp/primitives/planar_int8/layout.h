@@ -34,6 +34,7 @@ constexpr size_t kDw3x3WeightsCbBytes = 3 * vector::kVectorBytes;
 constexpr size_t kDw5x5WeightsCbBytes = 10 * vector::kVectorBytes;
 constexpr size_t kDw7x7WeightsCbBytes = 14 * vector::kVectorBytes;
 constexpr size_t kDwParamsLinearCbBytes = 2 * vector::kVectorBytes;
+constexpr size_t kDwParamsG32U7CbBytes = 3 * vector::kVectorBytes;
 constexpr size_t kDwParamsLutCbBytes = 4 * vector::kVectorBytes;
 constexpr size_t kDwParamsPcCbBytes = 5 * vector::kVectorBytes;
 constexpr size_t kAddParamBytes = 512;

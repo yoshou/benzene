@@ -28,6 +28,8 @@ enum class OutMode {
     kFp16,
     kFp16Relu,
     kFp16Gelu,
+    kFp16Silu,
+    kFp16Add,
     kFp16AddLn,
     kFp16Ln,
     kFp16Split2,
@@ -224,6 +226,25 @@ struct MultiplyLinear {
     }
 };
 
+[[gnu::noinline]] inline void write_fp16_silu_pair(const Vector<uint8_t> * __restrict sums0,
+                                                   const Vector<uint8_t> * __restrict sums1, int quad_idx,
+                                                   const float * __restrict rsc, const float * __restrict sc0,
+                                                   const float * __restrict bi0, const float * __restrict sc1,
+                                                   const float * __restrict bi1, _Float16 * __restrict dst_h,
+                                                   int stride_n, int valid_rows) {
+    Vector<float> v0[4], v1[4];
+    i8::quad_values(sums0, quad_idx, rsc, vector::load_unaligned(sc0), vector::load_unaligned(bi0), v0);
+    vector::silu_batch<2, 2>(v0);
+    vector::silu_batch<2, 2>(v0 + 2);
+    i8::quad_values(sums1, quad_idx, rsc, vector::load_unaligned(sc1), vector::load_unaligned(bi1), v1);
+    vector::silu_batch<2, 2>(v1);
+    vector::silu_batch<2, 2>(v1 + 2);
+    if (valid_rows > 0) vector::vectors(dst_h + 0 * stride_n)[0] = vector::to_float16(v0[0], v1[0]);
+    if (valid_rows > 1) vector::vectors(dst_h + 1 * stride_n)[0] = vector::to_float16(v0[1], v1[1]);
+    if (valid_rows > 2) vector::vectors(dst_h + 2 * stride_n)[0] = vector::to_float16(v0[2], v1[2]);
+    if (valid_rows > 3) vector::vectors(dst_h + 3 * stride_n)[0] = vector::to_float16(v0[3], v1[3]);
+}
+
 template <int kN, OutMode kOut>
 struct WriteLinearOutput {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
@@ -280,7 +301,21 @@ struct WriteLinearOutput {
                         out[h] = vector::to_float16(x[r][2 * h + 0], x[r][2 * h + 1]);
                     }
                 }
-            } else if constexpr (kOut == OutMode::kFp16 || kOut == OutMode::kFp16Relu || kOut == OutMode::kFp16Gelu) {
+            } else if constexpr (kOut == OutMode::kFp16Silu) {
+                static_assert(kBlocks % 2 == 0);
+                auto * dst = static_cast<_Float16 *>(a.dst);
+                const int valid_rows = std::min(4, a.rows - r0);
+                for (int h = 0; h < kBlocks / 2; h++) {
+                    const int b0 = 2 * h;
+                    const int b1 = 2 * h + 1;
+                    write_fp16_silu_pair(sums.data + static_cast<size_t>(b0) * i8::kSumVectors,
+                                         sums.data + static_cast<size_t>(b1) * i8::kSumVectors, quad_idx, rsc,
+                                         a.lin.col_scales + 32 * b0, a.lin.bias + 32 * b0, a.lin.col_scales + 32 * b1,
+                                         a.lin.bias + 32 * b1, dst + static_cast<size_t>(r0) * kN + 64 * h, kN,
+                                         valid_rows);
+                }
+            } else if constexpr (kOut == OutMode::kFp16 || kOut == OutMode::kFp16Relu || kOut == OutMode::kFp16Gelu ||
+                                 kOut == OutMode::kFp16Add) {
                 static_assert(kBlocks % 2 == 0);
                 auto * dst = static_cast<_Float16 *>(a.dst);
                 for (int h = 0; h < kBlocks / 2; h++) {
@@ -302,6 +337,15 @@ struct WriteLinearOutput {
                     } else if constexpr (kOut == OutMode::kFp16Gelu) {
                         vector::gelu_erf_batch<4>(v0);
                         vector::gelu_erf_batch<4>(v1);
+                    } else if constexpr (kOut == OutMode::kFp16Add) {
+#pragma clang loop unroll(full)
+                        for (int r = 0; r < 4; r++) {
+                            if (r0 + r >= a.rows) break;
+                            const VectorPair<float> fr =
+                                vector::to_float32(vector::vectors(a.residual + static_cast<size_t>(r0 + r) * kN)[h]);
+                            v0[r] = v0[r] + fr.low();
+                            v1[r] = v1[r] + fr.high();
+                        }
                     }
 #pragma clang loop unroll(full)
                     for (int r = 0; r < 4; r++) {

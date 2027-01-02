@@ -27,13 +27,22 @@ struct Conv1x1Args {
     size_t stream_aux_off = 0;
 };
 
+struct Conv1x1StoreArgs : Conv1x1Args {
+    int batch = 1;
+    int tiles_per_img = 0;
+    size_t ddr_img_off = 0;
+    size_t ddr_img_bytes = 0;
+};
+
 template <bool kUpdate = false>
 using Conv1x1Placed = UnaryUses<Conv1x1Args, kUpdate>;
 using Conv1x1Uses = Conv1x1Placed<false>;
 using Conv1x1UpdUses = Conv1x1Placed<true>;
 using Conv1x1AddStoreUses = schedule::Placed<Conv1x1Args, Reads<SrcPort>, Updates<DstPort>, Writes<DdrPort>>;
+using Conv1x1ActStoreUses = schedule::Placed<Conv1x1StoreArgs, Reads<SrcPort>, Writes<DstPort>, Updates<DdrPort>>;
 
 struct ColPairSignal : schedule::Buffer<uint8_t, 128> {};
+struct StorePairSignal : schedule::Buffer<uint8_t, 128> {};
 
 template <int kTileChunk>
 struct AddChunkSlot : i8::Buffer<2 * kTileChunk> {};
@@ -601,6 +610,47 @@ struct DmaStoreAddChunkStage {
     }
 };
 
+template <class Uses, int kInCb, int kOutCb, ActMode kAct = ActMode::kPc, int kGroups = 1, int kPairBatch = 1>
+struct Conv1x1ActStoreHvx {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    template <int kParts>
+    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part, schedule::In<ColPairSignal> in,
+                    schedule::Out<StorePairSignal>) {
+        Conv1x1ActHvx<Uses, kInCb, kOutCb, kAct, kGroups, kPairBatch>::run(a, unit, part, in);
+    }
+};
+
+template <int kInCb, int kOutCb, runtime::DmaBypass kBypass = runtime::DmaBypass::kSource>
+struct DmaStoreConv1x1PairStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    using Geom = Conv1x1Geometry<kInCb, kOutCb, 1>;
+
+    static void run(const Conv1x1ActStoreUses & a, schedule::Unit unit, schedule::In<StorePairSignal>,
+                    schedule::Local<schedule::LaneRing> lane_ring) {
+        int g = 0, cb0 = 0, cols = 0;
+        Geom::pair_bounds(unit.index, g, cb0, cols);
+        const size_t img_cb_b = static_cast<size_t>(a.tiles_per_img) * kTileBytes;
+        const uint8_t * vtcm_base = a.write<DstPort>() + a.dst_cb_off;
+        uint8_t * ddr_base = a.write<DdrPort>() + a.ddr_img_off;
+        runtime::DmaRing & ring = *lane_ring.data;
+        ring.initialize_single(kBypass);
+        if (a.batch == 1) {
+            ring.push_contiguous(ddr_base + static_cast<size_t>(cb0) * img_cb_b,
+                                 vtcm_base + static_cast<size_t>(cb0) * a.dst_cb_bytes,
+                                 static_cast<uint32_t>(static_cast<size_t>(cols) * img_cb_b));
+        } else {
+            for (int bi = 0; bi < a.batch; bi++) {
+                ring.push(ddr_base + static_cast<size_t>(bi) * a.ddr_img_bytes + static_cast<size_t>(cb0) * img_cb_b,
+                          vtcm_base + static_cast<size_t>(cb0) * a.dst_cb_bytes + static_cast<size_t>(bi) * img_cb_b,
+                          static_cast<uint32_t>(img_cb_b), static_cast<uint32_t>(cols), static_cast<uint32_t>(img_cb_b),
+                          static_cast<uint32_t>(a.dst_cb_bytes));
+            }
+        }
+        ring.drain();
+    }
+};
+
 template <int kOutCb, int kGroups = 1, int kPairBatch = 1>
 struct ColPairUnits {
     static int units(const Conv1x1Args &) {
@@ -616,6 +666,65 @@ template <int kOutCb, int kTileChunk, int kPairBatch = 1>
 struct AddChunkUnits {
     static int units(const Conv1x1Args & a) {
         return ((kOutCb / 2) / kPairBatch) * ((a.tiles + kTileChunk - 1) / kTileChunk);
+    }
+};
+
+template <int kTileChunk>
+struct TileChunkUnits {
+    static int units(const Conv1x1Args & a) { return (a.tiles + kTileChunk - 1) / kTileChunk; }
+};
+
+template <int kInCb, int kTileChunk, class WStream>
+struct StreamedConv1x1Chunk1CbHmx {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+
+    static void run(const Conv1x1ActStoreUses & a, schedule::Unit unit, schedule::Streamed<WStream> w,
+                    schedule::Out<ColPairSignal>) {
+        if (unit.index == 0) cnn::clear_both_integer_accumulators();
+        const int t0 = unit.index * kTileChunk;
+        const int nt = (a.tiles - t0 < kTileChunk) ? (a.tiles - t0) : kTileChunk;
+        const uint8_t * src =
+            a.read<SrcPort>() + a.src_cb_off + (a.src_tile_off + static_cast<size_t>(t0)) * kTileBytes;
+        uint8_t * dst = a.write<DstPort>() + a.dst_cb_off + (a.dst_tile_off + static_cast<size_t>(t0)) * kTileBytes;
+        cnn::multiply_strided_single_column_saturated<kInCb>(src, a.src_cb_bytes, w.data + a.stream_w_off,
+                                                             w.data + a.stream_b_off, dst, nt);
+    }
+};
+
+template <int kTileChunk, ActMode kAct>
+struct Conv1x1Chunk1CbActStoreHvx {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    template <int kParts>
+    static void run(const Conv1x1ActStoreUses & a, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::In<ColPairSignal>, schedule::Out<StorePairSignal>) {
+        const int t0 = unit.index * kTileChunk;
+        const int nt = (a.tiles - t0 < kTileChunk) ? (a.tiles - t0) : kTileChunk;
+        const int total_vecs = nt * kVecsPerTile;
+        const int v0 = total_vecs * part.index / kParts;
+        const int v1 = total_vecs * (part.index + 1) / kParts;
+        if (v0 >= v1) return;
+        Vector<uint8_t> * plane = vector::vectors(a.write<DstPort>() + a.dst_cb_off +
+                                                  (a.dst_tile_off + static_cast<size_t>(t0)) * kTileBytes);
+        apply_act_cb<kAct>(a.conv.aux, plane, 0, v0, v1);
+    }
+};
+
+template <int kTileChunk, runtime::DmaBypass kBypass = runtime::DmaBypass::kSource>
+struct DmaStoreConv1x1Chunk1CbStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    static void run(const Conv1x1ActStoreUses & a, schedule::Unit unit, schedule::In<StorePairSignal>,
+                    schedule::Local<schedule::LaneRing> lane_ring) {
+        const int t0 = unit.index * kTileChunk;
+        const int nt = (a.tiles - t0 < kTileChunk) ? (a.tiles - t0) : kTileChunk;
+        const uint8_t * src =
+            a.write<DstPort>() + a.dst_cb_off + (a.dst_tile_off + static_cast<size_t>(t0)) * kTileBytes;
+        uint8_t * dst = a.write<DdrPort>() + a.ddr_img_off + static_cast<size_t>(t0) * kTileBytes;
+        runtime::DmaRing & ring = *lane_ring.data;
+        ring.initialize_single(kBypass);
+        ring.push_contiguous(dst, src, static_cast<uint32_t>(static_cast<size_t>(nt) * kTileBytes));
+        ring.drain();
     }
 };
 

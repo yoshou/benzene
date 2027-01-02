@@ -98,14 +98,28 @@ struct OneDwUnit {
 template <ActMode kMode>
 [[gnu::noinline]] inline void dw5x5_vlut_epilogue(const Vector<int32_t> (*__restrict acc_buf)[4], int cnt,
                                                   const uint8_t * __restrict pp, Vector<uint8_t> * __restrict dst) {
-    static_assert(kMode == ActMode::kG32U8 || kMode == ActMode::kG16U7);
+    static_assert(kMode == ActMode::kG32U8 || kMode == ActMode::kG16U7 || kMode == ActMode::kG32U7);
     const Vector<float> s_pre = vector::load(reinterpret_cast<const float *>(pp + 0));
     const Vector<float> b_pre = vector::load(reinterpret_cast<const float *>(pp + 128));
     const Vector<uint8_t> t0 = vector::load(pp + 256);
-    const Vector<uint8_t> t1 = vector::load(pp + 384);
     const Vector<uint8_t> v127 = Vector<uint8_t>::splat(127);
-    const Mask m64 = Mask::first_bytes(64);
 
+    if constexpr (kMode == ActMode::kG32U7) {
+        for (int i = 0; i < cnt; i++) {
+            const Vector<int32_t> i0 = vector::truncate_to_int32(vector::to_float(acc_buf[i][0]) * s_pre + b_pre);
+            const Vector<int32_t> i1 = vector::truncate_to_int32(vector::to_float(acc_buf[i][1]) * s_pre + b_pre);
+            const Vector<int32_t> i2 = vector::truncate_to_int32(vector::to_float(acc_buf[i][2]) * s_pre + b_pre);
+            const Vector<int32_t> i3 = vector::truncate_to_int32(vector::to_float(acc_buf[i][3]) * s_pre + b_pre);
+            const Vector<uint8_t> q0123 = vector::pack_to_uint8_saturating(vector::pack_to_int16_saturating(i3, i2),
+                                                                           vector::pack_to_int16_saturating(i1, i0));
+            const Vector<uint8_t> q_nat = vector::interleave_halves(vector::interleave_halves(q0123));
+            dst[i] = vector::lookup_u7_table(vector::min(q_nat, v127), t0);
+        }
+        return;
+    }
+
+    const Vector<uint8_t> t1 = vector::load(pp + 384);
+    const Mask m64 = Mask::first_bytes(64);
     for (int i = 0; i < cnt; i++) {
         const Vector<int32_t> i0 = vector::truncate_to_int32(vector::to_float(acc_buf[i][0]) * s_pre + b_pre);
         const Vector<int32_t> i1 = vector::truncate_to_int32(vector::to_float(acc_buf[i][1]) * s_pre + b_pre);
@@ -125,8 +139,10 @@ template <ActMode kMode>
 
 template <ActMode kMode>
 constexpr size_t kDwParamsCbBytes =
-    (kMode == ActMode::kNone) ? kDwParamsLinearCbBytes
-                              : ((kMode == ActMode::kPc) ? kDwParamsPcCbBytes : kDwParamsLutCbBytes);
+    (kMode == ActMode::kNone)
+        ? kDwParamsLinearCbBytes
+        : ((kMode == ActMode::kPc) ? kDwParamsPcCbBytes
+                                   : ((kMode == ActMode::kG32U7) ? kDwParamsG32U7CbBytes : kDwParamsLutCbBytes));
 
 template <ActMode kMode>
 [[gnu::always_inline]] inline void load_dw_params_local(const uint8_t * params_base, int cb, uint8_t * p_local) {
@@ -138,6 +154,10 @@ template <ActMode kMode>
     } else if constexpr (kMode == ActMode::kPc) {
 #pragma clang loop unroll(full)
         for (int k = 0; k < 5; k++) pd[k] = pv[k];
+    } else if constexpr (kMode == ActMode::kG32U7) {
+        pd[0] = pv[0];
+        pd[1] = pv[1];
+        pd[2] = vector::interleave_halves(pv[2]);
     } else {
         pd[0] = pv[0];
         pd[1] = pv[1];
@@ -157,6 +177,132 @@ template <ActMode kMode>
         dw5x5_silu_epilogue(acc_buf, cnt, p_local, t0, v127, dst_out);
     } else {
         dw5x5_vlut_epilogue<kMode>(acc_buf, cnt, p_local, dst_out);
+    }
+}
+
+template <ActMode kMode>
+[[gnu::noinline]] inline void dw3x3_s1_interior_vlut(const Vector<uint8_t> * const rows[3], int xq0, int cnt,
+                                                     const Vector<int8_t> * __restrict wv,
+                                                     const uint8_t * __restrict pp, Vector<uint8_t> * __restrict dst) {
+    static_assert(kMode == ActMode::kG32U7 || kMode == ActMode::kG16U7 || kMode == ActMode::kG32U8);
+    if (cnt <= 0) return;
+    const Vector<uint8_t> * __restrict r0 = rows[0] + xq0;
+    const Vector<uint8_t> * __restrict r1 = rows[1] + xq0;
+    const Vector<uint8_t> * __restrict r2 = rows[2] + xq0;
+
+    const Vector<int8_t> w0 = wv[0];
+    const Vector<int8_t> w1 = wv[1];
+    const Vector<int8_t> w2 = wv[2];
+
+    Vector<uint8_t> p0 = r0[-1], c0 = r0[0];
+    Vector<uint8_t> p1 = r1[-1], c1 = r1[0];
+    Vector<uint8_t> p2 = r2[-1], c2 = r2[0];
+
+    auto do_row = [](const Vector<uint8_t> * __restrict rp, int i, Vector<int8_t> w, Vector<uint8_t> & prev,
+                     Vector<uint8_t> & cur, Vector<int32_t> & a0, Vector<int32_t> & a1, Vector<int32_t> & a2,
+                     Vector<int32_t> & a3) __attribute__((always_inline)) {
+        const Vector<uint8_t> nxt = rp[i + 1];
+        a0 = vector::dot_product_accumulate(a0, shift_merge_bytes(prev, 24, cur, 8), w);
+        a1 = vector::dot_product_accumulate(a1, cur, w);
+        // Weight byte 3 is packed as 0, so pixel 2 only reads bytes [1, 2, 3] of cur.
+        a2 = vector::dot_product_accumulate(a2, vector::reinterpret<uint8_t>(vector::reinterpret<uint32_t>(cur) >> 8),
+                                            w);
+        a3 = vector::dot_product_accumulate(a3, shift_merge_bytes(cur, 16, nxt, 16), w);
+        prev = cur;
+        cur = nxt;
+    };
+
+    Vector<int32_t> pa0 = Vector<int32_t>::zero();
+    Vector<int32_t> pa1 = Vector<int32_t>::zero();
+    Vector<int32_t> pa2 = Vector<int32_t>::zero();
+    Vector<int32_t> pa3 = Vector<int32_t>::zero();
+    do_row(r0, 0, w0, p0, c0, pa0, pa1, pa2, pa3);
+    do_row(r1, 0, w1, p1, c1, pa0, pa1, pa2, pa3);
+    do_row(r2, 0, w2, p2, c2, pa0, pa1, pa2, pa3);
+
+    const Vector<uint8_t> v127 = Vector<uint8_t>::splat(127);
+    const Mask m64 = Mask::first_bytes(64);
+    const Vector<float> s_pre_h = vector::load(reinterpret_cast<const float *>(pp + 0));
+    const Vector<float> b_pre_h = vector::load(reinterpret_cast<const float *>(pp + 128));
+    const Vector<uint8_t> t0_h = vector::load(pp + 256);
+
+#pragma clang loop unroll(disable)
+    for (int i = 1; i < cnt; i++) {
+        Vector<int32_t> a0 = Vector<int32_t>::zero();
+        Vector<int32_t> a1 = Vector<int32_t>::zero();
+        Vector<int32_t> a2 = Vector<int32_t>::zero();
+        Vector<int32_t> a3 = Vector<int32_t>::zero();
+
+        const uint8_t * p_dyn = pp;
+        if constexpr (kMode != ActMode::kG32U7) vector::pin_pointer(p_dyn);
+
+        const Vector<float> s_pre =
+            (kMode == ActMode::kG32U7) ? s_pre_h : vector::load(reinterpret_cast<const float *>(p_dyn + 0));
+        const Vector<float> b_pre =
+            (kMode == ActMode::kG32U7) ? b_pre_h : vector::load(reinterpret_cast<const float *>(p_dyn + 128));
+        const Vector<float> s0 = vector::to_float(pa0) * s_pre + b_pre;
+        const Vector<float> s1 = vector::to_float(pa1) * s_pre + b_pre;
+        do_row(r0, i, w0, p0, c0, a0, a1, a2, a3);
+
+        const Vector<float> s2 = vector::to_float(pa2) * s_pre + b_pre;
+        const Vector<float> s3 = vector::to_float(pa3) * s_pre + b_pre;
+        const Vector<int32_t> i0 = vector::truncate_to_int32(s0);
+        const Vector<int32_t> i1 = vector::truncate_to_int32(s1);
+        const Vector<int32_t> i2 = vector::truncate_to_int32(s2);
+        const Vector<int32_t> i3 = vector::truncate_to_int32(s3);
+        const Vector<uint8_t> q0123 = vector::pack_to_uint8_saturating(vector::pack_to_int16_saturating(i3, i2),
+                                                                       vector::pack_to_int16_saturating(i1, i0));
+        const Vector<uint8_t> q_nat = vector::interleave_halves(vector::interleave_halves(q0123));
+        do_row(r1, i, w1, p1, c1, a0, a1, a2, a3);
+
+        const Vector<uint8_t> t0 = (kMode == ActMode::kG32U7) ? t0_h : vector::load(p_dyn + 256);
+        if constexpr (kMode == ActMode::kG32U7) {
+            const Vector<uint8_t> out_v = vector::lookup_u7_table(vector::min(q_nat, v127), t0);
+            do_row(r2, i, w2, p2, c2, a0, a1, a2, a3);
+            dst[i - 1] = out_v;
+        } else if constexpr (kMode == ActMode::kG32U8) {
+            Vector<uint8_t> rl = vector::lookup_u7_table(q_nat, t0);
+            do_row(r2, i, w2, p2, c2, a0, a1, a2, a3);
+            const Vector<uint8_t> t1 = vector::load(p_dyn + 384);
+            rl = vector::lookup_table32_or<4>(rl, q_nat, t1);
+            rl = vector::lookup_table32_or<5>(rl, q_nat, t1);
+            rl = vector::lookup_table32_or<6>(rl, q_nat, t1);
+            rl = vector::lookup_table32_or<7>(rl, q_nat, t1);
+            dst[i - 1] = rl;
+        } else {
+            const Vector<uint8_t> idx = vector::min(q_nat, v127);
+            const Vector<uint8_t> lo = vector::lookup_u7_table(idx, t0);
+            do_row(r2, i, w2, p2, c2, a0, a1, a2, a3);
+            const Vector<uint8_t> t1 = vector::load(p_dyn + 384);
+            dst[i - 1] = vector::select(m64, lo, vector::lookup_u7_table(idx, t1));
+        }
+
+        pa0 = a0;
+        pa1 = a1;
+        pa2 = a2;
+        pa3 = a3;
+    }
+
+    {
+        const Vector<float> s_pre = vector::load(reinterpret_cast<const float *>(pp + 0));
+        const Vector<float> b_pre = vector::load(reinterpret_cast<const float *>(pp + 128));
+        const Vector<uint8_t> t0 = vector::load(pp + 256);
+        const Vector<int32_t> i0 = vector::truncate_to_int32(vector::to_float(pa0) * s_pre + b_pre);
+        const Vector<int32_t> i1 = vector::truncate_to_int32(vector::to_float(pa1) * s_pre + b_pre);
+        const Vector<int32_t> i2 = vector::truncate_to_int32(vector::to_float(pa2) * s_pre + b_pre);
+        const Vector<int32_t> i3 = vector::truncate_to_int32(vector::to_float(pa3) * s_pre + b_pre);
+        const Vector<uint8_t> q0123 = vector::pack_to_uint8_saturating(vector::pack_to_int16_saturating(i3, i2),
+                                                                       vector::pack_to_int16_saturating(i1, i0));
+        const Vector<uint8_t> q_nat = vector::interleave_halves(vector::interleave_halves(q0123));
+        if constexpr (kMode == ActMode::kG32U7) {
+            dst[cnt - 1] = vector::lookup_u7_table(vector::min(q_nat, v127), t0);
+        } else if constexpr (kMode == ActMode::kG32U8) {
+            dst[cnt - 1] = vector::lookup_u8_table(q_nat, t0, vector::load(pp + 384));
+        } else {
+            const Vector<uint8_t> idx = vector::min(q_nat, v127);
+            dst[cnt - 1] = vector::select(m64, vector::lookup_u7_table(idx, t0),
+                                          vector::lookup_u7_table(idx, vector::load(pp + 384)));
+        }
     }
 }
 
@@ -808,10 +954,14 @@ struct Dw3x3Stage {
                     if (y >= 1 && y < kH - 1 && kIntEnd > 1) {
                         dw3x3_s1_accum_border<kW>(rows, 0, 1, pad, w_local, acc_buf);
                         run_dw_epilogue<kAct>(acc_buf, 1, p_local, out_row);
-                        for (int xq0 = 1; xq0 < kIntEnd; xq0 += kChunk) {
-                            const int cnt = std::min(kChunk, kIntEnd - xq0);
-                            dw3x3_s1_accum_interior(rows, xq0, cnt, w_local, acc_buf);
-                            run_dw_epilogue<kAct>(acc_buf, cnt, p_local, out_row + xq0);
+                        if constexpr (kAct == ActMode::kG32U7 || kAct == ActMode::kG16U7 || kAct == ActMode::kG32U8) {
+                            dw3x3_s1_interior_vlut<kAct>(rows, 1, kIntEnd - 1, w_local, p_local, out_row + 1);
+                        } else {
+                            for (int xq0 = 1; xq0 < kIntEnd; xq0 += kChunk) {
+                                const int cnt = std::min(kChunk, kIntEnd - xq0);
+                                dw3x3_s1_accum_interior(rows, xq0, cnt, w_local, acc_buf);
+                                run_dw_epilogue<kAct>(acc_buf, cnt, p_local, out_row + xq0);
+                            }
                         }
                         const int tail_cnt = kOutRq - kIntEnd;
                         dw3x3_s1_accum_border<kW>(rows, kIntEnd, tail_cnt, pad, w_local, acc_buf);

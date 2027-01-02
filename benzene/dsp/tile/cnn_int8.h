@@ -2971,6 +2971,88 @@ template <int kKTiles>
     }
 }
 
+template <int kKTilesA, int kKTilesB>
+[[gnu::always_inline]] inline void multiply_dual_strided_column_pair_saturated(
+    const uint8_t * act_a, const uint8_t * act_b, size_t k_step, const uint8_t * w_col0, const uint8_t * w_col1,
+    const uint8_t * bias0, const uint8_t * bias1, uint8_t * dst_col0, uint8_t * dst_col1, int tiles) {
+    static_assert(kKTilesA >= 2 && kKTilesB >= 2 && kKTilesA + kKTilesB <= 1023);
+    const uint32_t act_range = kTileBytes - 1;
+    const uint32_t w_range = kWeightTileBytes - 1;
+    const uint32_t zero = 0;
+    const uint8_t * tba = act_a;
+    const uint8_t * tbb = act_b;
+    uint8_t * d0 = dst_col0;
+    uint8_t * d1 = dst_col1;
+    const uint8_t * a;
+    const uint8_t * w0;
+    const uint8_t * w1;
+    asm volatile(
+        "loop1(0f, %[tiles])\n"
+        "0:\n"
+        "{\n"
+        " %[a] = %[tba]\n"
+        " %[w0] = %[w0b]\n"
+        " %[w1] = %[w1b]\n"
+        " loop0(1f, #%[kta])\n"
+        "}\n"
+        "1:\n"
+        "{\n"
+        " activation.ub = mxmem(%[a], %[ar]):deep\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[w0] = add(%[w0], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a], %[ar]):deep\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[w1] = add(%[w1], #1024)\n"
+        " %[a] = add(%[a], %[kstep])\n"
+        "}\n"
+        "{\n"
+        " mxswapacc\n"
+        "}:endloop0\n"
+        "{\n"
+        " %[a] = %[tbb]\n"
+        " loop0(2f, #%[ktb])\n"
+        "}\n"
+        "2:\n"
+        "{\n"
+        " activation.ub = mxmem(%[a], %[ar]):deep\n"
+        " weight.b = mxmem(%[w0], %[wr])\n"
+        " %[w0] = add(%[w0], #1024)\n"
+        "}\n"
+        "mxswapacc\n"
+        "{\n"
+        " activation.ub = mxmem(%[a], %[ar]):deep\n"
+        " weight.b = mxmem(%[w1], %[wr])\n"
+        " %[w1] = add(%[w1], #1024)\n"
+        " %[a] = add(%[a], %[kstep])\n"
+        "}\n"
+        "{\n"
+        " mxswapacc\n"
+        "}:endloop0\n"
+        "{\n"
+        " bias = mxmem2(%[b0])\n"
+        " %[tba] = add(%[tba], #2048)\n"
+        " %[tbb] = add(%[tbb], #2048)\n"
+        "}\n"
+        "{\n"
+        " mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+        " %[d0] = add(%[d0], #2048)\n"
+        "}\n"
+        "bias = mxmem2(%[b1])\n"
+        "{\n"
+        " mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+        " %[d1] = add(%[d1], #2048)\n"
+        "}:endloop1\n"
+        :
+        [tba] "+&r"(tba), [tbb] "+&r"(tbb), [d0] "+&r"(d0), [d1] "+&r"(d1), [a] "=&r"(a), [w0] "=&r"(w0), [w1] "=&r"(w1)
+        : [w0b] "r"(w_col0), [w1b] "r"(w_col1), [b0] "r"(bias0), [b1] "r"(bias1), [kstep] "r"(k_step),
+          [ar] "r"(act_range), [wr] "r"(w_range), [z] "r"(zero), [tiles] "r"(tiles), [kta] "i"(kKTilesA),
+          [ktb] "i"(kKTilesB)
+        : "lc0", "sa0", "lc1", "sa1", "memory");
+}
+
 template <int kRowTiles>
 [[gnu::always_inline]] inline void multiply_stem7x7_rows_column_pair_saturated(
     const uint8_t * slot_base, const uint8_t * w_col0, const uint8_t * w_col1, const uint8_t * bias0,
@@ -3246,9 +3328,47 @@ template <int kKernel>
 template <int kRowKT, int kQRem>
 [[gnu::always_inline]] inline void accumulate_dense_3x3_row_pair(const uint8_t * a, size_t plane_bytes,
                                                                  const uint8_t *& w0, const uint8_t *& w1) {
-    static_assert(kRowKT >= 2 && kQRem >= 0 && kQRem < 16);
+    static_assert(kRowKT >= 1 && kQRem >= 0 && kQRem < 16);
     const uint32_t wr = kWeightTileBytes - 1;
-    if constexpr (kQRem == 0) {
+    if constexpr (kRowKT == 1) {
+        if constexpr (kQRem == 0) {
+            const uint32_t ar = kTileBytes - 1;
+            asm volatile(
+                "{\n"
+                " activation.ub = mxmem(%[a], %[ar]):deep\n"
+                " weight.b = mxmem(%[w0], %[wr])\n"
+                " %[w0] = add(%[w0], #1024)\n"
+                "}\n"
+                "mxswapacc\n"
+                "{\n"
+                " activation.ub = mxmem(%[a], %[ar]):deep\n"
+                " weight.b = mxmem(%[w1], %[wr])\n"
+                " %[w1] = add(%[w1], #1024)\n"
+                "}\n"
+                "mxswapacc\n"
+                : [w0] "+&r"(w0), [w1] "+&r"(w1)
+                : [a] "r"(a), [ar] "r"(ar), [wr] "r"(wr)
+                : "memory");
+        } else {
+            const uint32_t ar = 0x0ffcu;
+            asm volatile(
+                "{\n"
+                " activation.ub = mxmem(%[a], %[ar]):single\n"
+                " weight.b = mxmem(%[w0], %[wr])\n"
+                " %[w0] = add(%[w0], #1024)\n"
+                "}\n"
+                "mxswapacc\n"
+                "{\n"
+                " activation.ub = mxmem(%[a], %[ar]):single\n"
+                " weight.b = mxmem(%[w1], %[wr])\n"
+                " %[w1] = add(%[w1], #1024)\n"
+                "}\n"
+                "mxswapacc\n"
+                : [w0] "+&r"(w0), [w1] "+&r"(w1)
+                : [a] "r"(a), [ar] "r"(ar), [wr] "r"(wr)
+                : "memory");
+        }
+    } else if constexpr (kQRem == 0) {
         const uint32_t ar = kTileBytes - 1;
         asm volatile(
             "loop0(1f, #%[kt])\n"
@@ -3300,9 +3420,33 @@ template <int kRowKT, int kQRem>
 template <int kRowKT, int kQRem>
 [[gnu::always_inline]] inline void accumulate_dense_3x3_row_single(const uint8_t * a, size_t plane_bytes,
                                                                    const uint8_t *& w) {
-    static_assert(kRowKT >= 2 && kQRem >= 0 && kQRem < 16);
+    static_assert(kRowKT >= 1 && kQRem >= 0 && kQRem < 16);
     const uint32_t wr = kWeightTileBytes - 1;
-    if constexpr (kQRem == 0) {
+    if constexpr (kRowKT == 1) {
+        if constexpr (kQRem == 0) {
+            const uint32_t ar = kTileBytes - 1;
+            asm volatile(
+                "{\n"
+                " activation.ub = mxmem(%[a], %[ar]):deep\n"
+                " weight.b = mxmem(%[w], %[wr])\n"
+                " %[w] = add(%[w], #1024)\n"
+                "}\n"
+                : [w] "+&r"(w)
+                : [a] "r"(a), [ar] "r"(ar), [wr] "r"(wr)
+                : "memory");
+        } else {
+            const uint32_t ar = 0x0ffcu;
+            asm volatile(
+                "{\n"
+                " activation.ub = mxmem(%[a], %[ar]):single\n"
+                " weight.b = mxmem(%[w], %[wr])\n"
+                " %[w] = add(%[w], #1024)\n"
+                "}\n"
+                : [w] "+&r"(w)
+                : [a] "r"(a), [ar] "r"(ar), [wr] "r"(wr)
+                : "memory");
+        }
+    } else if constexpr (kQRem == 0) {
         const uint32_t ar = kTileBytes - 1;
         asm volatile(
             "loop0(1f, #%[kt])\n"
@@ -3359,6 +3503,96 @@ template <int kInCb, int kTopQRem, int kBotQRem>
     }
 }
 
+template <int kRowKT, int kQRem>
+[[gnu::always_inline]] inline void accumulate_dense_3x3_row_dual_tile(const uint8_t * a0, const uint8_t * a1,
+                                                                      size_t plane_bytes, const uint8_t *& w) {
+    static_assert(kRowKT >= 1 && kQRem >= 0 && kQRem < 16);
+    const uint32_t wr = kWeightTileBytes - 1;
+    if constexpr (kRowKT == 1) {
+        if constexpr (kQRem == 0) {
+            const uint32_t ar = kTileBytes - 1;
+            asm volatile(
+                "{\n"
+                " activation.ub = mxmem(%[a0], %[ar]):deep\n"
+                " weight.b = mxmem(%[w], %[wr])\n"
+                "}\n"
+                "mxswapacc\n"
+                "{\n"
+                " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+                " weight.b = mxmem(%[w], %[wr])\n"
+                " %[w] = add(%[w], #1024)\n"
+                "}\n"
+                "mxswapacc\n"
+                : [w] "+&r"(w)
+                : [a0] "r"(a0), [a1] "r"(a1), [ar] "r"(ar), [wr] "r"(wr)
+                : "memory");
+        } else {
+            const uint32_t ar = 0x0ffcu;
+            asm volatile(
+                "{\n"
+                " activation.ub = mxmem(%[a0], %[ar]):single\n"
+                " weight.b = mxmem(%[w], %[wr])\n"
+                "}\n"
+                "mxswapacc\n"
+                "{\n"
+                " activation.ub = mxmem(%[a1], %[ar]):single\n"
+                " weight.b = mxmem(%[w], %[wr])\n"
+                " %[w] = add(%[w], #1024)\n"
+                "}\n"
+                "mxswapacc\n"
+                : [w] "+&r"(w)
+                : [a0] "r"(a0), [a1] "r"(a1), [ar] "r"(ar), [wr] "r"(wr)
+                : "memory");
+        }
+    } else if constexpr (kQRem == 0) {
+        const uint32_t ar = kTileBytes - 1;
+        asm volatile(
+            "loop0(1f, #%[kt])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a0], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a0] = add(%[a0], %[pstep])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a1], %[ar]):deep\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a1] = add(%[a1], %[pstep])\n"
+            " %[w] = add(%[w], #1024)\n"
+            "}\n"
+            "{\n"
+            " mxswapacc\n"
+            "}:endloop0\n"
+            : [a0] "+&r"(a0), [a1] "+&r"(a1), [w] "+&r"(w)
+            : [pstep] "r"(plane_bytes), [ar] "r"(ar), [wr] "r"(wr), [kt] "i"(kRowKT)
+            : "lc0", "sa0", "memory");
+    } else {
+        const uint32_t ar = 0x0ffcu;
+        asm volatile(
+            "loop0(1f, #%[kt])\n"
+            "1:\n"
+            "{\n"
+            " activation.ub = mxmem(%[a0], %[ar]):single\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a0] = add(%[a0], %[pstep])\n"
+            "}\n"
+            "mxswapacc\n"
+            "{\n"
+            " activation.ub = mxmem(%[a1], %[ar]):single\n"
+            " weight.b = mxmem(%[w], %[wr])\n"
+            " %[a1] = add(%[a1], %[pstep])\n"
+            " %[w] = add(%[w], #1024)\n"
+            "}\n"
+            "{\n"
+            " mxswapacc\n"
+            "}:endloop0\n"
+            : [a0] "+&r"(a0), [a1] "+&r"(a1), [w] "+&r"(w)
+            : [pstep] "r"(plane_bytes), [ar] "r"(ar), [wr] "r"(wr), [kt] "i"(kRowKT)
+            : "lc0", "sa0", "memory");
+    }
+}
+
 template <int kInCb, int kTopQRem, int kBotQRem>
 [[gnu::always_inline]] inline void multiply_dense_3x3_single_column_saturated(const uint8_t * const row_bases[3],
                                                                               size_t plane_bytes, const uint8_t * w_col,
@@ -3375,6 +3609,154 @@ template <int kInCb, int kTopQRem, int kBotQRem>
         accumulate_dense_3x3_row_single<kRowKT, kBotQRem>(row_bases[2] + t_off, plane_bytes, w);
         uint8_t * d = dst + t_off;
         asm volatile("mxmem(%[d], %[z]):after:sat.ub = acc\n" : : [d] "r"(d), [z] "r"(zero) : "memory");
+    }
+}
+
+struct Dense3x3ZccBases {
+    const uint8_t * l_rows[3];
+    const uint8_t * r_rows[3];
+    const uint8_t * c_src_rows[3];
+    const uint8_t * c_top_border;
+    const uint8_t * c_bot_border;
+    size_t lr_plane_bytes;
+    size_t src_cb_bytes;
+    size_t top_border_plane_bytes;
+    size_t bot_border_plane_bytes;
+    bool top_oob;
+    bool bot_oob;
+};
+
+template <int kInCb, int kTopQRem, int kBotQRem, int kPadTopTiles, int kBotOobStart>
+[[gnu::always_inline]] inline void multiply_dense_3x3_zcc_column_pair_saturated(
+    const Dense3x3ZccBases & b, const uint8_t * w_col0, const uint8_t * w_col1, const uint8_t * bias0,
+    const uint8_t * bias1, uint8_t * dst0, uint8_t * dst1, int tiles) {
+    const uint32_t zero = 0;
+    for (int t = 0; t < tiles; t++) {
+        const size_t t_off = static_cast<size_t>(t) * kTileBytes;
+        const uint8_t * w0 = w_col0;
+        const uint8_t * w1 = w_col1;
+        accumulate_dense_3x3_row_pair<kInCb, kTopQRem>(b.l_rows[0] + t_off, b.lr_plane_bytes, w0, w1);
+        if (b.top_oob && t < kPadTopTiles) {
+            accumulate_dense_3x3_row_pair<kInCb, kTopQRem>(b.c_top_border + t_off, b.top_border_plane_bytes, w0, w1);
+        } else {
+            accumulate_dense_3x3_row_pair<kInCb, kTopQRem>(b.c_src_rows[0] + t_off, b.src_cb_bytes, w0, w1);
+        }
+        accumulate_dense_3x3_row_pair<kInCb, kTopQRem>(b.r_rows[0] + t_off, b.lr_plane_bytes, w0, w1);
+        accumulate_dense_3x3_row_pair<kInCb, 0>(b.l_rows[1] + t_off, b.lr_plane_bytes, w0, w1);
+        accumulate_dense_3x3_row_pair<kInCb, 0>(b.c_src_rows[1] + t_off, b.src_cb_bytes, w0, w1);
+        accumulate_dense_3x3_row_pair<kInCb, 0>(b.r_rows[1] + t_off, b.lr_plane_bytes, w0, w1);
+        accumulate_dense_3x3_row_pair<kInCb, kBotQRem>(b.l_rows[2] + t_off, b.lr_plane_bytes, w0, w1);
+        if (b.bot_oob && t >= kBotOobStart) {
+            accumulate_dense_3x3_row_pair<kInCb, kBotQRem>(
+                b.c_bot_border + static_cast<size_t>(t - kBotOobStart) * kTileBytes, b.bot_border_plane_bytes, w0, w1);
+        } else {
+            accumulate_dense_3x3_row_pair<kInCb, kBotQRem>(b.c_src_rows[2] + t_off, b.src_cb_bytes, w0, w1);
+        }
+        accumulate_dense_3x3_row_pair<kInCb, kBotQRem>(b.r_rows[2] + t_off, b.lr_plane_bytes, w0, w1);
+
+        uint8_t * d0 = dst0 + t_off;
+        uint8_t * d1 = dst1 + t_off;
+        asm volatile(
+            "bias = mxmem2(%[b0])\n"
+            "mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            "bias = mxmem2(%[b1])\n"
+            "mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+            :
+            : [b0] "r"(bias0), [b1] "r"(bias1), [d0] "r"(d0), [d1] "r"(d1), [z] "r"(zero)
+            : "memory");
+    }
+}
+
+template <int kInCb, int kTopQRem, int kBotQRem, int kPadTopTiles, int kBotOobStart>
+[[gnu::always_inline]] inline void multiply_dense_3x3_zcc_column_saturated(const Dense3x3ZccBases & b,
+                                                                           const uint8_t * w_col, const uint8_t * bias,
+                                                                           uint8_t * dst, int tiles) {
+    const uint32_t zero = 0;
+    tile::load_output_block(bias);
+    for (int t = 0; t < tiles; t++) {
+        const size_t t_off = static_cast<size_t>(t) * kTileBytes;
+        const uint8_t * w = w_col;
+        accumulate_dense_3x3_row_single<kInCb, kTopQRem>(b.l_rows[0] + t_off, b.lr_plane_bytes, w);
+        if (b.top_oob && t < kPadTopTiles) {
+            accumulate_dense_3x3_row_single<kInCb, kTopQRem>(b.c_top_border + t_off, b.top_border_plane_bytes, w);
+        } else {
+            accumulate_dense_3x3_row_single<kInCb, kTopQRem>(b.c_src_rows[0] + t_off, b.src_cb_bytes, w);
+        }
+        accumulate_dense_3x3_row_single<kInCb, kTopQRem>(b.r_rows[0] + t_off, b.lr_plane_bytes, w);
+        accumulate_dense_3x3_row_single<kInCb, 0>(b.l_rows[1] + t_off, b.lr_plane_bytes, w);
+        accumulate_dense_3x3_row_single<kInCb, 0>(b.c_src_rows[1] + t_off, b.src_cb_bytes, w);
+        accumulate_dense_3x3_row_single<kInCb, 0>(b.r_rows[1] + t_off, b.lr_plane_bytes, w);
+        accumulate_dense_3x3_row_single<kInCb, kBotQRem>(b.l_rows[2] + t_off, b.lr_plane_bytes, w);
+        if (b.bot_oob && t >= kBotOobStart) {
+            accumulate_dense_3x3_row_single<kInCb, kBotQRem>(
+                b.c_bot_border + static_cast<size_t>(t - kBotOobStart) * kTileBytes, b.bot_border_plane_bytes, w);
+        } else {
+            accumulate_dense_3x3_row_single<kInCb, kBotQRem>(b.c_src_rows[2] + t_off, b.src_cb_bytes, w);
+        }
+        accumulate_dense_3x3_row_single<kInCb, kBotQRem>(b.r_rows[2] + t_off, b.lr_plane_bytes, w);
+        uint8_t * d = dst + t_off;
+        asm volatile("mxmem(%[d], %[z]):after:sat.ub = acc\n" : : [d] "r"(d), [z] "r"(zero) : "memory");
+    }
+}
+
+template <int kTopQRem, int kBotQRem, int kPadTopTiles, int kBotOobStart>
+[[gnu::always_inline]] inline void multiply_dense_3x3_zcc_dual_tile_1cb_saturated(const Dense3x3ZccBases & b,
+                                                                                  const uint8_t * w_col,
+                                                                                  const uint8_t * bias, uint8_t * dst,
+                                                                                  int tiles) {
+    const uint32_t zero = 0;
+    tile::load_output_block(bias);
+    int t = 0;
+    for (; t + 1 < tiles; t += 2) {
+        const size_t t_off = static_cast<size_t>(t) * kTileBytes;
+        const size_t t1_off = t_off + kTileBytes;
+        const uint8_t * w = w_col;
+        const uint8_t * c0_0 = (b.top_oob && t < kPadTopTiles) ? (b.c_top_border + t_off) : (b.c_src_rows[0] + t_off);
+        const uint8_t * c0_1 =
+            (b.top_oob && (t + 1) < kPadTopTiles) ? (b.c_top_border + t1_off) : (b.c_src_rows[0] + t1_off);
+        const uint8_t * c2_0 = (b.bot_oob && t >= kBotOobStart)
+                                   ? (b.c_bot_border + static_cast<size_t>(t - kBotOobStart) * kTileBytes)
+                                   : (b.c_src_rows[2] + t_off);
+        const uint8_t * c2_1 = (b.bot_oob && (t + 1) >= kBotOobStart)
+                                   ? (b.c_bot_border + static_cast<size_t>(t + 1 - kBotOobStart) * kTileBytes)
+                                   : (b.c_src_rows[2] + t1_off);
+        accumulate_dense_3x3_row_dual_tile<1, kTopQRem>(b.l_rows[0] + t_off, b.l_rows[0] + t1_off, 0, w);
+        accumulate_dense_3x3_row_dual_tile<1, kTopQRem>(c0_0, c0_1, 0, w);
+        accumulate_dense_3x3_row_dual_tile<1, kTopQRem>(b.r_rows[0] + t_off, b.r_rows[0] + t1_off, 0, w);
+        accumulate_dense_3x3_row_dual_tile<1, 0>(b.l_rows[1] + t_off, b.l_rows[1] + t1_off, 0, w);
+        accumulate_dense_3x3_row_dual_tile<1, 0>(b.c_src_rows[1] + t_off, b.c_src_rows[1] + t1_off, 0, w);
+        accumulate_dense_3x3_row_dual_tile<1, 0>(b.r_rows[1] + t_off, b.r_rows[1] + t1_off, 0, w);
+        accumulate_dense_3x3_row_dual_tile<1, kBotQRem>(b.l_rows[2] + t_off, b.l_rows[2] + t1_off, 0, w);
+        accumulate_dense_3x3_row_dual_tile<1, kBotQRem>(c2_0, c2_1, 0, w);
+        accumulate_dense_3x3_row_dual_tile<1, kBotQRem>(b.r_rows[2] + t_off, b.r_rows[2] + t1_off, 0, w);
+
+        uint8_t * d0 = dst + t_off;
+        uint8_t * d1 = d0 + kTileBytes;
+        asm volatile(
+            "mxmem(%[d0], %[z]):after:sat.ub = acc\n"
+            "mxmem(%[d1], %[z]):after:sat.ub = acc\n"
+            :
+            : [d0] "r"(d0), [d1] "r"(d1), [z] "r"(zero)
+            : "memory");
+    }
+    if (t < tiles) {
+        const size_t t_off = static_cast<size_t>(t) * kTileBytes;
+        const uint8_t * w = w_col;
+        const uint8_t * c0 = (b.top_oob && t < kPadTopTiles) ? (b.c_top_border + t_off) : (b.c_src_rows[0] + t_off);
+        const uint8_t * c2 = (b.bot_oob && t >= kBotOobStart)
+                                 ? (b.c_bot_border + static_cast<size_t>(t - kBotOobStart) * kTileBytes)
+                                 : (b.c_src_rows[2] + t_off);
+        accumulate_dense_3x3_row_single<1, kTopQRem>(b.l_rows[0] + t_off, 0, w);
+        accumulate_dense_3x3_row_single<1, kTopQRem>(c0, 0, w);
+        accumulate_dense_3x3_row_single<1, kTopQRem>(b.r_rows[0] + t_off, 0, w);
+        accumulate_dense_3x3_row_single<1, 0>(b.l_rows[1] + t_off, 0, w);
+        accumulate_dense_3x3_row_single<1, 0>(b.c_src_rows[1] + t_off, 0, w);
+        accumulate_dense_3x3_row_single<1, 0>(b.r_rows[1] + t_off, 0, w);
+        accumulate_dense_3x3_row_single<1, kBotQRem>(b.l_rows[2] + t_off, 0, w);
+        accumulate_dense_3x3_row_single<1, kBotQRem>(c2, 0, w);
+        accumulate_dense_3x3_row_single<1, kBotQRem>(b.r_rows[2] + t_off, 0, w);
+        uint8_t * d0 = dst + t_off;
+        asm volatile("mxmem(%[d0], %[z]):after:sat.ub = acc\n" : : [d0] "r"(d0), [z] "r"(zero) : "memory");
     }
 }
 
@@ -3571,6 +3953,43 @@ template <int kRq>
         const Vector<uint8_t> nxt = (i + 1 < run_q) ? src_row[xq0 + i + 1] : rb;
         out_l[i] = vector::select(mask0, vector::rotate_right_bytes(prev, 3), vector::rotate_right_bytes(cur, 127));
         out_c[i] = cur;
+        out_r[i] = vector::reinterpret<uint8_t>(
+            vector::add_shifted_left(vector::reinterpret<int32_t>(vector::reinterpret<uint32_t>(cur) >> 8),
+                                     vector::reinterpret<int32_t>(nxt), 24));
+        prev = cur;
+        cur = nxt;
+    }
+}
+
+template <int kRq>
+[[gnu::always_inline]] inline void shift_row_run_lr_exact(const Vector<uint8_t> * __restrict src_row, int xq0,
+                                                          int run_q, Vector<uint8_t> pad, Vector<uint8_t> pattern0,
+                                                          Vector<uint8_t> zero, Mask mask0,
+                                                          Vector<uint8_t> * __restrict out_l,
+                                                          Vector<uint8_t> * __restrict out_r) {
+    const Vector<uint8_t> lb = (xq0 > 0) ? src_row[xq0 - 1] : pad;
+    const Vector<uint8_t> rb = (xq0 + run_q < kRq) ? src_row[xq0 + run_q] : pad;
+    if (run_q >= 4) {
+        if ((run_q & 1) == 0) {
+            shift_quads_left_right_even(src_row + xq0, lb, rb, pattern0, zero, out_l, out_r, run_q);
+            return;
+        }
+        const int even_q = run_q - 1;
+        const Vector<uint8_t> last_v = src_row[xq0 + even_q];
+        const Vector<uint8_t> prev_v = src_row[xq0 + even_q - 1];
+        shift_quads_left_right_even(src_row + xq0, lb, last_v, pattern0, zero, out_l, out_r, even_q);
+        out_l[even_q] =
+            vector::select(mask0, vector::rotate_right_bytes(prev_v, 3), vector::rotate_right_bytes(last_v, 127));
+        out_r[even_q] = vector::reinterpret<uint8_t>(
+            vector::add_shifted_left(vector::reinterpret<int32_t>(vector::reinterpret<uint32_t>(last_v) >> 8),
+                                     vector::reinterpret<int32_t>(rb), 24));
+        return;
+    }
+    Vector<uint8_t> prev = lb;
+    Vector<uint8_t> cur = src_row[xq0];
+    for (int i = 0; i < run_q; i++) {
+        const Vector<uint8_t> nxt = (i + 1 < run_q) ? src_row[xq0 + i + 1] : rb;
+        out_l[i] = vector::select(mask0, vector::rotate_right_bytes(prev, 3), vector::rotate_right_bytes(cur, 127));
         out_r[i] = vector::reinterpret<uint8_t>(
             vector::add_shifted_left(vector::reinterpret<int32_t>(vector::reinterpret<uint32_t>(cur) >> 8),
                                      vector::reinterpret<int32_t>(nxt), 24));

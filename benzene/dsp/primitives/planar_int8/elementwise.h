@@ -129,6 +129,54 @@ struct AddStage {
     }
 };
 
+template <class Uses, int kCb, bool kInplace = true>
+struct FastAddStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+
+    template <int kParts>
+    static void run(const Uses & a, schedule::Part<kParts> part) {
+        const int n_vecs = a.tiles * kVecsPerTile;
+        const int grand = kCb * n_vecs;
+        const int w0 = grand * part.index / kParts;
+        const int w1 = grand * (part.index + 1) / kParts;
+        if (w0 >= w1) return;
+        for (int cb = 0; cb < kCb; cb++) {
+            const int lo = std::max(w0, cb * n_vecs) - cb * n_vecs;
+            const int hi = std::min(w1, (cb + 1) * n_vecs) - cb * n_vecs;
+            if (lo >= hi) continue;
+            const Vector<uint8_t> za =
+                vector::load_unaligned(a.add.params + static_cast<size_t>(cb) * kFastAddParamBytes);
+            const Vector<uint8_t> * __restrict pa =
+                vector::vectors(a.template read<SrcPort>() + a.src_cb_off + static_cast<size_t>(cb) * a.cb_bytes);
+            Vector<uint8_t> * __restrict pd =
+                vector::vectors(a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(cb) * a.cb_bytes);
+            const Vector<uint8_t> * __restrict pb = nullptr;
+            if constexpr (kInplace) {
+                pb = pd;
+            } else {
+                pb = vector::vectors(a.template read<SrcBPort>() + a.src_b_cb_off +
+                                     static_cast<size_t>(cb) * a.cb_bytes);
+            }
+            int v = lo;
+            for (; v + 1 < hi; v += 2) {
+                const Vector<uint8_t> a0 = pa[v + 0];
+                const Vector<uint8_t> a1 = pa[v + 1];
+                const Vector<uint8_t> b0 = pb[v + 0];
+                const Vector<uint8_t> b1 = pb[v + 1];
+                pd[v + 0] = vector::subtract_saturate(vector::add_saturate(b0, vector::subtract_saturate(a0, za)),
+                                                      vector::subtract_saturate(za, a0));
+                pd[v + 1] = vector::subtract_saturate(vector::add_saturate(b1, vector::subtract_saturate(a1, za)),
+                                                      vector::subtract_saturate(za, a1));
+            }
+            if (v < hi) {
+                const Vector<uint8_t> a0 = pa[v];
+                pd[v] = vector::subtract_saturate(vector::add_saturate(pb[v], vector::subtract_saturate(a0, za)),
+                                                  vector::subtract_saturate(za, a0));
+            }
+        }
+    }
+};
+
 struct MulArgs {
     MulRef mul{};
     int batch = 1;

@@ -225,18 +225,49 @@ struct DepthToSpace2xStage {
                                 static_cast<size_t>(bi) * a.dst_img_bytes);
             for (int y = y_start; y < y_end; y++) {
                 const size_t ro = static_cast<size_t>(y) * kInRq;
-                Vector<uint8_t> * dr0 = dst + static_cast<size_t>(2 * y) * kOutRq;
-                Vector<uint8_t> * dr1 = dst + static_cast<size_t>(2 * y + 1) * kOutRq;
-                for (int q = 0; q < kInRq; q++) {
-                    const VectorPair<uint8_t> p0 = vector::interleave(s01[ro + q], s00[ro + q]);
+                const Vector<uint8_t> * __restrict r00 = s00 + ro;
+                const Vector<uint8_t> * __restrict r01 = s01 + ro;
+                const Vector<uint8_t> * __restrict r10 = s10 + ro;
+                const Vector<uint8_t> * __restrict r11 = s11 + ro;
+                Vector<uint8_t> * __restrict dr0 = dst + static_cast<size_t>(2 * y) * kOutRq;
+                Vector<uint8_t> * __restrict dr1 = dst + static_cast<size_t>(2 * y + 1) * kOutRq;
+                constexpr int kFullQ = kOutRq / 2;
+                int q = 0;
+                for (; q + 1 < kFullQ; q += 2) {
+                    const Vector<uint8_t> a00 = r00[q + 0], a01 = r01[q + 0];
+                    const Vector<uint8_t> a10 = r10[q + 0], a11 = r11[q + 0];
+                    const Vector<uint8_t> b00 = r00[q + 1], b01 = r01[q + 1];
+                    const Vector<uint8_t> b10 = r10[q + 1], b11 = r11[q + 1];
+                    const VectorPair<uint8_t> p0 = vector::interleave(a01, a00);
+                    const VectorPair<uint8_t> p1 = vector::interleave(a11, a10);
+                    const VectorPair<uint8_t> p2 = vector::interleave(b01, b00);
+                    const VectorPair<uint8_t> p3 = vector::interleave(b11, b10);
                     const VectorPair<uint32_t> q0 = vector::deinterleave(vector::reinterpret<uint32_t>(p0.high()),
                                                                          vector::reinterpret<uint32_t>(p0.low()));
-                    dr0[2 * q + 0] = vector::reinterpret<uint8_t>(q0.low());
-                    if (2 * q + 1 < kOutRq) dr0[2 * q + 1] = vector::reinterpret<uint8_t>(q0.high());
-
-                    const VectorPair<uint8_t> p1 = vector::interleave(s11[ro + q], s10[ro + q]);
                     const VectorPair<uint32_t> q1 = vector::deinterleave(vector::reinterpret<uint32_t>(p1.high()),
                                                                          vector::reinterpret<uint32_t>(p1.low()));
+                    const VectorPair<uint32_t> q2 = vector::deinterleave(vector::reinterpret<uint32_t>(p2.high()),
+                                                                         vector::reinterpret<uint32_t>(p2.low()));
+                    const VectorPair<uint32_t> q3 = vector::deinterleave(vector::reinterpret<uint32_t>(p3.high()),
+                                                                         vector::reinterpret<uint32_t>(p3.low()));
+                    dr0[2 * q + 0] = vector::reinterpret<uint8_t>(q0.low());
+                    dr0[2 * q + 1] = vector::reinterpret<uint8_t>(q0.high());
+                    dr1[2 * q + 0] = vector::reinterpret<uint8_t>(q1.low());
+                    dr1[2 * q + 1] = vector::reinterpret<uint8_t>(q1.high());
+                    dr0[2 * q + 2] = vector::reinterpret<uint8_t>(q2.low());
+                    dr0[2 * q + 3] = vector::reinterpret<uint8_t>(q2.high());
+                    dr1[2 * q + 2] = vector::reinterpret<uint8_t>(q3.low());
+                    dr1[2 * q + 3] = vector::reinterpret<uint8_t>(q3.high());
+                }
+                for (; q < kInRq; q++) {
+                    const VectorPair<uint8_t> p0 = vector::interleave(r01[q], r00[q]);
+                    const VectorPair<uint8_t> p1 = vector::interleave(r11[q], r10[q]);
+                    const VectorPair<uint32_t> q0 = vector::deinterleave(vector::reinterpret<uint32_t>(p0.high()),
+                                                                         vector::reinterpret<uint32_t>(p0.low()));
+                    const VectorPair<uint32_t> q1 = vector::deinterleave(vector::reinterpret<uint32_t>(p1.high()),
+                                                                         vector::reinterpret<uint32_t>(p1.low()));
+                    dr0[2 * q + 0] = vector::reinterpret<uint8_t>(q0.low());
+                    if (2 * q + 1 < kOutRq) dr0[2 * q + 1] = vector::reinterpret<uint8_t>(q0.high());
                     dr1[2 * q + 0] = vector::reinterpret<uint8_t>(q1.low());
                     if (2 * q + 1 < kOutRq) dr1[2 * q + 1] = vector::reinterpret<uint8_t>(q1.high());
                 }

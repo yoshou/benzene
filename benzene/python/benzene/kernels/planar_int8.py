@@ -522,7 +522,7 @@ def pack_sat_conv_silu(
     silu_mode: str = "pc",
 ) -> list[bytes]:
     """Pack ConvBNAct as 4-part sat_conv_part [weights, out_blocks, silu_aux, pad_codes]."""
-    assert silu_mode in ("pc", "g32_u8", "g16_u7")
+    assert silu_mode in ("pc", "g32_u8", "g16_u7", "g32_u7")
     codes_raw, s_w_raw = _gptq_conv_cached(name, mod, stat, s_in, device, out_dir)
     co, ci, kh, kw = mod.weight.shape
     taps_n = kh * kw
@@ -584,7 +584,7 @@ def pack_sat_conv_silu(
         m = torch.where(dead | zero_w, torch.zeros_like(s_w), s_w / safe_sp).float().numpy()
         b = torch.where(dead, z_pre_d + 0.5, bias / safe_sp + z_pre_d + 0.5).float().numpy()
     else:
-        gs = 32 if silu_mode == "g32_u8" else 16
+        gs = 16 if silu_mode == "g16_u7" else 32
         qmax = 255.0 if silu_mode == "g32_u8" else 127.0
         for g0 in range(0, co_p, gs):
             g_act = active_mask[g0 : g0 + gs]
@@ -645,7 +645,7 @@ def pack_dw5x5_silu(
     z_pre: torch.Tensor | None = None,
 ) -> list[bytes]:
     """Pack 5x5 DW ConvBNAct as 3-part dw5x5_part [weights, params, pad_codes]."""
-    assert silu_mode in ("pc", "g32_u8", "g16_u7")
+    assert silu_mode in ("pc", "g32_u8", "g16_u7", "g32_u7")
     _, codes_raw, s_w_raw = quantize_dw_conv(mod, s_in.float(), stat.get("H"), method="gptq")
     bias_np = mod.bias.detach().double().cpu().numpy() if mod.bias is not None else np.zeros(mod.out_channels, dtype=np.float64)
     return pack_dw_weights_and_params(
@@ -908,7 +908,7 @@ def pack_dw_weights_and_params(
 ) -> list[bytes]:
     """Pack DW3x3 (384 B/CB), DW5x5 (1280 B/CB), or DW7x7 (1792 B/CB) weights + params + quad pad_codes."""
     assert kernel_size in (3, 5, 7)
-    assert act_mode in ("none", "pc", "g32_u8", "g16_u7")
+    assert act_mode in ("none", "pc", "g32_u8", "g16_u7", "g32_u7")
     k2 = kernel_size * kernel_size
     c = codes_raw.shape[0]
     cmap = list(range(c)) if ch_map is None else ch_map
@@ -1011,11 +1011,12 @@ def pack_dw_weights_and_params(
             torch.from_numpy(active),
             act=act,
         )
+        lut_cb_bytes = 128 if act_mode == "g32_u7" else 256
         p_chunks = []
         for cb_idx, cb in enumerate(range(0, c_p, 32)):
             p_chunks.append(np.ascontiguousarray(s_pre_v[cb : cb + 32], dtype="<f4").tobytes())
             p_chunks.append(np.ascontiguousarray(b_pre_v[cb : cb + 32], dtype="<f4").tobytes())
-            p_chunks.append(lut_all[cb_idx * 256 : (cb_idx + 1) * 256])
+            p_chunks.append(lut_all[cb_idx * lut_cb_bytes : (cb_idx + 1) * lut_cb_bytes])
         p_bytes = b"".join(p_chunks)
 
     pad_bytes = pack_pad_codes_quad(z_in_np.astype(np.uint8))

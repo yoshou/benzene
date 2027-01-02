@@ -685,8 +685,8 @@ using RowStem0Uses = schedule::Placed<RowStem0Args, Reads<SrcPort>, Writes<DstPo
 template <int kInW>
 [[gnu::always_inline]] inline void pack_rgb_stem0_4quads_vtcm(const uint8_t * strip_vtcm, int in_y0, int kInH, int iy,
                                                               int qg, Vector<uint8_t> pad_tail,
-                                                              Vector<uint8_t> pad_quad_v, Vector<uint8_t> zero,
-                                                              Mask m36, Vector<uint8_t> out4[4]) {
+                                                              Vector<uint8_t> pad_head, Vector<uint8_t> pad_quad_v,
+                                                              Vector<uint8_t> zero, Mask m36, Vector<uint8_t> out4[4]) {
     if (iy < 0 || iy >= kInH) {
         out4[0] = pad_quad_v;
         out4[1] = pad_quad_v;
@@ -694,9 +694,16 @@ template <int kInW>
         out4[3] = pad_quad_v;
         return;
     }
-    const uint8_t * __restrict row = strip_vtcm + static_cast<size_t>(iy - in_y0) * kInW * 3;
-    const Vector<uint8_t> v_all = (qg == 0) ? vector::slide_up(vector::load_unaligned(row), pad_tail, 3)
-                                            : vector::load_unaligned(row + static_cast<size_t>(32 * qg - 1) * 3);
+    constexpr size_t kRowB = static_cast<size_t>(kInW) * 3;
+    const uint8_t * __restrict row = strip_vtcm + static_cast<size_t>(iy - in_y0) * kRowB;
+    Vector<uint8_t> v_all;
+    if (qg == 0) {
+        v_all = vector::slide_up(vector::load_unaligned(row), pad_tail, 3);
+    } else if (qg < kInW / 32 - 1) {
+        v_all = vector::load_unaligned(row + static_cast<size_t>(32 * qg - 1) * 3);
+    } else {
+        v_all = vector::slide_down(pad_head, vector::load_unaligned(row + kRowB - 128), 29);
+    }
     transpose_rgb_3x3_s2_4quads(v_all, zero, m36, out4);
 }
 
@@ -728,20 +735,35 @@ struct RowStem0PackStage {
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   0,   0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 124, 116, 104,
         };
+        alignas(128) static constexpr uint8_t kPadHead124[128] = {
+            124,
+            116,
+            104,
+        };
         alignas(128) static constexpr uint8_t kPadQuad124[128] = {
             124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104, 124, 124, 124, 124, 116, 116,
             116, 116, 104, 104, 104, 104, 124, 124, 124, 124, 116, 116, 116, 116, 104, 104, 104, 104,
         };
-        Vector<uint8_t> pad_tail, pad_quad_v;
+        Vector<uint8_t> pad_tail, pad_head, pad_quad_v;
         if (a.pad_r == 124 && a.pad_g == 116 && a.pad_b == 104) {
             pad_tail = vector::load(kPadTail124);
+            pad_head = vector::load(kPadHead124);
             pad_quad_v = vector::load(kPadQuad124);
+        } else if (a.pad_r == 0 && a.pad_g == 0 && a.pad_b == 0) {
+            pad_tail = zero;
+            pad_head = zero;
+            pad_quad_v = zero;
         } else {
             alignas(128) uint8_t pt_buf[128] = {};
             pt_buf[125] = a.pad_r;
             pt_buf[126] = a.pad_g;
             pt_buf[127] = a.pad_b;
             pad_tail = vector::load(pt_buf);
+            alignas(128) uint8_t ph_buf[128] = {};
+            ph_buf[0] = a.pad_r;
+            ph_buf[1] = a.pad_g;
+            ph_buf[2] = a.pad_b;
+            pad_head = vector::load(ph_buf);
             alignas(128) uint8_t pq_buf[128] = {};
             for (int dx = 0; dx < 3; dx++) {
                 for (int p = 0; p < 4; p++) {
@@ -761,12 +783,12 @@ struct RowStem0PackStage {
 
         for (int qg = 0; qg < kQGroups; qg++) {
             Vector<uint8_t> r0[4], r1[4], r2[4];
-            pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy - 1, qg, pad_tail, pad_quad_v, zero, m36,
-                                             r0);
-            pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy, qg, pad_tail, pad_quad_v, zero, m36,
-                                             r1);
-            pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy + 1, qg, pad_tail, pad_quad_v, zero, m36,
-                                             r2);
+            pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy - 1, qg, pad_tail, pad_head, pad_quad_v,
+                                             zero, m36, r0);
+            pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy, qg, pad_tail, pad_head, pad_quad_v,
+                                             zero, m36, r1);
+            pack_rgb_stem0_4quads_vtcm<kInW>(strip_vtcm, a.in_y0, kInH, 2 * oy + 1, qg, pad_tail, pad_head, pad_quad_v,
+                                             zero, m36, r2);
 #pragma clang loop unroll(full)
             for (int j = 0; j < 4; j++) {
                 const Vector<uint8_t> s1 = vector::slide_up(r1[j], zero, 36);
@@ -1808,7 +1830,7 @@ struct Grouped2dUnits {
     static int units(const Conv3x3Args & a) { return a.batch * kCb; }
 };
 
-template <int kH, int kW, int kInCb, int kBandH = kH>
+template <int kH, int kW, int kInCb, int kBandH = kH, bool kZcc = true>
 struct Dense3x3SingleGeom {
     static_assert((kW & 3) == 0 && kInCb >= 1 && kBandH > 0 && kH % kBandH == 0);
     static constexpr int kRq = quads_per_row(kW);
@@ -1821,28 +1843,109 @@ struct Dense3x3SingleGeom {
     static constexpr int kTopQRem = kPadTopTiles * 16 - kRq;
     static constexpr int kBotTileDelta = kRq / 16;
     static constexpr int kBotQRem = kRq % 16;
-    static constexpr int kPlanes = 3 * kInCb;
+    // kZcc=true: 2 shifted planes (L, R) + border center tiles for OOB rows; kZcc=false: 3 contiguous planes (L, C, R).
+    static constexpr int kBandQuads = kBandH * kRq;
+    static constexpr int kBotOobStart = (kBandQuads - kRq) / 16;
+    static constexpr int kBotOobTileBase = kBotOobStart + kBotTileDelta;
+    static constexpr int kTopBufTiles = kPadTopTiles + ((kTopQRem > 0) ? 1 : 0);
+    static constexpr int kBotBufTiles = (kOutTiles - kBotOobStart) + ((kBotQRem > 0) ? 1 : 0);
+    static constexpr bool kSeparateBorders = (kBands == 1);
+    static constexpr int kSharedBorderTiles = (kTopBufTiles > kBotBufTiles) ? kTopBufTiles : kBotBufTiles;
+    static constexpr int kTopBorderStrideTiles = kSeparateBorders ? kTopBufTiles : kSharedBorderTiles;
+    static constexpr int kBotBorderStrideTiles = kSeparateBorders ? kBotBufTiles : kSharedBorderTiles;
+    static constexpr int kZccSlotTiles =
+        2 * kInCb * kPadTiles +
+        (kSeparateBorders ? (kInCb * (kTopBufTiles + kBotBufTiles)) : (kInCb * kSharedBorderTiles));
+    static constexpr int kSlotTiles = kZcc ? kZccSlotTiles : (3 * kInCb * kPadTiles);
     static constexpr size_t kPlaneVecs = static_cast<size_t>(kPadTiles) * kVecsPerTile;
     static constexpr size_t kPlaneBytes = static_cast<size_t>(kPadTiles) * kTileBytes;
+    static constexpr size_t kTopBorderOffsetVecs = static_cast<size_t>(2 * kInCb) * kPlaneVecs;
+    static constexpr size_t kTopBorderStrideVecs = static_cast<size_t>(kTopBorderStrideTiles) * kVecsPerTile;
+    static constexpr size_t kTopBorderStrideBytes = static_cast<size_t>(kTopBorderStrideTiles) * kTileBytes;
+    static constexpr size_t kBotBorderOffsetVecs =
+        kTopBorderOffsetVecs + (kSeparateBorders ? (static_cast<size_t>(kInCb) * kTopBorderStrideVecs) : 0);
+    static constexpr size_t kBotBorderStrideVecs = static_cast<size_t>(kBotBorderStrideTiles) * kVecsPerTile;
+    static constexpr size_t kBotBorderStrideBytes = static_cast<size_t>(kBotBorderStrideTiles) * kTileBytes;
     static constexpr int kKT = 9 * kInCb;
     static constexpr size_t kColB = cnn::packed_weight_column_bytes<kKT>();
 };
 
-template <int kH, int kW, int kInCb, int kBandH = kH>
-struct Dense3x3SingleSlot : i8::Buffer<Dense3x3SingleGeom<kH, kW, kInCb, kBandH>::kPlanes *
-                                       Dense3x3SingleGeom<kH, kW, kInCb, kBandH>::kPadTiles> {};
+template <int kH, int kW, int kInCb, int kBandH = kH, bool kZcc = true>
+struct Dense3x3SingleSlot : i8::Buffer<Dense3x3SingleGeom<kH, kW, kInCb, kBandH, kZcc>::kSlotTiles> {};
 
-template <class Uses, int kH, int kW, int kInCb, PadMode kPadMode = PadMode::kQuad128, int kBandH = kH>
+template <class G>
+[[gnu::always_inline]] inline void fill_zcc_top_border(const Vector<uint8_t> * s_ic, Vector<uint8_t> pad,
+                                                       Vector<uint8_t> * top_c) {
+    constexpr int kTopEnd = G::kPadTopTiles * kVecsPerTile;
+    for (int v = G::kTopQRem; v < kTopEnd; v++) top_c[v] = pad;
+    if constexpr (G::kTopQRem > 0) {
+        for (int v = 0; v < G::kTopQRem; v++) top_c[kTopEnd + v] = s_ic[v];
+    }
+}
+
+template <class G>
+[[gnu::always_inline]] inline void fill_zcc_bot_border(const Vector<uint8_t> * s_ic, int band_q0, Vector<uint8_t> pad,
+                                                       Vector<uint8_t> * bot_c) {
+    constexpr int kQBase = G::kBotOobTileBase * kVecsPerTile;
+    constexpr int kValidCopy = G::kBandQuads - kQBase;
+    constexpr int kBotVecs = G::kBotBufTiles * kVecsPerTile;
+    for (int v = G::kBotQRem; v < kValidCopy; v++) bot_c[v] = s_ic[band_q0 + kQBase + v];
+    constexpr int kPadStart = (kValidCopy > G::kBotQRem) ? kValidCopy : G::kBotQRem;
+    for (int v = kPadStart; v < kBotVecs; v++) bot_c[v] = pad;
+}
+
+template <class G>
+[[gnu::always_inline]] inline cnn::Dense3x3ZccBases make_zcc_bases(const uint8_t * slot_u8, const uint8_t * src_band,
+                                                                   size_t src_cb_bytes, int in_cb, bool top_oob,
+                                                                   bool bot_oob) {
+    const uint8_t * r_u8 = slot_u8 + static_cast<size_t>(in_cb) * G::kPlaneBytes;
+    const uint8_t * top_c_u8 = slot_u8 + G::kTopBorderOffsetVecs * vector::kVectorBytes;
+    const uint8_t * bot_c_u8 = slot_u8 + G::kBotBorderOffsetVecs * vector::kVectorBytes;
+    const auto sb = reinterpret_cast<uintptr_t>(src_band);
+    cnn::Dense3x3ZccBases b{};
+    b.l_rows[0] = reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(slot_u8) |
+                                                    static_cast<uintptr_t>(G::kTopQRem << 7));
+    b.l_rows[1] = slot_u8 + static_cast<size_t>(G::kPadTopTiles) * kTileBytes;
+    b.l_rows[2] = reinterpret_cast<const uint8_t *>(
+        reinterpret_cast<uintptr_t>(slot_u8 + static_cast<size_t>(G::kPadTopTiles + G::kBotTileDelta) * kTileBytes) |
+        static_cast<uintptr_t>(G::kBotQRem << 7));
+    b.r_rows[0] =
+        reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(r_u8) | static_cast<uintptr_t>(G::kTopQRem << 7));
+    b.r_rows[1] = r_u8 + static_cast<size_t>(G::kPadTopTiles) * kTileBytes;
+    b.r_rows[2] = reinterpret_cast<const uint8_t *>(
+        reinterpret_cast<uintptr_t>(r_u8 + static_cast<size_t>(G::kPadTopTiles + G::kBotTileDelta) * kTileBytes) |
+        static_cast<uintptr_t>(G::kBotQRem << 7));
+    b.c_src_rows[0] = reinterpret_cast<const uint8_t *>((sb - static_cast<size_t>(G::kPadTopTiles) * kTileBytes) |
+                                                        static_cast<uintptr_t>(G::kTopQRem << 7));
+    b.c_src_rows[1] = src_band;
+    b.c_src_rows[2] = reinterpret_cast<const uint8_t *>((sb + static_cast<size_t>(G::kBotTileDelta) * kTileBytes) |
+                                                        static_cast<uintptr_t>(G::kBotQRem << 7));
+    b.c_top_border = reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(top_c_u8) |
+                                                       static_cast<uintptr_t>(G::kTopQRem << 7));
+    b.c_bot_border = reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(bot_c_u8) |
+                                                       static_cast<uintptr_t>(G::kBotQRem << 7));
+    b.lr_plane_bytes = G::kPlaneBytes;
+    b.src_cb_bytes = src_cb_bytes;
+    b.top_border_plane_bytes = G::kTopBorderStrideBytes;
+    b.bot_border_plane_bytes = G::kBotBorderStrideBytes;
+    b.top_oob = top_oob;
+    b.bot_oob = bot_oob;
+    return b;
+}
+
+template <class Uses, int kH, int kW, int kInCb, PadMode kPadMode = PadMode::kQuad128, int kBandH = kH,
+          bool kZcc = true>
 struct PackDense3x3SingleStage {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
-    using G = Dense3x3SingleGeom<kH, kW, kInCb, kBandH>;
+    using G = Dense3x3SingleGeom<kH, kW, kInCb, kBandH, kZcc>;
 
     template <int kParts>
     static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part,
-                    schedule::Out<Dense3x3SingleSlot<kH, kW, kInCb, kBandH>> slot) {
+                    schedule::Out<Dense3x3SingleSlot<kH, kW, kInCb, kBandH, kZcc>> slot) {
         const int bi = (G::kBands == 1) ? unit.index : (unit.index / G::kBands);
         const int band = (G::kBands == 1) ? 0 : (unit.index - bi * G::kBands);
         const int y_start = band * kBandH;
+        const int band_q0 = (a.in_y_offset + y_start) * G::kRq;
         const uint8_t * src_b = a.template read<SrcPort>() + a.src_cb_off + a.src_tile_off * kTileBytes +
                                 static_cast<size_t>(bi) * a.src_img_bytes;
         const int top_end = G::kPadTopTiles * kVecsPerTile;
@@ -1871,92 +1974,157 @@ struct PackDense3x3SingleStage {
             if (ic != prev_ic) {
                 pad = load_pad_vector<kPadMode>(a.conv.pad_codes, ic);
                 s_ic = vector::vectors(src_b + static_cast<size_t>(ic) * a.src_cb_bytes);
-                pl_l = slot.data + static_cast<size_t>(0 * kInCb + ic) * G::kPlaneVecs;
-                pl_c = slot.data + static_cast<size_t>(1 * kInCb + ic) * G::kPlaneVecs;
-                pl_r = slot.data + static_cast<size_t>(2 * kInCb + ic) * G::kPlaneVecs;
+                if constexpr (kZcc) {
+                    pl_l = slot.data + static_cast<size_t>(ic) * G::kPlaneVecs;
+                    pl_r = slot.data + static_cast<size_t>(kInCb + ic) * G::kPlaneVecs;
+                } else {
+                    pl_l = slot.data + static_cast<size_t>(0 * kInCb + ic) * G::kPlaneVecs;
+                    pl_c = slot.data + static_cast<size_t>(1 * kInCb + ic) * G::kPlaneVecs;
+                    pl_r = slot.data + static_cast<size_t>(2 * kInCb + ic) * G::kPlaneVecs;
+                }
                 prev_ic = ic;
             }
             const int iy = a.in_y_offset + y_start + ly - 1;
             const int dst_off = top_end + (ly - 1) * G::kRq;
-            if (iy < 0) {
-                for (int v = G::kTopQRem; v < top_end; v++) {
-                    pl_l[v] = pad;
-                    pl_c[v] = pad;
-                    pl_r[v] = pad;
-                }
-            } else if (iy >= in_h_total) {
-                for (int v = bot_start; v < plane_vecs; v++) {
-                    pl_l[v] = pad;
-                    pl_c[v] = pad;
-                    pl_r[v] = pad;
+            if constexpr (kZcc) {
+                if (iy < 0) {
+                    for (int v = G::kTopQRem; v < top_end; v++) {
+                        pl_l[v] = pad;
+                        pl_r[v] = pad;
+                    }
+                    fill_zcc_top_border<G>(
+                        s_ic, pad,
+                        slot.data + G::kTopBorderOffsetVecs + static_cast<size_t>(ic) * G::kTopBorderStrideVecs);
+                } else if (iy >= in_h_total) {
+                    for (int v = bot_start; v < plane_vecs; v++) {
+                        pl_l[v] = pad;
+                        pl_r[v] = pad;
+                    }
+                    fill_zcc_bot_border<G>(
+                        s_ic, band_q0, pad,
+                        slot.data + G::kBotBorderOffsetVecs + static_cast<size_t>(ic) * G::kBotBorderStrideVecs);
+                } else {
+                    cnn::shift_row_run_lr_exact<G::kRq>(s_ic + static_cast<size_t>(iy) * G::kRq, 0, G::kRq, pad,
+                                                        pattern0, zero, mask0, pl_l + dst_off, pl_r + dst_off);
                 }
             } else {
-                cnn::shift_row_run_exact<G::kRq>(s_ic + static_cast<size_t>(iy) * G::kRq, 0, G::kRq, pad, pattern0,
-                                                 zero, mask0, pl_l + dst_off, pl_c + dst_off, pl_r + dst_off);
+                (void)band_q0;
+                if (iy < 0) {
+                    for (int v = G::kTopQRem; v < top_end; v++) {
+                        pl_l[v] = pad;
+                        pl_c[v] = pad;
+                        pl_r[v] = pad;
+                    }
+                } else if (iy >= in_h_total) {
+                    for (int v = bot_start; v < plane_vecs; v++) {
+                        pl_l[v] = pad;
+                        pl_c[v] = pad;
+                        pl_r[v] = pad;
+                    }
+                } else {
+                    cnn::shift_row_run_exact<G::kRq>(s_ic + static_cast<size_t>(iy) * G::kRq, 0, G::kRq, pad, pattern0,
+                                                     zero, mask0, pl_l + dst_off, pl_c + dst_off, pl_r + dst_off);
+                }
             }
         }
     }
 };
 
-template <class Uses, int kH, int kW, int kInCb, int kOutCb, class WStream, int kBandH = kH>
+template <class Uses, int kH, int kW, int kInCb, int kOutCb, class WStream, int kBandH = kH, bool kZcc = true>
 struct StreamedHmxDense3x3SingleBase {
     static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
-    using G = Dense3x3SingleGeom<kH, kW, kInCb, kBandH>;
+    using G = Dense3x3SingleGeom<kH, kW, kInCb, kBandH, kZcc>;
     static constexpr int kPairs = (kOutCb + 1) / 2;
 
     [[gnu::always_inline]] static void exec(const Uses & a, schedule::Unit unit,
-                                            schedule::In<Dense3x3SingleSlot<kH, kW, kInCb, kBandH>> slot,
+                                            schedule::In<Dense3x3SingleSlot<kH, kW, kInCb, kBandH, kZcc>> slot,
                                             schedule::Streamed<WStream> w) {
         if (unit.index == 0) cnn::clear_both_integer_accumulators();
         const int bi = (G::kBands == 1) ? unit.index : (unit.index / G::kBands);
         const int band = (G::kBands == 1) ? 0 : (unit.index - bi * G::kBands);
-        const auto * slot_u8 = reinterpret_cast<const uint8_t *>(slot.data);
-        const uint8_t * row_bases[3] = {
-            reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(slot_u8) |
-                                              static_cast<uintptr_t>(G::kTopQRem << 7)),
-            slot_u8 + static_cast<size_t>(G::kPadTopTiles) * kTileBytes,
-            reinterpret_cast<const uint8_t *>(
-                reinterpret_cast<uintptr_t>(slot_u8 +
-                                            static_cast<size_t>(G::kPadTopTiles + G::kBotTileDelta) * kTileBytes) |
-                static_cast<uintptr_t>(G::kBotQRem << 7)),
-        };
         const uint8_t * w_base = w.data + a.stream_w_off;
         const uint8_t * b_base = w.data + a.stream_b_off;
         uint8_t * dst = a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(bi) * a.dst_img_bytes +
                         (a.dst_tile_off + static_cast<size_t>(band) * G::kOutTiles) * kTileBytes;
-        for (int p = 0; p < kPairs; p++) {
-            const int cb0 = 2 * p;
-            if (cb0 + 1 < kOutCb) {
-                cnn::multiply_dense_3x3_single_column_pair_saturated<kInCb, G::kTopQRem, G::kBotQRem>(
-                    row_bases, G::kPlaneBytes, w_base + static_cast<size_t>(cb0) * G::kColB,
-                    w_base + static_cast<size_t>(cb0 + 1) * G::kColB, b_base + static_cast<size_t>(cb0) * kBiasBytes,
-                    b_base + static_cast<size_t>(cb0 + 1) * kBiasBytes, dst + static_cast<size_t>(cb0) * a.dst_cb_bytes,
-                    dst + static_cast<size_t>(cb0 + 1) * a.dst_cb_bytes, G::kOutTiles);
-            } else {
-                cnn::multiply_dense_3x3_single_column_saturated<kInCb, G::kTopQRem, G::kBotQRem>(
-                    row_bases, G::kPlaneBytes, w_base + static_cast<size_t>(cb0) * G::kColB,
-                    b_base + static_cast<size_t>(cb0) * kBiasBytes, dst + static_cast<size_t>(cb0) * a.dst_cb_bytes,
-                    G::kOutTiles);
+        if constexpr (kZcc) {
+            const int y_start = band * kBandH;
+            const int in_h_total = (a.in_h_total > 0) ? a.in_h_total : kH;
+            const bool top_oob = (a.in_y_offset + y_start == 0);
+            const bool bot_oob = (a.in_y_offset + y_start + kBandH >= in_h_total);
+            const int band_q0 = (a.in_y_offset + y_start) * G::kRq;
+            const uint8_t * src_band = a.template read<SrcPort>() + a.src_cb_off +
+                                       (a.src_tile_off + static_cast<size_t>(band_q0 >> 4)) * kTileBytes +
+                                       static_cast<size_t>(bi) * a.src_img_bytes;
+            const cnn::Dense3x3ZccBases bases = make_zcc_bases<G>(reinterpret_cast<const uint8_t *>(slot.data),
+                                                                  src_band, a.src_cb_bytes, kInCb, top_oob, bot_oob);
+            for (int p = 0; p < kPairs; p++) {
+                const int cb0 = 2 * p;
+                if (cb0 + 1 < kOutCb) {
+                    cnn::multiply_dense_3x3_zcc_column_pair_saturated<kInCb, G::kTopQRem, G::kBotQRem, G::kPadTopTiles,
+                                                                      G::kBotOobStart>(
+                        bases, w_base + static_cast<size_t>(cb0) * G::kColB,
+                        w_base + static_cast<size_t>(cb0 + 1) * G::kColB,
+                        b_base + static_cast<size_t>(cb0) * kBiasBytes,
+                        b_base + static_cast<size_t>(cb0 + 1) * kBiasBytes,
+                        dst + static_cast<size_t>(cb0) * a.dst_cb_bytes,
+                        dst + static_cast<size_t>(cb0 + 1) * a.dst_cb_bytes, G::kOutTiles);
+                } else {
+                    cnn::multiply_dense_3x3_zcc_column_saturated<kInCb, G::kTopQRem, G::kBotQRem, G::kPadTopTiles,
+                                                                 G::kBotOobStart>(
+                        bases, w_base + static_cast<size_t>(cb0) * G::kColB,
+                        b_base + static_cast<size_t>(cb0) * kBiasBytes, dst + static_cast<size_t>(cb0) * a.dst_cb_bytes,
+                        G::kOutTiles);
+                }
+            }
+        } else {
+            const auto * slot_u8 = reinterpret_cast<const uint8_t *>(slot.data);
+            const uint8_t * row_bases[3] = {
+                reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(slot_u8) |
+                                                  static_cast<uintptr_t>(G::kTopQRem << 7)),
+                slot_u8 + static_cast<size_t>(G::kPadTopTiles) * kTileBytes,
+                reinterpret_cast<const uint8_t *>(
+                    reinterpret_cast<uintptr_t>(slot_u8 +
+                                                static_cast<size_t>(G::kPadTopTiles + G::kBotTileDelta) * kTileBytes) |
+                    static_cast<uintptr_t>(G::kBotQRem << 7)),
+            };
+            for (int p = 0; p < kPairs; p++) {
+                const int cb0 = 2 * p;
+                if (cb0 + 1 < kOutCb) {
+                    cnn::multiply_dense_3x3_single_column_pair_saturated<kInCb, G::kTopQRem, G::kBotQRem>(
+                        row_bases, G::kPlaneBytes, w_base + static_cast<size_t>(cb0) * G::kColB,
+                        w_base + static_cast<size_t>(cb0 + 1) * G::kColB,
+                        b_base + static_cast<size_t>(cb0) * kBiasBytes,
+                        b_base + static_cast<size_t>(cb0 + 1) * kBiasBytes,
+                        dst + static_cast<size_t>(cb0) * a.dst_cb_bytes,
+                        dst + static_cast<size_t>(cb0 + 1) * a.dst_cb_bytes, G::kOutTiles);
+                } else {
+                    cnn::multiply_dense_3x3_single_column_saturated<kInCb, G::kTopQRem, G::kBotQRem>(
+                        row_bases, G::kPlaneBytes, w_base + static_cast<size_t>(cb0) * G::kColB,
+                        b_base + static_cast<size_t>(cb0) * kBiasBytes, dst + static_cast<size_t>(cb0) * a.dst_cb_bytes,
+                        G::kOutTiles);
+                }
             }
         }
     }
 };
 
-template <class Uses, int kH, int kW, int kInCb, int kOutCb, class WStream, int kBandH = kH>
+template <class Uses, int kH, int kW, int kInCb, int kOutCb, class WStream, int kBandH = kH, bool kZcc = true>
 struct StreamedHmxDense3x3SinglePlainStage
-    : StreamedHmxDense3x3SingleBase<Uses, kH, kW, kInCb, kOutCb, WStream, kBandH> {
-    using Base = StreamedHmxDense3x3SingleBase<Uses, kH, kW, kInCb, kOutCb, WStream, kBandH>;
-    static void run(const Uses & a, schedule::Unit unit, schedule::In<Dense3x3SingleSlot<kH, kW, kInCb, kBandH>> slot,
-                    schedule::Streamed<WStream> w) {
+    : StreamedHmxDense3x3SingleBase<Uses, kH, kW, kInCb, kOutCb, WStream, kBandH, kZcc> {
+    using Base = StreamedHmxDense3x3SingleBase<Uses, kH, kW, kInCb, kOutCb, WStream, kBandH, kZcc>;
+    static void run(const Uses & a, schedule::Unit unit,
+                    schedule::In<Dense3x3SingleSlot<kH, kW, kInCb, kBandH, kZcc>> slot, schedule::Streamed<WStream> w) {
         Base::exec(a, unit, slot, w);
     }
 };
 
-template <class Uses, int kH, int kW, int kInCb, int kOutCb, class WStream, int kBandH = kH>
-struct StreamedHmxDense3x3SingleActStage : StreamedHmxDense3x3SingleBase<Uses, kH, kW, kInCb, kOutCb, WStream, kBandH> {
-    using Base = StreamedHmxDense3x3SingleBase<Uses, kH, kW, kInCb, kOutCb, WStream, kBandH>;
-    static void run(const Uses & a, schedule::Unit unit, schedule::In<Dense3x3SingleSlot<kH, kW, kInCb, kBandH>> slot,
-                    schedule::Streamed<WStream> w, schedule::Out<ColPairSignal>) {
+template <class Uses, int kH, int kW, int kInCb, int kOutCb, class WStream, int kBandH = kH, bool kZcc = true>
+struct StreamedHmxDense3x3SingleActStage
+    : StreamedHmxDense3x3SingleBase<Uses, kH, kW, kInCb, kOutCb, WStream, kBandH, kZcc> {
+    using Base = StreamedHmxDense3x3SingleBase<Uses, kH, kW, kInCb, kOutCb, WStream, kBandH, kZcc>;
+    static void run(const Uses & a, schedule::Unit unit,
+                    schedule::In<Dense3x3SingleSlot<kH, kW, kInCb, kBandH, kZcc>> slot, schedule::Streamed<WStream> w,
+                    schedule::Out<ColPairSignal>) {
         Base::exec(a, unit, slot, w);
     }
 };
@@ -1992,6 +2160,144 @@ template <int kH, int kBandH = kH>
 struct BatchDense3x3SingleUnits {
     static constexpr int kBands = kH / kBandH;
     static int units(const Conv3x3Args & a) { return a.batch * kBands; }
+};
+
+// Block-diagonal HMX depthwise 3x3 (groups = kCb) for arbitrary kW % 4 == 0 via Dense3x3Single geometry + dual-tile
+// HMX.
+template <class Uses, int kH, int kW, int kCb, PadMode kPadMode = PadMode::kQuad128, int kBandH = kH>
+struct PackGrouped3x3SingleStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    using G = Dense3x3SingleGeom<kH, kW, 1, kBandH>;
+
+    template <int kParts>
+    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part,
+                    schedule::Out<Dense3x3SingleSlot<kH, kW, 1, kBandH>> slot) {
+        const int slice = (G::kBands == 1) ? unit.index : scalar::fast_div<G::kBands>(unit.index);
+        const int band = (G::kBands == 1) ? 0 : (unit.index - slice * G::kBands);
+        const int bi = (a.batch == 1) ? 0 : scalar::fast_div<kCb>(slice);
+        const int cb = (a.batch == 1) ? slice : (slice - bi * kCb);
+        const int y_start = band * kBandH;
+        const int band_q0 = (a.in_y_offset + y_start) * G::kRq;
+        const uint8_t * src_b = a.template read<SrcPort>() + a.src_cb_off + a.src_tile_off * kTileBytes +
+                                static_cast<size_t>(bi) * a.src_img_bytes;
+        const int top_end = G::kPadTopTiles * kVecsPerTile;
+        const int bot_start = top_end + kBandH * G::kRq;
+        const int plane_vecs = static_cast<int>(G::kPlaneVecs);
+        constexpr int kRowsPerCb = kBandH + 2;
+        const int r0 = kRowsPerCb * part.index / kParts;
+        const int r1 = kRowsPerCb * (part.index + 1) / kParts;
+        if (r0 >= r1) return;
+
+        const Vector<uint8_t> zero = Vector<uint8_t>::zero();
+        const Vector<uint8_t> pattern0 = vector::reinterpret<uint8_t>(Vector<uint32_t>::splat(0x03020100u));
+        const Mask mask0 = cnn::byte0_mask();
+        const Vector<uint8_t> pad = load_pad_vector<kPadMode>(a.conv.pad_codes, cb);
+        const Vector<uint8_t> * s_ic = vector::vectors(src_b + static_cast<size_t>(cb) * a.src_cb_bytes);
+        Vector<uint8_t> * pl_l = slot.data + 0 * G::kPlaneVecs;
+        Vector<uint8_t> * pl_r = slot.data + 1 * G::kPlaneVecs;
+
+        const int in_h_total = (a.in_h_total > 0) ? a.in_h_total : kH;
+        for (int ly = r0; ly < r1; ly++) {
+            const int iy = a.in_y_offset + y_start + ly - 1;
+            const int dst_off = top_end + (ly - 1) * G::kRq;
+            if (iy < 0) {
+                for (int v = G::kTopQRem; v < top_end; v++) {
+                    pl_l[v] = pad;
+                    pl_r[v] = pad;
+                }
+                fill_zcc_top_border<G>(s_ic, pad, slot.data + G::kTopBorderOffsetVecs);
+            } else if (iy >= in_h_total) {
+                for (int v = bot_start; v < plane_vecs; v++) {
+                    pl_l[v] = pad;
+                    pl_r[v] = pad;
+                }
+                fill_zcc_bot_border<G>(s_ic, band_q0, pad, slot.data + G::kBotBorderOffsetVecs);
+            } else {
+                cnn::shift_row_run_lr_exact<G::kRq>(s_ic + static_cast<size_t>(iy) * G::kRq, 0, G::kRq, pad, pattern0,
+                                                    zero, mask0, pl_l + dst_off, pl_r + dst_off);
+            }
+        }
+    }
+};
+
+template <class Uses, int kH, int kW, int kCb, class WStream, int kBandH = kH>
+struct StreamedHmxGrouped3x3SingleBase {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHmx;
+    using G = Dense3x3SingleGeom<kH, kW, 1, kBandH>;
+
+    [[gnu::always_inline]] static void exec(const Uses & a, schedule::Unit unit,
+                                            schedule::In<Dense3x3SingleSlot<kH, kW, 1, kBandH>> slot,
+                                            schedule::Streamed<WStream> w) {
+        if (unit.index == 0) cnn::clear_both_integer_accumulators();
+        const int slice = (G::kBands == 1) ? unit.index : scalar::fast_div<G::kBands>(unit.index);
+        const int band = (G::kBands == 1) ? 0 : (unit.index - slice * G::kBands);
+        const int bi = (a.batch == 1) ? 0 : scalar::fast_div<kCb>(slice);
+        const int cb = (a.batch == 1) ? slice : (slice - bi * kCb);
+        const int y_start = band * kBandH;
+        const int in_h_total = (a.in_h_total > 0) ? a.in_h_total : kH;
+        const bool top_oob = (a.in_y_offset + y_start == 0);
+        const bool bot_oob = (a.in_y_offset + y_start + kBandH >= in_h_total);
+        const int band_q0 = (a.in_y_offset + y_start) * G::kRq;
+        const uint8_t * src_band = a.template read<SrcPort>() + a.src_cb_off +
+                                   (a.src_tile_off + static_cast<size_t>(band_q0 >> 4)) * kTileBytes +
+                                   static_cast<size_t>(bi) * a.src_img_bytes + static_cast<size_t>(cb) * a.src_cb_bytes;
+        const cnn::Dense3x3ZccBases bases =
+            make_zcc_bases<G>(reinterpret_cast<const uint8_t *>(slot.data), src_band, 0, 1, top_oob, bot_oob);
+        const uint8_t * w_col = w.data + a.stream_w_off + static_cast<size_t>(cb) * G::kColB;
+        const uint8_t * bias = w.data + a.stream_b_off + static_cast<size_t>(cb) * kBiasBytes;
+        uint8_t * dst = a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(bi) * a.dst_img_bytes +
+                        static_cast<size_t>(cb) * a.dst_cb_bytes +
+                        (a.dst_tile_off + static_cast<size_t>(band) * G::kOutTiles) * kTileBytes;
+        cnn::multiply_dense_3x3_zcc_dual_tile_1cb_saturated<G::kTopQRem, G::kBotQRem, G::kPadTopTiles, G::kBotOobStart>(
+            bases, w_col, bias, dst, G::kOutTiles);
+    }
+};
+
+template <class Uses, int kH, int kW, int kCb, class WStream, int kBandH = kH>
+struct StreamedHmxGrouped3x3SinglePlainStage : StreamedHmxGrouped3x3SingleBase<Uses, kH, kW, kCb, WStream, kBandH> {
+    using Base = StreamedHmxGrouped3x3SingleBase<Uses, kH, kW, kCb, WStream, kBandH>;
+    static void run(const Uses & a, schedule::Unit unit, schedule::In<Dense3x3SingleSlot<kH, kW, 1, kBandH>> slot,
+                    schedule::Streamed<WStream> w) {
+        Base::exec(a, unit, slot, w);
+    }
+};
+
+template <class Uses, int kH, int kW, int kCb, class WStream, int kBandH = kH>
+struct StreamedHmxGrouped3x3SingleActStage : StreamedHmxGrouped3x3SingleBase<Uses, kH, kW, kCb, WStream, kBandH> {
+    using Base = StreamedHmxGrouped3x3SingleBase<Uses, kH, kW, kCb, WStream, kBandH>;
+    static void run(const Uses & a, schedule::Unit unit, schedule::In<Dense3x3SingleSlot<kH, kW, 1, kBandH>> slot,
+                    schedule::Streamed<WStream> w, schedule::Out<ColPairSignal>) {
+        Base::exec(a, unit, slot, w);
+    }
+};
+
+template <class Uses, int kH, int kW, int kCb, ActMode kAct, int kBandH = kH>
+struct ActGrouped3x3SingleStage {
+    static constexpr schedule::Engine kEngine = schedule::Engine::kHvx;
+    using G = Dense3x3SingleGeom<kH, kW, 1, kBandH>;
+    static constexpr int kVecs = G::kOutTiles * kVecsPerTile;
+
+    template <int kParts>
+    static void run(const Uses & a, schedule::Unit unit, schedule::Part<kParts> part, schedule::In<ColPairSignal>) {
+        const int slice = (G::kBands == 1) ? unit.index : scalar::fast_div<G::kBands>(unit.index);
+        const int band = (G::kBands == 1) ? 0 : (unit.index - slice * G::kBands);
+        const int bi = (a.batch == 1) ? 0 : scalar::fast_div<kCb>(slice);
+        const int cb = (a.batch == 1) ? slice : (slice - bi * kCb);
+        const int lo = kVecs * part.index / kParts;
+        const int hi = kVecs * (part.index + 1) / kParts;
+        if (lo >= hi) return;
+        Vector<uint8_t> * plane =
+            vector::vectors(a.template write<DstPort>() + a.dst_cb_off + static_cast<size_t>(bi) * a.dst_img_bytes +
+                            static_cast<size_t>(cb) * a.dst_cb_bytes +
+                            (a.dst_tile_off + static_cast<size_t>(band) * G::kOutTiles) * kTileBytes);
+        apply_act_cb<kAct>(a.conv.aux, plane, cb, lo, hi);
+    }
+};
+
+template <int kH, int kCb, int kBandH = kH>
+struct Grouped3x3SingleUnits {
+    static constexpr int kBands = kH / kBandH;
+    static int units(const Conv3x3Args & a) { return a.batch * kCb * kBands; }
 };
 
 }
